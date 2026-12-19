@@ -1,0 +1,9 @@
+version: 2
+
+# GitHub Actions の SHA 固定を最新に保つため、月 1 回の自動更新 PR を有効にする。
+# 将来 SwiftPM 依存を追加した際は、同じファイルに swift エコシステムを追記する。
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"

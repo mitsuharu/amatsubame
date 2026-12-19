@@ -1,0 +1,79 @@
+name: CI
+
+# PR 検証専用のワークフローとする。push トリガーは付けず、不要な重複実行を避ける。
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+# 同じ PR で連続 push されたときは古い実行をキャンセルして CI を軽く保つ。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu:
+    name: Ubuntu (Swift 6.4)
+    # 主開発環境と同じ Ubuntu 26.04 イメージ（actions/runner-images で Swift 6.4.3 がプリインストール済み）を使用する。
+    # 別途 setup-swift を挟まないことで起動時間を短縮している。
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Build
+        run: swift build
+
+      - name: Run Tier 1 tests
+        run: swift test
+
+      - name: Check CLI smoke run
+        run: swift run amatsubame --version
+
+      - name: Lint formatting
+        run: swift format lint --strict --recursive Sources Tests
+
+  windows:
+    name: Windows (Swift 6.4)
+    # Windows Server 2025 には Swift がプリインストールされていないため、
+    # Ubuntu と同じ 6.4.3 を compnerd/gha-setup-swift で導入してクロスプラットフォーム互換を検証する。
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Swift 6.4.3
+        uses: compnerd/gha-setup-swift@9ff1ee4c44888c5817fc14d1b257ac8cabb4935f # v0.5.1
+        with:
+          swift-version: swift-6.4.3-release
+          swift-build: 6.4.3-RELEASE
+          cache: true
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Build
+        run: swift build
+
+      - name: Run Tier 1 tests
+        run: swift test
+
+  macos:
+    name: macOS (Xcode 26)
+    # macOS は任意対応だが、将来 MetalBackend を差し替えられる構造を壊さないため
+    # プリインストールの Xcode 26.6（Swift 6.x）でビルドとユニットテストを検証する。
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Build
+        run: swift build
+
+      - name: Run Tier 1 tests
+        run: swift test
