@@ -1,0 +1,38 @@
+# Swift Package Manager / Xcode
+.build/
+.swiftpm/
+Package.resolved
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+
+# Python 検証環境（Tier 2 Golden Parity 用）
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# モデル重み・キャッシュ（大容量バイナリはリポジトリに含めない）
+*.gguf
+*.gguf_file
+*.safetensors
+*.amatsubame
+*.pt
+*.pth
+*.onnx
+models/
+
+# テスト用の超小規模フィクスチャのみ明示的に許可する
+!Tests/**/Fixtures/*.safetensors
+!Tests/**/Fixtures/*.gguf
+
+# シェーダービルド生成物（ビルドスクリプトで再生成）
+Shaders/spv/*.spv
+
+# OS / エディタ
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
