@@ -1,0 +1,10 @@
+[project]
+name = "amatsubame-reference"
+version = "0.1.0"
+description = "Tiny Qwen4 PyTorch reference implementation and Golden Parity fixture generator for amatsubame"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "numpy>=2.0",
+    "safetensors>=0.4",
+    "torch>=2.5",
+]

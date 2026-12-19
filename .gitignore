@@ -24,7 +24,9 @@ models/
 
 # テスト用の超小規模フィクスチャのみ明示的に許可する
 !Tests/**/Fixtures/*.safetensors
+!Tests/**/Fixtures/**/*.safetensors
 !Tests/**/Fixtures/*.gguf
+!Tests/**/Fixtures/**/*.gguf
 
 # シェーダービルド生成物（ビルドスクリプトで再生成）
 Shaders/spv/*.spv

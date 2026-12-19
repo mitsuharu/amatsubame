@@ -88,5 +88,18 @@ let package = Package(
         "AmatsubameCPU",
       ]
     ),
+    .testTarget(
+      name: "AmatsubameModelTests",
+      dependencies: [
+        "AmatsubameCore",
+        "AmatsubameWeights",
+        "AmatsubameBackend",
+        "AmatsubameCPU",
+        "AmatsubameModel",
+      ],
+      resources: [
+        .copy("Fixtures")
+      ]
+    ),
   ]
 )
