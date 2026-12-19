@@ -73,5 +73,12 @@ let package = Package(
         "AmatsubameWeights",
       ]
     ),
+    .testTarget(
+      name: "AmatsubameTokenizerTests",
+      dependencies: [
+        "AmatsubameCore",
+        "AmatsubameTokenizer",
+      ]
+    ),
   ]
 )
