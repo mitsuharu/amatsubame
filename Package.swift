@@ -80,5 +80,13 @@ let package = Package(
         "AmatsubameTokenizer",
       ]
     ),
+    .testTarget(
+      name: "AmatsubameCPUTests",
+      dependencies: [
+        "AmatsubameCore",
+        "AmatsubameBackend",
+        "AmatsubameCPU",
+      ]
+    ),
   ]
 )
