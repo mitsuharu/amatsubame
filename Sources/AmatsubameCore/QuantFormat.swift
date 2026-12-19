@@ -1,0 +1,112 @@
+public enum QuantFormat: Sendable, Hashable, Codable {
+  case none(DType)
+  // unsloth/Qwen4-35B-A3B-GGUF（UD-Q4_K_XL / UD-Q4_K_M）の実ヘッダで確認された GGML 量子化型
+  case ggmlQ80
+  case ggmlQ4K
+  case ggmlQ5K
+  case ggmlQ6K
+  case ggmlIQ4NL
+  case ggmlIQ4XS
+  // 公式 Qwen/Qwen4-35B-A3B-FP8（128x128 ブロック E4M3）および独自統一 Q4 パック向け
+  case fp8Block128
+  case affineQ4(groupSize: Int)
+
+  public var displayName: String {
+    switch self {
+    case .none(let dtype): return dtype.safetensorsCode
+    case .ggmlQ80: return "Q8_0"
+    case .ggmlQ4K: return "Q4_K"
+    case .ggmlQ5K: return "Q5_K"
+    case .ggmlQ6K: return "Q6_K"
+    case .ggmlIQ4NL: return "IQ4_NL"
+    case .ggmlIQ4XS: return "IQ4_XS"
+    case .fp8Block128: return "FP8_BLOCK128"
+    case .affineQ4(let groupSize): return "AFFINE_Q4_G\(groupSize)"
+    }
+  }
+
+  public var elementsPerBlock: Int {
+    switch self {
+    case .none:
+      return 1
+    case .ggmlQ80, .ggmlIQ4NL:
+      return 32
+    case .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlIQ4XS:
+      return 256
+    case .fp8Block128:
+      return 128
+    case .affineQ4(let groupSize):
+      return groupSize
+    }
+  }
+
+  public var bytesPerBlock: Int {
+    switch self {
+    case .none(let dtype):
+      return dtype.byteSize
+    case .ggmlQ80:
+      // fp16 scale (2B) + 32 x int8 (32B)
+      return 34
+    case .ggmlQ4K:
+      // d (2B) + dmin (2B) + scales (12B) + 256 x 4bit (128B)
+      return 144
+    case .ggmlQ5K:
+      // d (2B) + dmin (2B) + scales (12B) + qh (32B) + qs (128B)
+      return 176
+    case .ggmlQ6K:
+      // ql (128B) + qh (64B) + scales (16B) + d (2B)
+      return 210
+    case .ggmlIQ4NL:
+      // fp16 scale (2B) + 32 x 4bit LUT index (16B)
+      return 18
+    case .ggmlIQ4XS:
+      // d (2B) + scales_h (2B) + scales_l (4B) + 256 x 4bit (128B)
+      return 136
+    case .fp8Block128:
+      // データ本体は 1 byte/element（ブロック単位の FP32 スケールは別テンソル格納）
+      return 128
+    case .affineQ4(let groupSize):
+      // groupSize x 4bit + fp16 scale (2B) + fp16 bias (2B)
+      return (groupSize / 2) + 4
+    }
+  }
+
+  public var bitsPerWeight: Double {
+    guard elementsPerBlock > 0 else { return 0 }
+    return (Double(bytesPerBlock) * 8.0) / Double(elementsPerBlock)
+  }
+
+  public func byteCount(forElementCount elementCount: Int) throws -> Int {
+    let blockSize = elementsPerBlock
+    guard blockSize > 0 else {
+      throw AmatsubameError.invalidQuantizedSize(
+        format: displayName,
+        elementCount: elementCount,
+        blockSize: blockSize
+      )
+    }
+    if case .affineQ4(let groupSize) = self, groupSize % 2 != 0 {
+      throw AmatsubameError.invalidQuantizedSize(
+        format: displayName,
+        elementCount: elementCount,
+        blockSize: blockSize
+      )
+    }
+    guard elementCount >= 0, elementCount % blockSize == 0 else {
+      throw AmatsubameError.invalidQuantizedSize(
+        format: displayName,
+        elementCount: elementCount,
+        blockSize: blockSize
+      )
+    }
+    let blocks = elementCount / blockSize
+    let (totalBytes, overflow) = blocks.multipliedReportingOverflow(by: bytesPerBlock)
+    if overflow {
+      throw AmatsubameError.byteCountOverflow(
+        elementCount: blocks,
+        elementBytes: bytesPerBlock
+      )
+    }
+    return totalBytes
+  }
+}
