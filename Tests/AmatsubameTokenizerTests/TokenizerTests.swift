@@ -11,20 +11,26 @@ struct TokenizerTests {
       let b64 = Data([UInt8(byte)]).base64EncodedString()
       lines.append("\(b64) \(byte)")
     }
-    let merges: [(String, Int)] = [
-      ("he", 256),
-      ("ll", 257),
-      ("lo", 258),
-      ("hel", 259),
-      ("hello", 260),
-      (" wo", 261),
-      ("rld", 262),
-      (" world", 263),
-      ("こん", 264),
-      ("にちは", 265),
+    let byteMerges: [([UInt8], Int)] = [
+      (Array("he".utf8), 256),
+      (Array("ll".utf8), 257),
+      (Array("lo".utf8), 258),
+      (Array("hel".utf8), 259),
+      (Array("hello".utf8), 260),
+      (Array(" w".utf8), 261),
+      (Array(" wo".utf8), 262),
+      (Array("rl".utf8), 263),
+      (Array("rld".utf8), 264),
+      (Array(" world".utf8), 265),
+      // 日本語 "こん"（UTF-8: [227,129,147, 227,130,147]）へ段階マージするための BPE 中間語彙
+      ([227, 129], 266),
+      (Array("こ".utf8), 267),
+      ([227, 130], 268),
+      (Array("ん".utf8), 269),
+      (Array("こん".utf8), 270),
     ]
-    for (token, rank) in merges {
-      let b64 = Data(token.utf8).base64EncodedString()
+    for (bytes, rank) in byteMerges {
+      let b64 = Data(bytes).base64EncodedString()
       lines.append("\(b64) \(rank)")
     }
 
@@ -46,16 +52,15 @@ struct TokenizerTests {
     let tokenizer = try makeTestTokenizer()
     #expect(tokenizer.vocabSize == 1005)
 
-    // "hello world" はマージ語彙 260 ("hello") + 263 (" world") に圧縮される
+    // "hello world" はマージ語彙 260 ("hello") + 265 (" world") に圧縮される
     let englishIds = tokenizer.encode("hello world")
-    #expect(englishIds == [260, 263])
+    #expect(englishIds == [260, 265])
     #expect(tokenizer.decode(englishIds) == "hello world")
 
-    // 日本語マルチバイト UTF-8（語彙にある部分と単一バイト分割が混在するケース）
+    // 日本語マルチバイト UTF-8（BPE 段階マージ語彙 270 "こん" と単一バイト分割が混在するケース）
     let japanese = "こんにちは世界！"
     let jpIds = tokenizer.encode(japanese)
-    #expect(jpIds.contains(264))
-    #expect(jpIds.contains(265))
+    #expect(jpIds.first == 270)
     #expect(tokenizer.decode(jpIds) == japanese)
   }
 
