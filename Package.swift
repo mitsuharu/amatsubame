@@ -66,5 +66,12 @@ let package = Package(
         "AmatsubameServer",
       ]
     ),
+    .testTarget(
+      name: "AmatsubameWeightsTests",
+      dependencies: [
+        "AmatsubameCore",
+        "AmatsubameWeights",
+      ]
+    ),
   ]
 )
