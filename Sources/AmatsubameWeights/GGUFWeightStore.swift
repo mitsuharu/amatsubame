@@ -4,7 +4,10 @@ import Foundation
 // unsloth/Qwen4-35B-A3B-GGUF の実ヘッダから確認したテンソル名を
 // AmatsubameModel の論理テンソル名へ正規化するマッパー。
 public enum Qwen4GGUFNameMapper {
-  public static func canonicalName(forGGUFName rawName: String) -> String {
+  public static func canonicalName(
+    forGGUFName rawName: String,
+    mtpStartLayer: Int? = nil
+  ) -> String {
     switch rawName {
     case "token_embd.weight":
       return "model.language_model.embed_tokens.weight"
@@ -32,7 +35,24 @@ public enum Qwen4GGUFNameMapper {
       return rawName
     }
     let suffix = String(rest[rest.index(after: dotIdx)...])
-    let prefix = "model.language_model.layers.\(layerIdx)"
+
+    let prefix: String
+    if let mtpStart = mtpStartLayer, layerIdx >= mtpStart {
+      switch suffix {
+      case "nextn.enorm.weight": return "mtp.pre_fc_norm_embedding.weight"
+      case "nextn.hnorm.weight": return "mtp.pre_fc_norm_hidden.weight"
+      case "nextn.eh_proj.weight": return "mtp.eh_proj.weight"
+      case "nextn.hc_head_norm.weight": return "mtp.hyper_connection_mixer.hc_norm.weight"
+      case "nextn.hc_head_down.weight":
+        return "mtp.hyper_connection_mixer.input_mix_weight_down.weight"
+      case "nextn.hc_head_up.weight":
+        return "mtp.hyper_connection_mixer.input_mix_weight_up.weight"
+      default:
+        prefix = "mtp.layers.\(layerIdx - mtpStart)"
+      }
+    } else {
+      prefix = "model.language_model.layers.\(layerIdx)"
+    }
 
     switch suffix {
     case "hc_attn_norm.weight": return "\(prefix).attn_hyper_connection.hc_norm.weight"
@@ -113,17 +133,33 @@ public final class GGUFWeightStore: WeightStore {
     var table: [String: (source: EntrySource, meta: TensorMetadata)] = [:]
     var rawEntriesByName: [String: (fileIndex: Int, meta: TensorMetadata)] = [:]
 
-    for (fileIndex, url) in urls.enumerated() {
+    for url in urls {
       let file = try GGUFFile(contentsOf: url)
       loadedFiles.append(file)
       for (k, v) in file.metadata where mergedMeta[k] == nil {
         mergedMeta[k] = v
       }
+    }
+
+    let arch = mergedMeta["general.architecture"]?.stringValue ?? "qwen4exp"
+    let nextnLayers = mergedMeta["\(arch).nextn_predict_layers"]?.intValue ?? 0
+    let totalBlockCount = mergedMeta["\(arch).block_count"]?.intValue
+    let mtpStartLayer: Int? =
+      (nextnLayers > 0 && totalBlockCount != nil)
+      ? max(1, totalBlockCount! - nextnLayers)
+      : nil
+
+    for (fileIndex, file) in loadedFiles.enumerated() {
       for rawName in file.tensorNames {
         guard let rawMeta = file.metadata(for: rawName) else { continue }
         rawEntriesByName[rawName] = (fileIndex, rawMeta)
         let logicalName =
-          mapQwen4Names ? Qwen4GGUFNameMapper.canonicalName(forGGUFName: rawName) : rawName
+          mapQwen4Names
+          ? Qwen4GGUFNameMapper.canonicalName(
+            forGGUFName: rawName,
+            mtpStartLayer: mtpStartLayer
+          )
+          : rawName
         let normalizedShape =
           mapQwen4Names
           ? Self.normalizedShape(forLogicalName: logicalName, rawShape: rawMeta.shape)
@@ -144,7 +180,6 @@ public final class GGUFWeightStore: WeightStore {
     }
 
     if mapQwen4Names {
-      let arch = mergedMeta["general.architecture"]?.stringValue ?? "qwen4exp"
       let hcCount = mergedMeta["\(arch).hyper_connection.count"]?.intValue ?? 4
       let hcLowrank = mergedMeta["\(arch).hyper_connection.low_rank"]?.intValue ?? 256
       let ssmKeyDim =
@@ -162,7 +197,12 @@ public final class GGUFWeightStore: WeightStore {
           let layerIdx = Int(rest[..<dotIdx])
         else { continue }
         let suffix = String(rest[rest.index(after: dotIdx)...])
-        let prefix = "model.language_model.layers.\(layerIdx)"
+        let prefix: String
+        if let mtpStart = mtpStartLayer, layerIdx >= mtpStart {
+          prefix = "mtp.layers.\(layerIdx - mtpStart)"
+        } else {
+          prefix = "model.language_model.layers.\(layerIdx)"
+        }
 
         func registerRowSplit(
           firstName: String,

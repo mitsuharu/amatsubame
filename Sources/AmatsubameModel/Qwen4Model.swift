@@ -486,10 +486,9 @@ public struct Qwen4Model: Sendable {
 
     cache?.recordProcessed(tokens: seqLen)
 
-    let capturedHyper: [Float]? =
-      captureFinalHyperHidden ? try backend.downloadFloat32(hiddenStates) : nil
-
     // 3. 最終 Hyper-Connection 集約 -> LM Head（lastTokenOnly 時は最終トークン 1 行のみ計算）
+    //    capturedHyper のダウンロードを lmHead 実行後に回すことで、最終層 MoE と lmHead の間の
+    //    不要な GPU 途中フラッシュを防ぐ。
     let finalInput: TensorView
     let logitRows: Int
     if lastTokenOnly && seqLen > 1 {
@@ -517,6 +516,8 @@ public struct Qwen4Model: Sendable {
     try backend.linear(input: finalMix.mixedInput, weight: lmHead, output: logitsView)
 
     let logits = try backend.downloadFloat32(logitsView)
+    let capturedHyper: [Float]? =
+      captureFinalHyperHidden ? try backend.downloadFloat32(hiddenStates) : nil
     if profile {
       let tLM = (ProcessInfo.processInfo.systemUptime - sLM) * 1000.0
       let total = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
@@ -625,7 +626,7 @@ public struct Qwen4Model: Sendable {
     if let customDrafter {
       drafter = customDrafter
     } else if let mtp {
-      drafter = Qwen4MTPDrafter(mtp: mtp)
+      drafter = Qwen4MTPDrafter(mtp: mtp, backend: backend)
     } else {
       drafter = NGramPromptDrafter()
     }
@@ -641,12 +642,13 @@ public struct Qwen4Model: Sendable {
     let hcWidth = config.hyperConnectionWidth
     let vocabSize = config.vocabSize
 
-    // 1. Prefill フェーズ（最終 4 ストリーム隠れ状態も取得して MTP をウォームアップする）
+    // 1. Prefill フェーズ（最終 4 ストリーム隠れ状態も取得して MTP をウォームアップし、ロジットは末尾 1 行のみ計算する）
     let prefillOut = try forwardDetailed(
       inputIds: promptTokens,
       cache: &cache,
       captureFinalHyperHidden: true,
-      captureStepSnapshots: false
+      captureStepSnapshots: false,
+      lastTokenOnly: true
     )
     guard let promptHidden = prefillOut.finalHyperHidden else {
       throw ModelError.invalidCacheState("Missing finalHyperHidden from prefill.")
@@ -657,8 +659,7 @@ public struct Qwen4Model: Sendable {
       model: self
     )
 
-    let lastPromptStart = (promptTokens.count - 1) * vocabSize
-    let firstLogits = Array(prefillOut.logits[lastPromptStart..<(lastPromptStart + vocabSize)])
+    let firstLogits = prefillOut.logits
     var currentToken = try TokenSampler.sample(
       logits: firstLogits,
       parameters: parameters,
@@ -745,7 +746,8 @@ public struct Qwen4Model: Sendable {
       if k > 0 && acceptedOffset < k {
         try cache?.rollback(
           to: baseProcessed + acceptedOffset + 1,
-          snapshot: verifyOut.stepSnapshots[acceptedOffset]
+          snapshot: verifyOut.stepSnapshots[acceptedOffset],
+          snapshotIndex: acceptedOffset
         )
       }
 

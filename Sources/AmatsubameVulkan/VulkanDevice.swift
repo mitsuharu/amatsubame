@@ -103,7 +103,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     private var batchActive: Bool = false
     private var batchCommandCount: Int = 0
     internal var batchEpoch: UInt64 = 1
-    private let maxBatchCommands: Int = 512
+    private let maxBatchCommands: Int = 1024
     private var pendingBatchReleases: [BufferAllocation] = []
     // RAW / WAW / WAR ハザード追跡により、互いに独立なディスパッチ間の不要な GPU パイプライン停止を省く。
     private var dirtyReadBuffers: Set<UInt> = []
@@ -497,7 +497,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     }
 
     private func ensureUploadStagingLocked(minCapacity: Int) throws {
-      let target = max(16 * 1024 * 1024, minCapacity)
+      let target = max(32 * 1024 * 1024, minCapacity)
       if uploadStagingBuffer != nil && uploadStagingCapacity >= target {
         return
       }
@@ -603,10 +603,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
           try flushBatchLocked()
         }
         try mapAndWrite(memory: alloc.memory, offset: offset, data: data)
-      } else if data.count <= 16 * 1024 * 1024 {
+      } else if data.count <= 32 * 1024 * 1024 {
         queueLock.lock()
         defer { queueLock.unlock() }
-        try ensureUploadStagingLocked(minCapacity: 16 * 1024 * 1024)
+        try ensureUploadStagingLocked(minCapacity: 32 * 1024 * 1024)
         let alignedCursor = (uploadStagingCursor + 15) & ~15
         if alignedCursor + data.count > uploadStagingCapacity
           || batchCommandCount >= maxBatchCommands

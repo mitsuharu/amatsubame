@@ -336,16 +336,13 @@ public struct Qwen4SparseMoE: Sendable {
     }
     let seqLen = hiddenStates.shape.dimensions[0]
 
-    // 1. Router + Shared Expert + Shared Gate をすべて GPU バッチへ先に投入し、
-    //    ルーター確率と共有ゲートのみダウンロードすることで 1 層あたりの GPU フラッシュを 1 回へ抑える。
+    // 1. Router Logits + Shared Expert + Shared Gate + 初期累算（sOut * sGateSig）を
+    //    すべて GPU バッチへ先に投入し、Top-K 結果（64 バイト/トークン）だけを 1 回ダウンロードする。
+    //    これにより 1 層あたりの GPU フラッシュ回数を 2 回 -> 1 回へ半減する。
     let routerShape = try TensorShape([seqLen, numExperts])
     let routerLogits = try backend.allocateTensor(shape: routerShape)
     defer { backend.release(routerLogits.buffer) }
     try backend.linear(input: hiddenStates, weight: routerGate, output: routerLogits)
-
-    let routerProbsView = try backend.allocateTensor(shape: routerShape)
-    defer { backend.release(routerProbsView.buffer) }
-    try backend.softmax(input: routerLogits, output: routerProbsView)
 
     let sharedInterShape = try TensorShape([seqLen, sharedIntermediateSize])
     let sGate = try backend.allocateTensor(shape: sharedInterShape)
@@ -370,22 +367,28 @@ public struct Qwen4SparseMoE: Sendable {
     try backend.linear(input: hiddenStates, weight: sharedExpertGate, output: sGateRaw)
     try backend.sigmoid(input: sGateRaw, output: sGateSig)
 
-    // ここで 1 回フラッシュし、直後の sGateSig 取得は完了済みバッファの軽量読み出しのみ。
-    let routerProbs = try backend.downloadFloat32(routerProbsView)
-    let sharedGateValues = try backend.downloadFloat32(sGateSig)
+    let accumView = try backend.allocateTensor(shape: hiddenStates.shape)
+    try backend.scaleRows(src: sOut, rowWeights: sGateSig, dst: accumView)
+
+    // GPU 上で Softmax + Top-K + 重み正規化を完結し、64 バイト/トークンのみ 1 回取得する。
+    let kCount = min(numExpertsPerTok, numExperts)
+    let topKResult = try backend.moeRouterTopK(
+      logits: routerLogits,
+      topK: kCount,
+      normalizeWeights: normTopKProb
+    )
 
     // 2A. Decode 高速経路（seqLen == 1）:
     //     全 Top-K エキスパートをウェーブ並列実行（全 gate+up -> 全 siluMul -> 全 down -> 合算）し、
     //     不要な GPU パイプライン停止を省いて RTX 4070 の全 SM を同時稼働させる。
     if seqLen == 1 {
-      let selections = MoERouter.selectTopK(
-        probabilities: routerProbs,
-        topK: numExpertsPerTok,
-        normalizeWeights: normTopKProb
-      )
-
-      let accumView = try backend.allocateTensor(shape: hiddenStates.shape)
-      try backend.elementwiseScale(input: sOut, scale: sharedGateValues[0], output: accumView)
+      var selections: [ExpertSelection] = []
+      selections.reserveCapacity(kCount)
+      for j in 0..<kCount {
+        selections.append(
+          ExpertSelection(expertIndex: topKResult.indices[j], weight: topKResult.weights[j])
+        )
+      }
 
       let singleInShape = try TensorShape([1, hiddenSize])
       let gateUpShape = try TensorShape([1, 2 * moeIntermediateSize])
@@ -756,146 +759,366 @@ public struct Qwen4SparseMoE: Sendable {
 
     // 2B. Prefill バッチ経路（seqLen > 1）:
     //     同一エキスパートを選んだトークン群を GPU 上で gather -> バッチ GEMM -> scatterAdd し、
-    //     エキスパートごとのホストダウンロード（数千回のフラッシュ）を完全にゼロにする。
-    let accumView = try backend.allocateTensor(shape: hiddenStates.shape)
-    try backend.scaleRows(src: sOut, rowWeights: sharedGateValues, dst: accumView)
-
+    //     VRAM 常駐ヒットを先に消化することで同一層内での自己追い出し（Self-Eviction）を防ぐ。
     var assignmentsByExpert: [Int: [(token: Int, weight: Float)]] = [:]
-    assignmentsByExpert.reserveCapacity(min(numExperts, seqLen * numExpertsPerTok))
+    assignmentsByExpert.reserveCapacity(min(numExperts, seqLen * kCount))
     for t in 0..<seqLen {
-      let probStart = t * numExperts
-      let tokenProbs = Array(routerProbs[probStart..<(probStart + numExperts)])
-      let selections = MoERouter.selectTopK(
-        probabilities: tokenProbs,
-        topK: numExpertsPerTok,
-        normalizeWeights: normTopKProb
-      )
-      for selection in selections {
-        assignmentsByExpert[selection.expertIndex, default: []].append(
-          (token: t, weight: selection.weight)
-        )
+      let base = t * kCount
+      for j in 0..<kCount {
+        let e = topKResult.indices[base + j]
+        let w = topKResult.weights[base + j]
+        assignmentsByExpert[e, default: []].append((token: t, weight: w))
       }
     }
 
     var lazyHostInput: [Float]?
     var cpuFallbackAccum: [Float]?
 
-    for (e, assignments) in assignmentsByExpert.sorted(by: { $0.key < $1.key }) {
-      let batchCount = assignments.count
-      let tokenIndices = assignments.map { UInt32($0.token) }
-      let tokenWeights = assignments.map { $0.weight }
+    let orderedExperts: [(key: Int, value: [(token: Int, weight: Float)])]
+    if let offloadedSource {
+      let manager = offloadedSource.context.offloadManager
+      let layerIdx = self.layerIndex
+      orderedExperts = assignmentsByExpert.sorted { lhs, rhs in
+        let lHit = manager.isResidentInVRAM(ExpertKey(layerIndex: layerIdx, expertIndex: lhs.key))
+        let rHit = manager.isResidentInVRAM(ExpertKey(layerIndex: layerIdx, expertIndex: rhs.key))
+        if lHit != rHit {
+          return lHit
+        }
+        return lhs.key < rhs.key
+      }
+    } else {
+      orderedExperts = assignmentsByExpert.sorted(by: { $0.key < $1.key })
+    }
 
-      let batchInShape = try TensorShape([batchCount, hiddenSize])
-      let batchInterShape = try TensorShape([batchCount, moeIntermediateSize])
-      let batchGateUpShape = try TensorShape([batchCount, 2 * moeIntermediateSize])
+    let waveSize: Int
+    if let offloadedSource {
+      waveSize = max(1, min(8, offloadedSource.context.offloadManager.policy.expertSlabCount))
+    } else {
+      waveSize = 8
+    }
 
-      let batchInView = try backend.allocateTensor(shape: batchInShape)
-      defer { backend.release(batchInView.buffer) }
-      let batchGateUpOut = try backend.allocateTensor(shape: batchGateUpShape)
-      defer { backend.release(batchGateUpOut.buffer) }
-      let batchGateView = try backend.allocateTensor(shape: batchInterShape)
-      defer { backend.release(batchGateView.buffer) }
-      let batchUpView = try backend.allocateTensor(shape: batchInterShape)
-      defer { backend.release(batchUpView.buffer) }
-      let batchActView = try backend.allocateTensor(shape: batchInterShape)
-      defer { backend.release(batchActView.buffer) }
-      let batchOutView = try backend.allocateTensor(shape: batchInShape)
-      defer { backend.release(batchOutView.buffer) }
+    struct BatchWaveSlot {
+      let assignments: [(token: Int, weight: Float)]
+      let tokenIndices: [UInt32]
+      let tokenWeights: [Float]
+      let isSingleToken: Bool
+      let inputView: TensorView
+      let ownsInputBuffer: Bool
+      let gateView: MatrixWeightView?
+      let upView: MatrixWeightView?
+      let gateUpView: MatrixWeightView?
+      let downView: MatrixWeightView
+      let gateBuf: TensorView?
+      let upBuf: TensorView?
+      let gateUpBuf: TensorView?
+      let actBuf: TensorView
+      let outBuf: TensorView
+    }
 
-      if let offloadedSource {
-        let key = ExpertKey(layerIndex: layerIndex, expertIndex: e)
-        try offloadedSource.context.offloadManager.withExpertSegmented(
-          key: key,
-          byteLength: offloadedSource.slabByteLength,
-          provideSegments: { uploadSegment in
-            try provideExpertSegments(
-              expertIndex: e,
-              source: offloadedSource,
-              uploadSegment: uploadSegment
+    let singleRowShape = try TensorShape([1, hiddenSize])
+    var chunkStart = 0
+    while chunkStart < orderedExperts.count {
+      let chunkEnd = min(orderedExperts.count, chunkStart + waveSize)
+      let chunk = orderedExperts[chunkStart..<chunkEnd]
+      chunkStart = chunkEnd
+
+      var acquiredOffload: [OffloadManager.AcquiredExpert] = []
+      acquiredOffload.reserveCapacity(chunk.count)
+      defer {
+        if let offloadedSource {
+          for acq in acquiredOffload {
+            try? offloadedSource.context.offloadManager.releaseExpert(acq)
+          }
+        }
+      }
+
+      var waveSlots: [BatchWaveSlot] = []
+      waveSlots.reserveCapacity(chunk.count)
+      defer {
+        for slot in waveSlots {
+          if slot.ownsInputBuffer { backend.release(slot.inputView.buffer) }
+          if let b = slot.gateBuf { backend.release(b.buffer) }
+          if let b = slot.upBuf { backend.release(b.buffer) }
+          if let b = slot.gateUpBuf { backend.release(b.buffer) }
+          backend.release(slot.actBuf.buffer)
+          backend.release(slot.outBuf.buffer)
+        }
+      }
+
+      for (e, assignments) in chunk {
+        let batchCount = assignments.count
+        let isSingle = batchCount == 1
+        let tokenIndices = assignments.map { UInt32($0.token) }
+        let tokenWeights = assignments.map { $0.weight }
+
+        let batchInShape = try TensorShape([batchCount, hiddenSize])
+        let batchInterShape = try TensorShape([batchCount, moeIntermediateSize])
+        let batchGateUpShape = try TensorShape([batchCount, 2 * moeIntermediateSize])
+
+        func makeInputView() throws -> (TensorView, Bool) {
+          if isSingle {
+            let view = try TensorView(
+              buffer: hiddenStates.buffer,
+              shape: singleRowShape,
+              dtype: .float32,
+              byteOffset: hiddenStates.byteOffset + assignments[0].token * hiddenSize * 4
             )
-          },
-          body: { acquired in
-            switch acquired {
-            case .vramSlab(_, _, let slabBuffer, let slabOffset, _, _):
-              try backend.gatherRows(src: hiddenStates, rowIndices: tokenIndices, dst: batchInView)
-              try executeExpertOnDevice(
-                tokenInView: batchInView,
-                slabBuffer: slabBuffer,
-                slabOffset: slabOffset,
-                source: offloadedSource,
-                gateUpOut: batchGateUpOut,
-                gateHalfView: batchGateView,
-                upHalfView: batchUpView,
-                actView: batchActView,
-                expertOutView: batchOutView,
-                backend: backend
-              )
-              try backend.scatterAddWeightedRows(
-                src: batchOutView,
-                rowIndices: tokenIndices,
-                weights: tokenWeights,
-                dst: accumView
-              )
+            return (view, false)
+          }
+          let view = try backend.allocateTensor(shape: batchInShape)
+          return (view, true)
+        }
 
-            case .cpuFallback:
-              if lazyHostInput == nil {
-                lazyHostInput = try backend.downloadFloat32(hiddenStates)
-              }
-              if cpuFallbackAccum == nil {
-                cpuFallbackAccum = [Float](repeating: 0, count: seqLen * hiddenSize)
-              }
-              for assignment in assignments {
-                let rowStart = assignment.token * hiddenSize
-                let row = Array(lazyHostInput![rowStart..<(rowStart + hiddenSize)])
-                let outRow = try runExpertOnCPUFallback(
-                  expertIndex: e,
-                  tokenRow: row,
-                  source: offloadedSource
+        if let offloadedSource {
+          let key = ExpertKey(layerIndex: layerIndex, expertIndex: e)
+          let acq = try offloadedSource.context.offloadManager.acquireExpertSegmented(
+            key: key,
+            byteLength: offloadedSource.slabByteLength,
+            provideSegments: { uploadSegment in
+              try provideExpertSegments(
+                expertIndex: e,
+                source: offloadedSource,
+                uploadSegment: uploadSegment
+              )
+            }
+          )
+          acquiredOffload.append(acq)
+          switch acq {
+          case .vramSlab(_, _, let slabBuffer, let slabOffset, _, _):
+            let (inView, ownsIn) = try makeInputView()
+            let downView = try MatrixWeightView(
+              buffer: slabBuffer,
+              outFeatures: hiddenSize,
+              inFeatures: moeIntermediateSize,
+              quantFormat: offloadedSource.downFormat,
+              byteOffset: slabOffset + offloadedSource.gateUpLayout.totalSliceBytes
+            )
+            let actBuf = try backend.allocateTensor(shape: batchInterShape)
+            let outBuf = try backend.allocateTensor(shape: batchInShape)
+            switch offloadedSource.gateUpLayout {
+            case .fused(_, let format, _):
+              let guView = try MatrixWeightView(
+                buffer: slabBuffer,
+                outFeatures: 2 * moeIntermediateSize,
+                inFeatures: hiddenSize,
+                quantFormat: format,
+                byteOffset: slabOffset
+              )
+              let guBuf = try backend.allocateTensor(shape: batchGateUpShape)
+              waveSlots.append(
+                BatchWaveSlot(
+                  assignments: assignments,
+                  tokenIndices: tokenIndices,
+                  tokenWeights: tokenWeights,
+                  isSingleToken: isSingle,
+                  inputView: inView,
+                  ownsInputBuffer: ownsIn,
+                  gateView: nil,
+                  upView: nil,
+                  gateUpView: guView,
+                  downView: downView,
+                  gateBuf: nil,
+                  upBuf: nil,
+                  gateUpBuf: guBuf,
+                  actBuf: actBuf,
+                  outBuf: outBuf
                 )
-                let w = assignment.weight
-                for d in 0..<hiddenSize {
-                  cpuFallbackAccum![rowStart + d] += outRow[d] * w
-                }
+              )
+            case .split(_, _, let gFormat, let uFormat, let gSlice, _):
+              let gView = try MatrixWeightView(
+                buffer: slabBuffer,
+                outFeatures: moeIntermediateSize,
+                inFeatures: hiddenSize,
+                quantFormat: gFormat,
+                byteOffset: slabOffset
+              )
+              let uView = try MatrixWeightView(
+                buffer: slabBuffer,
+                outFeatures: moeIntermediateSize,
+                inFeatures: hiddenSize,
+                quantFormat: uFormat,
+                byteOffset: slabOffset + gSlice
+              )
+              let gBuf = try backend.allocateTensor(shape: batchInterShape)
+              let uBuf = try backend.allocateTensor(shape: batchInterShape)
+              waveSlots.append(
+                BatchWaveSlot(
+                  assignments: assignments,
+                  tokenIndices: tokenIndices,
+                  tokenWeights: tokenWeights,
+                  isSingleToken: isSingle,
+                  inputView: inView,
+                  ownsInputBuffer: ownsIn,
+                  gateView: gView,
+                  upView: uView,
+                  gateUpView: nil,
+                  downView: downView,
+                  gateBuf: gBuf,
+                  upBuf: uBuf,
+                  gateUpBuf: nil,
+                  actBuf: actBuf,
+                  outBuf: outBuf
+                )
+              )
+            }
+
+          case .cpuFallback:
+            if lazyHostInput == nil {
+              lazyHostInput = try backend.downloadFloat32(hiddenStates)
+            }
+            if cpuFallbackAccum == nil {
+              cpuFallbackAccum = [Float](repeating: 0, count: seqLen * hiddenSize)
+            }
+            for assignment in assignments {
+              let rowStart = assignment.token * hiddenSize
+              let row = Array(lazyHostInput![rowStart..<(rowStart + hiddenSize)])
+              let outRow = try runExpertOnCPUFallback(
+                expertIndex: e,
+                tokenRow: row,
+                source: offloadedSource
+              )
+              let w = assignment.weight
+              for d in 0..<hiddenSize {
+                cpuFallbackAccum![rowStart + d] += outRow[d] * w
               }
             }
           }
-        )
-      } else if !expertGateUpViews.isEmpty {
-        try backend.gatherRows(src: hiddenStates, rowIndices: tokenIndices, dst: batchInView)
-        try runFusedExpertOnDevice(
-          tokenInView: batchInView,
-          gateUpView: expertGateUpViews[e],
-          downView: expertDownViews[e],
-          gateUpOut: batchGateUpOut,
-          actView: batchActView,
-          expertOutView: batchOutView,
-          backend: backend
-        )
-        try backend.scatterAddWeightedRows(
-          src: batchOutView,
-          rowIndices: tokenIndices,
-          weights: tokenWeights,
-          dst: accumView
-        )
-      } else {
-        try backend.gatherRows(src: hiddenStates, rowIndices: tokenIndices, dst: batchInView)
-        try runSplitExpertOnDevice(
-          tokenInView: batchInView,
-          gateView: expertGateViews[e],
-          upView: expertUpViews[e],
-          downView: expertDownViews[e],
-          gateHalfView: batchGateView,
-          upHalfView: batchUpView,
-          actView: batchActView,
-          expertOutView: batchOutView,
-          backend: backend
-        )
-        try backend.scatterAddWeightedRows(
-          src: batchOutView,
-          rowIndices: tokenIndices,
-          weights: tokenWeights,
-          dst: accumView
-        )
+        } else if !expertGateUpViews.isEmpty {
+          let (inView, ownsIn) = try makeInputView()
+          let guBuf = try backend.allocateTensor(shape: batchGateUpShape)
+          let actBuf = try backend.allocateTensor(shape: batchInterShape)
+          let outBuf = try backend.allocateTensor(shape: batchInShape)
+          waveSlots.append(
+            BatchWaveSlot(
+              assignments: assignments,
+              tokenIndices: tokenIndices,
+              tokenWeights: tokenWeights,
+              isSingleToken: isSingle,
+              inputView: inView,
+              ownsInputBuffer: ownsIn,
+              gateView: nil,
+              upView: nil,
+              gateUpView: expertGateUpViews[e],
+              downView: expertDownViews[e],
+              gateBuf: nil,
+              upBuf: nil,
+              gateUpBuf: guBuf,
+              actBuf: actBuf,
+              outBuf: outBuf
+            )
+          )
+        } else {
+          let (inView, ownsIn) = try makeInputView()
+          let gBuf = try backend.allocateTensor(shape: batchInterShape)
+          let uBuf = try backend.allocateTensor(shape: batchInterShape)
+          let actBuf = try backend.allocateTensor(shape: batchInterShape)
+          let outBuf = try backend.allocateTensor(shape: batchInShape)
+          waveSlots.append(
+            BatchWaveSlot(
+              assignments: assignments,
+              tokenIndices: tokenIndices,
+              tokenWeights: tokenWeights,
+              isSingleToken: isSingle,
+              inputView: inView,
+              ownsInputBuffer: ownsIn,
+              gateView: expertGateViews[e],
+              upView: expertUpViews[e],
+              gateUpView: nil,
+              downView: expertDownViews[e],
+              gateBuf: gBuf,
+              upBuf: uBuf,
+              gateUpBuf: nil,
+              actBuf: actBuf,
+              outBuf: outBuf
+            )
+          )
+        }
+      }
+
+      // Wave 0: 複数トークン担当エキスパートのみ gatherRows（単一トークンはゼロコピービューで省略）
+      for slot in waveSlots where !slot.isSingleToken {
+        try backend.gatherRows(
+          src: hiddenStates, rowIndices: slot.tokenIndices, dst: slot.inputView)
+      }
+
+      // Wave 1: 全エキスパートの gate / up 射影（互いに独立バッファのためバリアなしで全 SM 並列）
+      for slot in waveSlots {
+        if let guView = slot.gateUpView, let guBuf = slot.gateUpBuf {
+          try backend.linear(input: slot.inputView, weight: guView, output: guBuf)
+        } else if let gView = slot.gateView, let uView = slot.upView,
+          let gBuf = slot.gateBuf, let uBuf = slot.upBuf
+        {
+          try backend.linear(input: slot.inputView, weight: gView, output: gBuf)
+          try backend.linear(input: slot.inputView, weight: uView, output: uBuf)
+        }
+      }
+
+      // Wave 2: 全エキスパートの SwiGLU
+      for slot in waveSlots {
+        if let guBuf = slot.gateUpBuf {
+          let rows = slot.assignments.count
+          if rows == 1 {
+            let interShape = try TensorShape([1, moeIntermediateSize])
+            let gSlice = try TensorView(
+              buffer: guBuf.buffer,
+              shape: interShape,
+              dtype: .float32,
+              byteOffset: guBuf.byteOffset
+            )
+            let uSlice = try TensorView(
+              buffer: guBuf.buffer,
+              shape: interShape,
+              dtype: .float32,
+              byteOffset: guBuf.byteOffset + moeIntermediateSize * 4
+            )
+            try backend.siluMul(gate: gSlice, up: uSlice, output: slot.actBuf)
+          } else {
+            let interShape = try TensorShape([rows, moeIntermediateSize])
+            let gView = try backend.allocateTensor(shape: interShape)
+            defer { backend.release(gView.buffer) }
+            let uView = try backend.allocateTensor(shape: interShape)
+            defer { backend.release(uView.buffer) }
+            try backend.splitQGate(
+              qGate: guBuf,
+              headDim: moeIntermediateSize,
+              qOut: gView,
+              gateOut: uView
+            )
+            try backend.siluMul(gate: gView, up: uView, output: slot.actBuf)
+          }
+        } else if let gBuf = slot.gateBuf, let uBuf = slot.upBuf {
+          try backend.siluMul(gate: gBuf, up: uBuf, output: slot.actBuf)
+        }
+      }
+
+      // Wave 3: 全エキスパートの down 射影（互いに独立バッファのためバリアなしで全 SM 並列）
+      for slot in waveSlots {
+        try backend.linear(input: slot.actBuf, weight: slot.downView, output: slot.outBuf)
+      }
+
+      // Wave 4: 重み付き合算（単一トークンはゼロコピー elementwiseAddScaled、複数トークンは scatterAdd）
+      for slot in waveSlots {
+        if slot.isSingleToken {
+          let dstSlice = try TensorView(
+            buffer: accumView.buffer,
+            shape: singleRowShape,
+            dtype: .float32,
+            byteOffset: accumView.byteOffset + slot.assignments[0].token * hiddenSize * 4
+          )
+          try backend.elementwiseAddScaled(
+            lhs: dstSlice,
+            rhs: slot.outBuf,
+            scale: slot.assignments[0].weight,
+            output: dstSlice
+          )
+        } else {
+          try backend.scatterAddWeightedRows(
+            src: slot.outBuf,
+            rowIndices: slot.tokenIndices,
+            weights: slot.tokenWeights,
+            dst: accumView
+          )
+        }
       }
     }
 

@@ -220,37 +220,96 @@ public struct Qwen4GatedDeltaNet: Sendable {
     let normShape = try TensorShape([seqLen * numVHeads, headVDim])
     let coreView: TensorView
 
-    if stepCheckpoints == nil, let deviceStateBox, let hostInitial = state {
-      // GPU 常駐高速経路: Conv1D 履歴と 2 MB 再帰状態 S を VRAM 上で直接インプレース更新し、
-      // トークンごとの 120 MB PCIe 転送と CPU 往復を完全にゼロにする。
+    if let deviceStateBox, let hostInitial = state {
       let devState = try deviceStateBox.getOrCreate(layerIndex: layerIndex, initial: hostInitial)
-      let convOutView = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
-      defer { backend.release(convOutView.buffer) }
-      try backend.causalConv1DSiLU(
-        input: qkvView,
-        weight: conv1dWeightView,
-        history: devState.convHistory,
-        kernelSize: convKernelDim,
-        updateHistory: true,
-        output: convOutView
-      )
+      if stepCheckpoints == nil {
+        // GPU 常駐高速経路: Conv1D 履歴と 2 MB 再帰状態 S を VRAM 上で直接インプレース更新し、
+        // トークンごとの 120 MB PCIe 転送と CPU 往復を完全にゼロにする。
+        let convOutView = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
+        defer { backend.release(convOutView.buffer) }
+        try backend.causalConv1DSiLU(
+          input: qkvView,
+          weight: conv1dWeightView,
+          history: devState.convHistory,
+          kernelSize: convKernelDim,
+          updateHistory: true,
+          output: convOutView
+        )
 
-      let allocatedCore = try backend.allocateTensor(shape: normShape)
-      try backend.gatedDeltaNetRecurrence(
-        convOut: convOutView,
-        rawA: aView,
-        rawB: bView,
-        aLog: aLogView,
-        dtBias: dtBiasView,
-        numKHeads: numKHeads,
-        numVHeads: numVHeads,
-        headKDim: headKDim,
-        headVDim: headVDim,
-        tiledKeyHeads: usesTiledKeyHeads,
-        state: devState.recurrentState,
-        output: allocatedCore
-      )
-      coreView = allocatedCore
+        let allocatedCore = try backend.allocateTensor(shape: normShape)
+        try backend.gatedDeltaNetRecurrence(
+          convOut: convOutView,
+          rawA: aView,
+          rawB: bView,
+          aLog: aLogView,
+          dtBias: dtBiasView,
+          numKHeads: numKHeads,
+          numVHeads: numVHeads,
+          headKDim: headKDim,
+          headVDim: headVDim,
+          tiledKeyHeads: usesTiledKeyHeads,
+          state: devState.recurrentState,
+          output: allocatedCore
+        )
+        coreView = allocatedCore
+      } else {
+        // 投機的デコード検証バッチ GPU 常駐経路:
+        // 各トークン位置を GPU 上で 1 ステップずつ更新し、棄却ロールバック用スナップショットも
+        // GPU->GPU コピーのみで保持する（PCIe 往復ゼロ）。
+        let allocatedCore = try backend.allocateTensor(shape: normShape)
+        let stepQKV = try backend.allocateTensor(shape: try TensorShape([1, convDim]))
+        defer { backend.release(stepQKV.buffer) }
+        let stepConv = try backend.allocateTensor(shape: try TensorShape([1, convDim]))
+        defer { backend.release(stepConv.buffer) }
+        let stepA = try backend.allocateTensor(shape: try TensorShape([1, numVHeads]))
+        defer { backend.release(stepA.buffer) }
+        let stepB = try backend.allocateTensor(shape: try TensorShape([1, numVHeads]))
+        defer { backend.release(stepB.buffer) }
+        let stepCore = try backend.allocateTensor(shape: try TensorShape([numVHeads, headVDim]))
+        defer { backend.release(stepCore.buffer) }
+
+        let coreRowElems = numVHeads * headVDim
+        for t in 0..<seqLen {
+          let rowIdx = [UInt32(t)]
+          try backend.gatherRows(src: qkvView, rowIndices: rowIdx, dst: stepQKV)
+          try backend.gatherRows(src: aView, rowIndices: rowIdx, dst: stepA)
+          try backend.gatherRows(src: bView, rowIndices: rowIdx, dst: stepB)
+
+          try backend.causalConv1DSiLU(
+            input: stepQKV,
+            weight: conv1dWeightView,
+            history: devState.convHistory,
+            kernelSize: convKernelDim,
+            updateHistory: true,
+            output: stepConv
+          )
+          try backend.gatedDeltaNetRecurrence(
+            convOut: stepConv,
+            rawA: stepA,
+            rawB: stepB,
+            aLog: aLogView,
+            dtBias: dtBiasView,
+            numKHeads: numKHeads,
+            numVHeads: numVHeads,
+            headKDim: headKDim,
+            headVDim: headVDim,
+            tiledKeyHeads: usesTiledKeyHeads,
+            state: devState.recurrentState,
+            output: stepCore
+          )
+          try backend.copyTensorSlice(
+            srcK: stepCore,
+            srcV: nil,
+            dstK: allocatedCore.buffer,
+            dstV: nil,
+            dstElementOffset: t * coreRowElems
+          )
+          if t + 1 < seqLen {
+            try deviceStateBox.captureSnapshot(layerIndex: layerIndex, slotIndex: t)
+          }
+        }
+        coreView = allocatedCore
+      }
     } else {
       var localState = state ?? makeInitialState()
       if let deviceStateBox, state != nil {

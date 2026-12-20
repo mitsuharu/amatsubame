@@ -9,19 +9,43 @@ public struct BenchmarkConfig: Sendable, Equatable {
   public let warmupRuns: Int
   public let kvPrecision: KVStoragePrecision
   public let kvPageSize: Int
+  public let speculative: Bool
+  public let draftTokens: Int
 
   public init(
     promptTokens: [Int],
     decodeTokens: Int = 16,
     warmupRuns: Int = 1,
     kvPrecision: KVStoragePrecision = .float32,
-    kvPageSize: Int = 16
+    kvPageSize: Int = 16,
+    speculative: Bool = false,
+    draftTokens: Int = 3
   ) {
     self.promptTokens = promptTokens
     self.decodeTokens = max(1, decodeTokens)
     self.warmupRuns = max(0, warmupRuns)
     self.kvPrecision = kvPrecision
     self.kvPageSize = max(1, kvPageSize)
+    self.speculative = speculative
+    self.draftTokens = max(1, draftTokens)
+  }
+}
+
+public struct BenchmarkSpeculativeSummary: Sendable, Codable, Equatable {
+  public let drafterName: String
+  public let verifySteps: Int
+  public let draftedTokens: Int
+  public let acceptedTokens: Int
+  public let acceptanceRate: Double
+  public let tokensPerVerifyStep: Double
+
+  public init(from metrics: SpeculativeMetrics) {
+    self.drafterName = metrics.drafterName
+    self.verifySteps = metrics.verifySteps
+    self.draftedTokens = metrics.draftedTokens
+    self.acceptedTokens = metrics.acceptedTokens
+    self.acceptanceRate = metrics.acceptanceRate
+    self.tokensPerVerifyStep = metrics.tokensPerVerifyStep
   }
 }
 
@@ -61,6 +85,7 @@ public struct BenchmarkReport: Sendable, Codable, Equatable {
   public let kvPrecision: String
   public let kvCacheBytes: UInt64
   public let offload: BenchmarkOffloadSummary?
+  public let speculative: BenchmarkSpeculativeSummary?
   public let generatedTokens: [Int]
 
   public func formatHumanReadable() -> String {
@@ -90,6 +115,15 @@ public struct BenchmarkReport: Sendable, Codable, Equatable {
         "  offload: slabs=\(offload.slabCapacity), hits=\(offload.cacheHits), "
           + "misses=\(offload.cacheMisses), evictions=\(offload.evictions), "
           + "cpu_fallbacks=\(offload.cpuFallbacks), hit_rate=\(pct)%, dma=\(xferMiB) MiB"
+      )
+    }
+    if let speculative {
+      let accPct = formatFixed2(speculative.acceptanceRate * 100.0)
+      lines.append(
+        "  speculative: drafter=\(speculative.drafterName), "
+          + "accepted=\(speculative.acceptedTokens)/\(speculative.draftedTokens) (\(accPct)%), "
+          + "verify_steps=\(speculative.verifySteps), "
+          + "tok/step=\(formatFixed2(speculative.tokensPerVerifyStep))"
       )
     }
     lines.append("  generated_tokens: \(generatedTokens)")
@@ -130,38 +164,72 @@ public enum ModelBenchmark {
       _ = try model.forwardLastTokenLogits(inputIds: config.promptTokens, cache: &warmupCache)
     }
 
-    var cache: Qwen4Cache? = model.makeCache(
-      kvPrecision: config.kvPrecision,
-      kvPageSize: config.kvPageSize
-    )
-    var rng = SeededGenerator(seed: 42)
+    var cache: Qwen4Cache?
     var generated: [Int] = []
-    generated.reserveCapacity(config.decodeTokens)
-
-    // 1. Prefill（TTFT）計測（最終トークン位置のロジットのみ計算する）
-    let prefillStart = ProcessInfo.processInfo.systemUptime
-    let firstLogits = try model.forwardLastTokenLogits(inputIds: config.promptTokens, cache: &cache)
-    var currentToken = try TokenSampler.sample(
-      logits: firstLogits,
-      parameters: .greedy,
-      generator: &rng
-    )
-    let ttftMs = max(0, (ProcessInfo.processInfo.systemUptime - prefillStart) * 1000.0)
-    generated.append(currentToken)
-
-    // 2. Decode ループ計測（残りの decodeTokens - 1 トークン）
+    var speculativeSummary: BenchmarkSpeculativeSummary?
+    let ttftMs: Double
+    let decodeMs: Double
     let remainingDecode = max(0, config.decodeTokens - 1)
-    let decodeStart = ProcessInfo.processInfo.systemUptime
-    for _ in 0..<remainingDecode {
-      let stepLogits = try model.forwardLastTokenLogits(inputIds: [currentToken], cache: &cache)
-      currentToken = try TokenSampler.sample(
-        logits: stepLogits,
+
+    if config.speculative {
+      let prefillStart = ProcessInfo.processInfo.systemUptime
+      var firstTokenTime: Double?
+      let result = try model.generateSpeculative(
+        promptTokens: config.promptTokens,
+        maxNewTokens: config.decodeTokens,
+        parameters: .greedy,
+        speculativeConfig: SpeculativeConfig(draftTokens: config.draftTokens),
+        kvPrecision: config.kvPrecision,
+        kvPageSize: config.kvPageSize,
+        finalCache: &cache,
+        onToken: { _ in
+          if firstTokenTime == nil {
+            firstTokenTime = ProcessInfo.processInfo.systemUptime
+          }
+        }
+      )
+      let endTime = ProcessInfo.processInfo.systemUptime
+      let pivot = firstTokenTime ?? endTime
+      ttftMs = max(0, (pivot - prefillStart) * 1000.0)
+      decodeMs = max(0, (endTime - pivot) * 1000.0)
+      generated = result.tokens
+      speculativeSummary = BenchmarkSpeculativeSummary(from: result.metrics)
+    } else {
+      cache = model.makeCache(
+        kvPrecision: config.kvPrecision,
+        kvPageSize: config.kvPageSize
+      )
+      var rng = SeededGenerator(seed: 42)
+      generated.reserveCapacity(config.decodeTokens)
+
+      // 1. Prefill（TTFT）計測（最終トークン位置のロジットのみ計算する）
+      let prefillStart = ProcessInfo.processInfo.systemUptime
+      let firstLogits = try model.forwardLastTokenLogits(
+        inputIds: config.promptTokens,
+        cache: &cache
+      )
+      var currentToken = try TokenSampler.sample(
+        logits: firstLogits,
         parameters: .greedy,
         generator: &rng
       )
+      ttftMs = max(0, (ProcessInfo.processInfo.systemUptime - prefillStart) * 1000.0)
       generated.append(currentToken)
+
+      // 2. Decode ループ計測（残りの decodeTokens - 1 トークン）
+      let decodeStart = ProcessInfo.processInfo.systemUptime
+      for _ in 0..<remainingDecode {
+        let stepLogits = try model.forwardLastTokenLogits(inputIds: [currentToken], cache: &cache)
+        currentToken = try TokenSampler.sample(
+          logits: stepLogits,
+          parameters: .greedy,
+          generator: &rng
+        )
+        generated.append(currentToken)
+      }
+      decodeMs = max(0, (ProcessInfo.processInfo.systemUptime - decodeStart) * 1000.0)
     }
-    let decodeMs = max(0, (ProcessInfo.processInfo.systemUptime - decodeStart) * 1000.0)
+
     let prefillTPS = ttftMs > 0 ? (Double(config.promptTokens.count) / (ttftMs / 1000.0)) : 0
     let decodeTPS =
       (remainingDecode > 0 && decodeMs > 0)
@@ -194,6 +262,7 @@ public enum ModelBenchmark {
       kvPrecision: config.kvPrecision.rawValue,
       kvCacheBytes: UInt64(cache?.totalKVCacheBytes ?? 0),
       offload: offloadManager.map { BenchmarkOffloadSummary(from: $0.stats()) },
+      speculative: speculativeSummary,
       generatedTokens: generated
     )
   }

@@ -72,7 +72,7 @@ struct AmatsubameCLI {
       Usage:
         amatsubame inspect <model-dir-or-gguf> [--ple <engram.gguf>] [--tensors]
         amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--backend cpu|vulkan|auto] [--offload-slabs N] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T]
-        amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--kv-precision f32|f16|q8] [--json]
+        amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--json]
         amatsubame serve <model-dir-or-gguf> [--host 127.0.0.1] [--port 8080] [--backend cpu|vulkan|auto] [--offload-slabs N] [--kv-precision f32|f16|q8]
         amatsubame --version
         amatsubame --help
@@ -323,6 +323,8 @@ struct AmatsubameCLI {
     var jsonOutput = false
     var kvPrecision: KVStoragePrecision = .float32
     var kvPageSize = 16
+    var useSpeculative = false
+    var draftTokens = 3
 
     var idx = 0
     while idx < arguments.count {
@@ -362,6 +364,11 @@ struct AmatsubameCLI {
       case "--kv-page-size":
         idx += 1
         if idx < arguments.count, let v = Int(arguments[idx]) { kvPageSize = max(1, v) }
+      case "--speculative":
+        useSpeculative = true
+      case "--draft-tokens":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]) { draftTokens = max(1, v) }
       case "--json":
         jsonOutput = true
       default:
@@ -396,7 +403,9 @@ struct AmatsubameCLI {
         decodeTokens: decodeTokenCount,
         warmupRuns: warmupRuns,
         kvPrecision: kvPrecision,
-        kvPageSize: kvPageSize
+        kvPageSize: kvPageSize,
+        speculative: useSpeculative,
+        draftTokens: draftTokens
       ),
       loadDurationMs: loadMs,
       offloadManager: loaded.offloadManager
@@ -553,8 +562,15 @@ struct AmatsubameCLI {
   ) -> (maxSlabBytes: Int, totalExpertBytes: UInt64) {
     var maxSlab = 0
     var totalBytes: UInt64 = 0
-    for layer in 0..<config.numHiddenLayers {
-      let prefix = "model.language_model.layers.\(layer).mlp.experts"
+    var prefixes: [String] = (0..<config.numHiddenLayers).map {
+      "model.language_model.layers.\($0).mlp.experts"
+    }
+    if let mtp = config.mtp {
+      for i in 0..<mtp.numHiddenLayers {
+        prefixes.append("mtp.layers.\(i).mlp.experts")
+      }
+    }
+    for prefix in prefixes {
       guard let downMeta = store.metadata(for: "\(prefix).down_proj") else { continue }
       let downSlice = downMeta.byteLength / config.numExperts
       if let guMeta = store.metadata(for: "\(prefix).gate_up_proj") {
@@ -726,6 +742,9 @@ struct AmatsubameCLI {
     print("  hyper_connections: \(config.hcCount) streams (width \(config.hyperConnectionWidth))")
     print("  moe: \(config.numExperts) experts (top-\(config.numExpertsPerTok))")
     print("  ple_layers (0-based): \(config.zeroBasedPLELayerIndices)")
+    if let mtp = config.mtp {
+      print("  mtp: \(mtp.numHiddenLayers) layer(s) (rope_theta: \(mtp.ropeTheta))")
+    }
     print("  ssm_state_total: \(formatFixed2(ssmTotalMB)) MiB")
   }
 

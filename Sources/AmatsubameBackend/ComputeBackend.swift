@@ -89,6 +89,23 @@ public protocol ComputeBackend: Sendable {
     rowWeights: [Float],
     dst: TensorView
   ) throws
+  func scaleRows(
+    src: TensorView,
+    rowWeights: TensorView,
+    dst: TensorView
+  ) throws
+  func moeRouterTopK(
+    logits: TensorView,
+    topK: Int,
+    normalizeWeights: Bool
+  ) throws -> (indices: [Int], weights: [Float])
+  func concatMTPEmbedHidden(
+    normEmbed: TensorView,
+    normHidden: TensorView,
+    hcCount: Int,
+    embedFirst: Bool,
+    output: TensorView
+  ) throws
 
   func embeddingLookup(
     table: TensorView,
@@ -304,6 +321,105 @@ extension ComputeBackend {
       }
     }
     try dstVals.withUnsafeBytes { try upload($0, to: dst.buffer, offset: dst.byteOffset) }
+  }
+
+  public func scaleRows(
+    src: TensorView,
+    rowWeights: TensorView,
+    dst: TensorView
+  ) throws {
+    let weights = try downloadFloat32(rowWeights)
+    try scaleRows(src: src, rowWeights: weights, dst: dst)
+  }
+
+  public func moeRouterTopK(
+    logits: TensorView,
+    topK: Int,
+    normalizeWeights: Bool
+  ) throws -> (indices: [Int], weights: [Float]) {
+    let numExperts = logits.shape.dimensions[logits.shape.rank - 1]
+    let seqLen = logits.shape.elementCount / max(numExperts, 1)
+    let k = min(topK, numExperts)
+    guard seqLen > 0, k > 0 else { return ([], []) }
+
+    let rawLogits = try downloadFloat32(logits)
+    var outIndices = [Int](repeating: 0, count: seqLen * k)
+    var outWeights = [Float](repeating: 0, count: seqLen * k)
+
+    for row in 0..<seqLen {
+      let base = row * numExperts
+      var maxVal = -Float.greatestFiniteMagnitude
+      for e in 0..<numExperts {
+        let v = rawLogits[base + e]
+        if v > maxVal { maxVal = v }
+      }
+      var probs = [Float](repeating: 0, count: numExperts)
+      var sumExp: Float = 0
+      for e in 0..<numExperts {
+        let ex = expf(rawLogits[base + e] - maxVal)
+        probs[e] = ex
+        sumExp += ex
+      }
+      let invSum: Float = sumExp > 0 ? (1.0 / sumExp) : 0
+      for e in 0..<numExperts {
+        probs[e] *= invSum
+      }
+
+      let ranked = (0..<numExperts).sorted { lhs, rhs in
+        if rawLogits[base + lhs] != rawLogits[base + rhs] {
+          return rawLogits[base + lhs] > rawLogits[base + rhs]
+        }
+        return lhs < rhs
+      }
+      var sumW: Float = 0
+      for j in 0..<k {
+        let idx = ranked[j]
+        outIndices[row * k + j] = idx
+        outWeights[row * k + j] = probs[idx]
+        sumW += probs[idx]
+      }
+      if normalizeWeights && sumW > 0 {
+        let invW = 1.0 / sumW
+        for j in 0..<k {
+          outWeights[row * k + j] *= invW
+        }
+      }
+    }
+    return (outIndices, outWeights)
+  }
+
+  public func concatMTPEmbedHidden(
+    normEmbed: TensorView,
+    normHidden: TensorView,
+    hcCount: Int,
+    embedFirst: Bool,
+    output: TensorView
+  ) throws {
+    let seqLen = normEmbed.shape.dimensions[0]
+    let hiddenSize = normEmbed.shape.dimensions[1]
+    let eVals = try downloadFloat32(normEmbed)
+    let hVals = try downloadFloat32(normHidden)
+    var out = [Float](repeating: 0, count: seqLen * hcCount * 2 * hiddenSize)
+    for t in 0..<seqLen {
+      let eBase = t * hiddenSize
+      for s in 0..<hcCount {
+        let streamRow = t * hcCount + s
+        let hBase = streamRow * hiddenSize
+        let dBase = streamRow * 2 * hiddenSize
+        if embedFirst {
+          for d in 0..<hiddenSize {
+            out[dBase + d] = eVals[eBase + d]
+            out[dBase + hiddenSize + d] = hVals[hBase + d]
+          }
+        } else {
+          for d in 0..<hiddenSize {
+            out[dBase + d] = hVals[hBase + d]
+            out[dBase + hiddenSize + d] = eVals[eBase + d]
+          }
+        }
+      }
+    }
+    try out.withUnsafeBytes { try upload($0, to: output.buffer, offset: output.byteOffset) }
   }
 
   public func causalConv1DSiLU(

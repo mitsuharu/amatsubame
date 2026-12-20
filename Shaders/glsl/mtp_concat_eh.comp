@@ -1,0 +1,43 @@
+#version 450
+
+// Qwen4 GGUF の MTP 融合入力射影（blk.N.nextn.eh_proj: [H, 2H]）向けに、
+// 正規化済み埋め込み [seqLen, H] と 4 ストリーム隠れ状態 [seqLen, hcCount * H] を
+// GPU 上でストリーム別連結 [seqLen * hcCount, 2H] へ展開するカーネル。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer EmbedBuf {
+  float embedData[];
+};
+layout(set = 0, binding = 1) readonly buffer HiddenBuf {
+  float hiddenData[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutBuf {
+  float outData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint hcCount;
+  uint hiddenSize;
+  uint embedFirst;
+} pc;
+
+void main() {
+  uint d = gl_GlobalInvocationID.x;
+  uint streamRow = gl_WorkGroupID.y;
+  uint totalRows = pc.seqLen * pc.hcCount;
+  if (d >= pc.hiddenSize || streamRow >= totalRows) {
+    return;
+  }
+  uint tokenIdx = streamRow / pc.hcCount;
+  float eVal = embedData[tokenIdx * pc.hiddenSize + d];
+  float hVal = hiddenData[streamRow * pc.hiddenSize + d];
+  uint dstBase = streamRow * (2u * pc.hiddenSize);
+  if (pc.embedFirst != 0u) {
+    outData[dstBase + d] = eVal;
+    outData[dstBase + pc.hiddenSize + d] = hVal;
+  } else {
+    outData[dstBase + d] = hVal;
+    outData[dstBase + pc.hiddenSize + d] = eVal;
+  }
+}

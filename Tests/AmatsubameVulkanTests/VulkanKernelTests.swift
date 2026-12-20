@@ -426,6 +426,65 @@ struct VulkanKernelTests {
       src: gpuGathered, rowIndices: indices, weights: weights, dst: gpuDst)
     #expect(maxAbsDiff(try cpu.downloadFloat32(cpuDst), try gpu.downloadFloat32(gpuDst)) < 1e-5)
 
+    // scaleRows（GPU テンソル重みオーバーロード）・moeRouterTopK・concatMTPEmbedHidden の parity 検証
+    let rwShape = try TensorShape([4, 1])
+    let cpuRW = try cpu.uploadFloat32(rowWeights, shape: rwShape)
+    let gpuRW = try gpu.uploadFloat32(rowWeights, shape: rwShape)
+    defer {
+      cpu.release(cpuRW.buffer)
+      gpu.release(gpuRW.buffer)
+    }
+    try cpu.scaleRows(src: cpuSrc, rowWeights: cpuRW, dst: cpuDst)
+    try gpu.scaleRows(src: gpuSrc, rowWeights: gpuRW, dst: gpuDst)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuDst), try gpu.downloadFloat32(gpuDst)) < 1e-5)
+
+    // moeRouterTopK（256 エキスパート Top-8 + 同値タイブレーク含む）
+    let routerShape = try TensorShape([2, 256])
+    var routerLogits = [Float](repeating: 0, count: 2 * 256)
+    for i in 0..<256 {
+      routerLogits[i] = sin(Float(i) * 0.37) * 2.5
+      routerLogits[256 + i] = cos(Float(i) * 0.23) * 2.0
+    }
+    // 意図的な同値タイを作り、小さいインデックス優先の決定的タイブレークも検証する
+    routerLogits[10] = 5.0
+    routerLogits[42] = 5.0
+    let cpuRLogits = try cpu.uploadFloat32(routerLogits, shape: routerShape)
+    let gpuRLogits = try gpu.uploadFloat32(routerLogits, shape: routerShape)
+    defer {
+      cpu.release(cpuRLogits.buffer)
+      gpu.release(gpuRLogits.buffer)
+    }
+    let cpuTopK = try cpu.moeRouterTopK(logits: cpuRLogits, topK: 8, normalizeWeights: true)
+    let gpuTopK = try gpu.moeRouterTopK(logits: gpuRLogits, topK: 8, normalizeWeights: true)
+    #expect(cpuTopK.indices == gpuTopK.indices)
+    #expect(maxAbsDiff(cpuTopK.weights, gpuTopK.weights) < 1e-5)
+
+    // concatMTPEmbedHidden（seqLen=2, hcCount=4, hiddenSize=16）
+    let mtpEmbShape = try TensorShape([2, 16])
+    let mtpHidShape = try TensorShape([2, 64])
+    let mtpOutShape = try TensorShape([8, 32])
+    let mtpEmbVals: [Float] = (0..<32).map { Float($0) * 0.1 + 1.0 }
+    let mtpHidVals: [Float] = (0..<128).map { Float($0) * -0.05 + 2.0 }
+    let cpuME = try cpu.uploadFloat32(mtpEmbVals, shape: mtpEmbShape)
+    let gpuME = try gpu.uploadFloat32(mtpEmbVals, shape: mtpEmbShape)
+    let cpuMH = try cpu.uploadFloat32(mtpHidVals, shape: mtpHidShape)
+    let gpuMH = try gpu.uploadFloat32(mtpHidVals, shape: mtpHidShape)
+    let cpuMO = try cpu.allocateTensor(shape: mtpOutShape)
+    let gpuMO = try gpu.allocateTensor(shape: mtpOutShape)
+    defer {
+      cpu.release(cpuME.buffer)
+      gpu.release(gpuME.buffer)
+      cpu.release(cpuMH.buffer)
+      gpu.release(gpuMH.buffer)
+      cpu.release(cpuMO.buffer)
+      gpu.release(gpuMO.buffer)
+    }
+    try cpu.concatMTPEmbedHidden(
+      normEmbed: cpuME, normHidden: cpuMH, hcCount: 4, embedFirst: true, output: cpuMO)
+    try gpu.concatMTPEmbedHidden(
+      normEmbed: gpuME, normHidden: gpuMH, hcCount: 4, embedFirst: true, output: gpuMO)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuMO), try gpu.downloadFloat32(gpuMO)) < 1e-5)
+
     try cpu.softmax(input: cpuA, output: cpuY)
     try gpu.softmax(input: gpuA, output: gpuY)
     #expect(maxAbsDiff(try cpu.downloadFloat32(cpuY), try gpu.downloadFloat32(gpuY)) < 1e-5)

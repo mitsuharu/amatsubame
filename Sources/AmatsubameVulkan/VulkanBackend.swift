@@ -70,17 +70,10 @@ import Foundation
       to buffer: DeviceBuffer,
       offset: Int
     ) throws {
-      // DEVICE_LOCAL バッファへの小〜中サイズ転送（MoE スラブ等）は
-      // 永続マップ済み Staging Ring + Transfer Queue 経由で高速 DMA 転送する。
-      if let ring = stagingRing,
-        !data.isEmpty,
-        data.count <= ring.slotBytes,
-        let alloc = try? device.lookupAllocation(for: buffer),
-        !alloc.isHostVisible
-      {
-        try ring.uploadSync(data, to: buffer, dstOffset: offset)
-        return
-      }
+      // 通常アップロードは VulkanDevice の 32 MiB 永続マップ済みバッチステージングへ記録し、
+      // MoE スラブ（3 セグメント）や RoPE / gather インデックスのたびに GPU フラッシュと
+      // 同期フェンス待ちが発生するボトルネックを完全に排除する。
+      // 専用 Transfer Queue の非同期先読みが必要な場合は enqueueAsyncUpload / waitTransfer を使用する。
       try device.upload(data, to: buffer, offset: offset)
     }
 
@@ -1190,6 +1183,147 @@ import Foundation
         groupCountX: UInt32((rowWidth + 255) / 256),
         groupCountY: UInt32(numRows),
         writeBindingMask: (1 << 3)
+      )
+    }
+
+    public func scaleRows(
+      src: TensorView,
+      rowWeights: TensorView,
+      dst: TensorView
+    ) throws {
+      try requireMatchingFloat32(src, dst, operation: "scaleRows.tensor")
+      try requireFloat32(rowWeights, operation: "scaleRows.weights")
+      let numRows = src.shape.dimensions[0]
+      let rowWidth = src.shape.dimensions[src.shape.rank - 1]
+      if numRows == 0 || rowWidth == 0 { return }
+
+      let srcAlloc = try device.lookupAllocation(for: src.buffer)
+      let wAlloc = try device.lookupAllocation(for: rowWeights.buffer)
+      let dstAlloc = try device.lookupAllocation(for: dst.buffer)
+
+      struct GatherScatterPC {
+        let numRows: UInt32
+        let rowWidth: UInt32
+        let op: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "gather_scatter_rows",
+        bindingCount: 4,
+        pushConstantSize: MemoryLayout<GatherScatterPC>.size
+      )
+      let pc = GatherScatterPC(numRows: UInt32(numRows), rowWidth: UInt32(rowWidth), op: 2)
+      try pipe.dispatch(
+        buffers: [srcAlloc.buffer, srcAlloc.buffer, wAlloc.buffer, dstAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32((rowWidth + 255) / 256),
+        groupCountY: UInt32(numRows),
+        writeBindingMask: (1 << 3)
+      )
+    }
+
+    public func moeRouterTopK(
+      logits: TensorView,
+      topK: Int,
+      normalizeWeights: Bool
+    ) throws -> (indices: [Int], weights: [Float]) {
+      try requireFloat32(logits, operation: "moeRouterTopK")
+      let numExperts = logits.shape.dimensions[logits.shape.rank - 1]
+      let seqLen = logits.shape.elementCount / max(numExperts, 1)
+      let k = min(topK, min(numExperts, 16))
+      guard seqLen > 0, k > 0 else { return ([], []) }
+
+      let packedCount = seqLen * 2 * k
+      let outBuf = try allocate(bytes: packedCount * MemoryLayout<UInt32>.stride, usage: .storage)
+      defer { release(outBuf) }
+
+      let lAlloc = try device.lookupAllocation(for: logits.buffer)
+      let oAlloc = try device.lookupAllocation(for: outBuf)
+
+      struct MoETopKPC {
+        let seqLen: UInt32
+        let numExperts: UInt32
+        let topK: UInt32
+        let normalizeWeights: UInt32
+        let logitsOffset: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "moe_topk",
+        bindingCount: 2,
+        pushConstantSize: MemoryLayout<MoETopKPC>.size
+      )
+      let pc = MoETopKPC(
+        seqLen: UInt32(seqLen),
+        numExperts: UInt32(numExperts),
+        topK: UInt32(k),
+        normalizeWeights: normalizeWeights ? 1 : 0,
+        logitsOffset: UInt32(logits.byteOffset / 4)
+      )
+      try pipe.dispatch(
+        buffers: [lAlloc.buffer, oAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32(seqLen),
+        writeBindingMask: (1 << 1)
+      )
+
+      var packed = [UInt32](repeating: 0, count: packedCount)
+      try packed.withUnsafeMutableBytes { dst in
+        try download(from: outBuf, offset: 0, into: dst)
+      }
+
+      var indices = [Int](repeating: 0, count: seqLen * k)
+      var weights = [Float](repeating: 0, count: seqLen * k)
+      for row in 0..<seqLen {
+        let srcBase = row * 2 * k
+        let dstBase = row * k
+        for j in 0..<k {
+          indices[dstBase + j] = Int(packed[srcBase + j])
+          weights[dstBase + j] = Float(bitPattern: packed[srcBase + k + j])
+        }
+      }
+      return (indices, weights)
+    }
+
+    public func concatMTPEmbedHidden(
+      normEmbed: TensorView,
+      normHidden: TensorView,
+      hcCount: Int,
+      embedFirst: Bool,
+      output: TensorView
+    ) throws {
+      try requireFloat32(normEmbed, operation: "concatMTPEmbedHidden.embed")
+      try requireFloat32(normHidden, operation: "concatMTPEmbedHidden.hidden")
+      try requireFloat32(output, operation: "concatMTPEmbedHidden.output")
+      let seqLen = normEmbed.shape.dimensions[0]
+      let hiddenSize = normEmbed.shape.dimensions[1]
+      if seqLen == 0 || hiddenSize == 0 || hcCount == 0 { return }
+
+      let eAlloc = try device.lookupAllocation(for: normEmbed.buffer)
+      let hAlloc = try device.lookupAllocation(for: normHidden.buffer)
+      let oAlloc = try device.lookupAllocation(for: output.buffer)
+
+      struct ConcatEHPC {
+        let seqLen: UInt32
+        let hcCount: UInt32
+        let hiddenSize: UInt32
+        let embedFirst: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "mtp_concat_eh",
+        bindingCount: 3,
+        pushConstantSize: MemoryLayout<ConcatEHPC>.size
+      )
+      let pc = ConcatEHPC(
+        seqLen: UInt32(seqLen),
+        hcCount: UInt32(hcCount),
+        hiddenSize: UInt32(hiddenSize),
+        embedFirst: embedFirst ? 1 : 0
+      )
+      try pipe.dispatch(
+        buffers: [eAlloc.buffer, hAlloc.buffer, oAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32((hiddenSize + 255) / 256),
+        groupCountY: UInt32(seqLen * hcCount),
+        writeBindingMask: (1 << 2)
       )
     }
 
