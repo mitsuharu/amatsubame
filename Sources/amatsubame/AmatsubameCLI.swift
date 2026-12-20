@@ -167,9 +167,8 @@ struct AmatsubameCLI {
     }
 
     if let rawTokens = tokensArg {
-      let promptTokens = rawTokens
-        .split(separator: ",")
-        .compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+      let parts = rawTokens.split(separator: ",")
+      let promptTokens = parts.compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
       let generated = try model.generate(
         promptTokens: promptTokens,
         maxNewTokens: maxTokens,
