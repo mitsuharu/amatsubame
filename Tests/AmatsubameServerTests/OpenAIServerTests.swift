@@ -317,4 +317,92 @@ struct OpenAIServerTests {
     #expect(sseText.contains("data: [DONE]"))
     #expect(sseText.contains("chat.completion.chunk"))
   }
+
+  @Test("Web GUI (GET / and GET /index.html) and live GET /api/metrics telemetry work over HTTP")
+  func testWebGUIAndLiveMetricsEndpoint() throws {
+    let fixtureDir = tinyQwen4FixtureDir()
+    let configData = try Data(contentsOf: fixtureDir.appendingPathComponent("config.json"))
+    let config = try Qwen4Config.decode(from: configData)
+    let store = try SafetensorsWeightStore(
+      url: fixtureDir.appendingPathComponent("model.safetensors")
+    )
+    let model = try Qwen4Model(config: config, from: store, backend: CPUBackend())
+    let engine = Qwen4ChatEngine(
+      modelId: "tiny-qwen4",
+      model: model,
+      tokenizer: nil,
+      kvPrecision: .int8Block32,
+      kvPageSize: 8
+    )
+    let router = OpenAIRouter(engine: engine)
+    let server = try OpenAIHTTPServer(host: "127.0.0.1", port: 0, router: router)
+    server.startInBackground()
+    defer { server.stop() }
+
+    // 1. GET / が HTML Web GUI を返すこと
+    let rootRaw = try OpenAIHTTPServer.sendRawHTTPRequest(
+      port: server.actualPort,
+      rawRequest: Data("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".utf8)
+    )
+    let (rootHead, rootBody) = try #require(splitHTTPResponse(rootRaw))
+    #expect(rootHead.contains("200 OK"))
+    #expect(rootHead.contains("text/html; charset=utf-8"))
+    let html = String(decoding: rootBody, as: UTF8.self)
+    #expect(html.contains("<!DOCTYPE html>"))
+    #expect(html.contains("/api/metrics"))
+    #expect(html.contains("/v1/chat/completions"))
+    #expect(html.contains("reasoning_content"))
+
+    // 2. POST / は 405 Method Not Allowed
+    let postRootRaw = try OpenAIHTTPServer.sendRawHTTPRequest(
+      port: server.actualPort,
+      rawRequest: Data("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n".utf8)
+    )
+    let (postRootHead, _) = try #require(splitHTTPResponse(postRootRaw))
+    #expect(postRootHead.contains("405 Method Not Allowed"))
+
+    // 3. 推論前の GET /api/metrics
+    let mBeforeRaw = try OpenAIHTTPServer.sendRawHTTPRequest(
+      port: server.actualPort,
+      rawRequest: Data("GET /api/metrics HTTP/1.1\r\nHost: localhost\r\n\r\n".utf8)
+    )
+    let (mBeforeHead, mBeforeBody) = try #require(splitHTTPResponse(mBeforeRaw))
+    #expect(mBeforeHead.contains("200 OK"))
+    let before = try JSONDecoder().decode(ServerMetricsSnapshot.self, from: mBeforeBody)
+    #expect(before.model == "tiny-qwen4")
+    #expect(before.kvPrecision == "q8")
+    #expect(before.totalRequests == 0)
+
+    // 4. 推論リクエストを実行し、GET /api/metrics に速度・トークン数・KV バイト数が反映されること
+    let chatPayload = try JSONEncoder().encode(
+      ChatCompletionRequest(
+        model: "tiny-qwen4",
+        messages: [OpenAIChatMessage(role: "user", content: "Ping")],
+        temperature: 0.0,
+        maxTokens: 4,
+        stream: false
+      )
+    )
+    let postHead =
+      "POST /v1/chat/completions HTTP/1.1\r\n"
+      + "Host: localhost\r\n"
+      + "Content-Type: application/json\r\n"
+      + "Content-Length: \(chatPayload.count)\r\n\r\n"
+    var postRaw = Data(postHead.utf8)
+    postRaw.append(chatPayload)
+    _ = try OpenAIHTTPServer.sendRawHTTPRequest(port: server.actualPort, rawRequest: postRaw)
+
+    let mAfterRaw = try OpenAIHTTPServer.sendRawHTTPRequest(
+      port: server.actualPort,
+      rawRequest: Data("GET /api/metrics HTTP/1.1\r\nHost: localhost\r\n\r\n".utf8)
+    )
+    let (_, mAfterBody) = try #require(splitHTTPResponse(mAfterRaw))
+    let after = try JSONDecoder().decode(ServerMetricsSnapshot.self, from: mAfterBody)
+    #expect(after.totalRequests == 1)
+    #expect(after.totalCompletionTokens > 0)
+    #expect(after.totalPromptTokens > 0)
+    #expect(after.lastKVCacheBytes > 0)
+    #expect(after.lastDecodeTokensPerSec >= 0)
+    #expect(after.sparse != nil)
+  }
 }
