@@ -1,5 +1,8 @@
+import Foundation
+
 public enum ChatRole: String, Sendable, Hashable, Codable {
   case system
+  case developer
   case user
   case assistant
   case tool
@@ -12,15 +15,54 @@ public enum ReasoningEffort: String, Sendable, Hashable, Codable {
   case off
 }
 
+// Qwen4 公式チャットテンプレート（<tools>...</tools>）へ埋め込む関数ツール定義。
+// schemaJSON には OpenAI 互換の {"type":"function","function":{...}} JSON 文字列を保持する。
+public struct ChatToolDefinition: Sendable, Hashable, Codable {
+  public let name: String
+  public let schemaJSON: String
+
+  public init(name: String, schemaJSON: String) {
+    self.name = name
+    self.schemaJSON = schemaJSON
+  }
+}
+
+// アシスタント履歴メッセージに含まれるツール呼び出し表現。
+// argumentsJSON は OpenAI 互換の JSON オブジェクト文字列（例: {"location":"Tokyo"}）。
+public struct ChatToolCall: Sendable, Hashable, Codable {
+  public let id: String?
+  public let name: String
+  public let argumentsJSON: String
+
+  public init(id: String? = nil, name: String, argumentsJSON: String) {
+    self.id = id
+    self.name = name
+    self.argumentsJSON = argumentsJSON
+  }
+}
+
 public struct ChatMessage: Sendable, Hashable, Codable {
   public let role: ChatRole
   public let content: String
   public let reasoningContent: String?
+  public let toolCalls: [ChatToolCall]?
+  public let toolCallId: String?
+  public let name: String?
 
-  public init(role: ChatRole, content: String, reasoningContent: String? = nil) {
+  public init(
+    role: ChatRole,
+    content: String,
+    reasoningContent: String? = nil,
+    toolCalls: [ChatToolCall]? = nil,
+    toolCallId: String? = nil,
+    name: String? = nil
+  ) {
     self.role = role
     self.content = content
     self.reasoningContent = reasoningContent
+    self.toolCalls = toolCalls
+    self.toolCallId = toolCallId
+    self.name = name
   }
 }
 
@@ -48,7 +90,7 @@ public struct AssistantResponse: Sendable, Hashable {
   }
 }
 
-// 公式 encoding_qwen4.py のチャットエンコーディング仕様に準拠したエンコーダ。
+// 公式 encoding_qwen4.py および GGUF 埋め込み Qwen4 chat_template 仕様に準拠したエンコーダ。
 public struct Qwen4ChatEncoder: Sendable {
   public static let imStart = "<|im_start|>"
   public static let imEnd = "<|im_end|>"
@@ -81,6 +123,7 @@ public struct Qwen4ChatEncoder: Sendable {
 
   public func encodeSegments(
     messages: [ChatMessage],
+    tools: [ChatToolDefinition] = [],
     addGenerationPrompt: Bool = true,
     enableThinking: Bool? = nil,
     reasoningEffort: ReasoningEffort? = nil,
@@ -91,43 +134,44 @@ public struct Qwen4ChatEncoder: Sendable {
       reasoningEffort: reasoningEffort
     )
 
+    let orderedMessages = reorderToolResultRuns(messages)
     var segments: [EncodeSegment] = []
     let reasoningInstruction = "Reasoning effort is set to \(effort.rawValue)."
+    let toolsSection = tools.isEmpty ? nil : renderToolsSection(tools)
 
-    // 先頭メッセージが system の場合は reasoning 指示を結合し、なければ独立した system を付与する。
+    // 先頭メッセージが system / developer の場合は reasoning 指示とツール定義を結合し、
+    // なければ独立した system ターンを付与する。
     var startIndex = 0
-    if let first = messages.first, first.role == .system {
+    var systemParts: [String] = []
+    if let first = orderedMessages.first, first.role == .system || first.role == .developer {
       startIndex = 1
-      let combinedSystem =
-        first.content.isEmpty
-        ? reasoningInstruction
-        : "\(first.content)\n\n\(reasoningInstruction)"
-      appendTurn(
-        to: &segments,
-        role: "system",
-        content: combinedSystem,
-        tag: "system"
-      )
-    } else {
-      appendTurn(
-        to: &segments,
-        role: "system",
-        content: reasoningInstruction,
-        tag: "system"
-      )
+      if !first.content.isEmpty {
+        systemParts.append(first.content)
+      }
     }
+    systemParts.append(reasoningInstruction)
+    if let toolsSection {
+      systemParts.append(toolsSection)
+    }
+    appendTurn(
+      to: &segments,
+      role: "system",
+      content: systemParts.joined(separator: "\n\n"),
+      tag: "system"
+    )
 
-    let lastUserIndex = messages.lastIndex { $0.role == .user }
+    let lastUserIndex = orderedMessages.lastIndex { $0.role == .user }
 
-    for index in startIndex..<messages.count {
-      let message = messages[index]
+    for index in startIndex..<orderedMessages.count {
+      let message = orderedMessages[index]
       switch message.role {
-      case .system:
+      case .system, .developer:
         appendTurn(to: &segments, role: "system", content: message.content, tag: "system")
       case .user:
         appendTurn(to: &segments, role: "user", content: message.content, tag: "user")
       case .tool:
-        appendTurn(to: &segments, role: "tool", content: message.content, tag: "tool")
+        // 公式 Qwen4 chat_template では tool 応答末尾に改行を入れて <|im_end|> で閉じる。
+        appendToolTurn(to: &segments, content: message.content)
       case .assistant:
         let keepReasoning = preserveThinking || (lastUserIndex.map { index > $0 } ?? true)
         let reasoning = keepReasoning ? message.reasoningContent : nil
@@ -135,6 +179,7 @@ public struct Qwen4ChatEncoder: Sendable {
           to: &segments,
           content: message.content,
           reasoning: reasoning,
+          toolCalls: message.toolCalls,
           thinkingOff: effort == .off
         )
       }
@@ -155,6 +200,7 @@ public struct Qwen4ChatEncoder: Sendable {
 
   public func renderTokens(
     messages: [ChatMessage],
+    tools: [ChatToolDefinition] = [],
     using tokenizer: any SegmentTokenizer,
     addGenerationPrompt: Bool = true,
     enableThinking: Bool? = nil,
@@ -163,6 +209,7 @@ public struct Qwen4ChatEncoder: Sendable {
   ) throws -> [Int] {
     let segments = try encodeSegments(
       messages: messages,
+      tools: tools,
       addGenerationPrompt: addGenerationPrompt,
       enableThinking: enableThinking,
       reasoningEffort: reasoningEffort,
@@ -182,6 +229,7 @@ public struct Qwen4ChatEncoder: Sendable {
 
   public func renderString(
     messages: [ChatMessage],
+    tools: [ChatToolDefinition] = [],
     addGenerationPrompt: Bool = true,
     enableThinking: Bool? = nil,
     reasoningEffort: ReasoningEffort? = nil,
@@ -189,6 +237,7 @@ public struct Qwen4ChatEncoder: Sendable {
   ) throws -> String {
     let segments = try encodeSegments(
       messages: messages,
+      tools: tools,
       addGenerationPrompt: addGenerationPrompt,
       enableThinking: enableThinking,
       reasoningEffort: reasoningEffort,
@@ -218,6 +267,172 @@ public struct Qwen4ChatEncoder: Sendable {
     )
   }
 
+  // 公式 Qwen4 GGUF 埋め込みテンプレートの render_tools マクロと同一形式。
+  public func renderToolsSection(_ tools: [ChatToolDefinition]) -> String {
+    var lines: [String] = [
+      "# Tools",
+      "",
+      "You may call one or more functions to assist with the user query.",
+      "",
+      "You are provided with function signatures within <tools></tools> XML tags:",
+      "<tools>",
+    ]
+    for tool in tools {
+      lines.append(tool.schemaJSON)
+    }
+    lines.append("</tools>")
+    lines.append("")
+    lines.append("If you choose to call a function, use exactly this format:")
+    lines.append(
+      "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
+    )
+    return lines.joined(separator: "\n")
+  }
+
+  // 公式 Qwen4 GGUF 埋め込みテンプレートの render_tool_calls マクロと同一形式。
+  public func renderToolCalls(_ toolCalls: [ChatToolCall]) -> String {
+    var out = ""
+    for call in toolCalls {
+      out += "<tool_call>\n<function=\(call.name)>\n"
+      if let pairs = parseJSONObjectPairs(call.argumentsJSON) {
+        for (key, valueText) in pairs {
+          out += "<parameter=\(key)>\n\(valueText)\n</parameter>\n"
+        }
+      }
+      out += "</function>\n</tool_call>"
+    }
+    return out
+  }
+
+  // 公式 Qwen4 テンプレートと同様、連続する role=="tool" 応答群を直前 assistant の
+  // tool_calls[].id の順序へ揃える（すべての tool_call_id が解決できる場合のみ並び替え）。
+  private func reorderToolResultRuns(_ messages: [ChatMessage]) -> [ChatMessage] {
+    var result: [ChatMessage] = []
+    var activeCallIds: [String] = []
+    var pendingTools: [(position: Int?, message: ChatMessage)] = []
+    var unresolved = false
+
+    func flushPending() {
+      guard !pendingTools.isEmpty else { return }
+      if !unresolved {
+        let sorted = pendingTools.sorted { ($0.position ?? Int.max) < ($1.position ?? Int.max) }
+        result.append(contentsOf: sorted.map(\.message))
+      } else {
+        result.append(contentsOf: pendingTools.map(\.message))
+      }
+      pendingTools.removeAll(keepingCapacity: true)
+      unresolved = false
+    }
+
+    for message in messages {
+      if message.role == .tool {
+        let matchedPos: Int?
+        if let cid = message.toolCallId, let idx = activeCallIds.firstIndex(of: cid) {
+          matchedPos = idx
+        } else {
+          matchedPos = nil
+          unresolved = true
+        }
+        pendingTools.append((matchedPos, message))
+      } else {
+        flushPending()
+        if message.role == .assistant {
+          activeCallIds = (message.toolCalls ?? []).compactMap(\.id)
+        }
+        result.append(message)
+      }
+    }
+    flushPending()
+    return result
+  }
+
+  private enum ArgumentJSONValue: Decodable {
+    case null
+    case bool(Bool)
+    case int(Int64)
+    case double(Double)
+    case string(String)
+    case array([ArgumentJSONValue])
+    case object([String: ArgumentJSONValue])
+
+    init(from decoder: any Decoder) throws {
+      let c = try decoder.singleValueContainer()
+      if c.decodeNil() {
+        self = .null
+      } else if let b = try? c.decode(Bool.self) {
+        self = .bool(b)
+      } else if let i = try? c.decode(Int64.self) {
+        self = .int(i)
+      } else if let d = try? c.decode(Double.self) {
+        self = .double(d)
+      } else if let s = try? c.decode(String.self) {
+        self = .string(s)
+      } else if let arr = try? c.decode([ArgumentJSONValue].self) {
+        self = .array(arr)
+      } else if let obj = try? c.decode([String: ArgumentJSONValue].self) {
+        self = .object(obj)
+      } else {
+        throw DecodingError.dataCorruptedError(in: c, debugDescription: "Invalid JSON")
+      }
+    }
+
+    func renderedForParameter() -> String {
+      switch self {
+      case .string(let s):
+        return s
+      case .null:
+        return "null"
+      case .bool(let b):
+        return b ? "true" : "false"
+      case .int(let i):
+        return "\(i)"
+      case .double(let d):
+        return "\(d)"
+      case .array(let arr):
+        return "[" + arr.map { $0.renderedAsJSON() }.joined(separator: ",") + "]"
+      case .object(let obj):
+        let entries = obj.keys.sorted().compactMap { key -> String? in
+          guard let v = obj[key] else { return nil }
+          return "\(Self.quoteJSON(key)):\(v.renderedAsJSON())"
+        }
+        return "{" + entries.joined(separator: ",") + "}"
+      }
+    }
+
+    private func renderedAsJSON() -> String {
+      switch self {
+      case .string(let s):
+        return Self.quoteJSON(s)
+      default:
+        return renderedForParameter()
+      }
+    }
+
+    private static func quoteJSON(_ text: String) -> String {
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.withoutEscapingSlashes]
+      guard let data = try? encoder.encode(text),
+        let str = String(data: data, encoding: .utf8)
+      else {
+        return "\"\(text)\""
+      }
+      return str
+    }
+  }
+
+  private func parseJSONObjectPairs(_ jsonString: String) -> [(String, String)]? {
+    let trimmed = jsonString.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return nil }
+    guard let decoded = try? JSONDecoder().decode([String: ArgumentJSONValue].self, from: data)
+    else {
+      return nil
+    }
+    return decoded.keys.sorted().compactMap { key in
+      guard let val = decoded[key] else { return nil }
+      return (key, val.renderedForParameter())
+    }
+  }
+
   private func appendTurn(
     to segments: inout [EncodeSegment],
     role: String,
@@ -235,10 +450,26 @@ public struct Qwen4ChatEncoder: Sendable {
     )
   }
 
+  private func appendToolTurn(
+    to segments: inout [EncodeSegment],
+    content: String
+  ) {
+    segments.append(
+      EncodeSegment(text: "\(Self.imStart)tool\n", allowSpecial: true, tag: "tool")
+    )
+    if !content.isEmpty {
+      segments.append(EncodeSegment(text: content, allowSpecial: false, tag: "tool"))
+    }
+    segments.append(
+      EncodeSegment(text: "\n\(Self.imEnd)\n", allowSpecial: true, tag: "tool")
+    )
+  }
+
   private func appendAssistantTurn(
     to segments: inout [EncodeSegment],
     content: String,
     reasoning: String?,
+    toolCalls: [ChatToolCall]?,
     thinkingOff: Bool
   ) {
     segments.append(
@@ -254,6 +485,10 @@ public struct Qwen4ChatEncoder: Sendable {
     }
     if !content.isEmpty {
       segments.append(EncodeSegment(text: content, allowSpecial: false, tag: "assistant"))
+    }
+    if let toolCalls, !toolCalls.isEmpty {
+      let rendered = renderToolCalls(toolCalls)
+      segments.append(EncodeSegment(text: rendered, allowSpecial: false, tag: "tool_calls"))
     }
     segments.append(
       EncodeSegment(text: "\(Self.imEnd)\n", allowSpecial: true, tag: "assistant")
