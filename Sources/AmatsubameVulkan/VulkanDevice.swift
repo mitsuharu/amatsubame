@@ -1693,6 +1693,21 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     ) throws {
       throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
     }
+
+    public func downloadPair(
+      firstBuffer: DeviceBuffer,
+      firstOffset: Int,
+      firstDest: UnsafeMutableRawBufferPointer,
+      secondBuffer: DeviceBuffer,
+      secondOffset: Int,
+      secondDest: UnsafeMutableRawBufferPointer
+    ) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func kickPendingWork() throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
   }
 
 #endif
