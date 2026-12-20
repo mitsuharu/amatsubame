@@ -1,0 +1,77 @@
+#version 450
+
+// GatedDeltaNet 向け Depthwise Causal Conv1D + SiLU + 履歴インプレース更新カーネル。
+// 1 スレッド = 1 チャネル c を担当し、CPU 往復なしで全 seqLen ステップの畳み込みと
+// convHistory[convDim, histLen] の更新を完結させる。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  float wData[];
+};
+layout(set = 0, binding = 2) buffer HistoryBuf {
+  float histData[];
+};
+layout(set = 0, binding = 3) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint convDim;
+  uint kernelSize;
+  uint histLen;
+  uint updateHistory;
+} pc;
+
+void main() {
+  uint c = gl_GlobalInvocationID.x;
+  if (c >= pc.convDim) {
+    return;
+  }
+
+  uint wBase = c * pc.kernelSize;
+  uint hBase = c * pc.histLen;
+
+  // 直近 histLen 個（最大 16）をレジスタへ退避してから出力・更新を行う。
+  float prevHist[16];
+  for (uint i = 0u; i < pc.histLen; ++i) {
+    prevHist[i] = histData[hBase + i];
+  }
+
+  for (uint t = 0u; t < pc.seqLen; ++t) {
+    float acc = 0.0;
+    for (uint k = 0u; k < pc.kernelSize; ++k) {
+      int srcT = int(t) - int(pc.kernelSize - 1u - k);
+      float val = 0.0;
+      if (srcT >= 0) {
+        val = xData[uint(srcT) * pc.convDim + c];
+      } else {
+        int histIdx = int(pc.histLen) + srcT;
+        if (histIdx >= 0) {
+          val = prevHist[uint(histIdx)];
+        }
+      }
+      acc += val * wData[wBase + k];
+    }
+    yData[t * pc.convDim + c] = acc / (1.0 + exp(-acc));
+  }
+
+  if (pc.updateHistory != 0u && pc.histLen > 0u) {
+    if (pc.seqLen >= pc.histLen) {
+      for (uint i = 0u; i < pc.histLen; ++i) {
+        histData[hBase + i] = xData[(pc.seqLen - pc.histLen + i) * pc.convDim + c];
+      }
+    } else {
+      uint shift = pc.seqLen;
+      for (uint i = 0u; i < pc.histLen - shift; ++i) {
+        histData[hBase + i] = prevHist[i + shift];
+      }
+      for (uint i = 0u; i < shift; ++i) {
+        histData[hBase + (pc.histLen - shift) + i] = xData[i * pc.convDim + c];
+      }
+    }
+  }
+}

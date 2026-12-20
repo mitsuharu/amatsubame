@@ -205,6 +205,9 @@ public struct VulkanStagingStats: Sendable, Equatable {
         return VulkanTransferTicket(slotIndex: 0, byteCount: 0)
       }
 
+      // 退避スラブへ Transfer Queue から上書きする前に、未完了の Compute バッチを確定させて競合を防ぐ。
+      try device.flushPendingCommands()
+
       ringLock.lock()
       defer { ringLock.unlock() }
 

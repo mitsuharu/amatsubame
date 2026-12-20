@@ -863,7 +863,88 @@ import Foundation
           outAlloc.buffer,
         ],
         pushConstants: pc,
-        groupCountX: UInt32(numVHeads)
+        groupCountX: UInt32(numVHeads),
+        writeBindingMask: (1 << 5) | (1 << 6)
+      )
+    }
+
+    public func elementwiseScale(input: TensorView, scale: Float, output: TensorView) throws {
+      try dispatchUnary(
+        input: input,
+        output: output,
+        op: 2,
+        scale: scale,
+        name: "elementwiseScale"
+      )
+    }
+
+    public func elementwiseAddScaled(
+      lhs: TensorView,
+      rhs: TensorView,
+      scale: Float,
+      output: TensorView
+    ) throws {
+      try dispatchBinary(
+        lhs: lhs,
+        rhs: rhs,
+        output: output,
+        op: 3,
+        alpha: scale,
+        name: "elementwiseAddScaled"
+      )
+    }
+
+    public func causalConv1DSiLU(
+      input: TensorView,
+      weight: TensorView,
+      history: TensorView,
+      kernelSize: Int,
+      updateHistory: Bool,
+      output: TensorView
+    ) throws {
+      try requireFloat32(input, operation: "causalConv1DSiLU.input")
+      try requireFloat32(weight, operation: "causalConv1DSiLU.weight")
+      try requireFloat32(history, operation: "causalConv1DSiLU.history")
+      try requireFloat32(output, operation: "causalConv1DSiLU.output")
+      let seqLen = input.shape.dimensions[0]
+      let convDim = input.shape.dimensions[1]
+      let histLen = max(0, kernelSize - 1)
+      if seqLen == 0 || convDim == 0 { return }
+      guard histLen <= 16 else {
+        throw VulkanError.invalidDispatch(
+          reason: "causalConv1DSiLU histLen \(histLen) exceeds register limit 16."
+        )
+      }
+
+      let xAlloc = try device.lookupAllocation(for: input.buffer)
+      let wAlloc = try device.lookupAllocation(for: weight.buffer)
+      let hAlloc = try device.lookupAllocation(for: history.buffer)
+      let yAlloc = try device.lookupAllocation(for: output.buffer)
+
+      struct Conv1DPC {
+        let seqLen: UInt32
+        let convDim: UInt32
+        let kernelSize: UInt32
+        let histLen: UInt32
+        let updateHistory: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "causal_conv1d_silu",
+        bindingCount: 4,
+        pushConstantSize: MemoryLayout<Conv1DPC>.size
+      )
+      let pc = Conv1DPC(
+        seqLen: UInt32(seqLen),
+        convDim: UInt32(convDim),
+        kernelSize: UInt32(kernelSize),
+        histLen: UInt32(histLen),
+        updateHistory: updateHistory ? 1 : 0
+      )
+      try pipe.dispatch(
+        buffers: [xAlloc.buffer, wAlloc.buffer, hAlloc.buffer, yAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32((convDim + 255) / 256),
+        writeBindingMask: updateHistory ? ((1 << 2) | (1 << 3)) : (1 << 3)
       )
     }
 
@@ -873,6 +954,7 @@ import Foundation
       input: TensorView,
       output: TensorView,
       op: UInt32,
+      scale: Float = 1.0,
       name: String
     ) throws {
       try requireMatchingFloat32(input, output, operation: name)
@@ -887,6 +969,7 @@ import Foundation
         let op: UInt32
         let xOffset: UInt32
         let yOffset: UInt32
+        let scale: Float
       }
       let pipe = try pipelines.pipeline(
         named: "elementwise_unary",
@@ -897,7 +980,8 @@ import Foundation
         count: UInt32(count),
         op: op,
         xOffset: UInt32(input.byteOffset / 4),
-        yOffset: UInt32(output.byteOffset / 4)
+        yOffset: UInt32(output.byteOffset / 4),
+        scale: scale
       )
       try pipe.dispatch(
         buffers: [xAlloc.buffer, yAlloc.buffer],
@@ -911,6 +995,7 @@ import Foundation
       rhs: TensorView,
       output: TensorView,
       op: UInt32,
+      alpha: Float = 1.0,
       name: String
     ) throws {
       try requireMatchingFloat32(lhs, rhs, operation: "\(name).inputs")
@@ -928,6 +1013,7 @@ import Foundation
         let aOffset: UInt32
         let bOffset: UInt32
         let yOffset: UInt32
+        let alpha: Float
       }
       let pipe = try pipelines.pipeline(
         named: "elementwise_binary",
@@ -939,7 +1025,8 @@ import Foundation
         op: op,
         aOffset: UInt32(lhs.byteOffset / 4),
         bOffset: UInt32(rhs.byteOffset / 4),
-        yOffset: UInt32(output.byteOffset / 4)
+        yOffset: UInt32(output.byteOffset / 4),
+        alpha: alpha
       )
       try pipe.dispatch(
         buffers: [aAlloc.buffer, bAlloc.buffer, yAlloc.buffer],

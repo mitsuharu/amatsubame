@@ -45,6 +45,21 @@ public protocol ComputeBackend: Sendable {
   func softmax(input: TensorView, output: TensorView) throws
   func elementwiseAdd(lhs: TensorView, rhs: TensorView, output: TensorView) throws
   func elementwiseMul(lhs: TensorView, rhs: TensorView, output: TensorView) throws
+  func elementwiseScale(input: TensorView, scale: Float, output: TensorView) throws
+  func elementwiseAddScaled(
+    lhs: TensorView,
+    rhs: TensorView,
+    scale: Float,
+    output: TensorView
+  ) throws
+  func causalConv1DSiLU(
+    input: TensorView,
+    weight: TensorView,
+    history: TensorView,
+    kernelSize: Int,
+    updateHistory: Bool,
+    output: TensorView
+  ) throws
 
   func embeddingLookup(
     table: TensorView,
@@ -143,6 +158,93 @@ extension ComputeBackend {
   }
 
   // MARK: - Qwen4 固有演算の既定参照実装（CPUBackend 等でそのまま利用可能）
+
+  public func elementwiseScale(input: TensorView, scale: Float, output: TensorView) throws {
+    let vals = try downloadFloat32(input)
+    let scaled = vals.map { $0 * scale }
+    try scaled.withUnsafeBytes { raw in
+      try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
+
+  public func elementwiseAddScaled(
+    lhs: TensorView,
+    rhs: TensorView,
+    scale: Float,
+    output: TensorView
+  ) throws {
+    let a = try downloadFloat32(lhs)
+    let b = try downloadFloat32(rhs)
+    var out = [Float](repeating: 0, count: a.count)
+    for i in 0..<a.count {
+      out[i] = a[i] + b[i] * scale
+    }
+    try out.withUnsafeBytes { raw in
+      try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
+
+  public func causalConv1DSiLU(
+    input: TensorView,
+    weight: TensorView,
+    history: TensorView,
+    kernelSize: Int,
+    updateHistory: Bool,
+    output: TensorView
+  ) throws {
+    let seqLen = input.shape.dimensions[0]
+    let convDim = input.shape.dimensions[1]
+    let histLen = max(0, kernelSize - 1)
+    let rawX = try downloadFloat32(input)
+    let w = try downloadFloat32(weight)
+    var hist = histLen > 0 ? try downloadFloat32(history) : []
+    let initialHist = hist
+    var out = [Float](repeating: 0, count: seqLen * convDim)
+
+    for c in 0..<convDim {
+      let wBase = c * kernelSize
+      let hBase = c * histLen
+      for t in 0..<seqLen {
+        var acc: Float = 0
+        for k in 0..<kernelSize {
+          let srcT = t - (kernelSize - 1 - k)
+          let val: Float
+          if srcT >= 0 {
+            val = rawX[srcT * convDim + c]
+          } else {
+            let histIdx = histLen + srcT
+            val = histIdx >= 0 ? initialHist[hBase + histIdx] : 0
+          }
+          acc += val * w[wBase + k]
+        }
+        out[t * convDim + c] = acc / (1.0 + expf(-acc))
+      }
+      if updateHistory && histLen > 0 {
+        if seqLen >= histLen {
+          for i in 0..<histLen {
+            hist[hBase + i] = rawX[(seqLen - histLen + i) * convDim + c]
+          }
+        } else {
+          let shift = seqLen
+          for i in 0..<(histLen - shift) {
+            hist[hBase + i] = initialHist[hBase + i + shift]
+          }
+          for i in 0..<shift {
+            hist[hBase + (histLen - shift) + i] = rawX[i * convDim + c]
+          }
+        }
+      }
+    }
+
+    if updateHistory && histLen > 0 {
+      try hist.withUnsafeBytes { raw in
+        try upload(raw, to: history.buffer, offset: history.byteOffset)
+      }
+    }
+    try out.withUnsafeBytes { raw in
+      try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
 
   public func hyperConnectionStreamMean(
     weighted: TensorView,

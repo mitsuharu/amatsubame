@@ -1,6 +1,6 @@
 #version 450
 
-// 二項要素演算（op=0: Add, op=1: Mul, op=2: SiLU(a) * b）。
+// 二項要素演算（op=0: Add, op=1: Mul, op=2: SiLU(a) * b, op=3: a + b * alpha）。
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer LhsBuf {
@@ -15,10 +15,11 @@ layout(set = 0, binding = 2) writeonly buffer OutputBuf {
 
 layout(push_constant) uniform PushConstants {
   uint count;
-  uint op; // 0 = add, 1 = mul, 2 = siluMul
+  uint op; // 0 = add, 1 = mul, 2 = siluMul, 3 = addScaled
   uint aOffset;
   uint bOffset;
   uint yOffset;
+  float alpha;
 } pc;
 
 void main() {
@@ -32,7 +33,9 @@ void main() {
     yData[pc.yOffset + idx] = a + b;
   } else if (pc.op == 1u) {
     yData[pc.yOffset + idx] = a * b;
-  } else {
+  } else if (pc.op == 2u) {
     yData[pc.yOffset + idx] = (a / (1.0 + exp(-a))) * b;
+  } else {
+    yData[pc.yOffset + idx] = a + b * pc.alpha;
   }
 }

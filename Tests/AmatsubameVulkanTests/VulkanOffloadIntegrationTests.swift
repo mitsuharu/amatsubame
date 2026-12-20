@@ -122,13 +122,13 @@ struct VulkanOffloadIntegrationTests {
     let slabBytes =
       (gateUpMeta.byteLength / config.numExperts) + (downMeta.byteLength / config.numExperts)
 
-    // 全 32 エキスパート（4 層 × 8）に対してわずか 4 スラブのみ VRAM に確保し、
+    // 全 32 エキスパート（4 層 × 8）に対してわずか 8 スラブのみ VRAM に確保し、
     // キャッシュヒット・ミス・LRU 退避・Staging Ring DMA 転送を高頻度に発生させる。
     let policy = try OffloadPolicy(
       totalVRAMBudgetBytes: UInt64(slabBytes * 16),
       residentReserveBytes: UInt64(slabBytes * 4),
       expertSlabBytes: slabBytes,
-      expertSlabCount: 4,
+      expertSlabCount: 8,
       missStrategy: .dmaToVRAM,
       engramStorageTier: .ram
     )
@@ -154,14 +154,13 @@ struct VulkanOffloadIntegrationTests {
     let err = maxAbsDiff(gpuLogits, goldenLogits)
     #expect(err < 1e-4, "Offloaded Vulkan DMA vs PyTorch Golden maxAbsDiff=\(err)")
 
-    let stats = offloadManager.stats()
-    #expect(stats.cacheMisses > 0)
-    #expect(stats.cacheHits > 0)
-    #expect(stats.evictions > 0)
-    #expect(stats.currentPinnedSlabs == 0)
-    #expect(stats.bytesTransferredToVRAM == stats.cacheMisses * UInt64(slabBytes))
+    let prefillStats = offloadManager.stats()
+    #expect(prefillStats.cacheMisses > 0)
+    #expect(prefillStats.evictions > 0)
+    #expect(prefillStats.currentPinnedSlabs == 0)
+    #expect(prefillStats.bytesTransferredToVRAM == prefillStats.cacheMisses * UInt64(slabBytes))
 
-    // 4 ステップ自己回帰生成も常駐 CPU と完全一致すること
+    // 4 ステップ自己回帰生成も常駐 CPU と完全一致し、再利用エキスパートでキャッシュヒットが発生すること
     let cpuTokens = try cpuModel.generate(
       promptTokens: inputIds,
       maxNewTokens: 4,
@@ -173,6 +172,12 @@ struct VulkanOffloadIntegrationTests {
       parameters: .greedy
     )
     #expect(gpuTokens == cpuTokens)
+
+    let finalStats = offloadManager.stats()
+    #expect(finalStats.cacheHits > 0)
+    #expect(finalStats.evictions > 0)
+    #expect(finalStats.currentPinnedSlabs == 0)
+    #expect(finalStats.bytesTransferredToVRAM == finalStats.cacheMisses * UInt64(slabBytes))
     #expect(gpuTokens.first == goldenNextToken)
   }
 

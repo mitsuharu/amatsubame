@@ -17,8 +17,10 @@ import Foundation
     private let pipelineLayout: VkPipelineLayout
     private let pipeline: VkPipeline
     private let descriptorPool: VkDescriptorPool
-    private let descriptorSet: VkDescriptorSet
-    private let dispatchLock = NSLock()
+    private let descriptorSets: [VkDescriptorSet]
+    private var lastBatchEpoch: UInt64 = 0
+    private var nextDescriptorIndex: Int = 0
+    private static let descriptorRingSize: Int = 512
 
     init(
       device: VulkanDevice,
@@ -142,16 +144,17 @@ import Foundation
         )
       }
 
-      // 5. VkDescriptorPool & VkDescriptorSet
+      // 5. VkDescriptorPool & バッチ実行用 VkDescriptorSet リング（512 セット事前確保）
+      let ringSize = Self.descriptorRingSize
       var poolSize = VkDescriptorPoolSize(
         type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        descriptorCount: UInt32(max(bindingCount, 1))
+        descriptorCount: UInt32(max(bindingCount, 1) * ringSize)
       )
       var rawPool: VkDescriptorPool?
       let poolRes: VkResult = withUnsafePointer(to: &poolSize) { psPtr in
         var info = VkDescriptorPoolCreateInfo()
         info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
-        info.maxSets = 1
+        info.maxSets = UInt32(ringSize)
         info.poolSizeCount = 1
         info.pPoolSizes = psPtr
         return vkCreateDescriptorPool(vkDev, &info, nil, &rawPool)
@@ -164,16 +167,20 @@ import Foundation
         throw VulkanError.vkCallFailed(function: "vkCreateDescriptorPool", code: poolRes.rawValue)
       }
 
-      var rawSet: VkDescriptorSet?
-      let setAllocRes: VkResult = withUnsafePointer(to: &setLayoutOpt) { slPtr in
-        var info = VkDescriptorSetAllocateInfo()
-        info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
-        info.descriptorPool = pool
-        info.descriptorSetCount = 1
-        info.pSetLayouts = slPtr
-        return vkAllocateDescriptorSets(vkDev, &info, &rawSet)
+      let layouts = Array(repeating: Optional(setLayout), count: ringSize)
+      var rawSets = [VkDescriptorSet?](repeating: nil, count: ringSize)
+      let setAllocRes: VkResult = layouts.withUnsafeBufferPointer { slBuf in
+        rawSets.withUnsafeMutableBufferPointer { dstBuf in
+          var info = VkDescriptorSetAllocateInfo()
+          info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
+          info.descriptorPool = pool
+          info.descriptorSetCount = UInt32(ringSize)
+          info.pSetLayouts = slBuf.baseAddress
+          return vkAllocateDescriptorSets(vkDev, &info, dstBuf.baseAddress)
+        }
       }
-      guard setAllocRes == VK_SUCCESS, let descSet = rawSet else {
+      let allocatedSets = rawSets.compactMap { $0 }
+      guard setAllocRes == VK_SUCCESS, allocatedSets.count == ringSize else {
         vkDestroyDescriptorPool(vkDev, pool, nil)
         vkDestroyPipeline(vkDev, computePipe, nil)
         vkDestroyPipelineLayout(vkDev, pipeLayout, nil)
@@ -190,10 +197,11 @@ import Foundation
       self.pipelineLayout = pipeLayout
       self.pipeline = computePipe
       self.descriptorPool = pool
-      self.descriptorSet = descSet
+      self.descriptorSets = allocatedSets
     }
 
     deinit {
+      try? device.flushPendingCommands()
       let vkDev = device.device
       vkDeviceWaitIdle(vkDev)
       vkDestroyDescriptorPool(vkDev, descriptorPool, nil)
@@ -208,7 +216,8 @@ import Foundation
       pushConstants: PC,
       groupCountX: UInt32,
       groupCountY: UInt32 = 1,
-      groupCountZ: UInt32 = 1
+      groupCountZ: UInt32 = 1,
+      writeBindingMask: UInt32? = nil
     ) throws {
       guard buffers.count == bindingCount else {
         throw VulkanError.invalidDispatch(
@@ -220,8 +229,8 @@ import Foundation
         return
       }
 
-      dispatchLock.lock()
-      defer { dispatchLock.unlock() }
+      let effectiveWriteMask =
+        writeBindingMask ?? (bindingCount > 0 ? (1 << UInt32(bindingCount - 1)) : 0)
 
       // 各バッファは offset=0 / range=VK_WHOLE_SIZE でバインドし、
       // 論理オフセットは Push Constant で渡すことで minStorageBufferOffsetAlignment 制約を回避する。
@@ -229,26 +238,42 @@ import Foundation
         VkDescriptorBufferInfo(buffer: buf, offset: 0, range: UInt64.max)
       }
 
-      bufferInfos.withUnsafeBufferPointer { infoBuf in
-        var writes: [VkWriteDescriptorSet] = []
-        writes.reserveCapacity(bindingCount)
-        for idx in 0..<bindingCount {
-          var w = VkWriteDescriptorSet()
-          w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
-          w.dstSet = descriptorSet
-          w.dstBinding = UInt32(idx)
-          w.descriptorCount = 1
-          w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-          w.pBufferInfo = infoBuf.baseAddress?.advanced(by: idx)
-          writes.append(w)
-        }
-        vkUpdateDescriptorSets(device.device, UInt32(writes.count), &writes, 0, nil)
-      }
-
       var pcCopy = pushConstants
-      try device.submitSingleTimeCommands { cmd in
+      try device.recordBatchedCompute(buffers: buffers, writeMask: effectiveWriteMask) {
+        cmd,
+        epoch,
+        flushAndReopen in
+        var currentEpoch = epoch
+        if currentEpoch != lastBatchEpoch {
+          lastBatchEpoch = currentEpoch
+          nextDescriptorIndex = 0
+        }
+        if nextDescriptorIndex >= descriptorSets.count {
+          currentEpoch = try flushAndReopen()
+          lastBatchEpoch = currentEpoch
+          nextDescriptorIndex = 0
+        }
+        let descSet = descriptorSets[nextDescriptorIndex]
+        nextDescriptorIndex += 1
+
+        bufferInfos.withUnsafeBufferPointer { infoBuf in
+          var writes: [VkWriteDescriptorSet] = []
+          writes.reserveCapacity(bindingCount)
+          for idx in 0..<bindingCount {
+            var w = VkWriteDescriptorSet()
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+            w.dstSet = descSet
+            w.dstBinding = UInt32(idx)
+            w.descriptorCount = 1
+            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+            w.pBufferInfo = infoBuf.baseAddress?.advanced(by: idx)
+            writes.append(w)
+          }
+          vkUpdateDescriptorSets(device.device, UInt32(writes.count), &writes, 0, nil)
+        }
+
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline)
-        var setOpt: VkDescriptorSet? = descriptorSet
+        var setOpt: VkDescriptorSet? = descSet
         vkCmdBindDescriptorSets(
           cmd,
           VK_PIPELINE_BIND_POINT_COMPUTE,

@@ -637,14 +637,15 @@ struct AmatsubameCLI {
       backend.capabilities.vramBytes > 0,
       expertMetrics.totalExpertBytes > backend.capabilities.vramBytes / 2
     {
-      let reserveForResidentAndKV: UInt64 = 5_000_000_000
+      let reserveForResidentAndKV: UInt64 = 4_500_000_000
       let availableForSlabs =
         backend.capabilities.vramBytes > reserveForResidentAndKV
         ? (backend.capabilities.vramBytes - reserveForResidentAndKV)
         : (backend.capabilities.vramBytes / 3)
-      // NVIDIA Vulkan の maxMemoryAllocationCount (4096) と常駐重み (~3 GB) + KV 余力を考慮して上限 2048 スラブに抑える。
+      // アリーナチャンク確保により maxMemoryAllocationCount (4096) の制約を受けずに VRAM 容量いっぱいまでスラブを配置できる。
+      let maxPossibleSlabs = max(64, config.numHiddenLayers * config.numExperts)
       let autoSlabs = min(
-        2048,
+        maxPossibleSlabs,
         max(64, Int(availableForSlabs / UInt64(expertMetrics.maxSlabBytes)))
       )
       resolvedSlabCount = autoSlabs

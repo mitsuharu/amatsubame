@@ -31,13 +31,15 @@ const float IQ4NL_LUT[16] = float[16](
 
 shared float sdata[64];
 
-uint readU8(uint byteIdx) {
-  uint word = wU32[byteIdx >> 2u];
-  return (word >> ((byteIdx & 3u) * 8u)) & 0xFFu;
-}
-
-uint readU16LE(uint byteIdx) {
-  return readU8(byteIdx) | (readU8(byteIdx + 1u) << 8u);
+uint readU32LE(uint byteIdx) {
+  uint wordIdx = byteIdx >> 2u;
+  uint shift = (byteIdx & 3u) * 8u;
+  uint lo = wU32[wordIdx];
+  if (shift == 0u) {
+    return lo;
+  }
+  uint hi = wU32[wordIdx + 1u];
+  return (lo >> shift) | (hi << (32u - shift));
 }
 
 void main() {
@@ -53,31 +55,43 @@ void main() {
   uint xBase = pc.xOffset + row * pc.inFeatures;
   uint wRowBase = pc.wByteOffset + outCol * rowWeightBytes;
 
+  // 1 スーパーブロック（256 要素）を 8 サブブロック × 4 レーン = 32 レーンへ分割し、
+  // 32-bit パックロード（readU32LE）でヘッダ・スケール・4 バイト量子化値を一括取得する。
+  uint totalLanes = numBlocks * 32u;
   float acc = 0.0;
-  for (uint b = tid; b < numBlocks; b += 64u) {
+  for (uint lane = tid; lane < totalLanes; lane += 64u) {
+    uint b = lane >> 5u;
+    uint ib = (lane >> 2u) & 7u;
+    uint jBase = (lane & 3u) * 4u;
+
     uint blockBase = wRowBase + b * 136u;
-    float d = unpackHalf2x16(readU16LE(blockBase)).x;
-    uint scalesH = readU16LE(blockBase + 2u);
-    uint scalesLBase = blockBase + 4u;
-    uint qsBase = blockBase + 8u;
-    uint xBlockBase = xBase + b * 256u;
+    uint header = readU32LE(blockBase);
+    float d = unpackHalf2x16(header).x;
+    uint scalesH = header >> 16u;
+    uint scalesL = readU32LE(blockBase + 4u);
+    uint lowNibble = (scalesL >> (4u * ib)) & 0x0Fu;
+    uint highBits = ((scalesH >> (2u * ib)) & 0x03u) << 4u;
+    int ls = int(lowNibble | highBits);
+    float dl = d * float(ls - 32);
 
-    for (uint ib = 0u; ib < 8u; ++ib) {
-      uint lowNibble = (readU8(scalesLBase + (ib >> 1u)) >> (4u * (ib & 1u))) & 0x0Fu;
-      uint highBits = ((scalesH >> (2u * ib)) & 0x03u) << 4u;
-      int ls = int(lowNibble | highBits);
-      float dl = d * float(ls - 32);
+    uint qWord = readU32LE(blockBase + 8u + ib * 16u + jBase);
+    uint xSubBase = xBase + b * 256u + ib * 32u + jBase;
 
-      uint qOff = qsBase + ib * 16u;
-      uint xSubBase = xBlockBase + ib * 32u;
-      float subAcc = 0.0;
-      for (uint j = 0u; j < 16u; ++j) {
-        uint packed = readU8(qOff + j);
-        subAcc += xData[xSubBase + j] * IQ4NL_LUT[packed & 0x0Fu];
-        subAcc += xData[xSubBase + 16u + j] * IQ4NL_LUT[packed >> 4u];
-      }
-      acc += dl * subAcc;
-    }
+    uint p0 = qWord & 0xFFu;
+    uint p1 = (qWord >> 8u) & 0xFFu;
+    uint p2 = (qWord >> 16u) & 0xFFu;
+    uint p3 = qWord >> 24u;
+
+    float subAcc =
+      xData[xSubBase + 0u] * IQ4NL_LUT[p0 & 0x0Fu] +
+      xData[xSubBase + 16u] * IQ4NL_LUT[p0 >> 4u] +
+      xData[xSubBase + 1u] * IQ4NL_LUT[p1 & 0x0Fu] +
+      xData[xSubBase + 17u] * IQ4NL_LUT[p1 >> 4u] +
+      xData[xSubBase + 2u] * IQ4NL_LUT[p2 & 0x0Fu] +
+      xData[xSubBase + 18u] * IQ4NL_LUT[p2 >> 4u] +
+      xData[xSubBase + 3u] * IQ4NL_LUT[p3 & 0x0Fu] +
+      xData[xSubBase + 19u] * IQ4NL_LUT[p3 >> 4u];
+    acc += dl * subAcc;
   }
 
   sdata[tid] = acc;

@@ -137,14 +137,14 @@ public struct HyperConnection: Sendable {
       output: normed
     )
 
-    // 2. 低ランク混合重み: sigmoid(up(silu(down(normed) / hcCount)))
+    // 2. 低ランク混合重み: sigmoid(up(silu(down(normed) / hcCount)))（完全 GPU 実行・ホスト往復なし）
     let downRaw = try backend.allocateTensor(shape: try TensorShape([seqLen, hcLowrank]))
     defer { backend.release(downRaw.buffer) }
     try backend.linear(input: normed, weight: inputMixWeightDown, output: downRaw)
 
-    let downScaledValues = try backend.downloadFloat32(downRaw).map { $0 * invHcCount }
-    let downScaled = try backend.uploadFloat32(downScaledValues, shape: downRaw.shape)
+    let downScaled = try backend.allocateTensor(shape: downRaw.shape)
     defer { backend.release(downScaled.buffer) }
+    try backend.elementwiseScale(input: downRaw, scale: invHcCount, output: downScaled)
 
     let downAct = try backend.allocateTensor(shape: downRaw.shape)
     defer { backend.release(downAct.buffer) }
@@ -170,7 +170,7 @@ public struct HyperConnection: Sendable {
       output: mixedInput
     )
 
-    // 4. 残差注入重み: 2 * sigmoid(block_inject_weight(normed) / hcCount)
+    // 4. 残差注入重み: 2 * sigmoid(block_inject_weight(normed) / hcCount)（完全 GPU 実行）
     guard let injectWeight = blockInjectWeight else {
       return HyperConnectionMixResult(mixedInput: mixedInput, injectionWeights: nil)
     }
@@ -179,16 +179,16 @@ public struct HyperConnection: Sendable {
     defer { backend.release(injectRaw.buffer) }
     try backend.linear(input: normed, weight: injectWeight, output: injectRaw)
 
-    let injectScaledValues = try backend.downloadFloat32(injectRaw).map { $0 * invHcCount }
-    let injectScaled = try backend.uploadFloat32(injectScaledValues, shape: injectRaw.shape)
+    let injectScaled = try backend.allocateTensor(shape: injectRaw.shape)
     defer { backend.release(injectScaled.buffer) }
+    try backend.elementwiseScale(input: injectRaw, scale: invHcCount, output: injectScaled)
 
     let injectSig = try backend.allocateTensor(shape: injectRaw.shape)
     defer { backend.release(injectSig.buffer) }
     try backend.sigmoid(input: injectScaled, output: injectSig)
 
-    let doubled = try backend.downloadFloat32(injectSig).map { $0 * 2.0 }
-    let injectionWeights = try backend.uploadFloat32(doubled, shape: injectRaw.shape)
+    let injectionWeights = try backend.allocateTensor(shape: injectRaw.shape)
+    try backend.elementwiseScale(input: injectSig, scale: 2.0, output: injectionWeights)
     return HyperConnectionMixResult(
       mixedInput: mixedInput,
       injectionWeights: injectionWeights
