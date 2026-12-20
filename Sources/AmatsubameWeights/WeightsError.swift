@@ -11,6 +11,8 @@ public enum WeightsError: Error, Sendable, Equatable, CustomStringConvertible {
   case tensorNotFound(String)
   case unsupportedFloatConversion(tensor: String, format: QuantFormat)
   case noWeightsFound(path: String)
+  case invalidGGUFFile(path: String, reason: String)
+  case unsupportedGGMLType(tensor: String, rawType: UInt32)
 
   public var description: String {
     switch self {
@@ -33,7 +35,11 @@ public enum WeightsError: Error, Sendable, Equatable, CustomStringConvertible {
     case .unsupportedFloatConversion(let tensor, let format):
       return "Cannot convert '\(tensor)' of format \(format.displayName) directly to Float32."
     case .noWeightsFound(let path):
-      return "No safetensors weights found at '\(path)'."
+      return "No weights found at '\(path)'."
+    case .invalidGGUFFile(let path, let reason):
+      return "Invalid GGUF file '\(path)': \(reason)"
+    case .unsupportedGGMLType(let tensor, let rawType):
+      return "Unsupported GGML tensor type \(rawType) for '\(tensor)'."
     }
   }
 }

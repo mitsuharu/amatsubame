@@ -63,14 +63,21 @@ struct AmatsubameCLI {
 
   private static func runInspect(arguments: [String]) throws {
     var pathArg: String?
+    var plePathArg: String?
     var listTensors = false
 
-    for arg in arguments {
+    var idx = 0
+    while idx < arguments.count {
+      let arg = arguments[idx]
       if arg == "--tensors" {
         listTensors = true
+      } else if arg == "--ple", idx + 1 < arguments.count {
+        idx += 1
+        plePathArg = arguments[idx]
       } else if pathArg == nil {
         pathArg = arg
       }
+      idx += 1
     }
 
     guard let targetPath = pathArg else {
@@ -81,6 +88,15 @@ struct AmatsubameCLI {
     var isDir: ObjCBool = false
     guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
       throw WeightsError.noWeightsFound(path: targetPath)
+    }
+
+    if !isDir.boolValue
+      && (url.pathExtension == "gguf" || url.pathExtension == "gguf_file")
+    {
+      let pleURL = plePathArg.map { URL(fileURLWithPath: $0) }
+      let store = try GGUFWeightStore(url: url, pleURL: pleURL)
+      printGGUFSummary(store, listTensors: listTensors)
+      return
     }
 
     if isDir.boolValue {
@@ -221,7 +237,19 @@ struct AmatsubameCLI {
     print("  ssm_state_total: \(formatFixed2(ssmTotalMB)) MiB")
   }
 
+  private static func printGGUFSummary(_ store: GGUFWeightStore, listTensors: Bool) {
+    print("GGUF Store (arch: \(store.architecture ?? "unknown")):")
+    print("  files: \(store.files.count)")
+    printGenericStoreSummary(store, listTensors: listTensors)
+  }
+
   private static func printWeightSummary(_ store: SafetensorsWeightStore, listTensors: Bool) {
+    print("Safetensors Store:")
+    print("  shards: \(store.shardNames.count)")
+    printGenericStoreSummary(store, listTensors: listTensors)
+  }
+
+  private static func printGenericStoreSummary(_ store: any WeightStore, listTensors: Bool) {
     var formatCounts: [String: Int] = [:]
     for name in store.tensorNames {
       if let meta = store.metadata(for: name) {
@@ -229,8 +257,6 @@ struct AmatsubameCLI {
       }
     }
     let totalMiB = Double(store.totalWeightBytes) / (1024 * 1024)
-    print("Safetensors Store:")
-    print("  shards: \(store.shardNames.count)")
     print("  tensors: \(store.tensorNames.count)")
     print("  total_bytes: \(store.totalWeightBytes) (\(formatFixed2(totalMiB)) MiB)")
     let breakdown = formatCounts.keys.sorted().map { "\($0): \(formatCounts[$0] ?? 0)" }
