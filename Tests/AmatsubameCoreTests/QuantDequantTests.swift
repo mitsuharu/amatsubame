@@ -149,4 +149,327 @@ struct QuantDequantTests {
       }
     }
   }
+
+  @Test("FastCPUQuantGEMM が全量子化フォーマットと複数行タイル（1..5 行）で GGMLDequantizer 参照と一致する")
+  func fastCPUQuantGEMMParityAllFormats() throws {
+    let inFeatures = 256
+    let outFeatures = 12
+    let rows = 5
+    let x: [Float] = (0..<(rows * inFeatures)).map { i in
+      Float((i * 17) % 29 - 14) * 0.05
+    }
+
+    let formats: [QuantFormat] = [
+      .ggmlIQ4XS, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80, .ggmlIQ4NL,
+      .none(.float32), .none(.float16), .none(.bfloat16),
+    ]
+
+    for format in formats {
+      let rowBytes = try format.byteCount(forElementCount: inFeatures)
+      var weights = [UInt8](repeating: 0, count: outFeatures * rowBytes)
+      // 決定的な有効ビットパターンを埋める（Float16 スケールが NaN/Inf にならない範囲に制限）
+      for o in 0..<outFeatures {
+        let base = o * rowBytes
+        switch format {
+        case .none(.float32):
+          for k in 0..<inFeatures {
+            var v = Float((o * 7 + k * 3) % 19 - 9) * 0.1
+            withUnsafeBytes(of: &v) { raw in
+              for b in 0..<4 { weights[base + k * 4 + b] = raw[b] }
+            }
+          }
+        case .none(.float16):
+          for k in 0..<inFeatures {
+            let bits = Float16Bits(Float((o * 5 + k) % 15 - 7) * 0.1).bitPattern
+            weights[base + k * 2] = UInt8(bits & 0xFF)
+            weights[base + k * 2 + 1] = UInt8(bits >> 8)
+          }
+        case .none(.bfloat16):
+          for k in 0..<inFeatures {
+            let bits = BFloat16Bits(Float((o * 5 + k) % 15 - 7) * 0.1).bitPattern
+            weights[base + k * 2] = UInt8(bits & 0xFF)
+            weights[base + k * 2 + 1] = UInt8(bits >> 8)
+          }
+        default:
+          for i in 0..<rowBytes {
+            weights[base + i] = UInt8((o * 31 + i * 13 + 7) & 0xFF)
+          }
+          // 先頭 Float16 スケール（および Q4_K/Q5_K の dmin、Q6_K の末尾 d）を安全な有限値へ設定
+          let safeD = Float16Bits(0.125 + Float(o) * 0.01).bitPattern
+          let safeDMin = Float16Bits(0.0625 + Float(o) * 0.005).bitPattern
+          if format == .ggmlQ6K {
+            weights[base + 208] = UInt8(safeD & 0xFF)
+            weights[base + 209] = UInt8(safeD >> 8)
+          } else if format == .ggmlQ80 {
+            for blk in 0..<(inFeatures / 32) {
+              weights[base + blk * 34] = UInt8(safeD & 0xFF)
+              weights[base + blk * 34 + 1] = UInt8(safeD >> 8)
+            }
+          } else if format == .ggmlIQ4NL {
+            for blk in 0..<(inFeatures / 32) {
+              weights[base + blk * 18] = UInt8(safeD & 0xFF)
+              weights[base + blk * 18 + 1] = UInt8(safeD >> 8)
+            }
+          } else {
+            weights[base] = UInt8(safeD & 0xFF)
+            weights[base + 1] = UInt8(safeD >> 8)
+            if format == .ggmlQ4K || format == .ggmlQ5K {
+              weights[base + 2] = UInt8(safeDMin & 0xFF)
+              weights[base + 3] = UInt8(safeDMin >> 8)
+            }
+          }
+        }
+      }
+
+      // 参照値（GGMLDequantizer.dequantizeRow + スカラー積和）
+      var expected = [Float](repeating: 0, count: rows * outFeatures)
+      try weights.withUnsafeBytes { raw in
+        for o in 0..<outFeatures {
+          let slice = UnsafeRawBufferPointer(
+            rebasing: raw[(o * rowBytes)..<((o + 1) * rowBytes)]
+          )
+          let wRow = try GGMLDequantizer.dequantizeRow(
+            bytes: slice,
+            elementCount: inFeatures,
+            format: format
+          )
+          for r in 0..<rows {
+            var acc: Float = 0
+            for k in 0..<inFeatures {
+              acc += x[r * inFeatures + k] * wRow[k]
+            }
+            expected[r * outFeatures + o] = acc
+          }
+        }
+      }
+
+      // 並列 SIMD8 融合カーネル
+      var actual = [Float](repeating: 0, count: rows * outFeatures)
+      let ok = x.withUnsafeBufferPointer { xBuf in
+        weights.withUnsafeBufferPointer { wBuf in
+          actual.withUnsafeMutableBufferPointer { yBuf in
+            FastCPUQuantGEMM.matmul(
+              x: xBuf.baseAddress!,
+              rows: rows,
+              inFeatures: inFeatures,
+              weights: wBuf.baseAddress!,
+              outFeatures: outFeatures,
+              format: format,
+              rowWeightBytes: rowBytes,
+              output: yBuf.baseAddress!
+            )
+          }
+        }
+      }
+      #expect(ok)
+
+      var maxDiff: Float = 0
+      var maxRef: Float = 1.0
+      for i in 0..<expected.count {
+        let diff = abs(expected[i] - actual[i])
+        if diff > maxDiff { maxDiff = diff }
+        let mag = abs(expected[i])
+        if mag > maxRef { maxRef = mag }
+      }
+      let tol = max(Float(1e-3), maxRef * Float(1e-5))
+      #expect(
+        maxDiff < tol,
+        "Format \(format.displayName) maxDiff=\(maxDiff) tol=\(tol) maxRef=\(maxRef)"
+      )
+    }
+  }
+
+  @Test(
+    "FastCPUQuantGEMM.runMoEExpertsBatch matches FP32 reference across all 5 AVX2 Q8_K formats (Decode r=1 and Prefill r=5)"
+  )
+  func testFastCPUMoEBatchAVX2Parity() throws {
+    let formats: [QuantFormat] = [.ggmlIQ4XS, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80]
+    let hiddenSize = 256
+    let interSize = 256
+    let seqLen = 5
+
+    var state: UInt64 = 0xCAFE_BABE_1234_5678
+    func nextByte() -> UInt8 {
+      state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+      return UInt8((state >> 56) & 0xFF)
+    }
+
+    let safeD = Float16Bits(0.03125).bitPattern
+    let safeDMin = Float16Bits(0.015625).bitPattern
+
+    func makeQuantMatrix(rows: Int, cols: Int, format: QuantFormat) throws -> ([UInt8], Int) {
+      let rowBytes = try format.byteCount(forElementCount: cols)
+      var bytes = [UInt8](repeating: 0, count: rows * rowBytes)
+      for i in 0..<bytes.count { bytes[i] = nextByte() }
+      for r in 0..<rows {
+        let base = r * rowBytes
+        if format == .ggmlQ6K {
+          bytes[base + 208] = UInt8(safeD & 0xFF)
+          bytes[base + 209] = UInt8(safeD >> 8)
+        } else if format == .ggmlQ80 {
+          for blk in 0..<(cols / 32) {
+            bytes[base + blk * 34] = UInt8(safeD & 0xFF)
+            bytes[base + blk * 34 + 1] = UInt8(safeD >> 8)
+          }
+        } else {
+          bytes[base] = UInt8(safeD & 0xFF)
+          bytes[base + 1] = UInt8(safeD >> 8)
+          if format == .ggmlQ4K || format == .ggmlQ5K {
+            bytes[base + 2] = UInt8(safeDMin & 0xFF)
+            bytes[base + 3] = UInt8(safeDMin >> 8)
+          }
+        }
+      }
+      return (bytes, rowBytes)
+    }
+
+    func dequantAll(_ bytes: [UInt8], rows: Int, cols: Int, rowBytes: Int, format: QuantFormat)
+      throws -> [Float]
+    {
+      var out = [Float](repeating: 0, count: rows * cols)
+      try bytes.withUnsafeBytes { raw in
+        for r in 0..<rows {
+          let slice = UnsafeRawBufferPointer(rebasing: raw[(r * rowBytes)..<((r + 1) * rowBytes)])
+          let rowF = try GGMLDequantizer.dequantizeRow(
+            bytes: slice, elementCount: cols, format: format)
+          for c in 0..<cols { out[r * cols + c] = rowF[c] }
+        }
+      }
+      return out
+    }
+
+    let hidden: [Float] = (0..<(seqLen * hiddenSize)).map { i in
+      sin(Float(i) * 0.041) * 0.75 + cos(Float(i) * 0.017) * 0.25
+    }
+
+    for format in formats {
+      let (gateBytes, gateRowBytes) = try makeQuantMatrix(
+        rows: interSize, cols: hiddenSize, format: format)
+      let (upBytes, upRowBytes) = try makeQuantMatrix(
+        rows: interSize, cols: hiddenSize, format: format)
+      let (downBytes, downRowBytes) = try makeQuantMatrix(
+        rows: hiddenSize, cols: interSize, format: format)
+
+      let gateF = try dequantAll(
+        gateBytes, rows: interSize, cols: hiddenSize, rowBytes: gateRowBytes, format: format)
+      let upF = try dequantAll(
+        upBytes, rows: interSize, cols: hiddenSize, rowBytes: upRowBytes, format: format)
+      let downF = try dequantAll(
+        downBytes, rows: hiddenSize, cols: interSize, rowBytes: downRowBytes, format: format)
+
+      // 1) Decode（bCount == 1 -> r1 特化カーネル）と 2) Prefill（bCount == 5 -> 4行タイル+余り1行）
+      let cases: [([Int], [Float], Int)] = [
+        ([0], [0.7], 1),
+        ([0, 1, 2, 3, 4], [0.5, 0.3, 0.8, 0.2, 0.6], seqLen),
+      ]
+      for (tokIndices, tokWeights, curSeq) in cases {
+        let curHidden = Array(hidden[0..<(curSeq * hiddenSize)])
+        var expected = [Float](repeating: 0, count: curSeq * hiddenSize)
+        for (idx, tok) in tokIndices.enumerated() {
+          var act = [Float](repeating: 0, count: interSize)
+          for o in 0..<interSize {
+            var gv: Float = 0
+            var uv: Float = 0
+            for k in 0..<hiddenSize {
+              let xk = curHidden[tok * hiddenSize + k]
+              gv += xk * gateF[o * hiddenSize + k]
+              uv += xk * upF[o * hiddenSize + k]
+            }
+            act[o] = (gv / (1.0 + expf(-gv))) * uv
+          }
+          let w = tokWeights[idx]
+          for d in 0..<hiddenSize {
+            var dv: Float = 0
+            for o in 0..<interSize {
+              dv += act[o] * downF[d * interSize + o]
+            }
+            expected[tok * hiddenSize + d] += dv * w
+          }
+        }
+
+        var actual = [Float](repeating: 0, count: curSeq * hiddenSize)
+        let ok = gateBytes.withUnsafeBufferPointer { gBuf in
+          upBytes.withUnsafeBufferPointer { uBuf in
+            downBytes.withUnsafeBufferPointer { dBuf in
+              let job = FastCPUQuantGEMM.ExpertJob(
+                gatePtr: gBuf.baseAddress!,
+                upPtr: uBuf.baseAddress!,
+                downPtr: dBuf.baseAddress!,
+                gateFormat: format,
+                upFormat: format,
+                downFormat: format,
+                gateRowBytes: gateRowBytes,
+                upRowBytes: upRowBytes,
+                downRowBytes: downRowBytes,
+                tokenIndices: tokIndices,
+                tokenWeights: tokWeights
+              )
+              return FastCPUQuantGEMM.runMoEExpertsBatch(
+                jobs: [job],
+                hiddenStates: curHidden,
+                seqLen: curSeq,
+                hiddenSize: hiddenSize,
+                moeIntermediateSize: interSize,
+                accum: &actual
+              )
+            }
+          }
+        }
+        #expect(ok)
+
+        var maxErr: Float = 0
+        var maxRef: Float = 1e-6
+        for i in 0..<expected.count {
+          maxErr = max(maxErr, abs(expected[i] - actual[i]))
+          maxRef = max(maxRef, abs(expected[i]))
+        }
+        let relErr = maxErr / maxRef
+        #expect(
+          relErr < 0.02,
+          "MoE batch format=\(format.displayName) seq=\(curSeq) relErr=\(relErr) maxErr=\(maxErr)"
+        )
+      }
+    }
+  }
+
+  @Test(
+    "CPUWorkerPool spin-then-park barrier handles rapid waves and sleep-wakeup without deadlock")
+  func testCPUWorkerPoolSpinThenParkBarrier() {
+    let pool = CPUWorkerPool(threadCount: 4)
+    let count = 256
+    var out = [Int](repeating: 0, count: count)
+
+    // 1. 連続 150 バリア（スピン経路）
+    for wave in 1...150 {
+      out.withUnsafeMutableBufferPointer { buf in
+        let addr = UInt(bitPattern: buf.baseAddress!)
+        pool.parallelForRange(count: count, minChunkPerThread: 8) { start, end in
+          let ptr = UnsafeMutablePointer<Int>(bitPattern: addr)!
+          for i in start..<end {
+            ptr[i] += wave
+          }
+        }
+      }
+    }
+
+    // 2. ワーカーが NSCondition へスリープするまで待機し、スリープからの起床（Dekker 順序）を検証
+    Thread.sleep(forTimeInterval: 0.03)
+
+    for wave in 151...200 {
+      out.withUnsafeMutableBufferPointer { buf in
+        let addr = UInt(bitPattern: buf.baseAddress!)
+        pool.parallelForRange(count: count, minChunkPerThread: 8) { start, end in
+          let ptr = UnsafeMutablePointer<Int>(bitPattern: addr)!
+          for i in start..<end {
+            ptr[i] += wave
+          }
+        }
+      }
+    }
+
+    let expectedSum = (200 * 201) / 2
+    for i in 0..<count {
+      #expect(out[i] == expectedSum)
+    }
+  }
 }

@@ -25,7 +25,14 @@ if enableCVulkan {
 }
 
 var targets: [Target] = [
-  .target(name: "AmatsubameCore"),
+  .target(
+    name: "CAmatsubameSIMD",
+    publicHeadersPath: "include"
+  ),
+  .target(
+    name: "AmatsubameCore",
+    dependencies: ["CAmatsubameSIMD"]
+  ),
   .target(
     name: "AmatsubameWeights",
     dependencies: ["AmatsubameCore"]
