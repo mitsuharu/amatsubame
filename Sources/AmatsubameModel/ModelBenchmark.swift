@@ -1,0 +1,204 @@
+import AmatsubameBackend
+import AmatsubameCore
+import Foundation
+
+// amatsubame bench で計測する推論ベンチマーク設定。
+public struct BenchmarkConfig: Sendable, Equatable {
+  public let promptTokens: [Int]
+  public let decodeTokens: Int
+  public let warmupRuns: Int
+
+  public init(
+    promptTokens: [Int],
+    decodeTokens: Int = 16,
+    warmupRuns: Int = 1
+  ) {
+    self.promptTokens = promptTokens
+    self.decodeTokens = max(1, decodeTokens)
+    self.warmupRuns = max(0, warmupRuns)
+  }
+}
+
+public struct BenchmarkOffloadSummary: Sendable, Codable, Equatable {
+  public let cacheHits: UInt64
+  public let cacheMisses: UInt64
+  public let evictions: UInt64
+  public let cpuFallbacks: UInt64
+  public let hitRate: Double
+  public let bytesTransferredToVRAM: UInt64
+  public let slabCapacity: Int
+
+  public init(from stats: OffloadStats) {
+    self.cacheHits = stats.cacheHits
+    self.cacheMisses = stats.cacheMisses
+    self.evictions = stats.evictions
+    self.cpuFallbacks = stats.cpuFallbacks
+    self.hitRate = stats.hitRate
+    self.bytesTransferredToVRAM = stats.bytesTransferredToVRAM
+    self.slabCapacity = stats.slabCapacity
+  }
+}
+
+public struct BenchmarkReport: Sendable, Codable, Equatable {
+  public let deviceName: String
+  public let maxKernelTier: String
+  public let vramBytes: UInt64
+  public let promptTokenCount: Int
+  public let decodeTokenCount: Int
+  public let loadDurationMs: Double
+  public let ttftMs: Double
+  public let prefillTokensPerSec: Double
+  public let decodeDurationMs: Double
+  public let decodeTokensPerSec: Double
+  public let msPerDecodeToken: Double
+  public let hostRSSBytes: UInt64?
+  public let offload: BenchmarkOffloadSummary?
+  public let generatedTokens: [Int]
+
+  public func formatHumanReadable() -> String {
+    var lines: [String] = []
+    lines.append("Amatsubame Benchmark Report:")
+    lines.append(
+      "  device: \(deviceName) (tier: \(maxKernelTier), vram: \(formatMiB(vramBytes)) MiB)"
+    )
+    lines.append("  prompt_tokens: \(promptTokenCount), decode_tokens: \(decodeTokenCount)")
+    lines.append("  load_ms: \(formatFixed2(loadDurationMs))")
+    lines.append(
+      "  ttft_ms (prefill): \(formatFixed2(ttftMs)) "
+        + "(\(formatFixed2(prefillTokensPerSec)) tok/s)"
+    )
+    lines.append(
+      "  decode: \(formatFixed2(decodeDurationMs)) ms "
+        + "(\(formatFixed2(decodeTokensPerSec)) tok/s, \(formatFixed2(msPerDecodeToken)) ms/tok)"
+    )
+    if let rss = hostRSSBytes {
+      lines.append("  host_rss: \(formatMiB(rss)) MiB")
+    }
+    if let offload {
+      let pct = formatFixed2(offload.hitRate * 100.0)
+      let xferMiB = formatMiB(offload.bytesTransferredToVRAM)
+      lines.append(
+        "  offload: slabs=\(offload.slabCapacity), hits=\(offload.cacheHits), "
+          + "misses=\(offload.cacheMisses), evictions=\(offload.evictions), "
+          + "cpu_fallbacks=\(offload.cpuFallbacks), hit_rate=\(pct)%, dma=\(xferMiB) MiB"
+      )
+    }
+    lines.append("  generated_tokens: \(generatedTokens)")
+    return lines.joined(separator: "\n")
+  }
+
+  private func formatFixed2(_ value: Double) -> String {
+    let scaled = Int((value * 100.0).rounded())
+    let whole = scaled / 100
+    let frac = abs(scaled % 100)
+    let fracText = frac < 10 ? "0\(frac)" : "\(frac)"
+    return "\(whole).\(fracText)"
+  }
+
+  private func formatMiB(_ bytes: UInt64) -> String {
+    formatFixed2(Double(bytes) / (1024.0 * 1024.0))
+  }
+}
+
+// TTFT・Prefill/Decode tok/s・RSS・オフロード統計を単調クロック（systemUptime）で計測する。
+public enum ModelBenchmark {
+  public static func run(
+    model: Qwen4Model,
+    config: BenchmarkConfig,
+    loadDurationMs: Double = 0,
+    offloadManager: OffloadManager? = nil
+  ) throws -> BenchmarkReport {
+    guard !config.promptTokens.isEmpty else {
+      throw ModelError.invalidSamplingParameter("Benchmark promptTokens must not be empty.")
+    }
+
+    // ウォームアップ（SPIR-V パイプライン生成・キャッシュ初期化を本計測から分離）
+    for _ in 0..<config.warmupRuns {
+      var warmupCache: Qwen4Cache? = model.makeCache()
+      _ = try model.forward(inputIds: config.promptTokens, cache: &warmupCache)
+    }
+
+    var cache: Qwen4Cache? = model.makeCache()
+    var rng = SeededGenerator(seed: 42)
+    var generated: [Int] = []
+    generated.reserveCapacity(config.decodeTokens)
+
+    // 1. Prefill（TTFT）計測
+    let prefillStart = ProcessInfo.processInfo.systemUptime
+    let prefillLogits = try model.forward(inputIds: config.promptTokens, cache: &cache)
+    let vocab = model.config.vocabSize
+    let lastStart = (config.promptTokens.count - 1) * vocab
+    let firstLogits = Array(prefillLogits[lastStart..<(lastStart + vocab)])
+    var currentToken = try TokenSampler.sample(
+      logits: firstLogits,
+      parameters: .greedy,
+      generator: &rng
+    )
+    let ttftMs = max(0, (ProcessInfo.processInfo.systemUptime - prefillStart) * 1000.0)
+    generated.append(currentToken)
+
+    // 2. Decode ループ計測（残りの decodeTokens - 1 トークン）
+    let remainingDecode = max(0, config.decodeTokens - 1)
+    let decodeStart = ProcessInfo.processInfo.systemUptime
+    for _ in 0..<remainingDecode {
+      let stepLogits = try model.forward(inputIds: [currentToken], cache: &cache)
+      currentToken = try TokenSampler.sample(
+        logits: stepLogits,
+        parameters: .greedy,
+        generator: &rng
+      )
+      generated.append(currentToken)
+    }
+    let decodeMs = max(0, (ProcessInfo.processInfo.systemUptime - decodeStart) * 1000.0)
+    let prefillTPS = ttftMs > 0 ? (Double(config.promptTokens.count) / (ttftMs / 1000.0)) : 0
+    let decodeTPS =
+      (remainingDecode > 0 && decodeMs > 0)
+      ? (Double(remainingDecode) / (decodeMs / 1000.0))
+      : 0
+    let msPerTok = remainingDecode > 0 ? (decodeMs / Double(remainingDecode)) : 0
+
+    let caps = model.backend.capabilities
+    let tierString: String
+    switch caps.maxKernelTier {
+    case .baselineCompute: tierString = "baseline_compute"
+    case .cooperativeMatrix: tierString = "cooperative_matrix"
+    case .nativeFP8: tierString = "native_fp8"
+    case .nativeFP4: tierString = "native_fp4"
+    }
+
+    return BenchmarkReport(
+      deviceName: caps.deviceName,
+      maxKernelTier: tierString,
+      vramBytes: caps.vramBytes,
+      promptTokenCount: config.promptTokens.count,
+      decodeTokenCount: config.decodeTokens,
+      loadDurationMs: loadDurationMs,
+      ttftMs: ttftMs,
+      prefillTokensPerSec: prefillTPS,
+      decodeDurationMs: decodeMs,
+      decodeTokensPerSec: decodeTPS,
+      msPerDecodeToken: msPerTok,
+      hostRSSBytes: readHostRSSBytes(),
+      offload: offloadManager.map { BenchmarkOffloadSummary(from: $0.stats()) },
+      generatedTokens: generated
+    )
+  }
+
+  // Linux の /proc/self/status から現在プロセスの VmRSS（バイト）を取得する。
+  public static func readHostRSSBytes() -> UInt64? {
+    #if os(Linux)
+      guard let status = try? String(contentsOfFile: "/proc/self/status", encoding: .utf8) else {
+        return nil
+      }
+      for line in status.split(separator: "\n") where line.hasPrefix("VmRSS:") {
+        let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        if parts.count >= 2, let kb = UInt64(parts[1]) {
+          return kb * 1024
+        }
+      }
+      return nil
+    #else
+      return nil
+    #endif
+  }
+}

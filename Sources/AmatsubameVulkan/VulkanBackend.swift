@@ -336,7 +336,7 @@ import Foundation
           groupCountZ: groupsZ
         )
 
-      case .baselineQ80, .baselineIQ4NL, .baselineQ4K:
+      case .baselineQ80, .baselineIQ4NL, .baselineQ4K, .baselineQ5K, .baselineQ6K:
         struct LinearQuantPC {
           let rows: UInt32
           let outFeatures: UInt32

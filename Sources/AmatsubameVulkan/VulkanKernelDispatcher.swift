@@ -9,6 +9,8 @@ public enum SelectedLinearKernel: String, Sendable, Hashable, CaseIterable {
   case baselineQ80 = "linear_q8_0"
   case baselineIQ4NL = "linear_iq4_nl"
   case baselineQ4K = "linear_q4_k"
+  case baselineQ5K = "linear_q5_k"
+  case baselineQ6K = "linear_q6_k"
   // Tier 1: VK_KHR_cooperative_matrix（RTX 4070 Tensor Core 16x16x16 FP16 -> FP32 GEMM）
   case cooperativeMatrixF16 = "linear_f16_coopmat"
   // Tier 2: FP8 E4M3 128x128 ブロック量子化カーネル
@@ -68,6 +70,12 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
 
     case .ggmlQ4K:
       return .baselineQ4K
+
+    case .ggmlQ5K:
+      return .baselineQ5K
+
+    case .ggmlQ6K:
+      return .baselineQ6K
 
     case .fp8Block128:
       return .fp8Block128

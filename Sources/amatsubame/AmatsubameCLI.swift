@@ -43,6 +43,13 @@ struct AmatsubameCLI {
         FileHandle.standardError.write(Data("error: \(error)\n".utf8))
         exit(1)
       }
+    case "bench":
+      do {
+        try runBench(arguments: Array(args.dropFirst()))
+      } catch {
+        FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+        exit(1)
+      }
     default:
       FileHandle.standardError.write(Data("error: unknown command '\(args[0])'\n".utf8))
       printUsage()
@@ -55,8 +62,9 @@ struct AmatsubameCLI {
       """
       \(AmatsubameInfo.name) \(AmatsubameInfo.version) (target: \(AmatsubameInfo.targetModel))
       Usage:
-        amatsubame inspect <model-dir-or-safetensors> [--tensors]
-        amatsubame run <model-dir> (--tokens "1,2,3" | --prompt "text") [--backend cpu|vulkan|auto] [--max-tokens N] [--temp T]
+        amatsubame inspect <model-dir-or-gguf> [--ple <engram.gguf>] [--tensors]
+        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--backend cpu|vulkan|auto] [--offload-slabs N] [--max-tokens N] [--temp T]
+        amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--json]
         amatsubame --version
         amatsubame --help
       """
@@ -116,9 +124,13 @@ struct AmatsubameCLI {
 
   private static func runGenerate(arguments: [String]) throws {
     var modelPath: String?
+    var plePath: String?
+    var configPath: String?
     var tokensArg: String?
     var promptArg: String?
     var backendName = "cpu"
+    var offloadSlabs: Int?
+    var missStrategyName = "dma-fallback"
     var maxTokens = 16
     var temperature: Float = 0.0
     var topK = 20
@@ -133,6 +145,18 @@ struct AmatsubameCLI {
       case "--backend":
         idx += 1
         if idx < arguments.count { backendName = arguments[idx].lowercased() }
+      case "--ple":
+        idx += 1
+        if idx < arguments.count { plePath = arguments[idx] }
+      case "--config":
+        idx += 1
+        if idx < arguments.count { configPath = arguments[idx] }
+      case "--offload-slabs":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]) { offloadSlabs = v }
+      case "--miss-strategy":
+        idx += 1
+        if idx < arguments.count { missStrategyName = arguments[idx].lowercased() }
       case "--tokens":
         idx += 1
         if idx < arguments.count { tokensArg = arguments[idx] }
@@ -169,28 +193,17 @@ struct AmatsubameCLI {
       throw WeightsError.noWeightsFound(path: "<missing model directory>")
     }
 
+    let loaded = try loadModelAndConfig(
+      path: path,
+      plePath: plePath,
+      configPath: configPath,
+      backendName: backendName,
+      offloadSlabs: offloadSlabs,
+      missStrategyName: missStrategyName
+    )
+    let config = loaded.config
+    let model = loaded.model
     let dirURL = URL(fileURLWithPath: path)
-    let configData = try Data(contentsOf: dirURL.appendingPathComponent("config.json"))
-    let config = try Qwen4Config.decode(from: configData)
-    let store = try SafetensorsWeightStore(url: dirURL)
-    let backend: any ComputeBackend
-    switch backendName {
-    case "cpu":
-      backend = CPUBackend()
-    case "vulkan":
-      backend = try VulkanBackend()
-    case "auto":
-      if VulkanDevice.isSupportedPlatform, let vk = try? VulkanBackend() {
-        backend = vk
-      } else {
-        backend = CPUBackend()
-      }
-    default:
-      throw ModelError.invalidSamplingParameter(
-        "Unknown --backend '\(backendName)'. Use cpu, vulkan, or auto."
-      )
-    }
-    let model = try Qwen4Model(config: config, from: store, backend: backend)
 
     let params = SamplingParameters(
       temperature: temperature,
@@ -230,6 +243,198 @@ struct AmatsubameCLI {
       stopTokenIds: stopIds
     )
     print(tokenizer.decode(generated, skipSpecialTokens: true))
+  }
+
+  private static func runBench(arguments: [String]) throws {
+    var modelPath: String?
+    var plePath: String?
+    var configPath: String?
+    var backendName = "auto"
+    var offloadSlabs: Int?
+    var missStrategyName = "dma-fallback"
+    var promptTokenCount = 8
+    var decodeTokenCount = 8
+    var warmupRuns = 1
+    var jsonOutput = false
+
+    var idx = 0
+    while idx < arguments.count {
+      let arg = arguments[idx]
+      switch arg {
+      case "--backend":
+        idx += 1
+        if idx < arguments.count { backendName = arguments[idx].lowercased() }
+      case "--ple":
+        idx += 1
+        if idx < arguments.count { plePath = arguments[idx] }
+      case "--config":
+        idx += 1
+        if idx < arguments.count { configPath = arguments[idx] }
+      case "--offload-slabs":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]) { offloadSlabs = v }
+      case "--miss-strategy":
+        idx += 1
+        if idx < arguments.count { missStrategyName = arguments[idx].lowercased() }
+      case "--prompt-tokens":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]) { promptTokenCount = max(1, v) }
+      case "--decode-tokens":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]) { decodeTokenCount = max(1, v) }
+      case "--warmup":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]) { warmupRuns = max(0, v) }
+      case "--json":
+        jsonOutput = true
+      default:
+        if modelPath == nil {
+          modelPath = arg
+        }
+      }
+      idx += 1
+    }
+
+    guard let path = modelPath else {
+      throw WeightsError.noWeightsFound(path: "<missing model path>")
+    }
+
+    let loadStart = ProcessInfo.processInfo.systemUptime
+    let loaded = try loadModelAndConfig(
+      path: path,
+      plePath: plePath,
+      configPath: configPath,
+      backendName: backendName,
+      offloadSlabs: offloadSlabs,
+      missStrategyName: missStrategyName
+    )
+    let loadMs = max(0, (ProcessInfo.processInfo.systemUptime - loadStart) * 1000.0)
+
+    let vocab = loaded.config.vocabSize
+    let promptTokens = (0..<promptTokenCount).map { i in (i * 17 + 1) % vocab }
+    let report = try ModelBenchmark.run(
+      model: loaded.model,
+      config: BenchmarkConfig(
+        promptTokens: promptTokens,
+        decodeTokens: decodeTokenCount,
+        warmupRuns: warmupRuns
+      ),
+      loadDurationMs: loadMs,
+      offloadManager: loaded.offloadManager
+    )
+
+    if jsonOutput {
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+      let data = try encoder.encode(report)
+      if let text = String(data: data, encoding: .utf8) {
+        print(text)
+      }
+    } else {
+      print(report.formatHumanReadable())
+    }
+  }
+
+  private struct LoadedModel {
+    let config: Qwen4Config
+    let model: Qwen4Model
+    let offloadManager: OffloadManager?
+  }
+
+  private static func loadModelAndConfig(
+    path: String,
+    plePath: String?,
+    configPath: String?,
+    backendName: String,
+    offloadSlabs: Int?,
+    missStrategyName: String
+  ) throws -> LoadedModel {
+    let url = URL(fileURLWithPath: path)
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
+      throw WeightsError.noWeightsFound(path: path)
+    }
+
+    let store: any WeightStore
+    let config: Qwen4Config
+    if !isDir.boolValue && (url.pathExtension == "gguf" || url.pathExtension == "gguf_file") {
+      let pleURL = plePath.map { URL(fileURLWithPath: $0) }
+      let ggufStore = try GGUFWeightStore(url: url, pleURL: pleURL)
+      store = ggufStore
+      if let configPath {
+        let cfgData = try Data(contentsOf: URL(fileURLWithPath: configPath))
+        config = try Qwen4Config.decode(from: cfgData)
+      } else {
+        config = try GGUFConfigExtractor.extract(from: ggufStore)
+      }
+    } else {
+      let cfgURL =
+        configPath.map { URL(fileURLWithPath: $0) }
+        ?? url.appendingPathComponent("config.json")
+      config = try Qwen4Config.decode(from: try Data(contentsOf: cfgURL))
+      store = try SafetensorsWeightStore(url: url)
+    }
+
+    let backend: any ComputeBackend
+    switch backendName {
+    case "cpu":
+      backend = CPUBackend()
+    case "vulkan":
+      backend = try VulkanBackend()
+    case "auto":
+      if VulkanDevice.isSupportedPlatform, let vk = try? VulkanBackend() {
+        backend = vk
+      } else {
+        backend = CPUBackend()
+      }
+    default:
+      throw ModelError.invalidSamplingParameter(
+        "Unknown --backend '\(backendName)'. Use cpu, vulkan, or auto."
+      )
+    }
+
+    var offloadManager: OffloadManager?
+    var offloadContext: MoEOffloadContext?
+    if let slabCount = offloadSlabs,
+      let gateUpMeta = store.metadata(
+        for: "model.language_model.layers.0.mlp.experts.gate_up_proj"
+      ),
+      let downMeta = store.metadata(
+        for: "model.language_model.layers.0.mlp.experts.down_proj"
+      )
+    {
+      let slabBytes =
+        (gateUpMeta.byteLength / config.numExperts) + (downMeta.byteLength / config.numExperts)
+      let strategy: ExpertMissStrategy
+      switch missStrategyName {
+      case "dma": strategy = .dmaToVRAM
+      case "hybrid": strategy = .hybridCPUFallback
+      case "dma-fallback": strategy = .dmaWithCPUFallback
+      default:
+        throw ModelError.invalidSamplingParameter(
+          "Unknown --miss-strategy '\(missStrategyName)'. Use dma, hybrid, or dma-fallback."
+        )
+      }
+      let policy = try OffloadPolicy(
+        totalVRAMBudgetBytes: UInt64(slabBytes) * UInt64(max(slabCount, 1)) * 4,
+        residentReserveBytes: 0,
+        expertSlabBytes: slabBytes,
+        expertSlabCount: slabCount,
+        missStrategy: strategy,
+        engramStorageTier: .ram
+      )
+      let manager = try OffloadManager(policy: policy, backend: backend)
+      offloadManager = manager
+      offloadContext = MoEOffloadContext(offloadManager: manager, cpuFallbackBackend: CPUBackend())
+    }
+
+    let model = try Qwen4Model(
+      config: config,
+      from: store,
+      backend: backend,
+      moeOffloadContext: offloadContext
+    )
+    return LoadedModel(config: config, model: model, offloadManager: offloadManager)
   }
 
   private static func loadTokenizer(from dirURL: URL) throws -> BPETokenizer {
