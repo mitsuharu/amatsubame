@@ -2,6 +2,7 @@ import AmatsubameBackend
 import AmatsubameCPU
 import AmatsubameCore
 import AmatsubameModel
+import AmatsubameServer
 import AmatsubameTokenizer
 import AmatsubameVulkan
 import AmatsubameWeights
@@ -50,6 +51,13 @@ struct AmatsubameCLI {
         FileHandle.standardError.write(Data("error: \(error)\n".utf8))
         exit(1)
       }
+    case "serve":
+      do {
+        try runServe(arguments: Array(args.dropFirst()))
+      } catch {
+        FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+        exit(1)
+      }
     default:
       FileHandle.standardError.write(Data("error: unknown command '\(args[0])'\n".utf8))
       printUsage()
@@ -65,6 +73,7 @@ struct AmatsubameCLI {
         amatsubame inspect <model-dir-or-gguf> [--ple <engram.gguf>] [--tensors]
         amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--backend cpu|vulkan|auto] [--offload-slabs N] [--max-tokens N] [--temp T]
         amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--json]
+        amatsubame serve <model-dir-or-gguf> [--host 127.0.0.1] [--port 8080] [--backend cpu|vulkan|auto] [--offload-slabs N]
         amatsubame --version
         amatsubame --help
       """
@@ -333,6 +342,84 @@ struct AmatsubameCLI {
     } else {
       print(report.formatHumanReadable())
     }
+  }
+
+  private static func runServe(arguments: [String]) throws {
+    var modelPath: String?
+    var plePath: String?
+    var configPath: String?
+    var host = "127.0.0.1"
+    var port: UInt16 = 8080
+    var modelName: String?
+    var backendName = "auto"
+    var offloadSlabs: Int?
+    var missStrategyName = "dma-fallback"
+
+    var idx = 0
+    while idx < arguments.count {
+      let arg = arguments[idx]
+      switch arg {
+      case "--host":
+        idx += 1
+        if idx < arguments.count { host = arguments[idx] }
+      case "--port":
+        idx += 1
+        if idx < arguments.count, let v = UInt16(arguments[idx]) { port = v }
+      case "--model-name":
+        idx += 1
+        if idx < arguments.count { modelName = arguments[idx] }
+      case "--backend":
+        idx += 1
+        if idx < arguments.count { backendName = arguments[idx].lowercased() }
+      case "--ple":
+        idx += 1
+        if idx < arguments.count { plePath = arguments[idx] }
+      case "--config":
+        idx += 1
+        if idx < arguments.count { configPath = arguments[idx] }
+      case "--offload-slabs":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]) { offloadSlabs = v }
+      case "--miss-strategy":
+        idx += 1
+        if idx < arguments.count { missStrategyName = arguments[idx].lowercased() }
+      default:
+        if modelPath == nil {
+          modelPath = arg
+        }
+      }
+      idx += 1
+    }
+
+    guard let path = modelPath else {
+      throw WeightsError.noWeightsFound(path: "<missing model path>")
+    }
+
+    let loaded = try loadModelAndConfig(
+      path: path,
+      plePath: plePath,
+      configPath: configPath,
+      backendName: backendName,
+      offloadSlabs: offloadSlabs,
+      missStrategyName: missStrategyName
+    )
+    let dirURL = URL(fileURLWithPath: path)
+    let tokenizer = try? loadTokenizer(from: dirURL)
+    let resolvedId = modelName ?? dirURL.lastPathComponent
+    let engine = Qwen4ChatEngine(
+      modelId: resolvedId,
+      model: loaded.model,
+      tokenizer: tokenizer
+    )
+    let router = OpenAIRouter(engine: engine)
+    let server = try OpenAIHTTPServer(host: host, port: port, router: router)
+
+    print(
+      "amatsubame OpenAI-compatible server listening on http://\(server.host):\(server.actualPort)"
+    )
+    print("  model: \(resolvedId) (backend: \(engine.backendDescription))")
+    print("  endpoints: GET /health, GET /v1/models, POST /v1/chat/completions")
+    server.runLoop()
   }
 
   private struct LoadedModel {

@@ -135,6 +135,18 @@ var targets: [Target] = [
       .copy("Fixtures")
     ]
   ),
+  .testTarget(
+    name: "AmatsubameServerTests",
+    dependencies: [
+      "AmatsubameCore",
+      "AmatsubameWeights",
+      "AmatsubameBackend",
+      "AmatsubameCPU",
+      "AmatsubameModel",
+      "AmatsubameTokenizer",
+      "AmatsubameServer",
+    ]
+  ),
 ]
 
 if enableCVulkan {
