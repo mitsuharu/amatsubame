@@ -238,76 +238,51 @@ public struct Qwen4SparseAttention: Sendable {
       output: kRotated
     )
 
-    let qFinal = try backend.downloadFloat32(qRotated)
-    let kStep = try backend.downloadFloat32(kRotated)
-    let vStep = try backend.downloadFloat32(vRawView)
-
-    // 5. KV キャッシュ更新
-    let allKeys: [Float]
-    let allValues: [Float]
-    let totalKVLen: Int
+    // 5. KV キャッシュ更新と因果 GQA Scaled Dot-Product Attention（Vulkan では Flash-style GPU 実行）
+    let allKeysView: TensorView
+    let allValuesView: TensorView
+    let releaseKVViews: Bool
     if cache != nil {
+      let kStep = try backend.downloadFloat32(kRotated)
+      let vStep = try backend.downloadFloat32(vRawView)
       try cache!.append(keys: kStep, values: vStep, tokenCount: seqLen)
-      allKeys = cache!.keys
-      allValues = cache!.values
-      totalKVLen = cache!.seqLen
+      let totalKVLen = cache!.seqLen
+      let kvCacheShape = try TensorShape([totalKVLen, numKVHeads, headDim])
+      allKeysView = try backend.uploadFloat32(cache!.keys, shape: kvCacheShape)
+      allValuesView = try backend.uploadFloat32(cache!.values, shape: kvCacheShape)
+      releaseKVViews = true
     } else {
-      allKeys = kStep
-      allValues = vStep
-      totalKVLen = seqLen
+      allKeysView = kRotated
+      allValuesView = vRawView
+      releaseKVViews = false
     }
-
-    // 6. 因果 GQA Scaled Dot-Product Attention
-    let scale: Float = 1.0 / sqrtf(Float(headDim))
-    let gqaGroup = numHeads / numKVHeads
-    var attnOut = [Float](repeating: 0, count: seqLen * numHeads * headDim)
-
-    for qIdx in 0..<seqLen {
-      let maxKeyPos = pastLen + qIdx
-      let validKeyCount = min(maxKeyPos + 1, totalKVLen)
-      var scores = [Float](repeating: 0, count: validKeyCount)
-
-      for h in 0..<numHeads {
-        let kvHead = h / gqaGroup
-        let qBase = (qIdx * numHeads + h) * headDim
-        var maxScore = -Float.infinity
-
-        for kIdx in 0..<validKeyCount {
-          let kBase = (kIdx * numKVHeads + kvHead) * headDim
-          var dot: Float = 0
-          for d in 0..<headDim {
-            dot += qFinal[qBase + d] * allKeys[kBase + d]
-          }
-          let scaled = dot * scale
-          scores[kIdx] = scaled
-          if scaled > maxScore {
-            maxScore = scaled
-          }
-        }
-
-        var sumExp: Float = 0
-        for kIdx in 0..<validKeyCount {
-          let e = expf(scores[kIdx] - maxScore)
-          scores[kIdx] = e
-          sumExp += e
-        }
-        let invSum = 1.0 / sumExp
-
-        let outBase = (qIdx * numHeads + h) * headDim
-        for kIdx in 0..<validKeyCount {
-          let weight = scores[kIdx] * invSum
-          let vBase = (kIdx * numKVHeads + kvHead) * headDim
-          for d in 0..<headDim {
-            attnOut[outBase + d] += weight * allValues[vBase + d]
-          }
-        }
+    defer {
+      if releaseKVViews {
+        backend.release(allKeysView.buffer)
+        backend.release(allValuesView.buffer)
       }
     }
 
+    let scale: Float = 1.0 / sqrtf(Float(headDim))
+    let attn3DView = try backend.allocateTensor(shape: qShape)
+    defer { backend.release(attn3DView.buffer) }
+    try backend.causalGQAAttention(
+      q: qRotated,
+      k: allKeysView,
+      v: allValuesView,
+      pastLen: pastLen,
+      scale: scale,
+      output: attn3DView
+    )
+
     // 7. Sigmoid 出力ゲート乗算 -> o_proj
     let flatShape = try TensorShape([seqLen, numHeads * headDim])
-    let attnView = try backend.uploadFloat32(attnOut, shape: flatShape)
-    defer { backend.release(attnView.buffer) }
+    let attnView = try TensorView(
+      buffer: attn3DView.buffer,
+      shape: flatShape,
+      dtype: .float32,
+      byteOffset: attn3DView.byteOffset
+    )
 
     let gateRawView = try backend.uploadFloat32(gateValues, shape: flatShape)
     defer { backend.release(gateRawView.buffer) }

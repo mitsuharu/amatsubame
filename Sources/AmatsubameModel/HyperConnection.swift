@@ -160,24 +160,12 @@ public struct HyperConnection: Sendable {
     defer { backend.release(weighted.buffer) }
     try backend.elementwiseMul(lhs: mixWeights, rhs: normed, output: weighted)
 
-    // 3. hcCount ストリーム方向の平均で [seqLen, hiddenSize] を得る
-    let weightedValues = try backend.downloadFloat32(weighted)
-    var mixedValues = [Float](repeating: 0, count: seqLen * hiddenSize)
-    for t in 0..<seqLen {
-      let outBase = t * hiddenSize
-      for stream in 0..<hcCount {
-        let inBase = (t * hcCount + stream) * hiddenSize
-        for d in 0..<hiddenSize {
-          mixedValues[outBase + d] += weightedValues[inBase + d]
-        }
-      }
-      for d in 0..<hiddenSize {
-        mixedValues[outBase + d] *= invHcCount
-      }
-    }
-    let mixedInput = try backend.uploadFloat32(
-      mixedValues,
-      shape: try TensorShape([seqLen, hiddenSize])
+    // 3. hcCount ストリーム方向の平均で [seqLen, hiddenSize] を得る（Vulkan では GPU 実行）
+    let mixedInput = try backend.allocateTensor(shape: try TensorShape([seqLen, hiddenSize]))
+    try backend.hyperConnectionStreamMean(
+      weighted: weighted,
+      hcCount: hcCount,
+      output: mixedInput
     )
 
     // 4. 残差注入重み: 2 * sigmoid(block_inject_weight(normed) / hcCount)
@@ -235,23 +223,13 @@ public struct HyperConnection: Sendable {
       )
     }
 
-    let residual = try backend.downloadFloat32(hyperInput)
-    let block = try backend.downloadFloat32(blockOutput)
-    let weights = try backend.downloadFloat32(injectionWeights)
-    var output = residual
-
-    for t in 0..<seqLen {
-      let blockBase = t * hiddenSize
-      let weightBase = t * hcCount
-      for stream in 0..<hcCount {
-        let scale = weights[weightBase + stream]
-        let outBase = (t * hcCount + stream) * hiddenSize
-        for d in 0..<hiddenSize {
-          output[outBase + d] += block[blockBase + d] * scale
-        }
-      }
-    }
-
-    return try backend.uploadFloat32(output, shape: hyperInput.shape)
+    let output = try backend.allocateTensor(shape: hyperInput.shape)
+    try backend.hyperConnectionStreamInject(
+      residual: hyperInput,
+      blockOutput: blockOutput,
+      injectionWeights: injectionWeights,
+      output: output
+    )
+    return output
   }
 }
