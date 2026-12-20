@@ -302,4 +302,128 @@ struct VulkanFastPathTests {
       #expect((stats[.baselineHalf] ?? 0) >= 1)
     }
   }
+
+  @Test(
+    "Vulkan fused HyperConnection kernels, Q8_0 pair-unrolled shader, downloadPair, and 2-slot async kickPendingWork match CPUBackend",
+    .enabled(if: isVulkanFastPathEnabled())
+  )
+  func testFusedHyperConnectionAndAsyncKickParity() throws {
+    let cpu = CPUBackend()
+    let gpu = try VulkanBackend(enableValidation: true)
+
+    let seqLen = 5
+    let hcCount = 4
+    let hiddenSize = 64
+    let hcWidth = hcCount * hiddenSize
+    let hcShape = try TensorShape([seqLen, hcWidth])
+    let outShape = try TensorShape([seqLen, hiddenSize])
+
+    let logitsVals: [Float] = (0..<(seqLen * hcWidth)).map { sin(Float($0) * 0.11) * 1.2 }
+    let normedVals: [Float] = (0..<(seqLen * hcWidth)).map { cos(Float($0) * 0.07) * 0.8 }
+
+    let cpuLogits = try cpu.uploadFloat32(logitsVals, shape: hcShape)
+    let cpuNormed = try cpu.uploadFloat32(normedVals, shape: hcShape)
+    let cpuScaledSilu = try cpu.allocateTensor(shape: hcShape)
+    let cpuScaledSig = try cpu.allocateTensor(shape: hcShape)
+    let cpuMix = try cpu.allocateTensor(shape: outShape)
+
+    let gpuLogits = try gpu.uploadFloat32(logitsVals, shape: hcShape)
+    let gpuNormed = try gpu.uploadFloat32(normedVals, shape: hcShape)
+    let gpuScaledSilu = try gpu.allocateTensor(shape: hcShape)
+    let gpuScaledSig = try gpu.allocateTensor(shape: hcShape)
+    let gpuMix = try gpu.allocateTensor(shape: outShape)
+    defer {
+      for v in [cpuLogits, cpuNormed, cpuScaledSilu, cpuScaledSig, cpuMix] {
+        cpu.release(v.buffer)
+      }
+      for v in [gpuLogits, gpuNormed, gpuScaledSilu, gpuScaledSig, gpuMix] {
+        gpu.release(v.buffer)
+      }
+    }
+
+    // 1. 融合単項カーネル + 非同期 kickPendingWork を挟んだ 2 スロット連続投入の検証
+    try cpu.scaledSilu(input: cpuLogits, scale: 0.25, output: cpuScaledSilu)
+    try cpu.scaledSigmoidScale(
+      input: cpuLogits, preScale: 0.25, postScale: 2.0, output: cpuScaledSig)
+    try cpu.hyperConnectionSigmoidMulMean(
+      logits: cpuLogits, normed: cpuNormed, hcCount: hcCount, output: cpuMix)
+
+    try gpu.scaledSilu(input: gpuLogits, scale: 0.25, output: gpuScaledSilu)
+    try gpu.kickPendingWork()
+    try gpu.scaledSigmoidScale(
+      input: gpuLogits, preScale: 0.25, postScale: 2.0, output: gpuScaledSig)
+    try gpu.kickPendingWork()
+    try gpu.hyperConnectionSigmoidMulMean(
+      logits: gpuLogits, normed: gpuNormed, hcCount: hcCount, output: gpuMix)
+
+    // downloadPair で 2 バッファを一括取得して整合性を検証
+    var gpuSiluOut = [Float](repeating: 0, count: hcShape.elementCount)
+    var gpuMixOut = [Float](repeating: 0, count: outShape.elementCount)
+    try gpuSiluOut.withUnsafeMutableBytes { d1 in
+      try gpuMixOut.withUnsafeMutableBytes { d2 in
+        try gpu.device.downloadPair(
+          firstBuffer: gpuScaledSilu.buffer,
+          firstOffset: 0,
+          firstDest: d1,
+          secondBuffer: gpuMix.buffer,
+          secondOffset: 0,
+          secondDest: d2
+        )
+      }
+    }
+    let gpuSigOut = try gpu.downloadFloat32(gpuScaledSig)
+
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuScaledSilu), gpuSiluOut) < 1e-4)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuScaledSig), gpuSigOut) < 1e-4)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuMix), gpuMixOut) < 1e-4)
+
+    // 2. Q8_0 ペア展開経路（偶数ブロック inFeatures=256、rows=1/5）と奇数ブロック経路（inFeatures=96、rows=1）
+    for (rows, inFeatures) in [(1, 256), (5, 256), (1, 96)] {
+      let outFeatures = 32
+      let rowBytes = try QuantFormat.ggmlQ80.byteCount(forElementCount: inFeatures)
+      var wBytes = [UInt8](repeating: 0, count: outFeatures * rowBytes)
+      let scaleBits = Float16Bits(0.0625).bitPattern
+      for o in 0..<outFeatures {
+        for blk in 0..<(inFeatures / 32) {
+          let base = o * rowBytes + blk * 34
+          wBytes[base] = UInt8(scaleBits & 0xFF)
+          wBytes[base + 1] = UInt8(scaleBits >> 8)
+          for k in 0..<32 {
+            let signedVal = Int8(((o * 7 + blk * 13 + k * 5) % 120) - 60)
+            wBytes[base + 2 + k] = UInt8(bitPattern: signedVal)
+          }
+        }
+      }
+      let xVals: [Float] = (0..<(rows * inFeatures)).map { sin(Float($0) * 0.05) * 0.6 }
+      let xShape = try TensorShape([rows, inFeatures])
+      let yShape = try TensorShape([rows, outFeatures])
+
+      let cX = try cpu.uploadFloat32(xVals, shape: xShape)
+      let gX = try gpu.uploadFloat32(xVals, shape: xShape)
+      let cY = try cpu.allocateTensor(shape: yShape)
+      let gY = try gpu.allocateTensor(shape: yShape)
+      let cWBuf = try cpu.allocate(bytes: wBytes.count, usage: .weights)
+      let gWBuf = try gpu.allocate(bytes: wBytes.count, usage: .weights)
+      defer {
+        cpu.release(cX.buffer)
+        gpu.release(gX.buffer)
+        cpu.release(cY.buffer)
+        gpu.release(gY.buffer)
+        cpu.release(cWBuf)
+        gpu.release(gWBuf)
+      }
+      try wBytes.withUnsafeBytes { raw in
+        try cpu.upload(raw, to: cWBuf, offset: 0)
+        try gpu.upload(raw, to: gWBuf, offset: 0)
+      }
+      let cW = try MatrixWeightView(
+        buffer: cWBuf, outFeatures: outFeatures, inFeatures: inFeatures, quantFormat: .ggmlQ80)
+      let gW = try MatrixWeightView(
+        buffer: gWBuf, outFeatures: outFeatures, inFeatures: inFeatures, quantFormat: .ggmlQ80)
+      try cpu.linear(input: cX, weight: cW, output: cY)
+      try gpu.linear(input: gX, weight: gW, output: gY)
+      let err = maxAbsDiff(try cpu.downloadFloat32(cY), try gpu.downloadFloat32(gY))
+      #expect(err < 1e-3, "Q8_0 parity rows=\(rows) in=\(inFeatures) err=\(err)")
+    }
+  }
 }

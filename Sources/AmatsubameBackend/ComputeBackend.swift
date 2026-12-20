@@ -22,6 +22,9 @@ public protocol ComputeBackend: Sendable {
     into dest: UnsafeMutableRawBufferPointer
   ) throws
 
+  // 未送信の GPU コマンドバッチをフェンス待ちせずに非同期送信する（CPU 側処理との並列実行用）。
+  func kickPendingWork() throws
+
   // Qwen4MoeTextRMSNorm は (1.0 + weight) および group_size 指定を使うため両パラメータを持つ。
   func rmsNorm(
     input: TensorView,
@@ -99,6 +102,12 @@ public protocol ComputeBackend: Sendable {
     topK: Int,
     normalizeWeights: Bool
   ) throws -> (indices: [Int], weights: [Float])
+  func moeRouterTopKAndHidden(
+    logits: TensorView,
+    hiddenStates: TensorView,
+    topK: Int,
+    normalizeWeights: Bool
+  ) throws -> (indices: [Int], weights: [Float], hidden: [Float])
   func concatMTPEmbedHidden(
     normEmbed: TensorView,
     normHidden: TensorView,
@@ -124,6 +133,22 @@ public protocol ComputeBackend: Sendable {
   ) throws
 
   // Qwen4 固有複合カーネル（既定実装は参照 CPU 経路、VulkanBackend は専用 SPIR-V で実行）
+  func scaledSilu(input: TensorView, scale: Float, output: TensorView) throws
+
+  func scaledSigmoidScale(
+    input: TensorView,
+    preScale: Float,
+    postScale: Float,
+    output: TensorView
+  ) throws
+
+  func hyperConnectionSigmoidMulMean(
+    logits: TensorView,
+    normed: TensorView,
+    hcCount: Int,
+    output: TensorView
+  ) throws
+
   func hyperConnectionStreamMean(
     weighted: TensorView,
     hcCount: Int,
@@ -163,6 +188,10 @@ public protocol ComputeBackend: Sendable {
 }
 
 extension ComputeBackend {
+  public func kickPendingWork() throws {
+    // 既定実装は同期バックエンド（CPUBackend 等）向けの no-op。
+  }
+
   public func allocateTensor(
     shape: TensorShape,
     dtype: DType = .float32,
@@ -388,6 +417,21 @@ extension ComputeBackend {
     return (outIndices, outWeights)
   }
 
+  public func moeRouterTopKAndHidden(
+    logits: TensorView,
+    hiddenStates: TensorView,
+    topK: Int,
+    normalizeWeights: Bool
+  ) throws -> (indices: [Int], weights: [Float], hidden: [Float]) {
+    let topKResult = try moeRouterTopK(
+      logits: logits,
+      topK: topK,
+      normalizeWeights: normalizeWeights
+    )
+    let hidden = try downloadFloat32(hiddenStates)
+    return (topKResult.indices, topKResult.weights, hidden)
+  }
+
   public func concatMTPEmbedHidden(
     normEmbed: TensorView,
     normHidden: TensorView,
@@ -477,6 +521,63 @@ extension ComputeBackend {
     if updateHistory && histLen > 0 {
       try hist.withUnsafeBytes { raw in
         try upload(raw, to: history.buffer, offset: history.byteOffset)
+      }
+    }
+    try out.withUnsafeBytes { raw in
+      try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
+
+  public func scaledSilu(input: TensorView, scale: Float, output: TensorView) throws {
+    let vals = try downloadFloat32(input)
+    var out = [Float](repeating: 0, count: vals.count)
+    for i in 0..<vals.count {
+      let s = vals[i] * scale
+      out[i] = s / (1.0 + expf(-s))
+    }
+    try out.withUnsafeBytes { raw in
+      try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
+
+  public func scaledSigmoidScale(
+    input: TensorView,
+    preScale: Float,
+    postScale: Float,
+    output: TensorView
+  ) throws {
+    let vals = try downloadFloat32(input)
+    var out = [Float](repeating: 0, count: vals.count)
+    for i in 0..<vals.count {
+      let s = vals[i] * preScale
+      out[i] = postScale / (1.0 + expf(-s))
+    }
+    try out.withUnsafeBytes { raw in
+      try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
+
+  public func hyperConnectionSigmoidMulMean(
+    logits: TensorView,
+    normed: TensorView,
+    hcCount: Int,
+    output: TensorView
+  ) throws {
+    let seqLen = output.shape.dimensions[0]
+    let hiddenSize = output.shape.dimensions[1]
+    let invHcCount: Float = 1.0 / Float(hcCount)
+    let lVals = try downloadFloat32(logits)
+    let nVals = try downloadFloat32(normed)
+    var out = [Float](repeating: 0, count: seqLen * hiddenSize)
+    for t in 0..<seqLen {
+      let outBase = t * hiddenSize
+      let inBase = t * hcCount * hiddenSize
+      for s in 0..<hcCount {
+        let sBase = inBase + s * hiddenSize
+        for d in 0..<hiddenSize {
+          let sig = 1.0 / (1.0 + expf(-lVals[sBase + d]))
+          out[outBase + d] += sig * nVals[sBase + d] * invHcCount
+        }
       }
     }
     try out.withUnsafeBytes { raw in

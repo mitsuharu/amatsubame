@@ -18,9 +18,10 @@ import Foundation
     private let pipeline: VkPipeline
     private let descriptorPool: VkDescriptorPool
     private let descriptorSets: [VkDescriptorSet]
-    private var lastBatchEpoch: UInt64 = 0
-    private var nextDescriptorIndex: Int = 0
-    private static let descriptorRingSize: Int = 512
+    private var lastSlotEpochs: [UInt64] = [0, 0]
+    private var nextSlotDescIndices: [Int] = [0, 0]
+    private static let descriptorRingPerSlot: Int = 512
+    private static let descriptorSlotCount: Int = 2
 
     init(
       device: VulkanDevice,
@@ -144,8 +145,8 @@ import Foundation
         )
       }
 
-      // 5. VkDescriptorPool & バッチ実行用 VkDescriptorSet リング（512 セット事前確保）
-      let ringSize = Self.descriptorRingSize
+      // 5. VkDescriptorPool & 2 スロット非同期バッチ用 VkDescriptorSet リング（512 × 2 セット事前確保）
+      let ringSize = Self.descriptorRingPerSlot * Self.descriptorSlotCount
       var poolSize = VkDescriptorPoolSize(
         type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         descriptorCount: UInt32(max(bindingCount, 1) * ringSize)
@@ -232,44 +233,58 @@ import Foundation
       let effectiveWriteMask =
         writeBindingMask ?? (bindingCount > 0 ? (1 << UInt32(bindingCount - 1)) : 0)
 
-      // 各バッファは offset=0 / range=VK_WHOLE_SIZE でバインドし、
-      // 論理オフセットは Push Constant で渡すことで minStorageBufferOffsetAlignment 制約を回避する。
-      let bufferInfos: [VkDescriptorBufferInfo] = buffers.map { buf in
-        VkDescriptorBufferInfo(buffer: buf, offset: 0, range: UInt64.max)
-      }
-
       var pcCopy = pushConstants
       try device.recordBatchedCompute(buffers: buffers, writeMask: effectiveWriteMask) {
         cmd,
+        slotIndex,
         epoch,
         flushAndReopen in
-        var currentEpoch = epoch
-        if currentEpoch != lastBatchEpoch {
-          lastBatchEpoch = currentEpoch
-          nextDescriptorIndex = 0
+        var curSlot = slotIndex
+        var curEpoch = epoch
+        if curEpoch != lastSlotEpochs[curSlot] {
+          lastSlotEpochs[curSlot] = curEpoch
+          nextSlotDescIndices[curSlot] = 0
         }
-        if nextDescriptorIndex >= descriptorSets.count {
-          currentEpoch = try flushAndReopen()
-          lastBatchEpoch = currentEpoch
-          nextDescriptorIndex = 0
+        if nextSlotDescIndices[curSlot] >= Self.descriptorRingPerSlot {
+          let reopened = try flushAndReopen()
+          curSlot = reopened.0
+          curEpoch = reopened.1
+          lastSlotEpochs[curSlot] = curEpoch
+          nextSlotDescIndices[curSlot] = 0
         }
-        let descSet = descriptorSets[nextDescriptorIndex]
-        nextDescriptorIndex += 1
+        let descSet =
+          descriptorSets[curSlot * Self.descriptorRingPerSlot + nextSlotDescIndices[curSlot]]
+        nextSlotDescIndices[curSlot] += 1
 
-        bufferInfos.withUnsafeBufferPointer { infoBuf in
-          var writes: [VkWriteDescriptorSet] = []
-          writes.reserveCapacity(bindingCount)
-          for idx in 0..<bindingCount {
-            var w = VkWriteDescriptorSet()
-            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
-            w.dstSet = descSet
-            w.dstBinding = UInt32(idx)
-            w.descriptorCount = 1
-            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-            w.pBufferInfo = infoBuf.baseAddress?.advanced(by: idx)
-            writes.append(w)
+        // スタック一時領域で VkDescriptorBufferInfo / VkWriteDescriptorSet を構築し、
+        // ディスパッチ毎の Swift ヒープ配列確保をゼロにする。
+        withUnsafeTemporaryAllocation(of: VkDescriptorBufferInfo.self, capacity: bindingCount) {
+          infoBuf in
+          withUnsafeTemporaryAllocation(of: VkWriteDescriptorSet.self, capacity: bindingCount) {
+            writeBuf in
+            for idx in 0..<bindingCount {
+              infoBuf[idx] = VkDescriptorBufferInfo(
+                buffer: buffers[idx],
+                offset: 0,
+                range: UInt64.max
+              )
+              var w = VkWriteDescriptorSet()
+              w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+              w.dstSet = descSet
+              w.dstBinding = UInt32(idx)
+              w.descriptorCount = 1
+              w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+              w.pBufferInfo = UnsafePointer(infoBuf.baseAddress!.advanced(by: idx))
+              writeBuf[idx] = w
+            }
+            vkUpdateDescriptorSets(
+              device.device,
+              UInt32(bindingCount),
+              writeBuf.baseAddress,
+              0,
+              nil
+            )
           }
-          vkUpdateDescriptorSets(device.device, UInt32(writes.count), &writes, 0, nil)
         }
 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline)

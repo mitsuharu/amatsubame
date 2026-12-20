@@ -77,8 +77,14 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     internal let transferQueueFamilyIndex: UInt32
     internal let commandPool: VkCommandPool
     internal let transferCommandPool: VkCommandPool
-    internal let submitFence: VkFence
-    private let batchCommandBuffer: VkCommandBuffer
+    internal let submitFences: [VkFence]
+    private let batchCommandBuffers: [VkCommandBuffer]
+    private var activeBatchSlot: Int = 0
+    private var slotInFlight: [Bool] = [false, false]
+    private var slotEpochs: [UInt64] = [1, 1]
+    private var slotPendingReleases: [[BufferAllocation]] = [[], []]
+    private var batchCommandBuffer: VkCommandBuffer { batchCommandBuffers[activeBatchSlot] }
+    private var hasAnyInFlight: Bool { slotInFlight[0] || slotInFlight[1] }
 
     internal let transferQueueLock: NSLock
     private let queueLock = NSLock()
@@ -102,9 +108,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     // コマンドバッファのバッチ記録状態（queueLock 保護下）。
     private var batchActive: Bool = false
     private var batchCommandCount: Int = 0
-    internal var batchEpoch: UInt64 = 1
     private let maxBatchCommands: Int = 1024
-    private var pendingBatchReleases: [BufferAllocation] = []
     // RAW / WAW / WAR ハザード追跡により、互いに独立なディスパッチ間の不要な GPU パイプライン停止を省く。
     private var dirtyReadBuffers: Set<UInt> = []
     private var dirtyWriteBuffers: Set<UInt> = []
@@ -244,25 +248,42 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
       var fenceInfo = VkFenceCreateInfo()
       fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO
-      var rawFence: VkFence?
-      let fenceResult = vkCreateFence(createdDevice, &fenceInfo, nil, &rawFence)
-      guard fenceResult == VK_SUCCESS, let fence = rawFence else {
+      var rawFence0: VkFence?
+      var rawFence1: VkFence?
+      let fenceRes0 = vkCreateFence(createdDevice, &fenceInfo, nil, &rawFence0)
+      let fenceRes1 =
+        fenceRes0 == VK_SUCCESS
+        ? vkCreateFence(createdDevice, &fenceInfo, nil, &rawFence1)
+        : fenceRes0
+      guard fenceRes0 == VK_SUCCESS, fenceRes1 == VK_SUCCESS,
+        let fence0 = rawFence0, let fence1 = rawFence1
+      else {
+        if let f0 = rawFence0 { vkDestroyFence(createdDevice, f0, nil) }
+        if let f1 = rawFence1 { vkDestroyFence(createdDevice, f1, nil) }
         vkDestroyCommandPool(createdDevice, tPool, nil)
         vkDestroyCommandPool(createdDevice, pool, nil)
         vkDestroyDevice(createdDevice, nil)
         vkDestroyInstance(createdInstance, nil)
-        throw VulkanError.vkCallFailed(function: "vkCreateFence", code: fenceResult.rawValue)
+        throw VulkanError.vkCallFailed(
+          function: "vkCreateFence",
+          code: (fenceRes0 != VK_SUCCESS ? fenceRes0 : fenceRes1).rawValue
+        )
       }
 
       var batchAllocInfo = VkCommandBufferAllocateInfo()
       batchAllocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO
       batchAllocInfo.commandPool = pool
       batchAllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY
-      batchAllocInfo.commandBufferCount = 1
-      var rawBatchCmd: VkCommandBuffer?
-      let batchCmdRes = vkAllocateCommandBuffers(createdDevice, &batchAllocInfo, &rawBatchCmd)
-      guard batchCmdRes == VK_SUCCESS, let batchCmd = rawBatchCmd else {
-        vkDestroyFence(createdDevice, fence, nil)
+      batchAllocInfo.commandBufferCount = 2
+      var rawBatchCmds: [VkCommandBuffer?] = [nil, nil]
+      let batchCmdRes: VkResult = rawBatchCmds.withUnsafeMutableBufferPointer { dst in
+        vkAllocateCommandBuffers(createdDevice, &batchAllocInfo, dst.baseAddress)
+      }
+      guard batchCmdRes == VK_SUCCESS, let batchCmd0 = rawBatchCmds[0],
+        let batchCmd1 = rawBatchCmds[1]
+      else {
+        vkDestroyFence(createdDevice, fence1, nil)
+        vkDestroyFence(createdDevice, fence0, nil)
         vkDestroyCommandPool(createdDevice, tPool, nil)
         vkDestroyCommandPool(createdDevice, pool, nil)
         vkDestroyDevice(createdDevice, nil)
@@ -284,8 +305,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       self.transferQueueFamilyIndex = effectiveTransferFamily
       self.commandPool = pool
       self.transferCommandPool = tPool
-      self.submitFence = fence
-      self.batchCommandBuffer = batchCmd
+      self.submitFences = [fence0, fence1]
+      self.batchCommandBuffers = [batchCmd0, batchCmd1]
       self.deviceInfo = selected.info
       self.capabilities = selected.info.capabilities
       self.validationEnabled = shouldEnableValidation
@@ -313,11 +334,13 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         downloadStagingMemory = nil
         downloadStagingPtr = nil
       }
-      for alloc in pendingBatchReleases {
-        vkDestroyBuffer(device, alloc.buffer, nil)
-        vkFreeMemory(device, alloc.memory, nil)
+      for slot in 0..<2 {
+        for alloc in slotPendingReleases[slot] {
+          vkDestroyBuffer(device, alloc.buffer, nil)
+          vkFreeMemory(device, alloc.memory, nil)
+        }
+        slotPendingReleases[slot].removeAll()
       }
-      pendingBatchReleases.removeAll()
       queueLock.unlock()
 
       bufferLock.lock()
@@ -337,9 +360,13 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         vkFreeMemory(device, pooled.memory, nil)
       }
 
-      var mutableBatchCmd: VkCommandBuffer? = batchCommandBuffer
-      vkFreeCommandBuffers(device, commandPool, 1, &mutableBatchCmd)
-      vkDestroyFence(device, submitFence, nil)
+      var mutableBatchCmds: [VkCommandBuffer?] = batchCommandBuffers.map { Optional($0) }
+      mutableBatchCmds.withUnsafeMutableBufferPointer { buf in
+        vkFreeCommandBuffers(device, commandPool, UInt32(buf.count), buf.baseAddress)
+      }
+      for fence in submitFences {
+        vkDestroyFence(device, fence, nil)
+      }
       vkDestroyCommandPool(device, transferCommandPool, nil)
       vkDestroyCommandPool(device, commandPool, nil)
       vkDestroyDevice(device, nil)
@@ -487,7 +514,13 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         queueLock.lock()
         if batchActive {
           // 未フラッシュのコマンドバッファが参照中の可能性があるため、フラッシュ完了後に返却・破棄する。
-          pendingBatchReleases.append(alloc)
+          slotPendingReleases[activeBatchSlot].append(alloc)
+          queueLock.unlock()
+        } else if slotInFlight[1 - activeBatchSlot] {
+          slotPendingReleases[1 - activeBatchSlot].append(alloc)
+          queueLock.unlock()
+        } else if slotInFlight[activeBatchSlot] {
+          slotPendingReleases[activeBatchSlot].append(alloc)
           queueLock.unlock()
         } else {
           queueLock.unlock()
@@ -501,7 +534,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       if uploadStagingBuffer != nil && uploadStagingCapacity >= target {
         return
       }
-      if batchActive {
+      if batchActive || hasAnyInFlight {
         try flushBatchLocked()
       }
       if let oldMem = uploadStagingMemory, let oldBuf = uploadStagingBuffer {
@@ -543,7 +576,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       if downloadStagingBuffer != nil && downloadStagingCapacity >= target {
         return
       }
-      if batchActive {
+      if batchActive || hasAnyInFlight {
         try flushBatchLocked()
       }
       if let oldMem = downloadStagingMemory, let oldBuf = downloadStagingBuffer {
@@ -555,14 +588,18 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         downloadStagingPtr = nil
         downloadStagingCapacity = 0
       }
-      let hostProps =
+      let preferredHostProps =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
+        | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue
+        | VK_MEMORY_PROPERTY_HOST_CACHED_BIT.rawValue
+      let fallbackHostProps =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
         | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue
       let raw = try createRawBuffer(
         byteCount: target,
         vkUsage: VkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT.rawValue),
-        preferredMemoryProps: hostProps,
-        fallbackMemoryProps: hostProps
+        preferredMemoryProps: preferredHostProps,
+        fallbackMemoryProps: fallbackHostProps
       )
       var mapped: UnsafeMutableRawPointer?
       let mapRes = vkMapMemory(device, raw.memory, 0, VkDeviceSize(target), 0, &mapped)
@@ -599,21 +636,25 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       if alloc.isHostVisible {
         queueLock.lock()
         defer { queueLock.unlock() }
-        if batchActive {
+        if batchActive || hasAnyInFlight {
           try flushBatchLocked()
         }
         try mapAndWrite(memory: alloc.memory, offset: offset, data: data)
-      } else if data.count <= 32 * 1024 * 1024 {
+      } else if data.count <= 16 * 1024 * 1024 {
         queueLock.lock()
         defer { queueLock.unlock() }
         try ensureUploadStagingLocked(minCapacity: 32 * 1024 * 1024)
+        let slotStagingCapacity = uploadStagingCapacity / 2
         let alignedCursor = (uploadStagingCursor + 15) & ~15
-        if alignedCursor + data.count > uploadStagingCapacity
+        if alignedCursor + data.count > slotStagingCapacity
           || batchCommandCount >= maxBatchCommands
         {
           try flushBatchLocked()
         }
-        let startOffset = (uploadStagingCursor + 15) & ~15
+        // スロットが飛行中の場合は先に完了を待ってからステージング領域へ書き込む。
+        try ensureBatchOpenLocked()
+        let slotBaseOffset = activeBatchSlot * slotStagingCapacity
+        let startOffset = slotBaseOffset + ((uploadStagingCursor + 15) & ~15)
         guard let dstPtr = uploadStagingPtr, let stagingBuf = uploadStagingBuffer else {
           throw VulkanError.invalidDispatch(reason: "Upload staging buffer unavailable.")
         }
@@ -621,7 +662,6 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
           UnsafeMutableRawBufferPointer(start: dstPtr.advanced(by: startOffset), count: data.count)
             .copyMemory(from: UnsafeRawBufferPointer(start: srcBase, count: data.count))
         }
-        try ensureBatchOpenLocked()
         let dstKey = UInt(bitPattern: alloc.buffer)
         if dirtyWriteBuffers.contains(dstKey) || dirtyReadBuffers.contains(dstKey) {
           insertFullPipelineBarrier(cmd: batchCommandBuffer)
@@ -635,7 +675,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         )
         vkCmdCopyBuffer(batchCommandBuffer, stagingBuf, alloc.buffer, 1, &region)
         dirtyWriteBuffers.insert(dstKey)
-        uploadStagingCursor = startOffset + data.count
+        uploadStagingCursor = ((uploadStagingCursor + 15) & ~15) + data.count
         batchCommandCount += 1
       } else {
         try flushPendingCommands()
@@ -681,7 +721,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       if alloc.isHostVisible {
         queueLock.lock()
         defer { queueLock.unlock() }
-        if batchActive {
+        if batchActive || hasAnyInFlight {
           try flushBatchLocked()
         }
         try mapAndRead(memory: alloc.memory, offset: offset, into: dest)
@@ -708,6 +748,73 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         batchCommandCount += 1
         try flushBatchLocked()
         dest.copyMemory(from: UnsafeRawBufferPointer(start: mappedPtr, count: dest.count))
+      }
+    }
+
+    // 2 つの DEVICE_LOCAL バッファを 1 回のコマンドバッチフラッシュ＋フェンス待ちでまとめて取得する。
+    // MoE ハイブリッド実行時に Top-K 結果（64 B）と hiddenStates（8 KB）を 1 ラウンドトリップで取得するために使用する。
+    public func downloadPair(
+      firstBuffer: DeviceBuffer,
+      firstOffset: Int,
+      firstDest: UnsafeMutableRawBufferPointer,
+      secondBuffer: DeviceBuffer,
+      secondOffset: Int,
+      secondDest: UnsafeMutableRawBufferPointer
+    ) throws {
+      let alloc1 = try lookupAllocation(for: firstBuffer)
+      let alloc2 = try lookupAllocation(for: secondBuffer)
+      if alloc1.isHostVisible || alloc2.isHostVisible {
+        try download(from: firstBuffer, offset: firstOffset, into: firstDest)
+        try download(from: secondBuffer, offset: secondOffset, into: secondDest)
+        return
+      }
+      let alignedFirst = (firstDest.count + 15) & ~15
+      let totalNeeded = alignedFirst + secondDest.count
+      if totalNeeded == 0 { return }
+
+      queueLock.lock()
+      defer { queueLock.unlock() }
+      try ensureDownloadStagingLocked(minCapacity: totalNeeded)
+      guard let dstBuf = downloadStagingBuffer, let mappedPtr = downloadStagingPtr else {
+        throw VulkanError.invalidDispatch(reason: "Download staging buffer unavailable.")
+      }
+      try ensureBatchOpenLocked()
+      let key1 = UInt(bitPattern: alloc1.buffer)
+      let key2 = UInt(bitPattern: alloc2.buffer)
+      if dirtyWriteBuffers.contains(key1) || dirtyWriteBuffers.contains(key2) {
+        insertFullPipelineBarrier(cmd: batchCommandBuffer)
+        dirtyReadBuffers.removeAll(keepingCapacity: true)
+        dirtyWriteBuffers.removeAll(keepingCapacity: true)
+      }
+      if firstDest.count > 0 {
+        var r1 = VkBufferCopy(
+          srcOffset: VkDeviceSize(firstOffset),
+          dstOffset: 0,
+          size: VkDeviceSize(firstDest.count)
+        )
+        vkCmdCopyBuffer(batchCommandBuffer, alloc1.buffer, dstBuf, 1, &r1)
+        batchCommandCount += 1
+      }
+      if secondDest.count > 0 {
+        var r2 = VkBufferCopy(
+          srcOffset: VkDeviceSize(secondOffset),
+          dstOffset: VkDeviceSize(alignedFirst),
+          size: VkDeviceSize(secondDest.count)
+        )
+        vkCmdCopyBuffer(batchCommandBuffer, alloc2.buffer, dstBuf, 1, &r2)
+        batchCommandCount += 1
+      }
+      try flushBatchLocked()
+      if firstDest.count > 0 {
+        firstDest.copyMemory(from: UnsafeRawBufferPointer(start: mappedPtr, count: firstDest.count))
+      }
+      if secondDest.count > 0 {
+        secondDest.copyMemory(
+          from: UnsafeRawBufferPointer(
+            start: mappedPtr.advanced(by: alignedFirst),
+            count: secondDest.count
+          )
+        )
       }
     }
 
@@ -756,9 +863,28 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       )
     }
 
+    private func waitSlotLocked(_ slot: Int) throws {
+      guard slotInFlight[slot] else { return }
+      var fenceOpt: VkFence? = submitFences[slot]
+      let waitRes = vkWaitForFences(device, 1, &fenceOpt, VkBool32(VK_TRUE), UInt64.max)
+      slotInFlight[slot] = false
+      let toRelease = slotPendingReleases[slot]
+      slotPendingReleases[slot].removeAll(keepingCapacity: true)
+      for alloc in toRelease {
+        recycleOrDestroyAllocation(alloc)
+      }
+      guard waitRes == VK_SUCCESS else {
+        throw VulkanError.vkCallFailed(function: "vkWaitForFences", code: waitRes.rawValue)
+      }
+    }
+
     private func ensureBatchOpenLocked() throws {
       if batchActive { return }
-      let resetRes = vkResetCommandBuffer(batchCommandBuffer, 0)
+      if slotInFlight[activeBatchSlot] {
+        try waitSlotLocked(activeBatchSlot)
+      }
+      let cmd = batchCommandBuffer
+      let resetRes = vkResetCommandBuffer(cmd, 0)
       guard resetRes == VK_SUCCESS else {
         throw VulkanError.vkCallFailed(function: "vkResetCommandBuffer", code: resetRes.rawValue)
       }
@@ -767,19 +893,26 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       beginInfo.flags = VkCommandBufferUsageFlags(
         VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT.rawValue
       )
-      let beginRes = vkBeginCommandBuffer(batchCommandBuffer, &beginInfo)
+      let beginRes = vkBeginCommandBuffer(cmd, &beginInfo)
       guard beginRes == VK_SUCCESS else {
         throw VulkanError.vkCallFailed(function: "vkBeginCommandBuffer", code: beginRes.rawValue)
       }
       batchActive = true
       batchCommandCount = 0
+      uploadStagingCursor = 0
       dirtyReadBuffers.removeAll(keepingCapacity: true)
       dirtyWriteBuffers.removeAll(keepingCapacity: true)
+      // 前スロットが GPU で飛行中の場合、先頭にバリアを置いてサブミッション間 RAW/WAW 整合性を保証する。
+      if slotInFlight[1 - activeBatchSlot] {
+        insertFullPipelineBarrier(cmd: cmd)
+      }
     }
 
-    internal func flushBatchLocked() throws {
+    private func submitActiveBatchNonBlockingLocked() throws {
       guard batchActive else { return }
-      let endRes = vkEndCommandBuffer(batchCommandBuffer)
+      let slot = activeBatchSlot
+      let cmd = batchCommandBuffers[slot]
+      let endRes = vkEndCommandBuffer(cmd)
       batchActive = false
       batchCommandCount = 0
       uploadStagingCursor = 0
@@ -789,35 +922,49 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         throw VulkanError.vkCallFailed(function: "vkEndCommandBuffer", code: endRes.rawValue)
       }
 
-      var fenceOpt: VkFence? = submitFence
+      var fenceOpt: VkFence? = submitFences[slot]
       let resetRes = vkResetFences(device, 1, &fenceOpt)
       guard resetRes == VK_SUCCESS else {
         throw VulkanError.vkCallFailed(function: "vkResetFences", code: resetRes.rawValue)
       }
 
-      var cmdOpt: VkCommandBuffer? = batchCommandBuffer
+      var cmdOpt: VkCommandBuffer? = cmd
       let submitRes: VkResult = withUnsafePointer(to: &cmdOpt) { cmdPtr in
         var submitInfo = VkSubmitInfo()
         submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO
         submitInfo.commandBufferCount = 1
         submitInfo.pCommandBuffers = cmdPtr
-        return vkQueueSubmit(computeQueue, 1, &submitInfo, submitFence)
+        return vkQueueSubmit(computeQueue, 1, &submitInfo, submitFences[slot])
       }
       guard submitRes == VK_SUCCESS else {
         throw VulkanError.vkCallFailed(function: "vkQueueSubmit", code: submitRes.rawValue)
       }
+      slotInFlight[slot] = true
+    }
 
-      let waitRes = vkWaitForFences(device, 1, &fenceOpt, VkBool32(VK_TRUE), UInt64.max)
-      guard waitRes == VK_SUCCESS else {
-        throw VulkanError.vkCallFailed(function: "vkWaitForFences", code: waitRes.rawValue)
-      }
+    // 記録済み GPU バッチをフェンス待ちせず即座に投入し、次スロットへ切り替える（CPU 並列処理との重複実行用）。
+    public func kickPendingWork() throws {
+      queueLock.lock()
+      defer { queueLock.unlock() }
+      guard batchActive else { return }
+      try submitActiveBatchNonBlockingLocked()
+      activeBatchSlot = 1 - activeBatchSlot
+      slotEpochs[activeBatchSlot] &+= 1
+    }
 
-      batchEpoch &+= 1
-      let toRelease = pendingBatchReleases
-      pendingBatchReleases.removeAll(keepingCapacity: true)
-      for alloc in toRelease {
-        recycleOrDestroyAllocation(alloc)
+    internal func flushBatchLocked() throws {
+      let submittedSlot = activeBatchSlot
+      if batchActive {
+        try submitActiveBatchNonBlockingLocked()
       }
+      let otherSlot = 1 - submittedSlot
+      if slotInFlight[submittedSlot] {
+        try waitSlotLocked(submittedSlot)
+      }
+      if slotInFlight[otherSlot] {
+        try waitSlotLocked(otherSlot)
+      }
+      slotEpochs[activeBatchSlot] &+= 1
     }
 
     public func flushPendingCommands() throws {
@@ -830,7 +977,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     internal func recordBatchedCompute(
       buffers: [VkBuffer],
       writeMask: UInt32,
-      _ record: (VkCommandBuffer, UInt64, () throws -> UInt64) throws -> Void
+      _ record: (VkCommandBuffer, Int, UInt64, () throws -> (Int, UInt64)) throws -> Void
     ) throws {
       queueLock.lock()
       defer { queueLock.unlock() }
@@ -838,10 +985,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       if batchCommandCount >= maxBatchCommands {
         try flushBatchLocked()
       }
-      let flushCallback: () throws -> UInt64 = {
+      let flushCallback: () throws -> (Int, UInt64) = {
         try self.flushBatchLocked()
         try self.ensureBatchOpenLocked()
-        return self.batchEpoch
+        return (self.activeBatchSlot, self.slotEpochs[self.activeBatchSlot])
       }
       try ensureBatchOpenLocked()
 
@@ -867,7 +1014,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         dirtyWriteBuffers.removeAll(keepingCapacity: true)
       }
 
-      try record(batchCommandBuffer, batchEpoch, flushCallback)
+      try record(batchCommandBuffer, activeBatchSlot, slotEpochs[activeBatchSlot], flushCallback)
 
       for (idx, buf) in buffers.enumerated() {
         let key = UInt(bitPattern: buf)
@@ -886,7 +1033,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     ) throws {
       queueLock.lock()
       defer { queueLock.unlock() }
-      if batchActive {
+      if batchActive || hasAnyInFlight {
         try flushBatchLocked()
       }
 
@@ -926,7 +1073,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         throw VulkanError.vkCallFailed(function: "vkEndCommandBuffer", code: endRes.rawValue)
       }
 
-      var fenceOpt: VkFence? = submitFence
+      var fenceOpt: VkFence? = submitFences[0]
       let resetRes = vkResetFences(device, 1, &fenceOpt)
       guard resetRes == VK_SUCCESS else {
         throw VulkanError.vkCallFailed(function: "vkResetFences", code: resetRes.rawValue)
@@ -938,7 +1085,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO
         submitInfo.commandBufferCount = 1
         submitInfo.pCommandBuffers = cmdPtr
-        return vkQueueSubmit(computeQueue, 1, &submitInfo, submitFence)
+        return vkQueueSubmit(computeQueue, 1, &submitInfo, submitFences[0])
       }
       guard submitRes == VK_SUCCESS else {
         throw VulkanError.vkCallFailed(function: "vkQueueSubmit", code: submitRes.rawValue)
@@ -1544,6 +1691,21 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       offset: Int,
       into dest: UnsafeMutableRawBufferPointer
     ) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func downloadPair(
+      firstBuffer: DeviceBuffer,
+      firstOffset: Int,
+      firstDest: UnsafeMutableRawBufferPointer,
+      secondBuffer: DeviceBuffer,
+      secondOffset: Int,
+      secondDest: UnsafeMutableRawBufferPointer
+    ) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func kickPendingWork() throws {
       throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
     }
   }

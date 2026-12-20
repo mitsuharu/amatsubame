@@ -1,6 +1,6 @@
 #version 450
 
-// 単項要素演算（op=0: SiLU, op=1: Sigmoid, op=2: Scale）。
+// 単項要素演算（op=0: SiLU, op=1: Sigmoid, op=2: Scale, op=3: SiLU(x*scale), op=4: postScale*Sigmoid(x*scale)）。
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InputBuf {
@@ -12,10 +12,11 @@ layout(set = 0, binding = 1) writeonly buffer OutputBuf {
 
 layout(push_constant) uniform PushConstants {
   uint count;
-  uint op; // 0 = silu, 1 = sigmoid, 2 = scale
+  uint op; // 0 = silu, 1 = sigmoid, 2 = scale, 3 = scaled_silu, 4 = scaled_sigmoid_scale
   uint xOffset;
   uint yOffset;
   float scale;
+  float postScale;
 } pc;
 
 void main() {
@@ -26,6 +27,16 @@ void main() {
   float v = xData[pc.xOffset + idx];
   if (pc.op == 2u) {
     yData[pc.yOffset + idx] = v * pc.scale;
+    return;
+  }
+  if (pc.op == 3u) {
+    float s = v * pc.scale;
+    yData[pc.yOffset + idx] = s / (1.0 + exp(-s));
+    return;
+  }
+  if (pc.op == 4u) {
+    float s = v * pc.scale;
+    yData[pc.yOffset + idx] = pc.postScale / (1.0 + exp(-s));
     return;
   }
   float sig = 1.0 / (1.0 + exp(-v));

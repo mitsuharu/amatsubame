@@ -370,13 +370,35 @@ public struct Qwen4SparseMoE: Sendable {
     let accumView = try backend.allocateTensor(shape: hiddenStates.shape)
     try backend.scaleRows(src: sOut, rowWeights: sGateSig, dst: accumView)
 
-    // GPU 上で Softmax + Top-K + 重み正規化を完結し、64 バイト/トークンのみ 1 回取得する。
+    // GPU 上で Softmax + Top-K + 重み正規化を完結し、ハイブリッド CPU フォールバック有効時は
+    // hiddenStates（8 KB/トークン）も同じ 1 回の GPU フラッシュで同時取得して追加フラッシュをゼロにする。
     let kCount = min(numExpertsPerTok, numExperts)
-    let topKResult = try backend.moeRouterTopK(
-      logits: routerLogits,
-      topK: kCount,
-      normalizeWeights: normTopKProb
-    )
+    let prefetchHiddenForCPU: Bool
+    if let offloadedSource {
+      let strat = offloadedSource.context.offloadManager.policy.missStrategy
+      prefetchHiddenForCPU = (strat == .hybridCPUFallback || strat == .hybridWarmupCPU)
+    } else {
+      prefetchHiddenForCPU = false
+    }
+
+    let topKResult: (indices: [Int], weights: [Float])
+    var prefetchedHostInput: [Float]?
+    if prefetchHiddenForCPU {
+      let combined = try backend.moeRouterTopKAndHidden(
+        logits: routerLogits,
+        hiddenStates: hiddenStates,
+        topK: kCount,
+        normalizeWeights: normTopKProb
+      )
+      topKResult = (combined.indices, combined.weights)
+      prefetchedHostInput = combined.hidden
+    } else {
+      topKResult = try backend.moeRouterTopK(
+        logits: routerLogits,
+        topK: kCount,
+        normalizeWeights: normTopKProb
+      )
+    }
 
     // 2A. Decode 高速経路（seqLen == 1）:
     //     全 Top-K エキスパートをウェーブ並列実行（全 gate+up -> 全 siluMul -> 全 down -> 合算）し、
@@ -435,8 +457,8 @@ public struct Qwen4SparseMoE: Sendable {
           }
         }
 
-        var lazyHostInput: [Float]?
-        var cpuFallbackAccum: [Float]?
+        var lazyHostInput: [Float]? = prefetchedHostInput
+        var cpuFallbackItems: [CPUFallbackItem] = []
 
         // スラブを一括ピン留めし、GPU 実行対象と CPU フォールバック対象を仕分ける
         for selection in selections {
@@ -526,20 +548,9 @@ public struct Qwen4SparseMoE: Sendable {
                 )
               }
             case .cpuFallback:
-              if lazyHostInput == nil {
-                lazyHostInput = try backend.downloadFloat32(hiddenStates)
-              }
-              let fallbackResult = try runExpertOnCPUFallback(
-                expertIndex: e,
-                tokenRow: lazyHostInput!,
-                source: offloadedSource
+              cpuFallbackItems.append(
+                CPUFallbackItem(expertIndex: e, tokenIndices: [0], tokenWeights: [weight])
               )
-              if cpuFallbackAccum == nil {
-                cpuFallbackAccum = [Float](repeating: 0, count: hiddenSize)
-              }
-              for d in 0..<hiddenSize {
-                cpuFallbackAccum![d] += fallbackResult[d] * weight
-              }
             }
           } else if !expertGateUpViews.isEmpty {
             let guBuf = try backend.allocateTensor(shape: gateUpShape)
@@ -631,8 +642,21 @@ public struct Qwen4SparseMoE: Sendable {
           )
         }
 
-        if let cpuFallbackAccum {
-          let cpuView = try backend.uploadFloat32(cpuFallbackAccum, shape: hiddenStates.shape)
+        if !cpuFallbackItems.isEmpty, let offloadedSource {
+          // GPU ヒットエキスパート（Wave 1-4）を非同期送信し、CPU ミスエキスパートと同時並列実行する。
+          if !waveSlots.isEmpty {
+            try backend.kickPendingWork()
+          }
+          if lazyHostInput == nil {
+            lazyHostInput = try backend.downloadFloat32(hiddenStates)
+          }
+          let cpuAccum = try runExpertsBatchOnCPUFallback(
+            items: cpuFallbackItems,
+            hiddenStates: lazyHostInput!,
+            seqLen: 1,
+            source: offloadedSource
+          )
+          let cpuView = try backend.uploadFloat32(cpuAccum, shape: hiddenStates.shape)
           defer { backend.release(cpuView.buffer) }
           try backend.elementwiseAdd(lhs: accumView, rhs: cpuView, output: accumView)
         }
@@ -650,15 +674,15 @@ public struct Qwen4SparseMoE: Sendable {
       let expertOutView = try backend.allocateTensor(shape: singleInShape)
       defer { backend.release(expertOutView.buffer) }
 
-      var lazyHostInput: [Float]?
-      var cpuFallbackAccum: [Float]?
+      var lazyHostInput: [Float]? = prefetchedHostInput
+      var cpuFallbackItems: [CPUFallbackItem] = []
 
       for selection in selections {
         let e = selection.expertIndex
         let weight = selection.weight
         if let offloadedSource {
           let key = ExpertKey(layerIndex: layerIndex, expertIndex: e)
-          let fallbackResult: [Float]? = try offloadedSource.context.offloadManager
+          let fellBack: Bool = try offloadedSource.context.offloadManager
             .withExpertSegmented(
               key: key,
               byteLength: offloadedSource.slabByteLength,
@@ -690,27 +714,17 @@ public struct Qwen4SparseMoE: Sendable {
                     scale: weight,
                     output: accumView
                   )
-                  return nil
+                  return false
 
                 case .cpuFallback:
-                  if lazyHostInput == nil {
-                    lazyHostInput = try backend.downloadFloat32(hiddenStates)
-                  }
-                  return try runExpertOnCPUFallback(
-                    expertIndex: e,
-                    tokenRow: lazyHostInput!,
-                    source: offloadedSource
-                  )
+                  return true
                 }
               }
             )
-          if let fallbackResult {
-            if cpuFallbackAccum == nil {
-              cpuFallbackAccum = [Float](repeating: 0, count: hiddenSize)
-            }
-            for d in 0..<hiddenSize {
-              cpuFallbackAccum![d] += fallbackResult[d] * weight
-            }
+          if fellBack {
+            cpuFallbackItems.append(
+              CPUFallbackItem(expertIndex: e, tokenIndices: [0], tokenWeights: [weight])
+            )
           }
         } else if !expertGateUpViews.isEmpty {
           try runFusedExpertOnDevice(
@@ -749,8 +763,17 @@ public struct Qwen4SparseMoE: Sendable {
         }
       }
 
-      if let cpuFallbackAccum {
-        let cpuView = try backend.uploadFloat32(cpuFallbackAccum, shape: hiddenStates.shape)
+      if !cpuFallbackItems.isEmpty, let offloadedSource {
+        if lazyHostInput == nil {
+          lazyHostInput = try backend.downloadFloat32(hiddenStates)
+        }
+        let cpuAccum = try runExpertsBatchOnCPUFallback(
+          items: cpuFallbackItems,
+          hiddenStates: lazyHostInput!,
+          seqLen: 1,
+          source: offloadedSource
+        )
+        let cpuView = try backend.uploadFloat32(cpuAccum, shape: hiddenStates.shape)
         defer { backend.release(cpuView.buffer) }
         try backend.elementwiseAdd(lhs: accumView, rhs: cpuView, output: accumView)
       }
@@ -771,8 +794,8 @@ public struct Qwen4SparseMoE: Sendable {
       }
     }
 
-    var lazyHostInput: [Float]?
-    var cpuFallbackAccum: [Float]?
+    var lazyHostInput: [Float]? = prefetchedHostInput
+    var cpuFallbackItems: [CPUFallbackItem] = []
 
     let orderedExperts: [(key: Int, value: [(token: Int, weight: Float)])]
     if let offloadedSource {
@@ -963,25 +986,13 @@ public struct Qwen4SparseMoE: Sendable {
             }
 
           case .cpuFallback:
-            if lazyHostInput == nil {
-              lazyHostInput = try backend.downloadFloat32(hiddenStates)
-            }
-            if cpuFallbackAccum == nil {
-              cpuFallbackAccum = [Float](repeating: 0, count: seqLen * hiddenSize)
-            }
-            for assignment in assignments {
-              let rowStart = assignment.token * hiddenSize
-              let row = Array(lazyHostInput![rowStart..<(rowStart + hiddenSize)])
-              let outRow = try runExpertOnCPUFallback(
+            cpuFallbackItems.append(
+              CPUFallbackItem(
                 expertIndex: e,
-                tokenRow: row,
-                source: offloadedSource
+                tokenIndices: assignments.map { $0.token },
+                tokenWeights: tokenWeights
               )
-              let w = assignment.weight
-              for d in 0..<hiddenSize {
-                cpuFallbackAccum![rowStart + d] += outRow[d] * w
-              }
-            }
+            )
           }
         } else if !expertGateUpViews.isEmpty {
           let (inView, ownsIn) = try makeInputView()
@@ -1122,8 +1133,19 @@ public struct Qwen4SparseMoE: Sendable {
       }
     }
 
-    if let cpuFallbackAccum {
-      let cpuView = try backend.uploadFloat32(cpuFallbackAccum, shape: hiddenStates.shape)
+    if !cpuFallbackItems.isEmpty, let offloadedSource {
+      // Prefill/Verify でも記録済み GPU ヒットウェーブを非同期送信し、CPU ミス実行と完全重複させる。
+      try backend.kickPendingWork()
+      if lazyHostInput == nil {
+        lazyHostInput = try backend.downloadFloat32(hiddenStates)
+      }
+      let cpuAccum = try runExpertsBatchOnCPUFallback(
+        items: cpuFallbackItems,
+        hiddenStates: lazyHostInput!,
+        seqLen: seqLen,
+        source: offloadedSource
+      )
+      let cpuView = try backend.uploadFloat32(cpuAccum, shape: hiddenStates.shape)
       defer { backend.release(cpuView.buffer) }
       try backend.elementwiseAdd(lhs: accumView, rhs: cpuView, output: accumView)
     }
@@ -1359,6 +1381,133 @@ public struct Qwen4SparseMoE: Sendable {
       backend: backend
     )
     return try backend.downloadFloat32(expertOutView)
+  }
+
+  private struct CPUFallbackItem {
+    let expertIndex: Int
+    let tokenIndices: [Int]
+    let tokenWeights: [Float]
+  }
+
+  // mmap ポインタから直接ゼロコピーで 8 コア SIMD8 並列実行するハイブリッド CPU フォールバック。
+  // 同一層内の全ミスエキスパートを 2 回のスレッドバリアのみでまとめて処理し、中間コピーをゼロにする。
+  private func runExpertsBatchOnCPUFallback(
+    items: [CPUFallbackItem],
+    hiddenStates: [Float],
+    seqLen: Int,
+    source: OffloadedExpertSource
+  ) throws -> [Float] {
+    var accum = [Float](repeating: 0, count: seqLen * hiddenSize)
+    let downRowBytes = try source.downFormat.byteCount(forElementCount: moeIntermediateSize)
+
+    var fastSucceeded = false
+    switch source.gateUpLayout {
+    case .split(let gKey, let uKey, let gFormat, let uFormat, let gSlice, let uSlice):
+      let gateRowBytes = try gFormat.byteCount(forElementCount: hiddenSize)
+      let upRowBytes = try uFormat.byteCount(forElementCount: hiddenSize)
+      try source.store.withTensorBytes(for: gKey) { gRaw in
+        try source.store.withTensorBytes(for: uKey) { uRaw in
+          try source.store.withTensorBytes(for: source.downKey) { dRaw in
+            guard
+              let gBase = gRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+              let uBase = uRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+              let dBase = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            else { return }
+            var jobs: [FastCPUQuantGEMM.ExpertJob] = []
+            jobs.reserveCapacity(items.count)
+            for item in items {
+              let e = item.expertIndex
+              jobs.append(
+                FastCPUQuantGEMM.ExpertJob(
+                  gatePtr: gBase.advanced(by: e * gSlice),
+                  upPtr: uBase.advanced(by: e * uSlice),
+                  downPtr: dBase.advanced(by: e * source.downSliceBytes),
+                  gateFormat: gFormat,
+                  upFormat: uFormat,
+                  downFormat: source.downFormat,
+                  gateRowBytes: gateRowBytes,
+                  upRowBytes: upRowBytes,
+                  downRowBytes: downRowBytes,
+                  tokenIndices: item.tokenIndices,
+                  tokenWeights: item.tokenWeights
+                )
+              )
+            }
+            fastSucceeded = FastCPUQuantGEMM.runMoEExpertsBatch(
+              jobs: jobs,
+              hiddenStates: hiddenStates,
+              seqLen: seqLen,
+              hiddenSize: hiddenSize,
+              moeIntermediateSize: moeIntermediateSize,
+              accum: &accum
+            )
+          }
+        }
+      }
+
+    case .fused(let guKey, let guFormat, let guSlice):
+      let rowBytes = try guFormat.byteCount(forElementCount: hiddenSize)
+      let halfBytes = moeIntermediateSize * rowBytes
+      try source.store.withTensorBytes(for: guKey) { guRaw in
+        try source.store.withTensorBytes(for: source.downKey) { dRaw in
+          guard
+            let guBase = guRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+            let dBase = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+          else { return }
+          var jobs: [FastCPUQuantGEMM.ExpertJob] = []
+          jobs.reserveCapacity(items.count)
+          for item in items {
+            let e = item.expertIndex
+            let eBase = guBase.advanced(by: e * guSlice)
+            jobs.append(
+              FastCPUQuantGEMM.ExpertJob(
+                gatePtr: eBase,
+                upPtr: eBase.advanced(by: halfBytes),
+                downPtr: dBase.advanced(by: e * source.downSliceBytes),
+                gateFormat: guFormat,
+                upFormat: guFormat,
+                downFormat: source.downFormat,
+                gateRowBytes: rowBytes,
+                upRowBytes: rowBytes,
+                downRowBytes: downRowBytes,
+                tokenIndices: item.tokenIndices,
+                tokenWeights: item.tokenWeights
+              )
+            )
+          }
+          fastSucceeded = FastCPUQuantGEMM.runMoEExpertsBatch(
+            jobs: jobs,
+            hiddenStates: hiddenStates,
+            seqLen: seqLen,
+            hiddenSize: hiddenSize,
+            moeIntermediateSize: moeIntermediateSize,
+            accum: &accum
+          )
+        }
+      }
+    }
+
+    if fastSucceeded {
+      return accum
+    }
+
+    // 非対応フォーマット時は既存の CPUBackend 参照経路へフォールバックする。
+    for item in items {
+      for (idx, tok) in item.tokenIndices.enumerated() {
+        let rowStart = tok * hiddenSize
+        let row = Array(hiddenStates[rowStart..<(rowStart + hiddenSize)])
+        let outRow = try runExpertOnCPUFallback(
+          expertIndex: item.expertIndex,
+          tokenRow: row,
+          source: source
+        )
+        let w = item.tokenWeights[idx]
+        for d in 0..<hiddenSize {
+          accum[rowStart + d] += outRow[d] * w
+        }
+      }
+    }
+    return accum
   }
 
   private func runExpertOnCPUFallback(

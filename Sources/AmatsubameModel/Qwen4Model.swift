@@ -255,6 +255,9 @@ public struct Qwen4Model: Sendable {
     }
   }
 
+  private static let profileEnabled: Bool =
+    ProcessInfo.processInfo.environment["AMATSUBAME_PROFILE"] == "1"
+
   public func makeCache(
     kvPrecision: KVStoragePrecision = .float32,
     kvPageSize: Int = 16
@@ -336,7 +339,7 @@ public struct Qwen4Model: Sendable {
       ? Array(repeating: Qwen4StepStateSnapshot(), count: seqLen)
       : []
 
-    let profile = ProcessInfo.processInfo.environment["AMATSUBAME_PROFILE"] == "1"
+    let profile = Self.profileEnabled
     var tPLE = 0.0
     var tHC = 0.0
     var tGDN = 0.0

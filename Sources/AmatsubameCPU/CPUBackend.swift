@@ -218,6 +218,39 @@ public final class CPUBackend: ComputeBackend, @unchecked Sendable {
       blockScales = try readAsFloat32Array(scaleView)
     }
 
+    // 非スケール付きの標準フォーマットはゼロコピー並列 SIMD8 融合カーネルで高速実行する。
+    if blockScales == nil {
+      let fastRan: Bool = {
+        lock.lock()
+        defer { lock.unlock() }
+        return box.bytes.withUnsafeBytes { raw in
+          guard let wBase = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+            return false
+          }
+          let wPtr = wBase.advanced(by: weight.byteOffset)
+          return x.withUnsafeBufferPointer { xBuf in
+            y.withUnsafeMutableBufferPointer { yBuf in
+              guard let xPtr = xBuf.baseAddress, let yPtr = yBuf.baseAddress else { return false }
+              return FastCPUQuantGEMM.matmul(
+                x: xPtr,
+                rows: rows,
+                inFeatures: inDim,
+                weights: wPtr,
+                outFeatures: outFeatures,
+                format: weight.quantFormat,
+                rowWeightBytes: rowWeightBytes,
+                output: yPtr
+              )
+            }
+          }
+        }
+      }()
+      if fastRan {
+        try writeFloat32Array(y, to: output)
+        return
+      }
+    }
+
     // 各出力行ごとにオンザフライでデクォンタイズし、巨大重み行列全体の FP32 展開を避ける。
     for o in 0..<outFeatures {
       let rowOffset = weight.byteOffset + o * rowWeightBytes
