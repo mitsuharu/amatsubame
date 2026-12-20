@@ -401,9 +401,10 @@ public struct Qwen4PLELayer: Sendable {
 
   // 単一行だけを mmap 済みシャードから読み出して FP32 へ展開する（O(1) 参照）。
   private func gatherRow(rowId: Int, into output: inout [Float], offset: Int) throws {
-    guard let shard = shardDescriptors.first(where: {
+    let matchedShard = shardDescriptors.first {
       rowId >= $0.startRow && rowId < ($0.startRow + $0.rowCount)
-    }) else {
+    }
+    guard let shard = matchedShard else {
       throw ModelError.invalidInputShape(
         component: "Qwen4PLELayer.gatherRow",
         expected: "valid ngram row index",
