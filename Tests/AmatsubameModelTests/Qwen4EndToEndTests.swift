@@ -1,0 +1,139 @@
+import AmatsubameCPU
+import AmatsubameCore
+import AmatsubameModel
+import AmatsubameWeights
+import Foundation
+import Testing
+
+@Suite("Tier 1 & 2: Tiny Qwen4 CPU End-to-End 推論とサンプラー")
+struct Qwen4EndToEndTests {
+  private func tinyFixtureDirectory() throws -> URL {
+    let base = try #require(Bundle.module.resourceURL)
+    return base.appendingPathComponent("Fixtures").appendingPathComponent("tiny-qwen4")
+  }
+
+  @Test("Tiny Qwen4 全 4 層の End-to-End 順伝播が PyTorch Golden ロジットと完全一致する")
+  func fullModelForwardMatchesPyTorchGolden() throws {
+    let dir = try tinyFixtureDirectory()
+    let configData = try Data(contentsOf: dir.appendingPathComponent("config.json"))
+    let config = try Qwen4Config.decode(from: configData)
+    let weights = try SafetensorsWeightStore(
+      url: dir.appendingPathComponent("model.safetensors")
+    )
+    let golden = try SafetensorsWeightStore(
+      url: dir.appendingPathComponent("golden.safetensors")
+    )
+
+    let backend = CPUBackend()
+    let model = try Qwen4Model(config: config, from: weights, backend: backend)
+
+    let inputIds = try GoldenParity.loadInt64Tensor(from: golden, name: "input_ids")
+    let expectedLogits = try golden.loadFloat32(for: "logits")
+    let expectedNextToken = try GoldenParity.loadInt64Tensor(
+      from: golden,
+      name: "next_token_id"
+    )[0]
+
+    // 1. 一括 Prefill による End-to-End ロジットの PyTorch Golden Parity
+    var fullCache: Qwen4Cache? = model.makeCache()
+    let actualLogits = try model.forward(inputIds: inputIds, cache: &fullCache)
+    #expect(fullCache?.processedTokens == inputIds.count)
+
+    let logitsParity = GoldenParity.compare(actualLogits, expectedLogits)
+    #expect(logitsParity.maxAbsError < 1e-4)
+    #expect(logitsParity.cosineSimilarity > 0.99999)
+
+    let lastStart = (inputIds.count - 1) * config.vocabSize
+    let lastLogits = Array(actualLogits[lastStart..<(lastStart + config.vocabSize)])
+    var rng = SeededGenerator(seed: 0)
+    let greedyToken = try TokenSampler.sample(
+      logits: lastLogits,
+      parameters: .greedy,
+      generator: &rng
+    )
+    #expect(greedyToken == expectedNextToken)
+
+    // 2. 分割 Prefill（前半 4 トークン）+ 逐次 1 トークン Decode（後半 4 トークン）の等価性検証
+    var splitCache: Qwen4Cache? = model.makeCache()
+    _ = try model.forward(inputIds: Array(inputIds[0..<4]), cache: &splitCache)
+    var lastSplitLogits: [Float] = []
+    for t in 4..<inputIds.count {
+      lastSplitLogits = try model.forwardLastTokenLogits(
+        inputIds: [inputIds[t]],
+        cache: &splitCache
+      )
+    }
+    #expect(splitCache?.processedTokens == inputIds.count)
+
+    let splitParity = GoldenParity.compare(lastSplitLogits, lastLogits)
+    #expect(splitParity.maxAbsError < 1e-4)
+    #expect(splitParity.cosineSimilarity > 0.999999)
+
+    // 3. 自己回帰 generate() による複数トークン生成と決定論性検証
+    var streamedTokens: [Int] = []
+    let generated = try model.generate(
+      promptTokens: inputIds,
+      maxNewTokens: 4,
+      parameters: .greedy,
+      stopTokenIds: [],
+      onToken: { streamedTokens.append($0) }
+    )
+    #expect(generated.count == 4)
+    #expect(generated == streamedTokens)
+    #expect(generated[0] == expectedNextToken)
+
+    // stopTokenIds に先頭トークンを指定すると 1 トークンで早期終了する
+    let earlyStopped = try model.generate(
+      promptTokens: inputIds,
+      maxNewTokens: 4,
+      parameters: .greedy,
+      stopTokenIds: [expectedNextToken]
+    )
+    #expect(earlyStopped == [expectedNextToken])
+  }
+
+  @Test("TokenSampler の Greedy・Top-K・Top-P・Min-P・決定論シード・不正パラメータを検証する")
+  func samplerStrategiesAndValidation() throws {
+    let logits: [Float] = [-2.0, 0.5, 3.0, 2.9, -5.0]
+
+    // Greedy
+    var g1 = SeededGenerator(seed: 123)
+    let greedy = try TokenSampler.sample(logits: logits, parameters: .greedy, generator: &g1)
+    #expect(greedy == 2)
+
+    // 同一シードは同一結果を返す（Top-K=2 なので 2 または 3 のみ選ばれる）
+    let stochastic = SamplingParameters(
+      temperature: 0.8,
+      topK: 2,
+      topP: 0.95,
+      minP: 0.05,
+      seed: 999
+    )
+    var s1 = SeededGenerator(seed: stochastic.seed)
+    var s2 = SeededGenerator(seed: stochastic.seed)
+    let drawn1 = try (0..<16).map { _ in
+      try TokenSampler.sample(logits: logits, parameters: stochastic, generator: &s1)
+    }
+    let drawn2 = try (0..<16).map { _ in
+      try TokenSampler.sample(logits: logits, parameters: stochastic, generator: &s2)
+    }
+    #expect(drawn1 == drawn2)
+    #expect(drawn1.allSatisfy { $0 == 2 || $0 == 3 })
+
+    // 不正なパラメータはエラーを返す
+    #expect(throws: ModelError.self) {
+      _ = try TokenSampler.sample(
+        logits: [],
+        parameters: .greedy,
+        generator: &g1
+      )
+    }
+    #expect(throws: ModelError.self) {
+      _ = try TokenSampler.sample(
+        logits: logits,
+        parameters: SamplingParameters(temperature: -0.1),
+        generator: &g1
+      )
+    }
+  }
+}
