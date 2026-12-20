@@ -25,6 +25,9 @@ public struct HyperConnection: Sendable {
   public let inputMixWeightDown: MatrixWeightView
   public let inputMixWeightUp: MatrixWeightView
   public let blockInjectWeight: MatrixWeightView?
+  // GGUF 結合重み（hc_*_down_inject [hcLowrank + hcCount, hcWidth]）がある場合は追加 VRAM ゼロで共有し、
+  // Decode 時に 1 回の linear で down と inject を同時計算する。
+  private let downInjectFusedWeight: MatrixWeightView?
 
   public var hcWidth: Int {
     hcCount * hiddenSize
@@ -50,13 +53,65 @@ public struct HyperConnection: Sendable {
       from: store,
       onto: backend
     )
-    self.inputMixWeightDown = try WeightLoader.loadMatrix(
-      named: "\(prefix).input_mix_weight_down.weight",
-      outFeatures: config.hcLowrank,
-      inFeatures: width,
-      from: store,
-      onto: backend
-    )
+
+    // GGUF 結合テンソル（hc_attn_down_inject / hc_ffn_down_inject）が利用可能なら 1 バッファへ読み込みゼロコピースライス共有する。
+    let fusedDownInjectKey: String?
+    if useCombine, prefix.hasSuffix(".attn_hyper_connection") {
+      let base = String(prefix.dropLast(".attn_hyper_connection".count))
+      fusedDownInjectKey = "\(base).gguf.hc_attn_down_inject.weight"
+    } else if useCombine, prefix.hasSuffix(".mlp_hyper_connection") {
+      let base = String(prefix.dropLast(".mlp_hyper_connection".count))
+      fusedDownInjectKey = "\(base).gguf.hc_ffn_down_inject.weight"
+    } else {
+      fusedDownInjectKey = nil
+    }
+
+    if let fusedKey = fusedDownInjectKey, store.metadata(for: fusedKey) != nil {
+      let fused = try WeightLoader.loadMatrix(
+        named: fusedKey,
+        outFeatures: config.hcLowrank + config.hcCount,
+        inFeatures: width,
+        from: store,
+        onto: backend
+      )
+      let rowBytes = try fused.quantFormat.byteCount(forElementCount: width)
+      self.downInjectFusedWeight = fused
+      self.inputMixWeightDown = try MatrixWeightView(
+        buffer: fused.buffer,
+        outFeatures: config.hcLowrank,
+        inFeatures: width,
+        quantFormat: fused.quantFormat,
+        byteOffset: fused.byteOffset
+      )
+      self.blockInjectWeight = try MatrixWeightView(
+        buffer: fused.buffer,
+        outFeatures: config.hcCount,
+        inFeatures: width,
+        quantFormat: fused.quantFormat,
+        byteOffset: fused.byteOffset + config.hcLowrank * rowBytes
+      )
+    } else {
+      self.downInjectFusedWeight = nil
+      self.inputMixWeightDown = try WeightLoader.loadMatrix(
+        named: "\(prefix).input_mix_weight_down.weight",
+        outFeatures: config.hcLowrank,
+        inFeatures: width,
+        from: store,
+        onto: backend
+      )
+      if useCombine {
+        self.blockInjectWeight = try WeightLoader.loadMatrix(
+          named: "\(prefix).block_inject_weight.weight",
+          outFeatures: config.hcCount,
+          inFeatures: width,
+          from: store,
+          onto: backend
+        )
+      } else {
+        self.blockInjectWeight = nil
+      }
+    }
+
     self.inputMixWeightUp = try WeightLoader.loadMatrix(
       named: "\(prefix).input_mix_weight_up.weight",
       outFeatures: width,
@@ -64,17 +119,6 @@ public struct HyperConnection: Sendable {
       from: store,
       onto: backend
     )
-    if useCombine {
-      self.blockInjectWeight = try WeightLoader.loadMatrix(
-        named: "\(prefix).block_inject_weight.weight",
-        outFeatures: config.hcCount,
-        inFeatures: width,
-        from: store,
-        onto: backend
-      )
-    } else {
-      self.blockInjectWeight = nil
-    }
   }
 
   // 埋め込みベクトル [seqLen, hiddenSize] を hcCount 回繰り返して [seqLen, hcCount * hiddenSize] へ展開する。
@@ -137,21 +181,53 @@ public struct HyperConnection: Sendable {
       output: normed
     )
 
-    // 2. 低ランク混合重みと残差注入重みの線形射影を先に連続投入（互いに独立のため GPU バリアなし並列）
-    let downRaw = try backend.allocateTensor(shape: try TensorShape([seqLen, hcLowrank]))
-    defer { backend.release(downRaw.buffer) }
-    try backend.linear(input: normed, weight: inputMixWeightDown, output: downRaw)
-
+    // 2. 低ランク混合重みと残差注入重みの線形射影
+    //    Decode (seqLen == 1) かつ結合重みがある場合は 1 回の linear で [1, 260] を一括計算し、
+    //    4 出力列の極小カーネル（1 WG / 46 SM 低占有率）を完全に排除する。
+    let downRaw: TensorView
     let injectRaw: TensorView?
-    if let injectWeight = blockInjectWeight {
-      let raw = try backend.allocateTensor(shape: try TensorShape([seqLen, hcCount]))
-      try backend.linear(input: normed, weight: injectWeight, output: raw)
-      injectRaw = raw
+    let fusedOutBuf: TensorView?
+    let ownsSeparateDown: Bool
+    if seqLen == 1, let fusedWeight = downInjectFusedWeight {
+      let combined = try backend.allocateTensor(
+        shape: try TensorShape([1, hcLowrank + hcCount])
+      )
+      try backend.linear(input: normed, weight: fusedWeight, output: combined)
+      fusedOutBuf = combined
+      ownsSeparateDown = false
+      downRaw = try TensorView(
+        buffer: combined.buffer,
+        shape: try TensorShape([1, hcLowrank]),
+        dtype: .float32,
+        byteOffset: combined.byteOffset
+      )
+      injectRaw = try TensorView(
+        buffer: combined.buffer,
+        shape: try TensorShape([1, hcCount]),
+        dtype: .float32,
+        byteOffset: combined.byteOffset + hcLowrank * 4
+      )
     } else {
-      injectRaw = nil
+      fusedOutBuf = nil
+      ownsSeparateDown = true
+      let dRaw = try backend.allocateTensor(shape: try TensorShape([seqLen, hcLowrank]))
+      try backend.linear(input: normed, weight: inputMixWeightDown, output: dRaw)
+      downRaw = dRaw
+      if let injectWeight = blockInjectWeight {
+        let raw = try backend.allocateTensor(shape: try TensorShape([seqLen, hcCount]))
+        try backend.linear(input: normed, weight: injectWeight, output: raw)
+        injectRaw = raw
+      } else {
+        injectRaw = nil
+      }
     }
     defer {
-      if let injectRaw { backend.release(injectRaw.buffer) }
+      if let fusedOutBuf {
+        backend.release(fusedOutBuf.buffer)
+      } else {
+        if ownsSeparateDown { backend.release(downRaw.buffer) }
+        if let injectRaw { backend.release(injectRaw.buffer) }
+      }
     }
 
     // 3. 融合単項カーネル: SiLU(downRaw / hcCount) と 2 * sigmoid(injectRaw / hcCount) を 1 バリアで並列実行
