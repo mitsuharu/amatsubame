@@ -299,8 +299,7 @@ struct AmatsubameCLI {
       throw WeightsError.noWeightsFound(path: "<missing model path>")
     }
 
-    let loadClock = ContinuousClock()
-    let loadStart = loadClock.now
+    let loadStart = ProcessInfo.processInfo.systemUptime
     let loaded = try loadModelAndConfig(
       path: path,
       plePath: plePath,
@@ -309,10 +308,7 @@ struct AmatsubameCLI {
       offloadSlabs: offloadSlabs,
       missStrategyName: missStrategyName
     )
-    let loadDuration = loadStart.duration(to: loadClock.now)
-    let loadMs =
-      Double(loadDuration.components.seconds) * 1000.0
-      + Double(loadDuration.components.attoseconds) / 1e15
+    let loadMs = max(0, (ProcessInfo.processInfo.systemUptime - loadStart) * 1000.0)
 
     let vocab = loaded.config.vocabSize
     let promptTokens = (0..<promptTokenCount).map { i in (i * 17 + 1) % vocab }

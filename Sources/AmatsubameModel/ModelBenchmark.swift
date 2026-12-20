@@ -100,7 +100,7 @@ public struct BenchmarkReport: Sendable, Codable, Equatable {
   }
 }
 
-// TTFT・Prefill/Decode tok/s・RSS・オフロード統計を単調クロック（ContinuousClock）で計測する。
+// TTFT・Prefill/Decode tok/s・RSS・オフロード統計を単調クロック（systemUptime）で計測する。
 public enum ModelBenchmark {
   public static func run(
     model: Qwen4Model,
@@ -118,14 +118,13 @@ public enum ModelBenchmark {
       _ = try model.forward(inputIds: config.promptTokens, cache: &warmupCache)
     }
 
-    let clock = ContinuousClock()
     var cache: Qwen4Cache? = model.makeCache()
     var rng = SeededGenerator(seed: 42)
     var generated: [Int] = []
     generated.reserveCapacity(config.decodeTokens)
 
     // 1. Prefill（TTFT）計測
-    let prefillStart = clock.now
+    let prefillStart = ProcessInfo.processInfo.systemUptime
     let prefillLogits = try model.forward(inputIds: config.promptTokens, cache: &cache)
     let vocab = model.config.vocabSize
     let lastStart = (config.promptTokens.count - 1) * vocab
@@ -135,12 +134,12 @@ public enum ModelBenchmark {
       parameters: .greedy,
       generator: &rng
     )
-    let prefillElapsed = prefillStart.duration(to: clock.now)
+    let ttftMs = max(0, (ProcessInfo.processInfo.systemUptime - prefillStart) * 1000.0)
     generated.append(currentToken)
 
     // 2. Decode ループ計測（残りの decodeTokens - 1 トークン）
     let remainingDecode = max(0, config.decodeTokens - 1)
-    let decodeStart = clock.now
+    let decodeStart = ProcessInfo.processInfo.systemUptime
     for _ in 0..<remainingDecode {
       let stepLogits = try model.forward(inputIds: [currentToken], cache: &cache)
       currentToken = try TokenSampler.sample(
@@ -150,10 +149,7 @@ public enum ModelBenchmark {
       )
       generated.append(currentToken)
     }
-    let decodeElapsed = decodeStart.duration(to: clock.now)
-
-    let ttftMs = durationToMs(prefillElapsed)
-    let decodeMs = durationToMs(decodeElapsed)
+    let decodeMs = max(0, (ProcessInfo.processInfo.systemUptime - decodeStart) * 1000.0)
     let prefillTPS = ttftMs > 0 ? (Double(config.promptTokens.count) / (ttftMs / 1000.0)) : 0
     let decodeTPS =
       (remainingDecode > 0 && decodeMs > 0)
@@ -186,11 +182,6 @@ public enum ModelBenchmark {
       offload: offloadManager.map { BenchmarkOffloadSummary(from: $0.stats()) },
       generatedTokens: generated
     )
-  }
-
-  private static func durationToMs(_ duration: Duration) -> Double {
-    let comps = duration.components
-    return Double(comps.seconds) * 1000.0 + Double(comps.attoseconds) / 1e15
   }
 
   // Linux の /proc/self/status から現在プロセスの VmRSS（バイト）を取得する。
