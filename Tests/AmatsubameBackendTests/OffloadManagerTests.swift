@@ -473,4 +473,70 @@ struct OffloadManagerTests {
     }
     #expect(seenOffsets.count == 4)
   }
+
+  @Test("hybridWarmupCPU fills free slabs then routes misses to CPU without evictions")
+  func testHybridWarmupCPUNoEviction() throws {
+    let backend = CPUBackend()
+    let slabBytes = 128
+    let policy = try OffloadPolicy(
+      totalVRAMBudgetBytes: 1024,
+      residentReserveBytes: 0,
+      expertSlabBytes: slabBytes,
+      expertSlabCount: 2,
+      missStrategy: .hybridWarmupCPU
+    )
+    let manager = try OffloadManager(policy: policy, backend: backend)
+    let payload = [UInt8](repeating: 0x2A, count: slabBytes)
+
+    // 空きスラブ 2 枚が埋まるまでは VRAM へ DMA 配置される
+    for e in 0..<2 {
+      let key = ExpertKey(layerIndex: 0, expertIndex: e)
+      try manager.withExpert(
+        key: key,
+        byteLength: slabBytes,
+        provideBytes: { upload in try payload.withUnsafeBytes(upload) },
+        body: { acquired in
+          guard case .vramSlab(_, _, _, _, _, let hit) = acquired else {
+            Issue.record("Expected VRAM allocation while free slabs exist")
+            return
+          }
+          #expect(!hit)
+        }
+      )
+    }
+
+    // 満杯後は既存スラブを追い出さず CPU フォールバックへ逃がす
+    let overflowKey = ExpertKey(layerIndex: 0, expertIndex: 2)
+    try manager.withExpert(
+      key: overflowKey,
+      byteLength: slabBytes,
+      provideBytes: { _ in Issue.record("Overflow miss must not DMA in hybridWarmupCPU") },
+      body: { acquired in
+        #expect(acquired == .cpuFallback(key: overflowKey))
+      }
+    )
+
+    // 先に温めたスラブ 0, 1 は追い出されずに VRAM ヒットし続ける
+    for e in 0..<2 {
+      let key = ExpertKey(layerIndex: 0, expertIndex: e)
+      try manager.withExpert(
+        key: key,
+        byteLength: slabBytes,
+        provideBytes: { _ in Issue.record("Warmed slab must remain resident") },
+        body: { acquired in
+          guard case .vramSlab(_, _, _, _, _, let hit) = acquired else {
+            Issue.record("Expected VRAM hit")
+            return
+          }
+          #expect(hit)
+        }
+      )
+    }
+
+    let stats = manager.stats()
+    #expect(stats.evictions == 0)
+    #expect(stats.cacheHits == 2)
+    #expect(stats.cacheMisses == 2)
+    #expect(stats.cpuFallbacks == 1)
+  }
 }

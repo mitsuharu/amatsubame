@@ -100,6 +100,10 @@ import Foundation
       try device.download(from: buffer, offset: offset, into: dest)
     }
 
+    public func kickPendingWork() throws {
+      try device.kickPendingWork()
+    }
+
     // MARK: - 基本演算プリミティブ（すべて SPIR-V Compute Shader で実行）
 
     public func rmsNorm(
@@ -668,6 +672,75 @@ import Foundation
     }
 
     // MARK: - Qwen4 固有複合カーネル（SPIR-V 実行）
+
+    public func scaledSilu(input: TensorView, scale: Float, output: TensorView) throws {
+      try dispatchUnary(
+        input: input, output: output, op: 3, scale: scale, postScale: 1.0, name: "scaledSilu")
+    }
+
+    public func scaledSigmoidScale(
+      input: TensorView,
+      preScale: Float,
+      postScale: Float,
+      output: TensorView
+    ) throws {
+      try dispatchUnary(
+        input: input, output: output, op: 4, scale: preScale, postScale: postScale,
+        name: "scaledSigmoidScale")
+    }
+
+    public func hyperConnectionSigmoidMulMean(
+      logits: TensorView,
+      normed: TensorView,
+      hcCount: Int,
+      output: TensorView
+    ) throws {
+      try requireFloat32(logits, operation: "hyperConnectionSigmoidMulMean.logits")
+      try requireFloat32(normed, operation: "hyperConnectionSigmoidMulMean.normed")
+      try requireFloat32(output, operation: "hyperConnectionSigmoidMulMean.output")
+      guard logits.shape == normed.shape else {
+        throw BackendError.shapeMismatch(
+          operation: "hyperConnectionSigmoidMulMean",
+          expected: "\(logits.shape)",
+          actual: "\(normed.shape)"
+        )
+      }
+      let seqLen = output.shape.dimensions[0]
+      let hiddenSize = output.shape.dimensions[1]
+      if seqLen == 0 || hiddenSize == 0 { return }
+
+      let lAlloc = try device.lookupAllocation(for: logits.buffer)
+      let nAlloc = try device.lookupAllocation(for: normed.buffer)
+      let yAlloc = try device.lookupAllocation(for: output.buffer)
+
+      struct HCMixReducePC {
+        let seqLen: UInt32
+        let hcCount: UInt32
+        let hiddenSize: UInt32
+        let logitsOffset: UInt32
+        let normedOffset: UInt32
+        let yOffset: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "hc_sigmoid_mul_reduce",
+        bindingCount: 3,
+        pushConstantSize: MemoryLayout<HCMixReducePC>.size
+      )
+      let pc = HCMixReducePC(
+        seqLen: UInt32(seqLen),
+        hcCount: UInt32(hcCount),
+        hiddenSize: UInt32(hiddenSize),
+        logitsOffset: UInt32(logits.byteOffset / 4),
+        normedOffset: UInt32(normed.byteOffset / 4),
+        yOffset: UInt32(output.byteOffset / 4)
+      )
+      try pipe.dispatch(
+        buffers: [lAlloc.buffer, nAlloc.buffer, yAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32((hiddenSize + 255) / 256),
+        groupCountY: UInt32(seqLen)
+      )
+    }
 
     public func hyperConnectionStreamMean(
       weighted: TensorView,
@@ -1283,6 +1356,80 @@ import Foundation
       return (indices, weights)
     }
 
+    public func moeRouterTopKAndHidden(
+      logits: TensorView,
+      hiddenStates: TensorView,
+      topK: Int,
+      normalizeWeights: Bool
+    ) throws -> (indices: [Int], weights: [Float], hidden: [Float]) {
+      try requireFloat32(logits, operation: "moeRouterTopKAndHidden.logits")
+      try requireFloat32(hiddenStates, operation: "moeRouterTopKAndHidden.hidden")
+      let numExperts = logits.shape.dimensions[logits.shape.rank - 1]
+      let seqLen = logits.shape.elementCount / max(numExperts, 1)
+      let k = min(topK, min(numExperts, 16))
+      guard seqLen > 0, k > 0 else { return ([], [], []) }
+
+      let packedCount = seqLen * 2 * k
+      let outBuf = try allocate(bytes: packedCount * MemoryLayout<UInt32>.stride, usage: .storage)
+      defer { release(outBuf) }
+
+      let lAlloc = try device.lookupAllocation(for: logits.buffer)
+      let oAlloc = try device.lookupAllocation(for: outBuf)
+
+      struct MoETopKPC {
+        let seqLen: UInt32
+        let numExperts: UInt32
+        let topK: UInt32
+        let normalizeWeights: UInt32
+        let logitsOffset: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "moe_topk",
+        bindingCount: 2,
+        pushConstantSize: MemoryLayout<MoETopKPC>.size
+      )
+      let pc = MoETopKPC(
+        seqLen: UInt32(seqLen),
+        numExperts: UInt32(numExperts),
+        topK: UInt32(k),
+        normalizeWeights: normalizeWeights ? 1 : 0,
+        logitsOffset: UInt32(logits.byteOffset / 4)
+      )
+      try pipe.dispatch(
+        buffers: [lAlloc.buffer, oAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32(seqLen),
+        writeBindingMask: (1 << 1)
+      )
+
+      var packed = [UInt32](repeating: 0, count: packedCount)
+      var hidden = [Float](repeating: 0, count: hiddenStates.shape.elementCount)
+      try packed.withUnsafeMutableBytes { packedDst in
+        try hidden.withUnsafeMutableBytes { hiddenDst in
+          try device.downloadPair(
+            firstBuffer: outBuf,
+            firstOffset: 0,
+            firstDest: packedDst,
+            secondBuffer: hiddenStates.buffer,
+            secondOffset: hiddenStates.byteOffset,
+            secondDest: hiddenDst
+          )
+        }
+      }
+
+      var indices = [Int](repeating: 0, count: seqLen * k)
+      var weights = [Float](repeating: 0, count: seqLen * k)
+      for row in 0..<seqLen {
+        let srcBase = row * 2 * k
+        let dstBase = row * k
+        for j in 0..<k {
+          indices[dstBase + j] = Int(packed[srcBase + j])
+          weights[dstBase + j] = Float(bitPattern: packed[srcBase + k + j])
+        }
+      }
+      return (indices, weights, hidden)
+    }
+
     public func concatMTPEmbedHidden(
       normEmbed: TensorView,
       normHidden: TensorView,
@@ -1334,6 +1481,7 @@ import Foundation
       output: TensorView,
       op: UInt32,
       scale: Float = 1.0,
+      postScale: Float = 1.0,
       name: String
     ) throws {
       try requireMatchingFloat32(input, output, operation: name)
@@ -1349,6 +1497,7 @@ import Foundation
         let xOffset: UInt32
         let yOffset: UInt32
         let scale: Float
+        let postScale: Float
       }
       let pipe = try pipelines.pipeline(
         named: "elementwise_unary",
@@ -1360,7 +1509,8 @@ import Foundation
         op: op,
         xOffset: UInt32(input.byteOffset / 4),
         yOffset: UInt32(output.byteOffset / 4),
-        scale: scale
+        scale: scale,
+        postScale: postScale
       )
       try pipe.dispatch(
         buffers: [xAlloc.buffer, yAlloc.buffer],

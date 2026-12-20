@@ -58,7 +58,8 @@ public final class ExpertLRUCache: @unchecked Sendable {
   public func acquire(
     key: ExpertKey,
     allocateOnMiss: Bool = true,
-    allowCPUFallback: Bool = false
+    allowCPUFallback: Bool = false,
+    allowEviction: Bool = true
   ) throws -> AcquireDecision {
     condition.lock()
     defer { condition.unlock() }
@@ -105,7 +106,7 @@ public final class ExpertLRUCache: @unchecked Sendable {
       if let freeIdx = freeSlots.popLast() {
         targetIdx = freeIdx
         evictedKey = nil
-      } else if let victim = evictLeastRecentlyUsedLocked() {
+      } else if allowEviction, let victim = evictLeastRecentlyUsedLocked() {
         targetIdx = victim.slotIndex
         evictedKey = victim.key
       } else {

@@ -1,0 +1,44 @@
+#version 450
+
+// Hyper-Connections 融合カーネル: sigmoid(upRaw) * normed のストリーム平均を 1 パスで計算する。
+// [seqLen, hcCount * hiddenSize] x 2 -> [seqLen, hiddenSize]
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer LogitsBuf {
+  float logitsData[];
+};
+layout(set = 0, binding = 1) readonly buffer NormedBuf {
+  float normedData[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint hcCount;
+  uint hiddenSize;
+  uint logitsOffset;
+  uint normedOffset;
+  uint yOffset;
+} pc;
+
+void main() {
+  uint d = gl_GlobalInvocationID.x;
+  uint t = gl_WorkGroupID.y;
+  if (d >= pc.hiddenSize || t >= pc.seqLen) {
+    return;
+  }
+
+  float sum = 0.0;
+  uint stride = pc.hcCount * pc.hiddenSize;
+  uint lBase = pc.logitsOffset + t * stride + d;
+  uint nBase = pc.normedOffset + t * stride + d;
+  for (uint s = 0u; s < pc.hcCount; ++s) {
+    uint off = s * pc.hiddenSize;
+    float u = logitsData[lBase + off];
+    float sig = 1.0 / (1.0 + exp(-u));
+    sum += sig * normedData[nBase + off];
+  }
+  yData[pc.yOffset + t * pc.hiddenSize + d] = sum / float(pc.hcCount);
+}

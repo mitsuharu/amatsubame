@@ -120,16 +120,24 @@ public final class OffloadManager: @unchecked Sendable {
   ) throws -> AcquiredExpert {
     let allocateOnMiss: Bool
     let allowCPUFallback: Bool
+    let allowEviction: Bool
     switch policy.missStrategy {
     case .dmaToVRAM:
       allocateOnMiss = true
       allowCPUFallback = false
+      allowEviction = true
     case .hybridCPUFallback:
       allocateOnMiss = false
       allowCPUFallback = true
+      allowEviction = false
     case .dmaWithCPUFallback:
       allocateOnMiss = true
       allowCPUFallback = true
+      allowEviction = true
+    case .hybridWarmupCPU:
+      allocateOnMiss = true
+      allowCPUFallback = true
+      allowEviction = false
     }
 
     return try acquireInternal(
@@ -137,6 +145,7 @@ public final class OffloadManager: @unchecked Sendable {
       byteLength: byteLength,
       allocateOnMiss: allocateOnMiss,
       allowCPUFallback: allowCPUFallback,
+      allowEviction: allowEviction,
       provideBytes: provideBytes
     )
   }
@@ -167,22 +176,31 @@ public final class OffloadManager: @unchecked Sendable {
   ) throws -> AcquiredExpert {
     let allocateOnMiss: Bool
     let allowCPUFallback: Bool
+    let allowEviction: Bool
     switch policy.missStrategy {
     case .dmaToVRAM:
       allocateOnMiss = true
       allowCPUFallback = false
+      allowEviction = true
     case .hybridCPUFallback:
       allocateOnMiss = false
       allowCPUFallback = true
+      allowEviction = false
     case .dmaWithCPUFallback:
       allocateOnMiss = true
       allowCPUFallback = true
+      allowEviction = true
+    case .hybridWarmupCPU:
+      allocateOnMiss = true
+      allowCPUFallback = true
+      allowEviction = false
     }
     return try acquireSegmentedInternal(
       key: key,
       byteLength: byteLength,
       allocateOnMiss: allocateOnMiss,
       allowCPUFallback: allowCPUFallback,
+      allowEviction: allowEviction,
       provideSegments: provideSegments
     )
   }
@@ -237,6 +255,7 @@ public final class OffloadManager: @unchecked Sendable {
     byteLength: Int,
     allocateOnMiss: Bool,
     allowCPUFallback: Bool,
+    allowEviction: Bool = true,
     provideBytes: ((UnsafeRawBufferPointer) throws -> Void) throws -> Void
   ) throws -> AcquiredExpert {
     guard byteLength >= 0 else {
@@ -252,7 +271,8 @@ public final class OffloadManager: @unchecked Sendable {
     let decision = try cache.acquire(
       key: key,
       allocateOnMiss: allocateOnMiss,
-      allowCPUFallback: allowCPUFallback
+      allowCPUFallback: allowCPUFallback,
+      allowEviction: allowEviction
     )
 
     switch decision {
@@ -310,6 +330,7 @@ public final class OffloadManager: @unchecked Sendable {
     byteLength: Int,
     allocateOnMiss: Bool,
     allowCPUFallback: Bool,
+    allowEviction: Bool = true,
     provideSegments: ((Int, UnsafeRawBufferPointer) throws -> Void) throws -> Void
   ) throws -> AcquiredExpert {
     guard byteLength >= 0 else {
@@ -325,7 +346,8 @@ public final class OffloadManager: @unchecked Sendable {
     let decision = try cache.acquire(
       key: key,
       allocateOnMiss: allocateOnMiss,
-      allowCPUFallback: allowCPUFallback
+      allowCPUFallback: allowCPUFallback,
+      allowEviction: allowEviction
     )
 
     switch decision {

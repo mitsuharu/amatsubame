@@ -137,58 +137,54 @@ public struct HyperConnection: Sendable {
       output: normed
     )
 
-    // 2. 低ランク混合重み: sigmoid(up(silu(down(normed) / hcCount)))（完全 GPU 実行・ホスト往復なし）
+    // 2. 低ランク混合重みと残差注入重みの線形射影を先に連続投入（互いに独立のため GPU バリアなし並列）
     let downRaw = try backend.allocateTensor(shape: try TensorShape([seqLen, hcLowrank]))
     defer { backend.release(downRaw.buffer) }
     try backend.linear(input: normed, weight: inputMixWeightDown, output: downRaw)
 
-    let downScaled = try backend.allocateTensor(shape: downRaw.shape)
-    defer { backend.release(downScaled.buffer) }
-    try backend.elementwiseScale(input: downRaw, scale: invHcCount, output: downScaled)
+    let injectRaw: TensorView?
+    if let injectWeight = blockInjectWeight {
+      let raw = try backend.allocateTensor(shape: try TensorShape([seqLen, hcCount]))
+      try backend.linear(input: normed, weight: injectWeight, output: raw)
+      injectRaw = raw
+    } else {
+      injectRaw = nil
+    }
+    defer {
+      if let injectRaw { backend.release(injectRaw.buffer) }
+    }
 
+    // 3. 融合単項カーネル: SiLU(downRaw / hcCount) と 2 * sigmoid(injectRaw / hcCount) を 1 バリアで並列実行
     let downAct = try backend.allocateTensor(shape: downRaw.shape)
     defer { backend.release(downAct.buffer) }
-    try backend.silu(input: downScaled, output: downAct)
+    try backend.scaledSilu(input: downRaw, scale: invHcCount, output: downAct)
 
+    let injectionWeights: TensorView?
+    if let injectRaw {
+      let weights = try backend.allocateTensor(shape: injectRaw.shape)
+      try backend.scaledSigmoidScale(
+        input: injectRaw,
+        preScale: invHcCount,
+        postScale: 2.0,
+        output: weights
+      )
+      injectionWeights = weights
+    } else {
+      injectionWeights = nil
+    }
+
+    // 4. up 射影 -> 融合 sigmoid(upRaw) * normed ストリーム平均（3 カーネルを 1 パス化）
     let upRaw = try backend.allocateTensor(shape: hyperInput.shape)
     defer { backend.release(upRaw.buffer) }
     try backend.linear(input: downAct, weight: inputMixWeightUp, output: upRaw)
 
-    let mixWeights = try backend.allocateTensor(shape: hyperInput.shape)
-    defer { backend.release(mixWeights.buffer) }
-    try backend.sigmoid(input: upRaw, output: mixWeights)
-
-    let weighted = try backend.allocateTensor(shape: hyperInput.shape)
-    defer { backend.release(weighted.buffer) }
-    try backend.elementwiseMul(lhs: mixWeights, rhs: normed, output: weighted)
-
-    // 3. hcCount ストリーム方向の平均で [seqLen, hiddenSize] を得る（Vulkan では GPU 実行）
     let mixedInput = try backend.allocateTensor(shape: try TensorShape([seqLen, hiddenSize]))
-    try backend.hyperConnectionStreamMean(
-      weighted: weighted,
+    try backend.hyperConnectionSigmoidMulMean(
+      logits: upRaw,
+      normed: normed,
       hcCount: hcCount,
       output: mixedInput
     )
-
-    // 4. 残差注入重み: 2 * sigmoid(block_inject_weight(normed) / hcCount)（完全 GPU 実行）
-    guard let injectWeight = blockInjectWeight else {
-      return HyperConnectionMixResult(mixedInput: mixedInput, injectionWeights: nil)
-    }
-
-    let injectRaw = try backend.allocateTensor(shape: try TensorShape([seqLen, hcCount]))
-    defer { backend.release(injectRaw.buffer) }
-    try backend.linear(input: normed, weight: injectWeight, output: injectRaw)
-
-    let injectScaled = try backend.allocateTensor(shape: injectRaw.shape)
-    defer { backend.release(injectScaled.buffer) }
-    try backend.elementwiseScale(input: injectRaw, scale: invHcCount, output: injectScaled)
-
-    let injectSig = try backend.allocateTensor(shape: injectRaw.shape)
-    defer { backend.release(injectSig.buffer) }
-    try backend.sigmoid(input: injectScaled, output: injectSig)
-
-    let injectionWeights = try backend.allocateTensor(shape: injectRaw.shape)
-    try backend.elementwiseScale(input: injectSig, scale: 2.0, output: injectionWeights)
     return HyperConnectionMixResult(
       mixedInput: mixedInput,
       injectionWeights: injectionWeights

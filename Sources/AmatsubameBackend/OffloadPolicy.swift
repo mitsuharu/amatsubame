@@ -22,6 +22,9 @@ public enum ExpertMissStrategy: String, Sendable, Hashable, CaseIterable {
   case hybridCPUFallback = "hybrid_cpu_fallback"
   // 通常は VRAM スラブへ DMA 転送するが、全スラブピン留め時のみ安全に CPU 実行へ逃がす。
   case dmaWithCPUFallback = "dma_with_cpu_fallback"
+  // 空きスラブがある間は VRAM へ配置してホット領域を温め、満杯後は退避・PCIe 転送を行わず
+  // 並列 SIMD CPU でミスエキスパートを直接実行する高速ハイブリッド戦略（12 GB VRAM 推奨）。
+  case hybridWarmupCPU = "hybrid_warmup_cpu"
 }
 
 // (layerIndex, expertIndex) で一意に識別される MoE エキスパートのキャッシュキー。

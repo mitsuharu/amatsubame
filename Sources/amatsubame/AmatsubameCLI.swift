@@ -71,9 +71,9 @@ struct AmatsubameCLI {
       \(AmatsubameInfo.name) \(AmatsubameInfo.version) (target: \(AmatsubameInfo.targetModel))
       Usage:
         amatsubame inspect <model-dir-or-gguf> [--ple <engram.gguf>] [--tensors]
-        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--backend cpu|vulkan|auto] [--offload-slabs N] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T]
-        amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--json]
-        amatsubame serve <model-dir-or-gguf> [--host 127.0.0.1] [--port 8080] [--backend cpu|vulkan|auto] [--offload-slabs N] [--kv-precision f32|f16|q8]
+        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--backend cpu|vulkan|auto] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T]
+        amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--json]
+        amatsubame serve <model-dir-or-gguf> [--host 127.0.0.1] [--port 8080] [--backend cpu|vulkan|auto] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8]
         amatsubame --version
         amatsubame --help
       """
@@ -140,7 +140,7 @@ struct AmatsubameCLI {
     var promptArg: String?
     var backendName = "cpu"
     var offloadSlabs: Int?
-    var missStrategyName = "dma-fallback"
+    var missStrategyName = "hybrid-warmup"
     var maxTokens = 16
     var temperature: Float = 0.0
     var topK = 20
@@ -316,7 +316,7 @@ struct AmatsubameCLI {
     var configPath: String?
     var backendName = "auto"
     var offloadSlabs: Int?
-    var missStrategyName = "dma-fallback"
+    var missStrategyName = "hybrid-warmup"
     var promptTokenCount = 8
     var decodeTokenCount = 8
     var warmupRuns = 1
@@ -432,7 +432,7 @@ struct AmatsubameCLI {
     var modelName: String?
     var backendName = "auto"
     var offloadSlabs: Int?
-    var missStrategyName = "dma-fallback"
+    var missStrategyName = "hybrid-warmup"
     var kvPrecision: KVStoragePrecision = .float32
     var kvPageSize = 16
 
@@ -676,9 +676,10 @@ struct AmatsubameCLI {
       case "dma": strategy = .dmaToVRAM
       case "hybrid": strategy = .hybridCPUFallback
       case "dma-fallback": strategy = .dmaWithCPUFallback
+      case "hybrid-warmup": strategy = .hybridWarmupCPU
       default:
         throw ModelError.invalidSamplingParameter(
-          "Unknown --miss-strategy '\(missStrategyName)'. Use dma, hybrid, or dma-fallback."
+          "Unknown --miss-strategy '\(missStrategyName)'. Use dma, hybrid, dma-fallback, or hybrid-warmup."
         )
       }
       let policy = try OffloadPolicy(
