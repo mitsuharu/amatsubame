@@ -8,10 +8,16 @@ import Foundation
 public struct GenerationEvent: Sendable, Equatable {
   public let reasoningDelta: String?
   public let contentDelta: String?
+  public let toolCallDelta: OpenAIToolCallDelta?
 
-  public init(reasoningDelta: String? = nil, contentDelta: String? = nil) {
+  public init(
+    reasoningDelta: String? = nil,
+    contentDelta: String? = nil,
+    toolCallDelta: OpenAIToolCallDelta? = nil
+  ) {
     self.reasoningDelta = reasoningDelta
     self.contentDelta = contentDelta
+    self.toolCallDelta = toolCallDelta
   }
 }
 
@@ -21,19 +27,22 @@ public struct GenerationSummary: Sendable, Equatable {
   public let finishReason: String
   public let fullReasoning: String?
   public let fullContent: String
+  public let toolCalls: [OpenAIToolCall]
 
   public init(
     promptTokens: Int,
     completionTokens: Int,
     finishReason: String,
     fullReasoning: String?,
-    fullContent: String
+    fullContent: String,
+    toolCalls: [OpenAIToolCall] = []
   ) {
     self.promptTokens = promptTokens
     self.completionTokens = completionTokens
     self.finishReason = finishReason
     self.fullReasoning = fullReasoning
     self.fullContent = fullContent
+    self.toolCalls = toolCalls
   }
 }
 
@@ -144,10 +153,21 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     }
 
     let effort = try request.reasoningEffort.map { raw -> ReasoningEffort in
-      guard let parsed = ReasoningEffort(rawValue: raw.lowercased()) else {
+      let lowered = raw.lowercased()
+      if lowered == "medium" {
+        // OpenAI SDK / DeepSeek Harness が送る "medium" は Qwen4 の "high" へ互換マップする。
+        return .high
+      }
+      guard let parsed = ReasoningEffort(rawValue: lowered) else {
         throw ModelError.invalidSamplingParameter("Invalid reasoning_effort '\(raw)'.")
       }
       return parsed
+    }
+
+    let toolsDisabled = (request.toolChoice == .string("none"))
+    let activeTools: [OpenAITool] = toolsDisabled ? [] : (request.tools ?? [])
+    let toolDefs: [ChatToolDefinition] = activeTools.map { tool in
+      ChatToolDefinition(name: tool.function.name, schemaJSON: tool.compactJSONString())
     }
 
     let promptTokens: [Int]
@@ -155,10 +175,20 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     if let tokenizer {
       let messages: [ChatMessage] = request.messages.map { msg in
         let role = ChatRole(rawValue: msg.role.lowercased()) ?? .user
+        let calls = msg.toolCalls?.map { tc in
+          ChatToolCall(
+            id: tc.id,
+            name: tc.function.name,
+            argumentsJSON: tc.function.arguments
+          )
+        }
         return ChatMessage(
           role: role,
           content: msg.content,
-          reasoningContent: msg.reasoningContent
+          reasoningContent: msg.reasoningContent,
+          toolCalls: calls,
+          toolCallId: msg.toolCallId,
+          name: msg.name
         )
       }
       let resolvedEffort = try chatEncoder.resolveReasoningEffort(
@@ -168,6 +198,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       startsInsideThink = (resolvedEffort != .off)
       promptTokens = try chatEncoder.renderTokens(
         messages: messages,
+        tools: toolDefs,
         using: tokenizer,
         addGenerationPrompt: true,
         enableThinking: request.enableThinking,
@@ -182,7 +213,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       promptTokens = bytes.isEmpty ? [1] : bytes.map { Int($0) % vocab }
     }
 
-    let maxNewTokens = max(1, request.maxTokens ?? 256)
+    let maxNewTokens = max(1, request.resolvedMaxTokens ?? 256)
     let params = SamplingParameters(
       temperature: request.temperature ?? 0.0,
       topK: request.topK ?? 20,
@@ -207,11 +238,43 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     var cache: Qwen4Cache? = model.makeCache(kvPrecision: kvPrecision, kvPageSize: kvPageSize)
     var rng = SeededGenerator(seed: params.seed)
     var parser = ReasoningContentParser(startsInsideThink: startsInsideThink)
+    let parseToolCalls = !activeTools.isEmpty
+    var toolParser = ToolCallStreamParser(tools: activeTools)
     var fullReasoning = ""
     var fullContent = ""
+    var collectedToolCalls: [OpenAIToolCall] = []
     var completionTokens = 0
     var finishReason = "length"
     var cancelled = false
+
+    func emitContentChunk(_ text: String) throws -> Bool {
+      if parseToolCalls {
+        for tcChunk in toolParser.push(text) {
+          if let c = tcChunk.content {
+            fullContent += c
+            if !(try onEvent(GenerationEvent(contentDelta: c))) { return false }
+          }
+          if let call = tcChunk.toolCall {
+            let callIndex = collectedToolCalls.count
+            collectedToolCalls.append(call)
+            let delta = OpenAIToolCallDelta(
+              index: callIndex,
+              id: call.id,
+              type: call.type,
+              function: OpenAIFunctionCallDelta(
+                name: call.function.name,
+                arguments: call.function.arguments
+              )
+            )
+            if !(try onEvent(GenerationEvent(toolCallDelta: delta))) { return false }
+          }
+        }
+        return true
+      } else {
+        fullContent += text
+        return try onEvent(GenerationEvent(contentDelta: text))
+      }
+    }
 
     let prefillStart = ProcessInfo.processInfo.systemUptime
     let prefillLogits = try model.forward(inputIds: promptTokens, cache: &cache)
@@ -243,14 +306,20 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
 
       let chunks = parser.push(piece)
       for chunk in chunks {
-        if let r = chunk.reasoning { fullReasoning += r }
-        if let c = chunk.content { fullContent += c }
-        let keepGoing = try onEvent(
-          GenerationEvent(reasoningDelta: chunk.reasoning, contentDelta: chunk.content)
-        )
-        if !keepGoing {
-          cancelled = true
-          break
+        if let r = chunk.reasoning {
+          fullReasoning += r
+          let keepGoing = try onEvent(GenerationEvent(reasoningDelta: r))
+          if !keepGoing {
+            cancelled = true
+            break
+          }
+        }
+        if let c = chunk.content {
+          let keepGoing = try emitContentChunk(c)
+          if !keepGoing {
+            cancelled = true
+            break
+          }
         }
       }
       if cancelled {
@@ -292,12 +361,40 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
 
     if !cancelled {
       for chunk in parser.flush() {
-        if let r = chunk.reasoning { fullReasoning += r }
-        if let c = chunk.content { fullContent += c }
-        _ = try onEvent(
-          GenerationEvent(reasoningDelta: chunk.reasoning, contentDelta: chunk.content)
-        )
+        if let r = chunk.reasoning {
+          fullReasoning += r
+          _ = try onEvent(GenerationEvent(reasoningDelta: r))
+        }
+        if let c = chunk.content {
+          _ = try emitContentChunk(c)
+        }
       }
+      if parseToolCalls {
+        for tcChunk in toolParser.flush() {
+          if let c = tcChunk.content {
+            fullContent += c
+            _ = try onEvent(GenerationEvent(contentDelta: c))
+          }
+          if let call = tcChunk.toolCall {
+            let callIndex = collectedToolCalls.count
+            collectedToolCalls.append(call)
+            let delta = OpenAIToolCallDelta(
+              index: callIndex,
+              id: call.id,
+              type: call.type,
+              function: OpenAIFunctionCallDelta(
+                name: call.function.name,
+                arguments: call.function.arguments
+              )
+            )
+            _ = try onEvent(GenerationEvent(toolCallDelta: delta))
+          }
+        }
+      }
+    }
+
+    if !cancelled && !collectedToolCalls.isEmpty && finishReason == "stop" {
+      finishReason = "tool_calls"
     }
 
     return GenerationSummary(
@@ -305,7 +402,8 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       completionTokens: completionTokens,
       finishReason: finishReason,
       fullReasoning: fullReasoning.isEmpty ? nil : fullReasoning,
-      fullContent: fullContent
+      fullContent: fullContent,
+      toolCalls: collectedToolCalls
     )
   }
 }

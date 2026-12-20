@@ -58,6 +58,8 @@ struct AmatsubameCLI {
         FileHandle.standardError.write(Data("error: \(error)\n".utf8))
         exit(1)
       }
+    case "dsh-config":
+      runDSHConfig(arguments: Array(args.dropFirst()))
     default:
       FileHandle.standardError.write(Data("error: unknown command '\(args[0])'\n".utf8))
       printUsage()
@@ -74,6 +76,7 @@ struct AmatsubameCLI {
         amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--backend cpu|vulkan|auto] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T]
         amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--json]
         amatsubame serve <model-dir-or-gguf> [--host 127.0.0.1] [--port 8080] [--backend cpu|vulkan|auto] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8]
+        amatsubame dsh-config [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
         amatsubame --version
         amatsubame --help
       """
@@ -516,9 +519,46 @@ struct AmatsubameCLI {
       "  model: \(resolvedId) (backend: \(engine.backendDescription), kv: \(kvPrecision.rawValue))"
     )
     print(
-      "  endpoints: GET /, GET /api/metrics, GET /health, GET /v1/models, POST /v1/chat/completions"
+      "  endpoints: GET /, GET /api/metrics, GET /api/harness/dsh-config, GET /health, GET /v1/models, POST /v1/chat/completions"
     )
     server.runLoop()
+  }
+
+  private static func runDSHConfig(arguments: [String]) {
+    var host = "127.0.0.1"
+    var port: UInt16 = 8080
+    var model = "Qwen4-35B-A3B-UD-Q4_K_M"
+    var providerKey = "amatsubame-local"
+    var idx = 0
+    while idx < arguments.count {
+      switch arguments[idx] {
+      case "--host":
+        idx += 1
+        if idx < arguments.count { host = arguments[idx] }
+      case "--port":
+        idx += 1
+        if idx < arguments.count, let p = UInt16(arguments[idx]) { port = p }
+      case "--model":
+        idx += 1
+        if idx < arguments.count { model = arguments[idx] }
+      case "--provider":
+        idx += 1
+        if idx < arguments.count { providerKey = arguments[idx] }
+      default:
+        break
+      }
+      idx += 1
+    }
+    let cfg = DeepSeekHarnessConfig.generate(
+      host: host,
+      port: port,
+      modelId: model,
+      providerKey: providerKey
+    )
+    print(cfg.yaml)
+    print("")
+    print("# 環境変数設定（ローカルサーバーのため任意の値で動作）")
+    print(cfg.shellExport)
   }
 
   private struct LoadedModel {
