@@ -173,3 +173,69 @@ public struct Float16Bits: Sendable, Hashable, Equatable {
     return Float(bitPattern: sign | (biasedExp << 23) | (mant << 13))
   }
 }
+
+// OCP FP8 E4M3FN（1 sign, 4 exp bias=7, 3 mant, 最大有限値 448.0, 0x7F/0xFF=NaN）。
+// 公式 Qwen/Qwen4-35B-A3B-FP8 および NVIDIA Ada Lovelace（RTX 4070）の FP8 表現に準拠する。
+public struct FP8E4M3Bits: Sendable, Hashable {
+  public static let maxFiniteValue: Float = 448.0
+
+  public let bitPattern: UInt8
+
+  public init(bitPattern: UInt8) {
+    self.bitPattern = bitPattern
+  }
+
+  public init(_ value: Float) {
+    if value.isNaN {
+      self.bitPattern = 0x7F
+      return
+    }
+    let signBit: UInt8 = value.sign == .minus ? 0x80 : 0x00
+    let mag = abs(value)
+    if mag == 0 {
+      self.bitPattern = signBit
+      return
+    }
+    if mag >= Self.maxFiniteValue {
+      self.bitPattern = signBit | 0x7E
+      return
+    }
+
+    var bestCode: UInt8 = 0
+    var bestErr = mag
+    for code: UInt8 in 1...0x7E {
+      let candidate = Self.decodeMagnitude(code)
+      let err = abs(mag - candidate)
+      if err < bestErr {
+        bestErr = err
+        bestCode = code
+      }
+    }
+    self.bitPattern = signBit | bestCode
+  }
+
+  public var floatValue: Float {
+    let sign: Float = (bitPattern & 0x80) != 0 ? -1.0 : 1.0
+    let unsigned = bitPattern & 0x7F
+    if unsigned == 0x7F {
+      return Float.nan
+    }
+    return sign * Self.decodeMagnitude(unsigned)
+  }
+
+  private static func decodeMagnitude(_ unsignedBits: UInt8) -> Float {
+    let expBits = Int((unsignedBits >> 3) & 0x0F)
+    let mantBits = Int(unsignedBits & 0x07)
+    if expBits == 0 {
+      return Float(mantBits) / 512.0
+    }
+    let expShift = expBits - 7
+    let scale: Float
+    if expShift >= 0 {
+      scale = Float(1 << expShift)
+    } else {
+      scale = 1.0 / Float(1 << (-expShift))
+    }
+    return scale * (1.0 + Float(mantBits) * 0.125)
+  }
+}
