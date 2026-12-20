@@ -73,7 +73,7 @@ struct AmatsubameCLI {
         amatsubame inspect <model-dir-or-gguf> [--ple <engram.gguf>] [--tensors]
         amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--backend cpu|vulkan|auto] [--offload-slabs N] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T]
         amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--kv-precision f32|f16|q8] [--json]
-        amatsubame serve <model-dir-or-gguf> [--host 127.0.0.1] [--port 8080] [--backend cpu|vulkan|auto] [--offload-slabs N]
+        amatsubame serve <model-dir-or-gguf> [--host 127.0.0.1] [--port 8080] [--backend cpu|vulkan|auto] [--offload-slabs N] [--kv-precision f32|f16|q8]
         amatsubame --version
         amatsubame --help
       """
@@ -423,6 +423,8 @@ struct AmatsubameCLI {
     var backendName = "auto"
     var offloadSlabs: Int?
     var missStrategyName = "dma-fallback"
+    var kvPrecision: KVStoragePrecision = .float32
+    var kvPageSize = 16
 
     var idx = 0
     while idx < arguments.count {
@@ -452,6 +454,16 @@ struct AmatsubameCLI {
       case "--miss-strategy":
         idx += 1
         if idx < arguments.count { missStrategyName = arguments[idx].lowercased() }
+      case "--kv-precision":
+        idx += 1
+        if idx < arguments.count,
+          let parsed = KVStoragePrecision(rawValue: arguments[idx].lowercased())
+        {
+          kvPrecision = parsed
+        }
+      case "--kv-page-size":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]) { kvPageSize = max(1, v) }
       default:
         if modelPath == nil {
           modelPath = arg
@@ -478,7 +490,10 @@ struct AmatsubameCLI {
     let engine = Qwen4ChatEngine(
       modelId: resolvedId,
       model: loaded.model,
-      tokenizer: tokenizer
+      tokenizer: tokenizer,
+      offloadManager: loaded.offloadManager,
+      kvPrecision: kvPrecision,
+      kvPageSize: kvPageSize
     )
     let router = OpenAIRouter(engine: engine)
     let server = try OpenAIHTTPServer(host: host, port: port, router: router)
@@ -486,8 +501,13 @@ struct AmatsubameCLI {
     print(
       "amatsubame OpenAI-compatible server listening on http://\(server.host):\(server.actualPort)"
     )
-    print("  model: \(resolvedId) (backend: \(engine.backendDescription))")
-    print("  endpoints: GET /health, GET /v1/models, POST /v1/chat/completions")
+    print("  web gui: http://\(server.host):\(server.actualPort)/")
+    print(
+      "  model: \(resolvedId) (backend: \(engine.backendDescription), kv: \(kvPrecision.rawValue))"
+    )
+    print(
+      "  endpoints: GET /, GET /api/metrics, GET /health, GET /v1/models, POST /v1/chat/completions"
+    )
     server.runLoop()
   }
 

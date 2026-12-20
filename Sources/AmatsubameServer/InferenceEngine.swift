@@ -1,3 +1,4 @@
+import AmatsubameBackend
 import AmatsubameCore
 import AmatsubameModel
 import AmatsubameTokenizer
@@ -46,6 +47,14 @@ public protocol ChatInferenceBackend: Sendable {
     request: ChatCompletionRequest,
     onEvent: (GenerationEvent) throws -> Bool
   ) throws -> GenerationSummary
+
+  func metricsSnapshot() -> ServerMetricsSnapshot
+}
+
+extension ChatInferenceBackend {
+  public func metricsSnapshot() -> ServerMetricsSnapshot {
+    ServerMetricsSnapshot(model: modelId, backend: backendDescription)
+  }
 }
 
 // Qwen4Model + BPETokenizer + Qwen4ChatEncoder を統合する本番チャット推論エンジン。
@@ -56,18 +65,74 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
 
   private let model: Qwen4Model
   private let tokenizer: BPETokenizer?
+  private let offloadManager: OffloadManager?
+  private let kvPrecision: KVStoragePrecision
+  private let kvPageSize: Int
   private let chatEncoder = Qwen4ChatEncoder()
   private let inferenceLock = NSLock()
+  private let metricsLock = NSLock()
+
+  private var totalRequests = 0
+  private var totalPromptTokens = 0
+  private var totalCompletionTokens = 0
+  private var lastTTFTMs: Double = 0
+  private var lastDecodeTokensPerSec: Double = 0
+  private var lastKVCacheBytes: UInt64 = 0
+  private var lastSparseStats: SparseAttentionStats?
 
   public init(
     modelId: String,
     model: Qwen4Model,
-    tokenizer: BPETokenizer? = nil
+    tokenizer: BPETokenizer? = nil,
+    offloadManager: OffloadManager? = nil,
+    kvPrecision: KVStoragePrecision = .float32,
+    kvPageSize: Int = 16
   ) {
     self.modelId = modelId
     self.backendDescription = model.backend.capabilities.deviceName
     self.model = model
     self.tokenizer = tokenizer
+    self.offloadManager = offloadManager
+    self.kvPrecision = kvPrecision
+    self.kvPageSize = max(1, kvPageSize)
+  }
+
+  public func metricsSnapshot() -> ServerMetricsSnapshot {
+    let caps = model.backend.capabilities
+    let tier: String
+    switch caps.maxKernelTier {
+    case .baselineCompute: tier = "baseline_compute"
+    case .cooperativeMatrix: tier = "cooperative_matrix"
+    case .nativeFP8: tier = "native_fp8"
+    case .nativeFP4: tier = "native_fp4"
+    }
+
+    metricsLock.lock()
+    let reqs = totalRequests
+    let pToks = totalPromptTokens
+    let cToks = totalCompletionTokens
+    let ttft = lastTTFTMs
+    let tps = lastDecodeTokensPerSec
+    let kvBytes = lastKVCacheBytes
+    let sparse = lastSparseStats
+    metricsLock.unlock()
+
+    return ServerMetricsSnapshot(
+      model: modelId,
+      backend: backendDescription,
+      kernelTier: tier,
+      vramBytes: caps.vramBytes,
+      hostRSSBytes: ModelBenchmark.readHostRSSBytes(),
+      kvPrecision: kvPrecision.rawValue,
+      lastKVCacheBytes: kvBytes,
+      totalRequests: reqs,
+      totalPromptTokens: pToks,
+      totalCompletionTokens: cToks,
+      lastTTFTMs: ttft,
+      lastDecodeTokensPerSec: tps,
+      offload: offloadManager.map { ServerOffloadMetrics(from: $0.stats()) },
+      sparse: sparse.map { ServerSparseMetrics(from: $0) }
+    )
   }
 
   public func streamChatCompletion(
@@ -139,7 +204,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     inferenceLock.lock()
     defer { inferenceLock.unlock() }
 
-    var cache: Qwen4Cache? = model.makeCache()
+    var cache: Qwen4Cache? = model.makeCache(kvPrecision: kvPrecision, kvPageSize: kvPageSize)
     var rng = SeededGenerator(seed: params.seed)
     var parser = ReasoningContentParser(startsInsideThink: startsInsideThink)
     var fullReasoning = ""
@@ -148,7 +213,9 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     var finishReason = "length"
     var cancelled = false
 
+    let prefillStart = ProcessInfo.processInfo.systemUptime
     let prefillLogits = try model.forward(inputIds: promptTokens, cache: &cache)
+    let ttftMs = max(0, (ProcessInfo.processInfo.systemUptime - prefillStart) * 1000.0)
     let vocab = model.config.vocabSize
     let lastStart = (promptTokens.count - 1) * vocab
     var nextToken = try TokenSampler.sample(
@@ -156,6 +223,9 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       parameters: params,
       generator: &rng
     )
+
+    let decodeStart = ProcessInfo.processInfo.systemUptime
+    var decodeStepCount = 0
 
     for step in 0..<maxNewTokens {
       if stopIds.contains(nextToken) {
@@ -195,6 +265,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
 
       if step + 1 < maxNewTokens {
         let stepLogits = try model.forward(inputIds: [nextToken], cache: &cache)
+        decodeStepCount += 1
         nextToken = try TokenSampler.sample(
           logits: stepLogits,
           parameters: params,
@@ -202,6 +273,22 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
         )
       }
     }
+
+    let decodeElapsed = max(0, ProcessInfo.processInfo.systemUptime - decodeStart)
+    let decodeTPS: Double =
+      (decodeStepCount > 0 && decodeElapsed > 0)
+      ? Double(decodeStepCount) / decodeElapsed
+      : (completionTokens > 0 && ttftMs > 0 ? Double(completionTokens) / (ttftMs / 1000.0) : 0)
+
+    metricsLock.lock()
+    totalRequests += 1
+    totalPromptTokens += promptTokens.count
+    totalCompletionTokens += completionTokens
+    lastTTFTMs = ttftMs
+    lastDecodeTokensPerSec = decodeTPS
+    lastKVCacheBytes = UInt64(cache?.totalKVCacheBytes ?? 0)
+    lastSparseStats = cache?.totalSparseAttentionStats
+    metricsLock.unlock()
 
     if !cancelled {
       for chunk in parser.flush() {
