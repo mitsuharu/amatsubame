@@ -224,6 +224,42 @@ public enum FastCPUQuantGEMM {
     }
   }
 
+  // 層ごとのヒープ確保・ゼロ初期化（1 トークンあたり ~400 回）をゼロにする再利用スクラッチプール。
+  private final class MoEScratch: @unchecked Sendable {
+    var flatJobs: [FlatExpertJob] = []
+    var cJobs: [amatsubame_moe_job_c] = []
+    var flatTokenIndices: [Int] = []
+    var flatTokenIndices32: [Int32] = []
+    var flatTokenWeights: [Float] = []
+    var gatheredInputs: [Float] = []
+    var acts: [Float] = []
+    var hiddenQ8K: [amatsubame_q8_k_block] = []
+    var gatheredQ8K: [amatsubame_q8_k_block] = []
+    var actsQ8K: [amatsubame_q8_k_block] = []
+  }
+
+  private final class ScratchPool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pool: [MoEScratch] = []
+
+    func acquire() -> MoEScratch {
+      lock.lock()
+      let item = pool.popLast()
+      lock.unlock()
+      return item ?? MoEScratch()
+    }
+
+    func release(_ item: MoEScratch) {
+      lock.lock()
+      if pool.count < 8 {
+        pool.append(item)
+      }
+      lock.unlock()
+    }
+  }
+
+  private static let scratchPool = ScratchPool()
+
   public static var isAVX2Enabled: Bool {
     amatsubame_simd_has_avx2() != 0
   }
@@ -257,10 +293,12 @@ public enum FastCPUQuantGEMM {
       }
     }
 
-    var flatJobs: [FlatExpertJob] = []
-    flatJobs.reserveCapacity(expertCount)
-    var flatTokenIndices: [Int] = []
-    var flatTokenWeights: [Float] = []
+    let scratch = scratchPool.acquire()
+    defer { scratchPool.release(scratch) }
+
+    scratch.flatJobs.removeAll(keepingCapacity: true)
+    scratch.flatTokenIndices.removeAll(keepingCapacity: true)
+    scratch.flatTokenWeights.removeAll(keepingCapacity: true)
     var totalActElems = 0
     var totalActRows = 0
     var totalGatherElems = 0
@@ -269,15 +307,15 @@ public enum FastCPUQuantGEMM {
     for i in 0..<expertCount {
       let j = jobs[i]
       let bCount = j.tokenIndices.count
-      let tokOff = flatTokenIndices.count
-      flatTokenIndices.append(contentsOf: j.tokenIndices)
-      flatTokenWeights.append(contentsOf: j.tokenWeights)
+      let tokOff = scratch.flatTokenIndices.count
+      scratch.flatTokenIndices.append(contentsOf: j.tokenIndices)
+      scratch.flatTokenWeights.append(contentsOf: j.tokenWeights)
       let gOff = bCount > 1 ? totalGatherElems : -1
       if bCount > 1 {
         totalGatherElems += bCount * hiddenSize
         totalGatherRows += bCount
       }
-      flatJobs.append(
+      scratch.flatJobs.append(
         FlatExpertJob(
           gateAddr: UInt(bitPattern: j.gatePtr),
           upAddr: UInt(bitPattern: j.upPtr),
@@ -300,15 +338,18 @@ public enum FastCPUQuantGEMM {
       totalActRows += bCount
     }
 
-    var gatheredInputs = [Float](repeating: 0, count: max(1, totalGatherElems))
+    let needGather = max(1, totalGatherElems)
+    if scratch.gatheredInputs.count < needGather {
+      scratch.gatheredInputs = [Float](repeating: 0, count: needGather)
+    }
     if totalGatherElems > 0 {
       hiddenStates.withUnsafeBufferPointer { hBuf in
-        gatheredInputs.withUnsafeMutableBufferPointer { gBuf in
+        scratch.gatheredInputs.withUnsafeMutableBufferPointer { gBuf in
           for i in 0..<expertCount {
-            let fj = flatJobs[i]
+            let fj = scratch.flatJobs[i]
             guard fj.gatherOffset >= 0 else { continue }
             for localRow in 0..<fj.tokenCount {
-              let tokIdx = flatTokenIndices[fj.tokenOffset + localRow]
+              let tokIdx = scratch.flatTokenIndices[fj.tokenOffset + localRow]
               gBuf.baseAddress!.advanced(by: fj.gatherOffset + localRow * hiddenSize).update(
                 from: hBuf.baseAddress!.advanced(by: tokIdx * hiddenSize),
                 count: hiddenSize
@@ -319,18 +360,22 @@ public enum FastCPUQuantGEMM {
       }
     }
 
-    var acts = [Float](repeating: 0, count: max(1, totalActElems))
+    let needActs = max(1, totalActElems)
+    if scratch.acts.count < needActs {
+      scratch.acts = [Float](repeating: 0, count: needActs)
+    }
 
     // AVX2 + FMA + F16C 高速経路（Q8_K 整数内積: vpshufb + vpmaddubsw + vpmaddwd）
     if allAVX2Formats {
       let hBlocksPerRow = hiddenSize / 256
       let iBlocksPerRow = moeIntermediateSize / 256
-      var hiddenQ8K = [amatsubame_q8_k_block](
-        repeating: amatsubame_q8_k_block(),
-        count: max(1, seqLen * hBlocksPerRow)
-      )
+      let needHQ = max(1, seqLen * hBlocksPerRow)
+      if scratch.hiddenQ8K.count < needHQ {
+        scratch.hiddenQ8K = [amatsubame_q8_k_block](
+          repeating: amatsubame_q8_k_block(), count: needHQ)
+      }
       hiddenStates.withUnsafeBufferPointer { hBuf in
-        hiddenQ8K.withUnsafeMutableBufferPointer { qBuf in
+        scratch.hiddenQ8K.withUnsafeMutableBufferPointer { qBuf in
           for t in 0..<seqLen {
             amatsubame_quantize_row_q8_k(
               hBuf.baseAddress!.advanced(by: t * hiddenSize),
@@ -341,30 +386,46 @@ public enum FastCPUQuantGEMM {
         }
       }
 
-      var gatheredQ8K = [amatsubame_q8_k_block](
-        repeating: amatsubame_q8_k_block(),
-        count: max(1, totalGatherRows * hBlocksPerRow)
-      )
+      let needGQ = max(1, totalGatherRows * hBlocksPerRow)
+      if scratch.gatheredQ8K.count < needGQ {
+        scratch.gatheredQ8K = [amatsubame_q8_k_block](
+          repeating: amatsubame_q8_k_block(), count: needGQ)
+      }
       if totalGatherRows > 0 {
-        gatheredInputs.withUnsafeBufferPointer { gBuf in
-          gatheredQ8K.withUnsafeMutableBufferPointer { qBuf in
-            for r in 0..<totalGatherRows {
-              amatsubame_quantize_row_q8_k(
-                gBuf.baseAddress!.advanced(by: r * hiddenSize),
-                qBuf.baseAddress!.advanced(by: r * hBlocksPerRow),
-                Int32(hiddenSize)
-              )
+        scratch.gatheredInputs.withUnsafeBufferPointer { gBuf in
+          scratch.gatheredQ8K.withUnsafeMutableBufferPointer { qBuf in
+            let gAddr = UInt(bitPattern: gBuf.baseAddress!)
+            let qAddr = UInt(bitPattern: qBuf.baseAddress!)
+            if totalGatherRows >= 16 {
+              pool.parallelForRange(count: totalGatherRows, minChunkPerThread: 4) { start, end in
+                let gp = UnsafePointer<Float>(bitPattern: gAddr)!
+                let qp = UnsafeMutablePointer<amatsubame_q8_k_block>(bitPattern: qAddr)!
+                for r in start..<end {
+                  amatsubame_quantize_row_q8_k(
+                    gp.advanced(by: r * hiddenSize),
+                    qp.advanced(by: r * hBlocksPerRow),
+                    Int32(hiddenSize)
+                  )
+                }
+              }
+            } else {
+              for r in 0..<totalGatherRows {
+                amatsubame_quantize_row_q8_k(
+                  gBuf.baseAddress!.advanced(by: r * hiddenSize),
+                  qBuf.baseAddress!.advanced(by: r * hBlocksPerRow),
+                  Int32(hiddenSize)
+                )
+              }
             }
           }
         }
       }
 
-      // C 側へ一括投入するための POD 配列を構築し、スレッドあたり 1 回の C 呼び出しで全範囲を完結する。
-      var cJobs: [amatsubame_moe_job_c] = []
-      cJobs.reserveCapacity(expertCount)
+      // C 側へ一括投入するための POD 配列を再利用バッファ上で構築（1 スレッド 1 回の C 呼び出し）
+      scratch.cJobs.removeAll(keepingCapacity: true)
       for i in 0..<expertCount {
-        let fj = flatJobs[i]
-        cJobs.append(
+        let fj = scratch.flatJobs[i]
+        scratch.cJobs.append(
           amatsubame_moe_job_c(
             gate_ptr: UnsafePointer<UInt8>(bitPattern: fj.gateAddr),
             up_ptr: UnsafePointer<UInt8>(bitPattern: fj.upAddr),
@@ -384,20 +445,23 @@ public enum FastCPUQuantGEMM {
           )
         )
       }
-      let flatTokenIndices32 = flatTokenIndices.map { Int32($0) }
+      scratch.flatTokenIndices32.removeAll(keepingCapacity: true)
+      for idx in scratch.flatTokenIndices {
+        scratch.flatTokenIndices32.append(Int32(idx))
+      }
 
-      cJobs.withUnsafeBufferPointer { cjBuf in
-        flatTokenIndices32.withUnsafeBufferPointer { tiBuf in
-          flatTokenWeights.withUnsafeBufferPointer { twBuf in
+      scratch.cJobs.withUnsafeBufferPointer { cjBuf in
+        scratch.flatTokenIndices32.withUnsafeBufferPointer { tiBuf in
+          scratch.flatTokenWeights.withUnsafeBufferPointer { twBuf in
             let cjAddr = UInt(bitPattern: cjBuf.baseAddress!)
             let tiAddr = UInt(bitPattern: tiBuf.baseAddress!)
             let twAddr = UInt(bitPattern: twBuf.baseAddress!)
 
             // Wave 1 (AVX2): Gate + Up + SiLU*Mul を C 内で連続実行（1 スレッド 1 呼び出し）
             let totalInterRows = expertCount * moeIntermediateSize
-            hiddenQ8K.withUnsafeBufferPointer { hqBuf in
-              gatheredQ8K.withUnsafeBufferPointer { gqBuf in
-                acts.withUnsafeMutableBufferPointer { actBuf in
+            scratch.hiddenQ8K.withUnsafeBufferPointer { hqBuf in
+              scratch.gatheredQ8K.withUnsafeBufferPointer { gqBuf in
+                scratch.acts.withUnsafeMutableBufferPointer { actBuf in
                   let hqAddr = UInt(bitPattern: hqBuf.baseAddress!)
                   let gqAddr = UInt(bitPattern: gqBuf.baseAddress!)
                   let aAddr = UInt(bitPattern: actBuf.baseAddress!)
@@ -418,25 +482,42 @@ public enum FastCPUQuantGEMM {
               }
             }
 
-            // 中間活性 acts を一括 Q8_K 量子化（1 トークンあたりわずか数 KiB）
-            var actsQ8K = [amatsubame_q8_k_block](
-              repeating: amatsubame_q8_k_block(),
-              count: max(1, totalActRows * iBlocksPerRow)
-            )
-            acts.withUnsafeBufferPointer { actBuf in
-              actsQ8K.withUnsafeMutableBufferPointer { aqBuf in
-                for r in 0..<totalActRows {
-                  amatsubame_quantize_row_q8_k(
-                    actBuf.baseAddress!.advanced(by: r * moeIntermediateSize),
-                    aqBuf.baseAddress!.advanced(by: r * iBlocksPerRow),
-                    Int32(moeIntermediateSize)
-                  )
+            // 中間活性 acts を一括 Q8_K 量子化（再利用バッファ使用）
+            let needAQ = max(1, totalActRows * iBlocksPerRow)
+            if scratch.actsQ8K.count < needAQ {
+              scratch.actsQ8K = [amatsubame_q8_k_block](
+                repeating: amatsubame_q8_k_block(), count: needAQ)
+            }
+            scratch.acts.withUnsafeBufferPointer { actBuf in
+              scratch.actsQ8K.withUnsafeMutableBufferPointer { aqBuf in
+                let aAddr = UInt(bitPattern: actBuf.baseAddress!)
+                let qAddr = UInt(bitPattern: aqBuf.baseAddress!)
+                if totalActRows >= 16 {
+                  pool.parallelForRange(count: totalActRows, minChunkPerThread: 4) { start, end in
+                    let ap = UnsafePointer<Float>(bitPattern: aAddr)!
+                    let qp = UnsafeMutablePointer<amatsubame_q8_k_block>(bitPattern: qAddr)!
+                    for r in start..<end {
+                      amatsubame_quantize_row_q8_k(
+                        ap.advanced(by: r * moeIntermediateSize),
+                        qp.advanced(by: r * iBlocksPerRow),
+                        Int32(moeIntermediateSize)
+                      )
+                    }
+                  }
+                } else {
+                  for r in 0..<totalActRows {
+                    amatsubame_quantize_row_q8_k(
+                      actBuf.baseAddress!.advanced(by: r * moeIntermediateSize),
+                      aqBuf.baseAddress!.advanced(by: r * iBlocksPerRow),
+                      Int32(moeIntermediateSize)
+                    )
+                  }
                 }
               }
             }
 
             // Wave 2 (AVX2): Down 射影＋重み付き累算を C 内で連続実行（エキスパート外側ループ）
-            actsQ8K.withUnsafeBufferPointer { aqBuf in
+            scratch.actsQ8K.withUnsafeBufferPointer { aqBuf in
               accum.withUnsafeMutableBufferPointer { accBuf in
                 let aqAddr = UInt(bitPattern: aqBuf.baseAddress!)
                 let accAddr = UInt(bitPattern: accBuf.baseAddress!)
@@ -467,9 +548,9 @@ public enum FastCPUQuantGEMM {
     let f16Addr = f16LUTAddr
     let lutAddr = iq4nlLUTAddr
 
-    flatJobs.withUnsafeBufferPointer { fjBuf in
-      flatTokenIndices.withUnsafeBufferPointer { tiBuf in
-        flatTokenWeights.withUnsafeBufferPointer { twBuf in
+    scratch.flatJobs.withUnsafeBufferPointer { fjBuf in
+      scratch.flatTokenIndices.withUnsafeBufferPointer { tiBuf in
+        scratch.flatTokenWeights.withUnsafeBufferPointer { twBuf in
           let fjAddr = UInt(bitPattern: fjBuf.baseAddress!)
           let tiAddr = UInt(bitPattern: tiBuf.baseAddress!)
           let twAddr = UInt(bitPattern: twBuf.baseAddress!)
@@ -477,8 +558,8 @@ public enum FastCPUQuantGEMM {
           // Wave 1: 全ミスエキスパートの Gate + Up + SiLU*Mul（1 バリア、ゼロ ARC）
           let totalInterRows = expertCount * moeIntermediateSize
           hiddenStates.withUnsafeBufferPointer { hBuf in
-            gatheredInputs.withUnsafeBufferPointer { gBuf in
-              acts.withUnsafeMutableBufferPointer { actBuf in
+            scratch.gatheredInputs.withUnsafeBufferPointer { gBuf in
+              scratch.acts.withUnsafeMutableBufferPointer { actBuf in
                 let hAddr = UInt(bitPattern: hBuf.baseAddress!)
                 let gAddr = UInt(bitPattern: gBuf.baseAddress!)
                 let aAddr = UInt(bitPattern: actBuf.baseAddress!)
@@ -551,7 +632,7 @@ public enum FastCPUQuantGEMM {
           }
 
           // Wave 2: 全ミスエキスパートの Down 射影＋重み付き累算（1 バリア、ゼロ ARC）
-          acts.withUnsafeBufferPointer { actBuf in
+          scratch.acts.withUnsafeBufferPointer { actBuf in
             accum.withUnsafeMutableBufferPointer { accBuf in
               let aAddr = UInt(bitPattern: actBuf.baseAddress!)
               let accAddr = UInt(bitPattern: accBuf.baseAddress!)

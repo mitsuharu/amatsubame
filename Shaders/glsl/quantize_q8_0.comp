@@ -1,0 +1,69 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// FP32 入力行列 X[rows, inFeatures] を 32 要素ごとの整列 Q8_0 ブロック（9 u32 = 36B: d + 8 packed int8x4）へ量子化する。
+// 1 Workgroup（32 スレッド = 1 ワープ）で 1 ブロック（32 要素）を処理する。
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) writeonly buffer QuantOutBuf {
+  uint qOut[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint inFeatures;
+  uint xOffset;
+} pc;
+
+shared float sMax[32];
+shared uint sQ[32];
+
+void main() {
+  uint blockIdx = gl_WorkGroupID.x;
+  uint row = gl_WorkGroupID.y;
+  uint numBlocks = pc.inFeatures >> 5u;
+  if (row >= pc.rows || blockIdx >= numBlocks) {
+    return;
+  }
+
+  uint lane = gl_LocalInvocationID.x;
+  float v = xData[pc.xOffset + row * pc.inFeatures + (blockIdx << 5u) + lane];
+  float av = abs(v);
+
+  float maxAbs;
+  if (gl_SubgroupSize == 32u) {
+    maxAbs = subgroupMax(av);
+  } else {
+    sMax[lane] = av;
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+      if (lane < stride) {
+        sMax[lane] = max(sMax[lane], sMax[lane + stride]);
+      }
+      barrier();
+    }
+    maxAbs = sMax[0];
+  }
+
+  float d = maxAbs / 127.0;
+  float invD = (maxAbs > 0.0) ? (127.0 / maxAbs) : 0.0;
+  int qi = clamp(int(roundEven(v * invD)), -127, 127);
+  sQ[lane] = uint(qi) & 0xFFu;
+  barrier();
+
+  uint outBase = (row * numBlocks + blockIdx) * 9u;
+  if (lane == 0u) {
+    qOut[outBase] = floatBitsToUint(d);
+  }
+  if (lane < 8u) {
+    uint base = lane << 2u;
+    uint packed = sQ[base]
+                | (sQ[base + 1u] << 8u)
+                | (sQ[base + 2u] << 16u)
+                | (sQ[base + 3u] << 24u);
+    qOut[outBase + 1u + lane] = packed;
+  }
+}

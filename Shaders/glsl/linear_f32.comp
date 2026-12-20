@@ -1,8 +1,9 @@
 #version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 
 // FP32 線形変換 Y = X * W^T（GEMV / GEMM 共通）。
-// 1 Workgroup (64 threads) が 1 出力要素 (row, outCol) の内積を共有メモリ木構造リダクションで求める。
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+// 1 Workgroup（128 スレッド = 4 ワープ）が Subgroup リダクションで 1 出力要素を計算する。
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InputBuf {
   float xData[];
@@ -24,7 +25,8 @@ layout(push_constant) uniform PushConstants {
   uint outColStride; // 2D グリッド展開用 (= min(outFeatures, 32768))
 } pc;
 
-shared float sdata[64];
+shared float sWarpSums[4];
+shared float sFallback[128];
 
 void main() {
   uint outCol = gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride;
@@ -38,21 +40,39 @@ void main() {
   uint wBase = pc.wOffset + outCol * pc.inFeatures;
 
   float acc = 0.0;
-  for (uint k = tid; k < pc.inFeatures; k += 64u) {
+  uint k4Count = pc.inFeatures >> 2u;
+  for (uint k4 = tid; k4 < k4Count; k4 += 128u) {
+    uint k = k4 << 2u;
+    vec4 xv = vec4(xData[xBase + k], xData[xBase + k + 1u], xData[xBase + k + 2u], xData[xBase + k + 3u]);
+    vec4 wv = vec4(wData[wBase + k], wData[wBase + k + 1u], wData[wBase + k + 2u], wData[wBase + k + 3u]);
+    acc += dot(xv, wv);
+  }
+  uint tailStart = k4Count << 2u;
+  for (uint k = tailStart + tid; k < pc.inFeatures; k += 128u) {
     acc += xData[xBase + k] * wData[wBase + k];
   }
 
-  sdata[tid] = acc;
-  barrier();
-
-  for (uint stride = 32u; stride > 0u; stride >>= 1u) {
-    if (tid < stride) {
-      sdata[tid] += sdata[tid + stride];
+  if (gl_SubgroupSize == 32u) {
+    float warpSum = subgroupAdd(acc);
+    if ((tid & 31u) == 0u) {
+      sWarpSums[tid >> 5u] = warpSum;
     }
     barrier();
-  }
-
-  if (tid == 0u) {
-    yData[pc.yOffset + row * pc.outFeatures + outCol] = sdata[0];
+    if (tid == 0u) {
+      yData[pc.yOffset + row * pc.outFeatures + outCol] =
+        sWarpSums[0] + sWarpSums[1] + sWarpSums[2] + sWarpSums[3];
+    }
+  } else {
+    sFallback[tid] = acc;
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+      if (tid < stride) {
+        sFallback[tid] += sFallback[tid + stride];
+      }
+      barrier();
+    }
+    if (tid == 0u) {
+      yData[pc.yOffset + row * pc.outFeatures + outCol] = sFallback[0];
+    }
   }
 }

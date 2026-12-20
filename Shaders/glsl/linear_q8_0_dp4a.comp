@@ -1,0 +1,151 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_integer_dot_product : enable
+
+// GGML Q8_0（32 要素 = 34B）× 量子化入力 Q8_0（9 u32/ブロック）ハードウェア dp4a（dotPacked4x8EXT）カーネル。
+// 2 ブロック（68B = 17 u32）ペア展開により分岐・ワープ発散ゼロで 128B コアレス読み出しを行い、
+// 4 出力列 × 最大 4 入力行タイル化で Prefill・Decode 双方の ALU 負荷を 12 分の 1 へ削減する。
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QuantInputBuf {
+  uint xQ8[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint outFeatures;
+  uint inFeatures;
+  uint xOffset;
+  uint wByteOffset;
+  uint yOffset;
+  uint outColStride;
+} pc;
+
+shared float sReduce[4][32];
+
+void reduceAndStore(uint subRow, uint laneId, bool validCol, uint row, uint outCol, float val) {
+  if (gl_SubgroupSize == 32u) {
+    float sum = subgroupAdd(val);
+    if (validCol && laneId == 0u) {
+      yData[pc.yOffset + row * pc.outFeatures + outCol] = sum;
+    }
+  } else {
+    sReduce[subRow][laneId] = val;
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+      if (laneId < stride) {
+        sReduce[subRow][laneId] += sReduce[subRow][laneId + stride];
+      }
+      barrier();
+    }
+    if (validCol && laneId == 0u) {
+      yData[pc.yOffset + row * pc.outFeatures + outCol] = sReduce[subRow][0];
+    }
+    barrier();
+  }
+}
+
+void main() {
+  uint rowBase = gl_WorkGroupID.z * 4u;
+  if (rowBase >= pc.rows) {
+    return;
+  }
+  uint rCount = min(4u, pc.rows - rowBase);
+  uint laneId = gl_LocalInvocationID.x;
+  uint subRow = gl_LocalInvocationID.y;
+  uint outCol = (gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride) * 4u + subRow;
+  bool validCol = outCol < pc.outFeatures;
+
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+  float acc2 = 0.0;
+  float acc3 = 0.0;
+
+  if (validCol) {
+    uint numBlocks = pc.inFeatures >> 5u;
+    uint rowWeightWords = (numBlocks * 34u) >> 2u;
+    uint wRowWord = (pc.wByteOffset >> 2u) + outCol * rowWeightWords;
+    uint xRowWords = numBlocks * 9u;
+    uint xBase0 = rowBase * xRowWords;
+    uint totalPairLanes = (numBlocks >> 1u) << 3u;
+
+    if (rCount == 1u) {
+      for (uint lane = laneId; lane < totalPairLanes; lane += 32u) {
+        uint pairIdx = lane >> 3u;
+        uint qIdx = lane & 7u;
+        uint pairWord = wRowWord + pairIdx * 17u;
+
+        float d0 = unpackHalf2x16(wU32[pairWord]).x;
+        uint u0 = wU32[pairWord + qIdx];
+        uint u1 = wU32[pairWord + qIdx + 1u];
+        int w0 = int((u0 >> 16u) | (u1 << 16u));
+
+        float d1 = unpackHalf2x16(wU32[pairWord + 8u] >> 16u).x;
+        int w1 = int(wU32[pairWord + 9u + qIdx]);
+
+        uint xBlk0 = xBase0 + (pairIdx * 18u);
+        float dx0 = uintBitsToFloat(xQ8[xBlk0]);
+        int x0 = int(xQ8[xBlk0 + 1u + qIdx]);
+
+        uint xBlk1 = xBlk0 + 9u;
+        float dx1 = uintBitsToFloat(xQ8[xBlk1]);
+        int x1 = int(xQ8[xBlk1 + 1u + qIdx]);
+
+        acc0 += (d0 * dx0) * float(dotPacked4x8EXT(w0, x0))
+              + (d1 * dx1) * float(dotPacked4x8EXT(w1, x1));
+      }
+    } else {
+      for (uint lane = laneId; lane < totalPairLanes; lane += 32u) {
+        uint pairIdx = lane >> 3u;
+        uint qIdx = lane & 7u;
+        uint pairWord = wRowWord + pairIdx * 17u;
+
+        float d0 = unpackHalf2x16(wU32[pairWord]).x;
+        uint u0 = wU32[pairWord + qIdx];
+        uint u1 = wU32[pairWord + qIdx + 1u];
+        int w0 = int((u0 >> 16u) | (u1 << 16u));
+
+        float d1 = unpackHalf2x16(wU32[pairWord + 8u] >> 16u).x;
+        int w1 = int(wU32[pairWord + 9u + qIdx]);
+
+        uint pairOff = pairIdx * 18u;
+        uint xBlk0 = xBase0 + pairOff;
+        acc0 += (d0 * uintBitsToFloat(xQ8[xBlk0])) * float(dotPacked4x8EXT(w0, int(xQ8[xBlk0 + 1u + qIdx])))
+              + (d1 * uintBitsToFloat(xQ8[xBlk0 + 9u])) * float(dotPacked4x8EXT(w1, int(xQ8[xBlk0 + 10u + qIdx])));
+
+        if (rCount > 1u) {
+          uint xBlk1 = xBlk0 + xRowWords;
+          acc1 += (d0 * uintBitsToFloat(xQ8[xBlk1])) * float(dotPacked4x8EXT(w0, int(xQ8[xBlk1 + 1u + qIdx])))
+                + (d1 * uintBitsToFloat(xQ8[xBlk1 + 9u])) * float(dotPacked4x8EXT(w1, int(xQ8[xBlk1 + 10u + qIdx])));
+        }
+        if (rCount > 2u) {
+          uint xBlk2 = xBlk0 + xRowWords * 2u;
+          acc2 += (d0 * uintBitsToFloat(xQ8[xBlk2])) * float(dotPacked4x8EXT(w0, int(xQ8[xBlk2 + 1u + qIdx])))
+                + (d1 * uintBitsToFloat(xQ8[xBlk2 + 9u])) * float(dotPacked4x8EXT(w1, int(xQ8[xBlk2 + 10u + qIdx])));
+        }
+        if (rCount > 3u) {
+          uint xBlk3 = xBlk0 + xRowWords * 3u;
+          acc3 += (d0 * uintBitsToFloat(xQ8[xBlk3])) * float(dotPacked4x8EXT(w0, int(xQ8[xBlk3 + 1u + qIdx])))
+                + (d1 * uintBitsToFloat(xQ8[xBlk3 + 9u])) * float(dotPacked4x8EXT(w1, int(xQ8[xBlk3 + 10u + qIdx])));
+        }
+      }
+    }
+  }
+
+  reduceAndStore(subRow, laneId, validCol, rowBase + 0u, outCol, acc0);
+  if (rCount > 1u) {
+    reduceAndStore(subRow, laneId, validCol, rowBase + 1u, outCol, acc1);
+  }
+  if (rCount > 2u) {
+    reduceAndStore(subRow, laneId, validCol, rowBase + 2u, outCol, acc2);
+  }
+  if (rCount > 3u) {
+    reduceAndStore(subRow, laneId, validCol, rowBase + 3u, outCol, acc3);
+  }
+}

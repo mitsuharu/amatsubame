@@ -1,0 +1,137 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// GGML Q8_0（32 要素 = 34 バイト）小 outFeatures（<= 512）Decode（rows == 1）向け高占有率カーネル。
+// 1 Workgroup（128 スレッド = 4 ワープ）で 1 出力列を並列リダクションすることで、
+// hc.down_inject [260, 8192]・shared.gate/up [512, 2048]・ssm_beta_alpha [64, 2048] 等でも
+// RTX 4070 の全 46 SM を完全に飽和させる。
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint outFeatures;
+  uint inFeatures;
+  uint xOffset;
+  uint wByteOffset;
+  uint yOffset;
+  uint outColStride;
+} pc;
+
+shared float sWarpSums[4];
+shared float sFallback[128];
+
+uint readU16LE(uint byteIdx) {
+  uint wordIdx = byteIdx >> 2u;
+  uint rem = byteIdx & 3u;
+  uint lo = wU32[wordIdx];
+  if (rem <= 2u) {
+    return (lo >> (rem * 8u)) & 0xFFFFu;
+  }
+  uint hi = wU32[wordIdx + 1u];
+  return (lo >> 24u) | ((hi & 0xFFu) << 8u);
+}
+
+uint readU32LE(uint byteIdx) {
+  uint wordIdx = byteIdx >> 2u;
+  uint shift = (byteIdx & 3u) * 8u;
+  uint lo = wU32[wordIdx];
+  if (shift == 0u) {
+    return lo;
+  }
+  uint hi = wU32[wordIdx + 1u];
+  return (lo >> shift) | (hi << (32u - shift));
+}
+
+vec4 unpackI8x4(uint word) {
+  int iw = int(word);
+  return vec4(
+    float(bitfieldExtract(iw, 0, 8)),
+    float(bitfieldExtract(iw, 8, 8)),
+    float(bitfieldExtract(iw, 16, 8)),
+    float(bitfieldExtract(iw, 24, 8))
+  );
+}
+
+void main() {
+  uint outCol = gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride;
+  if (outCol >= pc.outFeatures) {
+    return;
+  }
+  uint tid = gl_LocalInvocationID.x;
+  uint numBlocks = pc.inFeatures >> 5u;
+  uint rowWeightBytes = numBlocks * 34u;
+  uint wRowBase = pc.wByteOffset + outCol * rowWeightBytes;
+  uint xBase0 = pc.xOffset;
+
+  float acc = 0.0;
+  if ((wRowBase & 3u) == 0u && (numBlocks & 1u) == 0u) {
+    uint wRowWord = wRowBase >> 2u;
+    uint totalPairLanes = (numBlocks >> 1u) << 3u;
+    for (uint lane = tid; lane < totalPairLanes; lane += 128u) {
+      uint pairIdx = lane >> 3u;
+      uint qIdx = lane & 7u;
+      uint iBase = qIdx << 2u;
+      uint pairWord = wRowWord + pairIdx * 17u;
+
+      float d0 = unpackHalf2x16(wU32[pairWord]).x;
+      uint u0 = wU32[pairWord + qIdx];
+      uint u1 = wU32[pairWord + qIdx + 1u];
+      vec4 w0 = unpackI8x4((u0 >> 16u) | (u1 << 16u));
+
+      float d1 = unpackHalf2x16(wU32[pairWord + 8u] >> 16u).x;
+      vec4 w1 = unpackI8x4(wU32[pairWord + 9u + qIdx]);
+
+      uint xOff0 = xBase0 + (pairIdx << 6u) + iBase;
+      vec4 x0 = vec4(xData[xOff0], xData[xOff0 + 1u], xData[xOff0 + 2u], xData[xOff0 + 3u]);
+      uint xOff1 = xOff0 + 32u;
+      vec4 x1 = vec4(xData[xOff1], xData[xOff1 + 1u], xData[xOff1 + 2u], xData[xOff1 + 3u]);
+
+      acc += d0 * dot(x0, w0) + d1 * dot(x1, w1);
+    }
+  } else {
+    uint totalLanes = numBlocks << 3u;
+    for (uint lane = tid; lane < totalLanes; lane += 128u) {
+      uint b = lane >> 3u;
+      uint iBase = (lane & 7u) << 2u;
+      uint blockBase = wRowBase + b * 34u;
+      float d = unpackHalf2x16(readU16LE(blockBase)).x;
+      vec4 wv = unpackI8x4(readU32LE(blockBase + 2u + iBase));
+      uint xOff0 = xBase0 + (b << 5u) + iBase;
+      vec4 xv = vec4(xData[xOff0], xData[xOff0 + 1u], xData[xOff0 + 2u], xData[xOff0 + 3u]);
+      acc += d * dot(xv, wv);
+    }
+  }
+
+  if (gl_SubgroupSize == 32u) {
+    float warpSum = subgroupAdd(acc);
+    if ((tid & 31u) == 0u) {
+      sWarpSums[tid >> 5u] = warpSum;
+    }
+    barrier();
+    if (tid == 0u) {
+      yData[pc.yOffset + outCol] = sWarpSums[0] + sWarpSums[1] + sWarpSums[2] + sWarpSums[3];
+    }
+  } else {
+    sFallback[tid] = acc;
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+      if (tid < stride) {
+        sFallback[tid] += sFallback[tid + stride];
+      }
+      barrier();
+    }
+    if (tid == 0u) {
+      yData[pc.yOffset + outCol] = sFallback[0];
+    }
+  }
+}

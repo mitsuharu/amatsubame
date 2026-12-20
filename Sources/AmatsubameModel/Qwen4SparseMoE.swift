@@ -514,38 +514,66 @@ public struct Qwen4SparseMoE: Sendable {
                     outBuf: outBuf
                   )
                 )
-              case .split(_, _, let gFormat, let uFormat, let gSlice, _):
-                let gView = try MatrixWeightView(
-                  buffer: slabBuffer,
-                  outFeatures: moeIntermediateSize,
-                  inFeatures: hiddenSize,
-                  quantFormat: gFormat,
-                  byteOffset: slabOffset
-                )
-                let uView = try MatrixWeightView(
-                  buffer: slabBuffer,
-                  outFeatures: moeIntermediateSize,
-                  inFeatures: hiddenSize,
-                  quantFormat: uFormat,
-                  byteOffset: slabOffset + gSlice
-                )
-                let gBuf = try backend.allocateTensor(shape: interShape)
-                let uBuf = try backend.allocateTensor(shape: interShape)
-                waveSlots.append(
-                  WaveSlot(
-                    expertIndex: e,
-                    weight: weight,
-                    gateView: gView,
-                    upView: uView,
-                    gateUpView: nil,
-                    downView: downView,
-                    gateBuf: gBuf,
-                    upBuf: uBuf,
-                    gateUpBuf: nil,
-                    actBuf: actBuf,
-                    outBuf: outBuf
+              case .split(_, _, let gFormat, let uFormat, let gSlice, let uSlice):
+                if gFormat == uFormat && gSlice == uSlice {
+                  // スラブ上で gate と up は連続配置（[0..<gSlice] と [gSlice..<2*gSlice]）かつ同一量子化形式のため、
+                  // 1 本の [2*I, H] 結合射影として実行し Wave 1 のディスパッチ数と一時バッファ数を半減する。
+                  let guView = try MatrixWeightView(
+                    buffer: slabBuffer,
+                    outFeatures: 2 * moeIntermediateSize,
+                    inFeatures: hiddenSize,
+                    quantFormat: gFormat,
+                    byteOffset: slabOffset
                   )
-                )
+                  let guBuf = try backend.allocateTensor(shape: gateUpShape)
+                  waveSlots.append(
+                    WaveSlot(
+                      expertIndex: e,
+                      weight: weight,
+                      gateView: nil,
+                      upView: nil,
+                      gateUpView: guView,
+                      downView: downView,
+                      gateBuf: nil,
+                      upBuf: nil,
+                      gateUpBuf: guBuf,
+                      actBuf: actBuf,
+                      outBuf: outBuf
+                    )
+                  )
+                } else {
+                  let gView = try MatrixWeightView(
+                    buffer: slabBuffer,
+                    outFeatures: moeIntermediateSize,
+                    inFeatures: hiddenSize,
+                    quantFormat: gFormat,
+                    byteOffset: slabOffset
+                  )
+                  let uView = try MatrixWeightView(
+                    buffer: slabBuffer,
+                    outFeatures: moeIntermediateSize,
+                    inFeatures: hiddenSize,
+                    quantFormat: uFormat,
+                    byteOffset: slabOffset + gSlice
+                  )
+                  let gBuf = try backend.allocateTensor(shape: interShape)
+                  let uBuf = try backend.allocateTensor(shape: interShape)
+                  waveSlots.append(
+                    WaveSlot(
+                      expertIndex: e,
+                      weight: weight,
+                      gateView: gView,
+                      upView: uView,
+                      gateUpView: nil,
+                      downView: downView,
+                      gateBuf: gBuf,
+                      upBuf: uBuf,
+                      gateUpBuf: nil,
+                      actBuf: actBuf,
+                      outBuf: outBuf
+                    )
+                  )
+                }
               }
             case .cpuFallback:
               cpuFallbackItems.append(
@@ -632,13 +660,12 @@ public struct Qwen4SparseMoE: Sendable {
           try backend.linear(input: slot.actBuf, weight: slot.downView, output: slot.outBuf)
         }
 
-        // Wave 4: 重み付き合算
-        for slot in waveSlots {
-          try backend.elementwiseAddScaled(
-            lhs: accumView,
-            rhs: slot.outBuf,
-            scale: slot.weight,
-            output: accumView
+        // Wave 4: 全ヒットエキスパート出力を 1 パス融合リダクションで accumView へ合算（8 連続バリアを排除）
+        if !waveSlots.isEmpty {
+          try backend.moeReduceWeighted(
+            accum: accumView,
+            expertOutputs: waveSlots.map { $0.outBuf },
+            weights: waveSlots.map { $0.weight }
           )
         }
 
@@ -947,42 +974,72 @@ public struct Qwen4SparseMoE: Sendable {
                   outBuf: outBuf
                 )
               )
-            case .split(_, _, let gFormat, let uFormat, let gSlice, _):
-              let gView = try MatrixWeightView(
-                buffer: slabBuffer,
-                outFeatures: moeIntermediateSize,
-                inFeatures: hiddenSize,
-                quantFormat: gFormat,
-                byteOffset: slabOffset
-              )
-              let uView = try MatrixWeightView(
-                buffer: slabBuffer,
-                outFeatures: moeIntermediateSize,
-                inFeatures: hiddenSize,
-                quantFormat: uFormat,
-                byteOffset: slabOffset + gSlice
-              )
-              let gBuf = try backend.allocateTensor(shape: batchInterShape)
-              let uBuf = try backend.allocateTensor(shape: batchInterShape)
-              waveSlots.append(
-                BatchWaveSlot(
-                  assignments: assignments,
-                  tokenIndices: tokenIndices,
-                  tokenWeights: tokenWeights,
-                  isSingleToken: isSingle,
-                  inputView: inView,
-                  ownsInputBuffer: ownsIn,
-                  gateView: gView,
-                  upView: uView,
-                  gateUpView: nil,
-                  downView: downView,
-                  gateBuf: gBuf,
-                  upBuf: uBuf,
-                  gateUpBuf: nil,
-                  actBuf: actBuf,
-                  outBuf: outBuf
+            case .split(_, _, let gFormat, let uFormat, let gSlice, let uSlice):
+              if isSingle && gFormat == uFormat && gSlice == uSlice {
+                let guView = try MatrixWeightView(
+                  buffer: slabBuffer,
+                  outFeatures: 2 * moeIntermediateSize,
+                  inFeatures: hiddenSize,
+                  quantFormat: gFormat,
+                  byteOffset: slabOffset
                 )
-              )
+                let guBuf = try backend.allocateTensor(shape: batchGateUpShape)
+                waveSlots.append(
+                  BatchWaveSlot(
+                    assignments: assignments,
+                    tokenIndices: tokenIndices,
+                    tokenWeights: tokenWeights,
+                    isSingleToken: isSingle,
+                    inputView: inView,
+                    ownsInputBuffer: ownsIn,
+                    gateView: nil,
+                    upView: nil,
+                    gateUpView: guView,
+                    downView: downView,
+                    gateBuf: nil,
+                    upBuf: nil,
+                    gateUpBuf: guBuf,
+                    actBuf: actBuf,
+                    outBuf: outBuf
+                  )
+                )
+              } else {
+                let gView = try MatrixWeightView(
+                  buffer: slabBuffer,
+                  outFeatures: moeIntermediateSize,
+                  inFeatures: hiddenSize,
+                  quantFormat: gFormat,
+                  byteOffset: slabOffset
+                )
+                let uView = try MatrixWeightView(
+                  buffer: slabBuffer,
+                  outFeatures: moeIntermediateSize,
+                  inFeatures: hiddenSize,
+                  quantFormat: uFormat,
+                  byteOffset: slabOffset + gSlice
+                )
+                let gBuf = try backend.allocateTensor(shape: batchInterShape)
+                let uBuf = try backend.allocateTensor(shape: batchInterShape)
+                waveSlots.append(
+                  BatchWaveSlot(
+                    assignments: assignments,
+                    tokenIndices: tokenIndices,
+                    tokenWeights: tokenWeights,
+                    isSingleToken: isSingle,
+                    inputView: inView,
+                    ownsInputBuffer: ownsIn,
+                    gateView: gView,
+                    upView: uView,
+                    gateUpView: nil,
+                    downView: downView,
+                    gateBuf: gBuf,
+                    upBuf: uBuf,
+                    gateUpBuf: nil,
+                    actBuf: actBuf,
+                    outBuf: outBuf
+                  )
+                )
+              }
             }
 
           case .cpuFallback:

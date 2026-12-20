@@ -1,7 +1,9 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// GGML Q4_K（256 要素 = 144 バイト）4 出力列 × 最大 4 入力行タイル化 + Subgroup リダクション GEMV/GEMM。
+// GGML Q4_K（256 要素 = 144 バイト = 36 u32）4 出力列 × 最大 4 入力行タイル化 + Subgroup リダクション GEMV/GEMM。
+// Decode rCount==1 特化経路・4 バイト整列ダイレクト読み出し・vec4 ドット積により
+// MoE Gate/Up 射影（Q4_K）の分岐と ALU オーバーヘッドを削減する。
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InputBuf {
@@ -47,8 +49,11 @@ void getScaleMinK4(uint j, uint scalesBase, out uint sc, out uint m) {
     sc = readU8(scalesBase + j) & 63u;
     m = readU8(scalesBase + j + 4u) & 63u;
   } else {
-    sc = (readU8(scalesBase + j + 4u) & 0x0Fu) | ((readU8(scalesBase + j - 4u) >> 6u) << 4u);
-    m = (readU8(scalesBase + j + 4u) >> 4u) | ((readU8(scalesBase + j) >> 6u) << 4u);
+    uint sjp4 = readU8(scalesBase + j + 4u);
+    uint sjm4 = readU8(scalesBase + j - 4u);
+    uint sj = readU8(scalesBase + j);
+    sc = (sjp4 & 0x0Fu) | ((sjm4 >> 6u) << 4u);
+    m = (sjp4 >> 4u) | ((sj >> 6u) << 4u);
   }
 }
 
@@ -91,70 +96,98 @@ void main() {
   float acc3 = 0.0;
 
   if (validCol) {
-    uint numBlocks = pc.inFeatures / 256u;
+    uint numBlocks = pc.inFeatures >> 8u;
     uint rowWeightBytes = numBlocks * 144u;
     uint wRowBase = pc.wByteOffset + outCol * rowWeightBytes;
     uint subPair = laneId >> 3u;
-    uint lBase = (laneId & 7u) * 4u;
+    uint lWord = laneId & 7u;
+    uint lBase = lWord << 2u;
     uint xBase0 = pc.xOffset + rowBase * pc.inFeatures;
+    bool aligned4 = (wRowBase & 3u) == 0u;
 
-    for (uint b = 0u; b < numBlocks; ++b) {
-      uint base = wRowBase + b * 144u;
-      vec2 dm = unpackHalf2x16(readU32LE(base));
-      uint scalesBase = base + 4u;
+    if (rCount == 1u && aligned4) {
+      uint wRowWord = wRowBase >> 2u;
+      uint qOff = 4u + (subPair << 3u) + lWord;
+      for (uint b = 0u; b < numBlocks; ++b) {
+        uint bWord = wRowWord + b * 36u;
+        vec2 dm = unpackHalf2x16(wU32[bWord]);
+        uint scalesBase = (bWord << 2u) + 4u;
 
-      uint sc1, m1Raw, sc2, m2Raw;
-      getScaleMinK4(subPair * 2u, scalesBase, sc1, m1Raw);
-      getScaleMinK4(subPair * 2u + 1u, scalesBase, sc2, m2Raw);
-      float d1 = dm.x * float(sc1);
-      float m1 = dm.y * float(m1Raw);
-      float d2 = dm.x * float(sc2);
-      float m2 = dm.y * float(m2Raw);
+        uint sc1, m1Raw, sc2, m2Raw;
+        getScaleMinK4(subPair * 2u, scalesBase, sc1, m1Raw);
+        getScaleMinK4(subPair * 2u + 1u, scalesBase, sc2, m2Raw);
+        float d1 = dm.x * float(sc1);
+        float m1 = dm.y * float(m1Raw);
+        float d2 = dm.x * float(sc2);
+        float m2 = dm.y * float(m2Raw);
 
-      uint qWord = readU32LE(base + 16u + subPair * 32u + lBase);
-      uint q0 = qWord & 0xFFu;
-      uint q1 = (qWord >> 8u) & 0xFFu;
-      uint q2 = (qWord >> 16u) & 0xFFu;
-      uint q3 = qWord >> 24u;
+        uint qWord = wU32[bWord + qOff];
+        vec4 qLo = vec4(
+          float(qWord & 0x0Fu),
+          float((qWord >> 8u) & 0x0Fu),
+          float((qWord >> 16u) & 0x0Fu),
+          float((qWord >> 24u) & 0x0Fu)
+        );
+        vec4 qHi = vec4(
+          float((qWord >> 4u) & 0x0Fu),
+          float((qWord >> 12u) & 0x0Fu),
+          float((qWord >> 20u) & 0x0Fu),
+          float(qWord >> 28u)
+        );
 
-      float w0 = d1 * float(q0 & 0x0Fu) - m1;
-      float w4 = d2 * float(q0 >> 4u) - m2;
-      float w1 = d1 * float(q1 & 0x0Fu) - m1;
-      float w5 = d2 * float(q1 >> 4u) - m2;
-      float w2 = d1 * float(q2 & 0x0Fu) - m1;
-      float w6 = d2 * float(q2 >> 4u) - m2;
-      float w3 = d1 * float(q3 & 0x0Fu) - m1;
-      float w7 = d2 * float(q3 >> 4u) - m2;
-
-      uint xOff0 = xBase0 + b * 256u + subPair * 64u + lBase;
-      acc0 +=
-        xData[xOff0 + 0u] * w0 + xData[xOff0 + 32u] * w4 +
-        xData[xOff0 + 1u] * w1 + xData[xOff0 + 33u] * w5 +
-        xData[xOff0 + 2u] * w2 + xData[xOff0 + 34u] * w6 +
-        xData[xOff0 + 3u] * w3 + xData[xOff0 + 35u] * w7;
-      if (rCount > 1u) {
-        uint xOff1 = xOff0 + pc.inFeatures;
-        acc1 +=
-          xData[xOff1 + 0u] * w0 + xData[xOff1 + 32u] * w4 +
-          xData[xOff1 + 1u] * w1 + xData[xOff1 + 33u] * w5 +
-          xData[xOff1 + 2u] * w2 + xData[xOff1 + 34u] * w6 +
-          xData[xOff1 + 3u] * w3 + xData[xOff1 + 35u] * w7;
+        uint xOff0 = xBase0 + (b << 8u) + (subPair << 6u) + lBase;
+        vec4 xLo = vec4(xData[xOff0], xData[xOff0 + 1u], xData[xOff0 + 2u], xData[xOff0 + 3u]);
+        vec4 xHi = vec4(xData[xOff0 + 32u], xData[xOff0 + 33u], xData[xOff0 + 34u], xData[xOff0 + 35u]);
+        acc0 += d1 * dot(xLo, qLo) - m1 * (xLo.x + xLo.y + xLo.z + xLo.w)
+              + d2 * dot(xHi, qHi) - m2 * (xHi.x + xHi.y + xHi.z + xHi.w);
       }
-      if (rCount > 2u) {
-        uint xOff2 = xOff0 + pc.inFeatures * 2u;
-        acc2 +=
-          xData[xOff2 + 0u] * w0 + xData[xOff2 + 32u] * w4 +
-          xData[xOff2 + 1u] * w1 + xData[xOff2 + 33u] * w5 +
-          xData[xOff2 + 2u] * w2 + xData[xOff2 + 34u] * w6 +
-          xData[xOff2 + 3u] * w3 + xData[xOff2 + 35u] * w7;
-      }
-      if (rCount > 3u) {
-        uint xOff3 = xOff0 + pc.inFeatures * 3u;
-        acc3 +=
-          xData[xOff3 + 0u] * w0 + xData[xOff3 + 32u] * w4 +
-          xData[xOff3 + 1u] * w1 + xData[xOff3 + 33u] * w5 +
-          xData[xOff3 + 2u] * w2 + xData[xOff3 + 34u] * w6 +
-          xData[xOff3 + 3u] * w3 + xData[xOff3 + 35u] * w7;
+    } else {
+      for (uint b = 0u; b < numBlocks; ++b) {
+        uint base = wRowBase + b * 144u;
+        vec2 dm = unpackHalf2x16(aligned4 ? wU32[base >> 2u] : readU32LE(base));
+        uint scalesBase = base + 4u;
+
+        uint sc1, m1Raw, sc2, m2Raw;
+        getScaleMinK4(subPair * 2u, scalesBase, sc1, m1Raw);
+        getScaleMinK4(subPair * 2u + 1u, scalesBase, sc2, m2Raw);
+        float d1 = dm.x * float(sc1);
+        float m1 = dm.y * float(m1Raw);
+        float d2 = dm.x * float(sc2);
+        float m2 = dm.y * float(m2Raw);
+
+        uint qByte = base + 16u + (subPair << 5u) + lBase;
+        uint qWord = aligned4 ? wU32[qByte >> 2u] : readU32LE(qByte);
+        vec4 wLo = d1 * vec4(
+          float(qWord & 0x0Fu),
+          float((qWord >> 8u) & 0x0Fu),
+          float((qWord >> 16u) & 0x0Fu),
+          float((qWord >> 24u) & 0x0Fu)
+        ) - vec4(m1);
+        vec4 wHi = d2 * vec4(
+          float((qWord >> 4u) & 0x0Fu),
+          float((qWord >> 12u) & 0x0Fu),
+          float((qWord >> 20u) & 0x0Fu),
+          float(qWord >> 28u)
+        ) - vec4(m2);
+
+        uint xOff0 = xBase0 + (b << 8u) + (subPair << 6u) + lBase;
+        acc0 += dot(vec4(xData[xOff0], xData[xOff0 + 1u], xData[xOff0 + 2u], xData[xOff0 + 3u]), wLo)
+              + dot(vec4(xData[xOff0 + 32u], xData[xOff0 + 33u], xData[xOff0 + 34u], xData[xOff0 + 35u]), wHi);
+        if (rCount > 1u) {
+          uint xOff1 = xOff0 + pc.inFeatures;
+          acc1 += dot(vec4(xData[xOff1], xData[xOff1 + 1u], xData[xOff1 + 2u], xData[xOff1 + 3u]), wLo)
+                + dot(vec4(xData[xOff1 + 32u], xData[xOff1 + 33u], xData[xOff1 + 34u], xData[xOff1 + 35u]), wHi);
+        }
+        if (rCount > 2u) {
+          uint xOff2 = xOff0 + pc.inFeatures * 2u;
+          acc2 += dot(vec4(xData[xOff2], xData[xOff2 + 1u], xData[xOff2 + 2u], xData[xOff2 + 3u]), wLo)
+                + dot(vec4(xData[xOff2 + 32u], xData[xOff2 + 33u], xData[xOff2 + 34u], xData[xOff2 + 35u]), wHi);
+        }
+        if (rCount > 3u) {
+          uint xOff3 = xOff0 + pc.inFeatures * 3u;
+          acc3 += dot(vec4(xData[xOff3], xData[xOff3 + 1u], xData[xOff3 + 2u], xData[xOff3 + 3u]), wLo)
+                + dot(vec4(xData[xOff3 + 32u], xData[xOff3 + 33u], xData[xOff3 + 34u], xData[xOff3 + 35u]), wHi);
+        }
       }
     }
   }
