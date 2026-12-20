@@ -32,6 +32,18 @@ public struct Qwen4Cache: Sendable {
     self.processedTokens = 0
   }
 
+  public var totalKVCacheBytes: Int {
+    kvCaches.values.reduce(0) { $0 + $1.activeStorageBytes }
+  }
+
+  public var totalSparseAttentionStats: SparseAttentionStats {
+    var total = SparseAttentionStats()
+    for kv in kvCaches.values {
+      total.merge(kv.sparseStats)
+    }
+    return total
+  }
+
   public mutating func recordProcessed(tokens: Int) {
     processedTokens += tokens
   }

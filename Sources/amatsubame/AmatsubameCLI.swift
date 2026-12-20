@@ -71,8 +71,8 @@ struct AmatsubameCLI {
       \(AmatsubameInfo.name) \(AmatsubameInfo.version) (target: \(AmatsubameInfo.targetModel))
       Usage:
         amatsubame inspect <model-dir-or-gguf> [--ple <engram.gguf>] [--tensors]
-        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--backend cpu|vulkan|auto] [--offload-slabs N] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T]
-        amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--json]
+        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--backend cpu|vulkan|auto] [--offload-slabs N] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T]
+        amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--kv-precision f32|f16|q8] [--json]
         amatsubame serve <model-dir-or-gguf> [--host 127.0.0.1] [--port 8080] [--backend cpu|vulkan|auto] [--offload-slabs N]
         amatsubame --version
         amatsubame --help
@@ -148,6 +148,8 @@ struct AmatsubameCLI {
     var seed: UInt64 = 42
     var useSpeculative = false
     var draftTokens = 3
+    var kvPrecision: KVStoragePrecision = .float32
+    var kvPageSize = 16
 
     var idx = 0
     while idx < arguments.count {
@@ -197,6 +199,16 @@ struct AmatsubameCLI {
       case "--draft-tokens":
         idx += 1
         if idx < arguments.count, let v = Int(arguments[idx]) { draftTokens = v }
+      case "--kv-precision":
+        idx += 1
+        if idx < arguments.count,
+          let parsed = KVStoragePrecision(rawValue: arguments[idx].lowercased())
+        {
+          kvPrecision = parsed
+        }
+      case "--kv-page-size":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]) { kvPageSize = max(1, v) }
       default:
         if modelPath == nil {
           modelPath = arg
@@ -242,7 +254,9 @@ struct AmatsubameCLI {
           maxNewTokens: maxTokens,
           parameters: params,
           speculativeConfig: SpeculativeConfig(draftTokens: draftTokens),
-          stopTokenIds: stopIds
+          stopTokenIds: stopIds,
+          kvPrecision: kvPrecision,
+          kvPageSize: kvPageSize
         )
         print("generated_tokens: \(result.tokens)")
         print(
@@ -256,7 +270,9 @@ struct AmatsubameCLI {
           promptTokens: promptTokens,
           maxNewTokens: maxTokens,
           parameters: params,
-          stopTokenIds: stopIds
+          stopTokenIds: stopIds,
+          kvPrecision: kvPrecision,
+          kvPageSize: kvPageSize
         )
         print("generated_tokens: \(generated)")
       }
@@ -275,7 +291,9 @@ struct AmatsubameCLI {
         maxNewTokens: maxTokens,
         parameters: params,
         speculativeConfig: SpeculativeConfig(draftTokens: draftTokens),
-        stopTokenIds: stopIds
+        stopTokenIds: stopIds,
+        kvPrecision: kvPrecision,
+        kvPageSize: kvPageSize
       )
       print(tokenizer.decode(result.tokens, skipSpecialTokens: true))
     } else {
@@ -283,7 +301,9 @@ struct AmatsubameCLI {
         promptTokens: promptTokens,
         maxNewTokens: maxTokens,
         parameters: params,
-        stopTokenIds: stopIds
+        stopTokenIds: stopIds,
+        kvPrecision: kvPrecision,
+        kvPageSize: kvPageSize
       )
       print(tokenizer.decode(generated, skipSpecialTokens: true))
     }
@@ -300,6 +320,8 @@ struct AmatsubameCLI {
     var decodeTokenCount = 8
     var warmupRuns = 1
     var jsonOutput = false
+    var kvPrecision: KVStoragePrecision = .float32
+    var kvPageSize = 16
 
     var idx = 0
     while idx < arguments.count {
@@ -329,6 +351,16 @@ struct AmatsubameCLI {
       case "--warmup":
         idx += 1
         if idx < arguments.count, let v = Int(arguments[idx]) { warmupRuns = max(0, v) }
+      case "--kv-precision":
+        idx += 1
+        if idx < arguments.count,
+          let parsed = KVStoragePrecision(rawValue: arguments[idx].lowercased())
+        {
+          kvPrecision = parsed
+        }
+      case "--kv-page-size":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]) { kvPageSize = max(1, v) }
       case "--json":
         jsonOutput = true
       default:
@@ -361,7 +393,9 @@ struct AmatsubameCLI {
       config: BenchmarkConfig(
         promptTokens: promptTokens,
         decodeTokens: decodeTokenCount,
-        warmupRuns: warmupRuns
+        warmupRuns: warmupRuns,
+        kvPrecision: kvPrecision,
+        kvPageSize: kvPageSize
       ),
       loadDurationMs: loadMs,
       offloadManager: loaded.offloadManager
