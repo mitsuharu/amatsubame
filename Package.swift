@@ -45,9 +45,8 @@ var targets: [Target] = [
   .target(
     name: "AmatsubameVulkan",
     dependencies: vulkanTargetDependencies,
-    resources: [
-      .copy("Shaders")
-    ]
+    exclude: enableCVulkan ? [] : ["Shaders"],
+    resources: enableCVulkan ? [.copy("Shaders")] : []
   ),
   .target(
     name: "AmatsubameModel",
