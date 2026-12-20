@@ -24,6 +24,7 @@ public struct Qwen4GatedDeltaNet: Sendable {
   public let convKernelDim: Int
   public let rmsNormEps: Float
   public let outputGateType: String
+  public let usesTiledKeyHeads: Bool
 
   public let inProjQKV: MatrixWeightView
   public let inProjZ: MatrixWeightView
@@ -52,6 +53,7 @@ public struct Qwen4GatedDeltaNet: Sendable {
     self.convKernelDim = config.linearConvKernelDim
     self.rmsNormEps = Float(config.rmsNormEps)
     self.outputGateType = config.outputGateType
+    self.usesTiledKeyHeads = store.usesGGUFFoldedWeights
 
     let prefix = "model.language_model.layers.\(layerIndex).linear_attn"
     self.inProjQKV = try WeightLoader.loadMatrix(
@@ -99,7 +101,15 @@ public struct Qwen4GatedDeltaNet: Sendable {
     let dtKey = "\(prefix).dt_bias"
     let aLogKey = "\(prefix).A_log"
     self.dtBias = try store.loadFloat32(for: dtKey)
-    self.aLog = try store.loadFloat32(for: aLogKey)
+    let rawA = try store.loadFloat32(for: aLogKey)
+    if store.usesGGUFFoldedWeights {
+      // GGUF の ssm_a は変換時に -exp(A_log) が畳み込み済みのため、対数へ復元して統一数式で処理する。
+      self.aLog = rawA.map { val in
+        val < 0 ? logf(max(-val, 1e-30)) : val
+      }
+    } else {
+      self.aLog = rawA
+    }
     guard dtBias.count == numVHeads else {
       throw ModelError.unexpectedTensorShape(
         tensor: dtKey,
@@ -272,6 +282,7 @@ public struct Qwen4GatedDeltaNet: Sendable {
           numVHeads: numVHeads,
           headKDim: headKDim,
           headVDim: headVDim,
+          tiledKeyHeads: usesTiledKeyHeads,
           state: stateView,
           output: stepCoreView
         )
@@ -313,6 +324,7 @@ public struct Qwen4GatedDeltaNet: Sendable {
         numVHeads: numVHeads,
         headKDim: headKDim,
         headVDim: headVDim,
+        tiledKeyHeads: usesTiledKeyHeads,
         state: stateView,
         output: allocatedCore
       )

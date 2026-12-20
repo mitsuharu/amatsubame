@@ -135,7 +135,9 @@ public enum GGUFConfigExtractor {
     }
 
     let hiddenSize = intValue(["\(arch).embedding_length"], default: 2048)
-    let numLayers = intValue(["\(arch).block_count"], default: 40)
+    let totalBlockCount = intValue(["\(arch).block_count"], default: 40)
+    let nextnLayers = intValue(["\(arch).nextn_predict_layers"], default: 0)
+    let numLayers = max(1, totalBlockCount - nextnLayers)
     let fullAttnInterval = max(1, intValue(["\(arch).full_attention_interval"], default: 4))
     let vocabSizeFromTensor = store.metadata(for: "model.language_model.embed_tokens.weight")?
       .shape.dimensions.first
@@ -153,8 +155,14 @@ public enum GGUFConfigExtractor {
     let partialRotary = Double(ropeDim) / Double(max(headDim, 1))
     let ropeTheta = doubleValue(["\(arch).rope.freq_base"], default: 10_000_000.0)
 
-    let hcCount = intValue(["\(arch).hc_count", "\(arch).hyper_connection_count"], default: 4)
-    let hcLowrank = intValue(["\(arch).hc_lowrank"], default: 256)
+    let hcCount = intValue(
+      ["\(arch).hyper_connection.count", "\(arch).hc_count", "\(arch).hyper_connection_count"],
+      default: 4
+    )
+    let hcLowrank = intValue(
+      ["\(arch).hyper_connection.low_rank", "\(arch).hc_lowrank"],
+      default: 256
+    )
 
     let convKernel = intValue(["\(arch).ssm.conv_kernel"], default: 4)
     let linearKeyDim = intValue(["\(arch).ssm.state_size"], default: 128)
@@ -170,26 +178,80 @@ public enum GGUFConfigExtractor {
       default: moeInter
     )
 
-    let eosId = intValue(["tokenizer.ggml.eos_token_id"], default: 151_645)
-    let bosId = intValue(["tokenizer.ggml.bos_token_id"], default: 151_643)
+    let pleEosId = meta["\(arch).ple.eos_token_id"]?.intValue
+    let tokEosId = meta["tokenizer.ggml.eos_token_id"]?.intValue
+    // PLE セグメント境界に使う eos_token_id（実モデルでは 248044）を優先して設定する。
+    let eosId = pleEosId ?? tokEosId ?? 151_645
+    let bosId = meta["tokenizer.ggml.bos_token_id"]?.intValue
+    let padId = meta["tokenizer.ggml.padding_token_id"]?.intValue
 
-    let layerTypes: [String] = (0..<numLayers).map { idx in
-      ((idx + 1) % fullAttnInterval == 0) ? "full_attention" : "linear_attention"
+    let layerTypes: [String]
+    if let recurrent = meta["\(arch).attention.recurrent_layers"]?.boolArrayValue,
+      recurrent.count >= numLayers
+    {
+      layerTypes = (0..<numLayers).map { idx in
+        recurrent[idx] ? "linear_attention" : "full_attention"
+      }
+    } else {
+      layerTypes = (0..<numLayers).map { idx in
+        ((idx + 1) % fullAttnInterval == 0) ? "full_attention" : "linear_attention"
+      }
     }
 
-    let hasPLE =
-      store.metadata(for: "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight")
-      != nil
-    let pleLayerIds: [Int] = (hasPLE && numLayers >= 2) ? [2] : []
+    let pleLayerIds: [Int]
+    if let zeroBasedPLE = meta["\(arch).ple.layers"]?.int64ArrayValue, !zeroBasedPLE.isEmpty {
+      pleLayerIds = zeroBasedPLE.map { Int($0) + 1 }.filter { $0 >= 1 && $0 <= numLayers }
+    } else {
+      let hasPLE =
+        store.metadata(
+          for: "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight")
+        != nil
+      pleLayerIds = (hasPLE && numLayers >= 2) ? [2] : []
+    }
 
-    let halfRotary = max(1, ropeDim / 2)
-    let basePart = halfRotary / 3
-    let rem = halfRotary % 3
-    let mropeSection = [
-      basePart + (rem >= 1 ? 1 : 0),
-      basePart + (rem >= 2 ? 1 : 0),
-      basePart,
-    ]
+    let ngramSize = intValue(["\(arch).ple.ngram_size"], default: 3)
+    let headsPerNgram = intValue(["\(arch).ple.heads_per_ngram"], default: 8)
+    let pleConvKernel = intValue(["\(arch).ple.conv_kernel"], default: 4)
+    let pleHeadDim = intValue(["\(arch).embedding_length_per_layer_input"], default: 128)
+    let pleEmbedDim = max(1, (ngramSize - 1) * headsPerNgram * pleHeadDim)
+
+    let indexerBudget = intValue(["\(arch).attention.indexer.top_k"], default: 2048)
+    let indexerHeadDim = intValue(["\(arch).attention.indexer.key_length"], default: 128)
+    let indexerNHeads = intValue(["\(arch).attention.indexer.head_count"], default: 4)
+    let indexerCompressRatio: Int
+    if let ratios = meta["\(arch).attention.compress_ratios"]?.int64ArrayValue,
+      let nonZero = ratios.first(where: { $0 > 0 })
+    {
+      indexerCompressRatio = Int(nonZero)
+    } else {
+      indexerCompressRatio = 4
+    }
+
+    let mropeSection: [Int]
+    if let sections = meta["\(arch).rope.dimension_sections"]?.int64ArrayValue {
+      let trimmed = sections.prefix(3).map(Int.init)
+      if trimmed.reduce(0, +) * 2 == ropeDim {
+        mropeSection = trimmed
+      } else {
+        let halfRotary = max(1, ropeDim / 2)
+        let basePart = halfRotary / 3
+        let rem = halfRotary % 3
+        mropeSection = [
+          basePart + (rem >= 1 ? 1 : 0),
+          basePart + (rem >= 2 ? 1 : 0),
+          basePart,
+        ]
+      }
+    } else {
+      let halfRotary = max(1, ropeDim / 2)
+      let basePart = halfRotary / 3
+      let rem = halfRotary % 3
+      mropeSection = [
+        basePart + (rem >= 1 ? 1 : 0),
+        basePart + (rem >= 2 ? 1 : 0),
+        basePart,
+      ]
+    }
 
     let payload = RawConfigPayload(
       modelType: "qwen4_moe_text",
@@ -203,7 +265,7 @@ public enum GGUFConfigExtractor {
       tieWordEmbeddings: false,
       bosTokenId: bosId,
       eosTokenId: eosId,
-      padTokenId: nil,
+      padTokenId: padId,
       hcCount: hcCount,
       hcLowrank: hcLowrank,
       numAttentionHeads: numHeads,
@@ -218,11 +280,11 @@ public enum GGUFConfigExtractor {
         ropeTheta: ropeTheta,
         ropeType: "default"
       ),
-      indexerBudget: 2048,
-      indexerCompressRatio: 4,
-      indexerHeadDim: 128,
+      indexerBudget: indexerBudget,
+      indexerCompressRatio: indexerCompressRatio,
+      indexerHeadDim: indexerHeadDim,
       indexerKVHeads: 1,
-      indexerNHeads: 4,
+      indexerNHeads: indexerNHeads,
       linearConvKernelDim: convKernel,
       linearKeyHeadDim: linearKeyDim,
       linearNumKeyHeads: linearNumKHeads,
@@ -234,11 +296,11 @@ public enum GGUFConfigExtractor {
       moeIntermediateSize: moeInter,
       sharedExpertIntermediateSize: sharedInter,
       pleLayerIds: pleLayerIds,
-      pleEmbedDim: 2048,
-      pleConvKernelSize: 4,
-      ngramSize: 3,
+      pleEmbedDim: pleEmbedDim,
+      pleConvKernelSize: pleConvKernel,
+      ngramSize: ngramSize,
       ngramVocabSizeBase: 10_000_000,
-      headsPerNgram: 8,
+      headsPerNgram: headsPerNgram,
       splitNgramParts: 128,
       makeNgramVocabSizeDivisibleBy: 128
     )

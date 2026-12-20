@@ -26,6 +26,7 @@ public struct Qwen4LightningIndexer: Sendable {
   public let budget: Int
   public let compressRatio: Int
   public let rmsNormEps: Float
+  public let normWeightOffset: Float
 
   public let indexQKProj: MatrixWeightView
   public let qLayerNorm: TensorView
@@ -50,6 +51,7 @@ public struct Qwen4LightningIndexer: Sendable {
     self.budget = config.indexerBudget
     self.compressRatio = config.indexerCompressRatio
     self.rmsNormEps = Float(config.rmsNormEps)
+    self.normWeightOffset = store.usesGGUFFoldedWeights ? 0.0 : 1.0
 
     let idxPrefix = "\(prefix).indexer"
     self.indexQKProj = try WeightLoader.loadMatrix(
@@ -118,7 +120,7 @@ public struct Qwen4LightningIndexer: Sendable {
       input: qView,
       weight: qLayerNorm,
       eps: rmsNormEps,
-      weightOffset: 1.0,
+      weightOffset: normWeightOffset,
       groupSize: nil,
       output: qNormedView
     )
@@ -131,7 +133,7 @@ public struct Qwen4LightningIndexer: Sendable {
       input: kView,
       weight: kLayerNorm,
       eps: rmsNormEps,
-      weightOffset: 1.0,
+      weightOffset: normWeightOffset,
       groupSize: nil,
       output: kNormedView
     )

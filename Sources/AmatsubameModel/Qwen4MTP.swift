@@ -198,7 +198,7 @@ public struct Qwen4MTPModule: Sendable {
   public func forward(
     hyperHiddenStates: [Float],
     nextTokenIds: [Int],
-    embedTokens: TensorView,
+    embedTokens: TokenEmbeddingTable,
     lmHead: MatrixWeightView,
     cache: inout Qwen4MTPCache?,
     backend: any ComputeBackend
@@ -218,7 +218,7 @@ public struct Qwen4MTPModule: Sendable {
     // 1. 次トークン埋め込みを正規化 + fc_embedding 射影 -> 4 ストリームへブロードキャスト展開
     let rawEmbed = try backend.allocateTensor(shape: try TensorShape([seqLen, config.hiddenSize]))
     defer { backend.release(rawEmbed.buffer) }
-    try backend.embeddingLookup(table: embedTokens, tokenIds: nextTokenIds, output: rawEmbed)
+    try embedTokens.lookup(tokenIds: nextTokenIds, into: rawEmbed, backend: backend)
 
     let normEmbed = try backend.allocateTensor(shape: rawEmbed.shape)
     defer { backend.release(normEmbed.buffer) }

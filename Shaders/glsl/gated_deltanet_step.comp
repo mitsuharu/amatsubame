@@ -34,6 +34,7 @@ layout(push_constant) uniform PushConstants {
   uint headKDim;
   uint headVDim;
   float qScale;
+  uint tiledKeyHeads;
 } pc;
 
 shared float qShared[256];
@@ -49,7 +50,8 @@ void main() {
 
   uint tid = gl_LocalInvocationID.x;
   uint gvaRepeat = pc.numVHeads / pc.numKHeads;
-  uint hk = hv / gvaRepeat;
+  // HF 形式は repeat_interleave（hv / gvaRepeat）、GGUF 形式はタイル配置（hv % numKHeads）。
+  uint hk = (pc.tiledKeyHeads != 0u) ? (hv % pc.numKHeads) : (hv / gvaRepeat);
   uint keyDim = pc.numKHeads * pc.headKDim;
   uint valueDim = pc.numVHeads * pc.headVDim;
   uint convDim = keyDim * 2u + valueDim;

@@ -28,6 +28,7 @@ public struct Qwen4PLELayer: Sendable {
   public let convKernelSize: Int
   public let convDilation: Int
   public let rmsNormEps: Float
+  public let normWeightOffset: Float
 
   public let layerMultipliers: [Int64]
   public let ngramHeadsVocabSizes: [Int64]
@@ -61,6 +62,7 @@ public struct Qwen4PLELayer: Sendable {
     self.convKernelSize = config.pleConvKernelSize
     self.convDilation = config.ngramSize
     self.rmsNormEps = Float(config.rmsNormEps)
+    self.normWeightOffset = store.usesGGUFFoldedWeights ? 0.0 : 1.0
 
     let prefix = "model.language_model.layers.\(layerIndex).ple"
     let embPrefix = "\(prefix).ple_embedding"
@@ -194,16 +196,21 @@ public struct Qwen4PLELayer: Sendable {
 
       for ngram in 2...ngramSize {
         let startHead = (ngram - 2) * headsPerNgram
-        var mixed = Int64(shifted[0][histIndex]) &* layerMultipliers[0]
+        // GGUF / PyTorch 双方でオーバーフロー時に符号ビットへ影響しないよう符号なし 64bit で混合・剰余を計算する。
+        var mixed =
+          UInt64(bitPattern: Int64(shifted[0][histIndex]))
+          &* UInt64(bitPattern: layerMultipliers[0])
         for pos in 1..<ngram {
-          mixed ^= Int64(shifted[pos][histIndex]) &* layerMultipliers[pos]
+          mixed ^=
+            UInt64(bitPattern: Int64(shifted[pos][histIndex]))
+            &* UInt64(bitPattern: layerMultipliers[pos])
         }
 
         for headOffset in 0..<headsPerNgram {
           let headIdx = startHead + headOffset
-          let vocabSize = ngramHeadsVocabSizes[headIdx]
+          let vocabSize = UInt64(bitPattern: ngramHeadsVocabSizes[headIdx])
           let baseOffset = ngramHeadsOffsets[headIdx]
-          let remainder = ((mixed % vocabSize) + vocabSize) % vocabSize
+          let remainder = Int64(bitPattern: mixed % vocabSize)
           let rowId = Int(remainder + baseOffset)
 
           let dstBase = tokenOutBase + headIdx * headDimPerNgram
@@ -276,7 +283,7 @@ public struct Qwen4PLELayer: Sendable {
       input: keyRaw,
       weight: normKey,
       eps: rmsNormEps,
-      weightOffset: 1.0,
+      weightOffset: normWeightOffset,
       groupSize: hiddenSize,
       output: keyNormed
     )
@@ -287,7 +294,7 @@ public struct Qwen4PLELayer: Sendable {
       input: hiddenStates,
       weight: normQuery,
       eps: rmsNormEps,
-      weightOffset: 1.0,
+      weightOffset: normWeightOffset,
       groupSize: hiddenSize,
       output: queryNormed
     )
@@ -331,7 +338,7 @@ public struct Qwen4PLELayer: Sendable {
       input: gatedView,
       weight: normConv,
       eps: rmsNormEps,
-      weightOffset: 1.0,
+      weightOffset: normWeightOffset,
       groupSize: hiddenSize,
       output: convNormedView
     )

@@ -8,6 +8,7 @@ public enum SelectedLinearKernel: String, Sendable, Hashable, CaseIterable {
   case baselineHalf = "linear_bf16_f16"
   case baselineQ80 = "linear_q8_0"
   case baselineIQ4NL = "linear_iq4_nl"
+  case baselineIQ4XS = "linear_iq4_xs"
   case baselineQ4K = "linear_q4_k"
   case baselineQ5K = "linear_q5_k"
   case baselineQ6K = "linear_q6_k"
@@ -67,6 +68,9 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
 
     case .ggmlIQ4NL:
       return .baselineIQ4NL
+
+    case .ggmlIQ4XS:
+      return .baselineIQ4XS
 
     case .ggmlQ4K:
       return .baselineQ4K

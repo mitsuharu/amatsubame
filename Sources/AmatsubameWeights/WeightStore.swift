@@ -33,9 +33,13 @@ public protocol WeightStore: Sendable {
     for name: String,
     _ body: (UnsafeRawBufferPointer) throws -> R
   ) throws -> R
+
+  // GGUF 変換時に RMSNorm の (1 + w) および ssm_a = -exp(A_log) が畳み込み済みかを示すフラグ。
+  var usesGGUFFoldedWeights: Bool { get }
 }
 
 extension WeightStore {
+  public var usesGGUFFoldedWeights: Bool { false }
   public var totalWeightBytes: Int {
     tensorNames.reduce(0) { sum, name in
       sum + (metadata(for: name)?.byteLength ?? 0)

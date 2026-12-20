@@ -40,7 +40,7 @@ public enum GGMLDequantizer {
     case .fp8Block128:
       dequantizeFP8E4M3(bytes: bytes, count: elementCount, into: &output)
     case .ggmlIQ4XS:
-      throw AmatsubameError.unsupportedDType(format.displayName)
+      dequantizeIQ4XS(bytes: bytes, count: elementCount, into: &output)
     }
     return output
   }
@@ -371,6 +371,38 @@ public enum GGMLDequantizer {
         let packed = bytes[base + 4 + j]
         out[outBase + j * 2] = scale * Float(packed & 0x0F) + bias
         out[outBase + j * 2 + 1] = scale * Float(packed >> 4) + bias
+      }
+    }
+  }
+
+  private static func dequantizeIQ4XS(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: inout [Float]
+  ) {
+    // GGML block_iq4_xs: 256 要素 = 136 バイト
+    // [d: f16 (2B), scales_h: u16 (2B), scales_l: u8[4] (4B), qs: u8[128] (128B)]
+    let blockCount = count / 256
+    for b in 0..<blockCount {
+      let base = b * 136
+      let d = Float16Bits(bitPattern: readUInt16LE(bytes, at: base)).floatValue
+      let scalesH = Int(readUInt16LE(bytes, at: base + 2))
+      let scalesLBase = base + 4
+      let qsBase = base + 8
+      let outBase = b * 256
+
+      for ib in 0..<8 {
+        let lowNibble = Int((bytes[scalesLBase + (ib >> 1)] >> (4 * (ib & 1))) & 0x0F)
+        let highBits = ((scalesH >> (2 * ib)) & 0x03) << 4
+        let ls = lowNibble | highBits
+        let dl = d * Float(ls - 32)
+        let qOff = qsBase + ib * 16
+        let yOff = outBase + ib * 32
+        for j in 0..<16 {
+          let packed = bytes[qOff + j]
+          out[yOff + j] = dl * Float(iq4nlValues[Int(packed & 0x0F)])
+          out[yOff + j + 16] = dl * Float(iq4nlValues[Int(packed >> 4)])
+        }
       }
     }
   }

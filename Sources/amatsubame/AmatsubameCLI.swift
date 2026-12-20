@@ -109,11 +109,12 @@ struct AmatsubameCLI {
       throw WeightsError.noWeightsFound(path: targetPath)
     }
 
-    if !isDir.boolValue
-      && (url.pathExtension == "gguf" || url.pathExtension == "gguf_file")
-    {
-      let pleURL = plePathArg.map { URL(fileURLWithPath: $0) }
-      let store = try GGUFWeightStore(url: url, pleURL: pleURL)
+    let ggufURLs = discoverGGUFFiles(at: url, isDirectory: isDir.boolValue, plePath: plePathArg)
+    if !ggufURLs.isEmpty {
+      let store = try GGUFWeightStore(urls: ggufURLs)
+      if let extracted = try? GGUFConfigExtractor.extract(from: store) {
+        printConfigSummary(extracted)
+      }
       printGGUFSummary(store, listTensors: listTensors)
       return
     }
@@ -283,7 +284,7 @@ struct AmatsubameCLI {
       throw ModelError.invalidSamplingParameter("Specify --tokens or --prompt.")
     }
 
-    let tokenizer = try loadTokenizer(from: dirURL)
+    let tokenizer = try loadTokenizer(from: dirURL, ggufStore: loaded.ggufStore)
     let promptTokens = tokenizer.encode(prompt, allowSpecial: false)
     if useSpeculative {
       let result = try model.generateSpeculative(
@@ -485,7 +486,7 @@ struct AmatsubameCLI {
       missStrategyName: missStrategyName
     )
     let dirURL = URL(fileURLWithPath: path)
-    let tokenizer = try? loadTokenizer(from: dirURL)
+    let tokenizer = try? loadTokenizer(from: dirURL, ggufStore: loaded.ggufStore)
     let resolvedId = modelName ?? dirURL.lastPathComponent
     let engine = Qwen4ChatEngine(
       modelId: resolvedId,
@@ -515,6 +516,61 @@ struct AmatsubameCLI {
     let config: Qwen4Config
     let model: Qwen4Model
     let offloadManager: OffloadManager?
+    let ggufStore: GGUFWeightStore?
+  }
+
+  private static func discoverGGUFFiles(
+    at url: URL,
+    isDirectory: Bool,
+    plePath: String?
+  ) -> [URL] {
+    var urls: [URL] = []
+    if !isDirectory {
+      if url.pathExtension == "gguf" || url.pathExtension == "gguf_file" {
+        urls.append(url)
+      }
+    } else if let entries = try? FileManager.default.contentsOfDirectory(
+      at: url,
+      includingPropertiesForKeys: nil
+    ) {
+      let shards = entries.filter {
+        $0.pathExtension == "gguf" || $0.pathExtension == "gguf_file"
+      }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+      urls.append(contentsOf: shards)
+    }
+    if let plePath {
+      let pleURL = URL(fileURLWithPath: plePath)
+      if !urls.contains(where: { $0.standardizedFileURL == pleURL.standardizedFileURL }) {
+        urls.append(pleURL)
+      }
+    }
+    return urls
+  }
+
+  private static func computeExpertSlabMetrics(
+    config: Qwen4Config,
+    store: any WeightStore
+  ) -> (maxSlabBytes: Int, totalExpertBytes: UInt64) {
+    var maxSlab = 0
+    var totalBytes: UInt64 = 0
+    for layer in 0..<config.numHiddenLayers {
+      let prefix = "model.language_model.layers.\(layer).mlp.experts"
+      guard let downMeta = store.metadata(for: "\(prefix).down_proj") else { continue }
+      let downSlice = downMeta.byteLength / config.numExperts
+      if let guMeta = store.metadata(for: "\(prefix).gate_up_proj") {
+        let guSlice = guMeta.byteLength / config.numExperts
+        maxSlab = max(maxSlab, guSlice + downSlice)
+        totalBytes += UInt64(guMeta.byteLength + downMeta.byteLength)
+      } else if let gMeta = store.metadata(for: "\(prefix).gate_proj"),
+        let uMeta = store.metadata(for: "\(prefix).up_proj")
+      {
+        let gSlice = gMeta.byteLength / config.numExperts
+        let uSlice = uMeta.byteLength / config.numExperts
+        maxSlab = max(maxSlab, gSlice + uSlice + downSlice)
+        totalBytes += UInt64(gMeta.byteLength + uMeta.byteLength + downMeta.byteLength)
+      }
+    }
+    return (maxSlab, totalBytes)
   }
 
   private static func loadModelAndConfig(
@@ -532,16 +588,18 @@ struct AmatsubameCLI {
     }
 
     let store: any WeightStore
+    let ggufStore: GGUFWeightStore?
     let config: Qwen4Config
-    if !isDir.boolValue && (url.pathExtension == "gguf" || url.pathExtension == "gguf_file") {
-      let pleURL = plePath.map { URL(fileURLWithPath: $0) }
-      let ggufStore = try GGUFWeightStore(url: url, pleURL: pleURL)
-      store = ggufStore
+    let ggufURLs = discoverGGUFFiles(at: url, isDirectory: isDir.boolValue, plePath: plePath)
+    if !ggufURLs.isEmpty {
+      let opened = try GGUFWeightStore(urls: ggufURLs)
+      store = opened
+      ggufStore = opened
       if let configPath {
         let cfgData = try Data(contentsOf: URL(fileURLWithPath: configPath))
         config = try Qwen4Config.decode(from: cfgData)
       } else {
-        config = try GGUFConfigExtractor.extract(from: ggufStore)
+        config = try GGUFConfigExtractor.extract(from: opened)
       }
     } else {
       let cfgURL =
@@ -549,6 +607,7 @@ struct AmatsubameCLI {
         ?? url.appendingPathComponent("config.json")
       config = try Qwen4Config.decode(from: try Data(contentsOf: cfgURL))
       store = try SafetensorsWeightStore(url: url)
+      ggufStore = nil
     }
 
     let backend: any ComputeBackend
@@ -569,18 +628,32 @@ struct AmatsubameCLI {
       )
     }
 
+    let expertMetrics = computeExpertSlabMetrics(config: config, store: store)
+    var resolvedSlabCount = offloadSlabs
+    // 実モデル（例: 20 GB MoE）を 12 GB VRAM GPU で動かす際、--offload-slabs 未指定でも
+    // VRAM 超過を防いで自動的に安全スラブ数を計算する。
+    if resolvedSlabCount == nil,
+      expertMetrics.maxSlabBytes > 0,
+      backend.capabilities.vramBytes > 0,
+      expertMetrics.totalExpertBytes > backend.capabilities.vramBytes / 2
+    {
+      let reserveForResidentAndKV: UInt64 = 5_000_000_000
+      let availableForSlabs =
+        backend.capabilities.vramBytes > reserveForResidentAndKV
+        ? (backend.capabilities.vramBytes - reserveForResidentAndKV)
+        : (backend.capabilities.vramBytes / 3)
+      // NVIDIA Vulkan の maxMemoryAllocationCount (4096) と常駐重み (~3 GB) + KV 余力を考慮して上限 2048 スラブに抑える。
+      let autoSlabs = min(
+        2048,
+        max(64, Int(availableForSlabs / UInt64(expertMetrics.maxSlabBytes)))
+      )
+      resolvedSlabCount = autoSlabs
+    }
+
     var offloadManager: OffloadManager?
     var offloadContext: MoEOffloadContext?
-    if let slabCount = offloadSlabs,
-      let gateUpMeta = store.metadata(
-        for: "model.language_model.layers.0.mlp.experts.gate_up_proj"
-      ),
-      let downMeta = store.metadata(
-        for: "model.language_model.layers.0.mlp.experts.down_proj"
-      )
-    {
-      let slabBytes =
-        (gateUpMeta.byteLength / config.numExperts) + (downMeta.byteLength / config.numExperts)
+    if let slabCount = resolvedSlabCount, expertMetrics.maxSlabBytes > 0 {
+      let slabBytes = expertMetrics.maxSlabBytes
       let strategy: ExpertMissStrategy
       switch missStrategyName {
       case "dma": strategy = .dmaToVRAM
@@ -610,10 +683,18 @@ struct AmatsubameCLI {
       backend: backend,
       moeOffloadContext: offloadContext
     )
-    return LoadedModel(config: config, model: model, offloadManager: offloadManager)
+    return LoadedModel(
+      config: config,
+      model: model,
+      offloadManager: offloadManager,
+      ggufStore: ggufStore
+    )
   }
 
-  private static func loadTokenizer(from dirURL: URL) throws -> BPETokenizer {
+  private static func loadTokenizer(
+    from dirURL: URL,
+    ggufStore: GGUFWeightStore? = nil
+  ) throws -> BPETokenizer {
     let tiktokenURL = dirURL.appendingPathComponent("tiktoken.model")
     if FileManager.default.fileExists(atPath: tiktokenURL.path) {
       return try BPETokenizer.loadTiktoken(contentsOf: tiktokenURL)
@@ -622,8 +703,15 @@ struct AmatsubameCLI {
     if FileManager.default.fileExists(atPath: jsonURL.path) {
       return try BPETokenizer.loadHuggingFaceJSON(data: try Data(contentsOf: jsonURL))
     }
+    if let ggufStore,
+      let tokens = ggufStore.metadata["tokenizer.ggml.tokens"]?.stringArrayValue,
+      !tokens.isEmpty
+    {
+      let types = ggufStore.metadata["tokenizer.ggml.token_type"]?.int64ArrayValue
+      return try BPETokenizer.loadGGUF(tokens: tokens, tokenTypes: types)
+    }
     throw TokenizerError.invalidTokenizerJSON(
-      "Neither tiktoken.model nor tokenizer.json found in '\(dirURL.path)'."
+      "Neither tiktoken.model, tokenizer.json, nor GGUF embedded tokenizer found in '\(dirURL.path)'."
     )
   }
 

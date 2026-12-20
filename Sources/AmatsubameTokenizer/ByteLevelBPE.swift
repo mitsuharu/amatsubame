@@ -191,6 +191,57 @@ public final class BPETokenizer: SegmentTokenizer, @unchecked Sendable {
     )
   }
 
+  // MARK: - GGUF 埋め込み BPE ローダー（tokenizer.ggml.tokens / token_type）
+
+  public static func loadGGUF(
+    tokens: [String],
+    tokenTypes: [Int64]? = nil,
+    preTokenizationPattern: String? = BPETokenizer.qwen4PreTokenizationPattern
+  ) throws -> BPETokenizer {
+    let unicodeToByte = Self.gpt2UnicodeToByteTable()
+    var ranks: [[UInt8]: Int] = [:]
+    ranks.reserveCapacity(tokens.count)
+    var specials: [String: Int] = [:]
+
+    for (id, tokenStr) in tokens.enumerated() {
+      let kind: Int64 =
+        (tokenTypes != nil && id < tokenTypes!.count) ? tokenTypes![id] : 1
+      // GGUF LLAMA_TOKEN_TYPE_CONTROL = 3、または予約特殊タグ（<|...|>）は特殊トークンとして登録する。
+      let isSpecial =
+        kind == 3
+        || (kind == 4 && tokenStr.hasPrefix("<|") && tokenStr.hasSuffix("|>"))
+      if isSpecial {
+        specials[tokenStr] = id
+        continue
+      }
+
+      var bytes: [UInt8] = []
+      bytes.reserveCapacity(tokenStr.unicodeScalars.count)
+      var allMapped = true
+      for scalar in tokenStr.unicodeScalars {
+        if let byte = unicodeToByte[scalar] {
+          bytes.append(byte)
+        } else {
+          allMapped = false
+          break
+        }
+      }
+      if allMapped {
+        if ranks[bytes] == nil {
+          ranks[bytes] = id
+        }
+      } else if tokenStr.hasPrefix("<") && tokenStr.hasSuffix(">") {
+        specials[tokenStr] = id
+      }
+    }
+
+    return try BPETokenizer(
+      mergeableRanks: ranks,
+      specialTokens: specials,
+      preTokenizationPattern: preTokenizationPattern
+    )
+  }
+
   // MARK: - エンコード / デコード
 
   public func encode(_ text: String, allowSpecial: Bool = false) -> [Int] {

@@ -34,6 +34,53 @@ public enum GGUFMetadataValue: Sendable, Equatable {
     default: return nil
     }
   }
+
+  public var int64Value: Int64? {
+    switch self {
+    case .uint8(let v): return Int64(v)
+    case .int8(let v): return Int64(v)
+    case .uint16(let v): return Int64(v)
+    case .int16(let v): return Int64(v)
+    case .uint32(let v): return Int64(v)
+    case .int32(let v): return Int64(v)
+    case .uint64(let v): return Int64(bitPattern: v)
+    case .int64(let v): return v
+    default: return nil
+    }
+  }
+
+  public var int64ArrayValue: [Int64]? {
+    guard case .array(let items) = self else { return nil }
+    var out: [Int64] = []
+    out.reserveCapacity(items.count)
+    for item in items {
+      guard let v = item.int64Value else { return nil }
+      out.append(v)
+    }
+    return out
+  }
+
+  public var stringArrayValue: [String]? {
+    guard case .array(let items) = self else { return nil }
+    var out: [String] = []
+    out.reserveCapacity(items.count)
+    for item in items {
+      guard let s = item.stringValue else { return nil }
+      out.append(s)
+    }
+    return out
+  }
+
+  public var boolArrayValue: [Bool]? {
+    guard case .array(let items) = self else { return nil }
+    var out: [Bool] = []
+    out.reserveCapacity(items.count)
+    for item in items {
+      guard case .bool(let b) = item else { return nil }
+      out.append(b)
+    }
+    return out
+  }
 }
 
 // 単一 GGUF v2/v3 ファイルのゼロコピー mmap リーダー（Qwen4-35B-A3B 限定サブセット）。
