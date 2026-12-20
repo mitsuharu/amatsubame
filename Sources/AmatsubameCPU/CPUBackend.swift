@@ -197,29 +197,44 @@ public final class CPUBackend: ComputeBackend, @unchecked Sendable {
       )
     }
 
-    guard case .none(let weightDType) = weight.quantFormat else {
-      throw BackendError.unsupportedQuantFormat(
-        operation: "linear",
-        format: weight.quantFormat
-      )
-    }
-
     let x = try readAsFloat32Array(input)
-    let w = try readMatrixWeightAsFloat32(weight, dtype: weightDType)
     let rows = x.count / inDim
     let outFeatures = weight.outFeatures
+    let rowWeightBytes = try weight.quantFormat.byteCount(forElementCount: inDim)
+    let box = try resolveBox(for: weight.buffer)
     var y = [Float](repeating: 0, count: rows * outFeatures)
 
-    for r in 0..<rows {
-      let xBase = r * inDim
-      let yBase = r * outFeatures
-      for o in 0..<outFeatures {
-        let wBase = o * inDim
+    // 各出力行ごとにオンザフライでデクォンタイズし、巨大重み行列全体の FP32 展開を避ける。
+    for o in 0..<outFeatures {
+      let rowOffset = weight.byteOffset + o * rowWeightBytes
+      let wRow: [Float] = try {
+        lock.lock()
+        defer { lock.unlock() }
+        return try box.bytes.withUnsafeBytes { raw in
+          let rowEnd = rowOffset + rowWeightBytes
+          let slice = UnsafeRawBufferPointer(rebasing: raw[rowOffset..<rowEnd])
+          do {
+            return try GGMLDequantizer.dequantizeRow(
+              bytes: slice,
+              elementCount: inDim,
+              format: weight.quantFormat
+            )
+          } catch is AmatsubameError {
+            throw BackendError.unsupportedQuantFormat(
+              operation: "linear",
+              format: weight.quantFormat
+            )
+          }
+        }
+      }()
+
+      for r in 0..<rows {
+        let xBase = r * inDim
         var acc: Float = 0
         for k in 0..<inDim {
-          acc += x[xBase + k] * w[wBase + k]
+          acc += x[xBase + k] * wRow[k]
         }
-        y[yBase + o] = acc
+        y[r * outFeatures + o] = acc
       }
     }
 
@@ -474,19 +489,6 @@ public final class CPUBackend: ComputeBackend, @unchecked Sendable {
       elementCount: view.shape.elementCount,
       dtype: view.dtype,
       operation: "readTensor"
-    )
-  }
-
-  private func readMatrixWeightAsFloat32(
-    _ weight: MatrixWeightView,
-    dtype: DType
-  ) throws -> [Float] {
-    try readFloat32Elements(
-      buffer: weight.buffer,
-      byteOffset: weight.byteOffset,
-      elementCount: weight.outFeatures * weight.inFeatures,
-      dtype: dtype,
-      operation: "linear.weight"
     )
   }
 

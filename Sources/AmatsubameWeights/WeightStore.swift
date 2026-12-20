@@ -46,52 +46,17 @@ extension WeightStore {
     guard let meta = metadata(for: name) else {
       throw WeightsError.tensorNotFound(name)
     }
-    guard case .none(let dtype) = meta.quantFormat else {
-      throw WeightsError.unsupportedFloatConversion(tensor: name, format: meta.quantFormat)
-    }
 
     return try withTensorBytes(for: name) { raw in
-      let count = meta.shape.elementCount
-      var result = [Float](repeating: 0, count: count)
-
-      switch dtype {
-      case .float32:
-        for index in 0..<count {
-          let offset = index * 4
-          let bits = Self.readUInt32LE(raw, at: offset)
-          result[index] = Float(bitPattern: bits)
-        }
-      case .bfloat16:
-        for index in 0..<count {
-          let offset = index * 2
-          let bits = Self.readUInt16LE(raw, at: offset)
-          result[index] = BFloat16Bits(bitPattern: bits).floatValue
-        }
-      case .float16:
-        for index in 0..<count {
-          let offset = index * 2
-          let bits = Self.readUInt16LE(raw, at: offset)
-          result[index] = Float16Bits(bitPattern: bits).floatValue
-        }
-      default:
+      do {
+        return try GGMLDequantizer.dequantizeRow(
+          bytes: raw,
+          elementCount: meta.shape.elementCount,
+          format: meta.quantFormat
+        )
+      } catch is AmatsubameError {
         throw WeightsError.unsupportedFloatConversion(tensor: name, format: meta.quantFormat)
       }
-
-      return result
     }
-  }
-
-  private static func readUInt16LE(_ buffer: UnsafeRawBufferPointer, at offset: Int) -> UInt16 {
-    let b0 = UInt16(buffer[offset])
-    let b1 = UInt16(buffer[offset + 1]) << 8
-    return b0 | b1
-  }
-
-  private static func readUInt32LE(_ buffer: UnsafeRawBufferPointer, at offset: Int) -> UInt32 {
-    let b0 = UInt32(buffer[offset])
-    let b1 = UInt32(buffer[offset + 1]) << 8
-    let b2 = UInt32(buffer[offset + 2]) << 16
-    let b3 = UInt32(buffer[offset + 3]) << 24
-    return b0 | b1 | b2 | b3
   }
 }

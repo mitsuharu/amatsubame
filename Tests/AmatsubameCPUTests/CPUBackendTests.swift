@@ -138,6 +138,56 @@ struct CPUBackendTests {
     assertClose(try backend.downloadFloat32(y), expected)
   }
 
+  @Test("Linear が量子化重み（Q8_0・IQ4_NL）をオンザフライ展開して GEMV 計算できる")
+  func linearWithQuantizedWeights() throws {
+    let backend = CPUBackend()
+    // X: [1, 32], W: [2, 32]
+    let xValues: [Float] = (0..<32).map { Float($0 + 1) * 0.1 }
+    let wRow0: [Float] = (0..<32).map { Float($0 - 16) * 0.25 }
+    let wRow1: [Float] = (0..<32).map { Float(16 - $0) * 0.125 }
+    let wAll = wRow0 + wRow1
+
+    var expected0: Float = 0
+    var expected1: Float = 0
+    for i in 0..<32 {
+      expected0 += xValues[i] * wRow0[i]
+      expected1 += xValues[i] * wRow1[i]
+    }
+
+    let x = try backend.uploadFloat32(xValues, shape: try TensorShape([1, 32]))
+    let y = try backend.allocateTensor(shape: try TensorShape([1, 2]))
+
+    // Q8_0
+    let q8Bytes = try GGMLDequantizer.quantizeQ80(wAll)
+    let q8Buf = try backend.allocate(bytes: q8Bytes.count, usage: .weights)
+    try q8Bytes.withUnsafeBytes { try backend.upload($0, to: q8Buf, offset: 0) }
+    let q8Mat = try MatrixWeightView(
+      buffer: q8Buf,
+      outFeatures: 2,
+      inFeatures: 32,
+      quantFormat: .ggmlQ80
+    )
+    try backend.linear(input: x, weight: q8Mat, output: y)
+    let q8Out = try backend.downloadFloat32(y)
+    #expect(abs(q8Out[0] - expected0) < 0.5)
+    #expect(abs(q8Out[1] - expected1) < 0.5)
+
+    // IQ4_NL
+    let iq4Bytes = try GGMLDequantizer.quantizeIQ4NL(wAll)
+    let iq4Buf = try backend.allocate(bytes: iq4Bytes.count, usage: .weights)
+    try iq4Bytes.withUnsafeBytes { try backend.upload($0, to: iq4Buf, offset: 0) }
+    let iq4Mat = try MatrixWeightView(
+      buffer: iq4Buf,
+      outFeatures: 2,
+      inFeatures: 32,
+      quantFormat: .ggmlIQ4NL
+    )
+    try backend.linear(input: x, weight: iq4Mat, output: y)
+    let iq4Out = try backend.downloadFloat32(y)
+    #expect(abs(iq4Out[0] - expected0) < 3.0)
+    #expect(abs(iq4Out[1] - expected1) < 3.0)
+  }
+
   @Test("Softmax・SiLU・Sigmoid・SwiGLU・要素演算と数値安定性を検証する")
   func activationsAndElementwiseOps() throws {
     let backend = CPUBackend()
