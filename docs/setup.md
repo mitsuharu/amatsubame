@@ -39,6 +39,7 @@ sudo apt install -y \
   cmake \
   ninja-build \
   pkg-config \
+  binutils-gold \
   libcurl4-openssl-dev \
   libxml2-dev \
   libpython3-dev \
