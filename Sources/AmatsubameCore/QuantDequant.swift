@@ -37,7 +37,9 @@ public enum GGMLDequantizer {
       dequantizeIQ4NL(bytes: bytes, count: elementCount, into: &output)
     case .affineQ4(let groupSize):
       dequantizeAffineQ4(bytes: bytes, count: elementCount, groupSize: groupSize, into: &output)
-    case .ggmlIQ4XS, .fp8Block128:
+    case .fp8Block128:
+      dequantizeFP8E4M3(bytes: bytes, count: elementCount, into: &output)
+    case .ggmlIQ4XS:
       throw AmatsubameError.unsupportedDType(format.displayName)
     }
     return output
@@ -116,6 +118,55 @@ public enum GGMLDequantizer {
       }
     }
     return bestIdx
+  }
+
+  // 行列 [rows, cols] を 128x128 ブロック単位の FP32 スケール + FP8 E4M3FN へ量子化する。
+  public static func quantizeFP8E4M3Block128(
+    _ values: [Float],
+    rows: Int,
+    cols: Int,
+    blockRows: Int = 128,
+    blockCols: Int = 128
+  ) throws -> (weights: [UInt8], scales: [Float]) {
+    guard values.count == rows * cols, rows > 0, cols > 0, blockRows > 0, blockCols > 0 else {
+      throw AmatsubameError.invalidQuantizedSize(
+        format: QuantFormat.fp8Block128.displayName,
+        elementCount: values.count,
+        blockSize: blockCols
+      )
+    }
+    let scaleRowCount = (rows + blockRows - 1) / blockRows
+    let scaleColCount = (cols + blockCols - 1) / blockCols
+    var scales = [Float](repeating: 1.0, count: scaleRowCount * scaleColCount)
+    var weights = [UInt8](repeating: 0, count: rows * cols)
+
+    for br in 0..<scaleRowCount {
+      let rStart = br * blockRows
+      let rEnd = min(rStart + blockRows, rows)
+      for bc in 0..<scaleColCount {
+        let cStart = bc * blockCols
+        let cEnd = min(cStart + blockCols, cols)
+        var maxAbs: Float = 0
+        for r in rStart..<rEnd {
+          let rowBase = r * cols
+          for c in cStart..<cEnd {
+            let a = abs(values[rowBase + c])
+            if a > maxAbs { maxAbs = a }
+          }
+        }
+        let scale = maxAbs > 0 ? (maxAbs / FP8E4M3Bits.maxFiniteValue) : 1.0
+        let invScale: Float = maxAbs > 0 ? (1.0 / scale) : 0
+        scales[br * scaleColCount + bc] = scale
+
+        for r in rStart..<rEnd {
+          let rowBase = r * cols
+          for c in cStart..<cEnd {
+            weights[rowBase + c] = FP8E4M3Bits(values[rowBase + c] * invScale).bitPattern
+          }
+        }
+      }
+    }
+    return (weights, scales)
   }
 
   // MARK: - フォーマット別デクォンタイズ
@@ -321,6 +372,17 @@ public enum GGMLDequantizer {
         out[outBase + j * 2] = scale * Float(packed & 0x0F) + bias
         out[outBase + j * 2 + 1] = scale * Float(packed >> 4) + bias
       }
+    }
+  }
+
+  private static func dequantizeFP8E4M3(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: inout [Float]
+  ) {
+    for i in 0..<count {
+      let v = FP8E4M3Bits(bitPattern: bytes[i]).floatValue
+      out[i] = v.isNaN ? 0 : v
     }
   }
 

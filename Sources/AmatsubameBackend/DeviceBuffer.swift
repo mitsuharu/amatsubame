@@ -47,6 +47,7 @@ public struct TensorView: Sendable, Hashable {
 }
 
 // 行優先 [outFeatures, inFeatures] の重み行列ビュー（密行列・量子化行列の両方を表現）。
+// FP8 ブロック量子化（.fp8Block128）など別テンソルにスケールを持つ形式では scaleBuffer を併用する。
 public struct MatrixWeightView: Sendable, Hashable {
   public let buffer: DeviceBuffer
   public let outFeatures: Int
@@ -54,13 +55,21 @@ public struct MatrixWeightView: Sendable, Hashable {
   public let quantFormat: QuantFormat
   public let byteOffset: Int
   public let byteLength: Int
+  public let scaleBuffer: DeviceBuffer?
+  public let scaleByteOffset: Int
+  public let scaleBlockRows: Int
+  public let scaleBlockCols: Int
 
   public init(
     buffer: DeviceBuffer,
     outFeatures: Int,
     inFeatures: Int,
     quantFormat: QuantFormat,
-    byteOffset: Int = 0
+    byteOffset: Int = 0,
+    scaleBuffer: DeviceBuffer? = nil,
+    scaleByteOffset: Int = 0,
+    scaleBlockRows: Int = 128,
+    scaleBlockCols: Int = 128
   ) throws {
     let shape = try TensorShape([outFeatures, inFeatures])
     let requiredBytes = try shape.byteCount(quantFormat: quantFormat)
@@ -78,5 +87,9 @@ public struct MatrixWeightView: Sendable, Hashable {
     self.quantFormat = quantFormat
     self.byteOffset = byteOffset
     self.byteLength = requiredBytes
+    self.scaleBuffer = scaleBuffer
+    self.scaleByteOffset = scaleByteOffset
+    self.scaleBlockRows = scaleBlockRows
+    self.scaleBlockCols = scaleBlockCols
   }
 }

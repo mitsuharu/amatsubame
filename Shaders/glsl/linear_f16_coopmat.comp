@@ -1,0 +1,78 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// VK_KHR_cooperative_matrix（RTX 4070 Tensor Core 16x16x16 FP16 -> FP32 累積）Prefill GEMM。
+// Y[rows, outFeatures] = X_f32[rows, inFeatures] * W_f16[outFeatures, inFeatures]^T
+// 1 Subgroup (32 threads) が 16x16 出力タイルを担当する。
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  float16_t wData[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint outFeatures;
+  uint inFeatures;
+  uint xOffset;
+  uint wHalfOffset;
+  uint yOffset;
+} pc;
+
+shared float16_t sA[256];
+
+void main() {
+  uint tileCol = gl_WorkGroupID.x * 16u;
+  uint tileRow = gl_WorkGroupID.y * 16u;
+  if (tileRow >= pc.rows || tileCol >= pc.outFeatures) {
+    return;
+  }
+
+  uint tid = gl_LocalInvocationID.x;
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> matC =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+  for (uint kTile = 0u; kTile < pc.inFeatures; kTile += 16u) {
+    // 1. 入力タイル X[tileRow..+16, kTile..+16] (FP32) を FP16 共有メモリへ協調変換
+    for (uint elem = tid; elem < 256u; elem += 32u) {
+      uint r = elem >> 4u;
+      uint c = elem & 15u;
+      sA[elem] = float16_t(xData[pc.xOffset + (tileRow + r) * pc.inFeatures + (kTile + c)]);
+    }
+    barrier();
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+    coopMatLoad(matA, sA, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+
+    // 2. 重み W[tileCol..+16, kTile..+16] を ColumnMajor 指定でロードし、
+    //    転置コピーなしで W^T[k, n] を Tensor Core レジスタへ直接読み込む。
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+    coopMatLoad(
+      matB,
+      wData,
+      pc.wHalfOffset + tileCol * pc.inFeatures + kTile,
+      pc.inFeatures,
+      gl_CooperativeMatrixLayoutColumnMajor
+    );
+
+    matC = coopMatMulAdd(matA, matB, matC);
+    barrier();
+  }
+
+  coopMatStore(
+    matC,
+    yData,
+    pc.yOffset + tileRow * pc.outFeatures + tileCol,
+    pc.outFeatures,
+    gl_CooperativeMatrixLayoutRowMajor
+  );
+}

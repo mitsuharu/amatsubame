@@ -204,10 +204,24 @@ public final class CPUBackend: ComputeBackend, @unchecked Sendable {
     let box = try resolveBox(for: weight.buffer)
     var y = [Float](repeating: 0, count: rows * outFeatures)
 
+    // FP8 ブロック量子化（.fp8Block128）に別テンソルの 2D FP32 スケールが付与されている場合は先に読み出す。
+    var blockScales: [Float]? = nil
+    let scaleCols = (inDim + weight.scaleBlockCols - 1) / weight.scaleBlockCols
+    if weight.quantFormat == .fp8Block128, let scaleBuf = weight.scaleBuffer {
+      let scaleRows = (outFeatures + weight.scaleBlockRows - 1) / weight.scaleBlockRows
+      let scaleView = try TensorView(
+        buffer: scaleBuf,
+        shape: try TensorShape([scaleRows, scaleCols]),
+        dtype: .float32,
+        byteOffset: weight.scaleByteOffset
+      )
+      blockScales = try readAsFloat32Array(scaleView)
+    }
+
     // 各出力行ごとにオンザフライでデクォンタイズし、巨大重み行列全体の FP32 展開を避ける。
     for o in 0..<outFeatures {
       let rowOffset = weight.byteOffset + o * rowWeightBytes
-      let wRow: [Float] = try {
+      var wRow: [Float] = try {
         lock.lock()
         defer { lock.unlock() }
         return try box.bytes.withUnsafeBytes { raw in
@@ -227,6 +241,14 @@ public final class CPUBackend: ComputeBackend, @unchecked Sendable {
           }
         }
       }()
+
+      if let scales = blockScales {
+        let scaleRow = o / weight.scaleBlockRows
+        for k in 0..<inDim {
+          let scaleCol = k / weight.scaleBlockCols
+          wRow[k] *= scales[scaleRow * scaleCols + scaleCol]
+        }
+      }
 
       for r in 0..<rows {
         let xBase = r * inDim

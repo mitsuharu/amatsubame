@@ -1,0 +1,96 @@
+import AmatsubameBackend
+import AmatsubameCore
+import Foundation
+
+// 実行時の DeviceCapabilities と行列形状から最適な Linear カーネル経路を選択するディスパッチャ。
+public enum SelectedLinearKernel: String, Sendable, Hashable, CaseIterable {
+  case baselineF32 = "linear_f32"
+  case baselineHalf = "linear_bf16_f16"
+  case baselineQ80 = "linear_q8_0"
+  case baselineIQ4NL = "linear_iq4_nl"
+  case baselineQ4K = "linear_q4_k"
+  // Tier 1: VK_KHR_cooperative_matrix（RTX 4070 Tensor Core 16x16x16 FP16 -> FP32 GEMM）
+  case cooperativeMatrixF16 = "linear_f16_coopmat"
+  // Tier 2: FP8 E4M3 128x128 ブロック量子化カーネル
+  case fp8Block128 = "linear_fp8_block128"
+  // Tier 3: 将来のネイティブ FP4（Blackwell 世代等）向け拡張予約スロット
+  case nativeFP4Reserved = "linear_fp4_reserved"
+}
+
+public final class VulkanKernelDispatcher: @unchecked Sendable {
+  public let capabilities: DeviceCapabilities
+  public let cooperativeMatrixTile16Enabled: Bool
+
+  private let lock = NSLock()
+  private var counts: [SelectedLinearKernel: UInt64] = [:]
+
+  public init(
+    capabilities: DeviceCapabilities,
+    cooperativeMatrixTile16Enabled: Bool
+  ) {
+    self.capabilities = capabilities
+    self.cooperativeMatrixTile16Enabled = cooperativeMatrixTile16Enabled
+  }
+
+  // デバイス能力とテンソル形状・量子化形式から最適なカーネル経路を決定する。
+  public func selectLinearKernel(
+    rows: Int,
+    outFeatures: Int,
+    inFeatures: Int,
+    format: QuantFormat,
+    byteOffset: Int
+  ) throws -> SelectedLinearKernel {
+    switch format {
+    case .none(.float32):
+      return .baselineF32
+
+    case .none(.bfloat16):
+      return .baselineHalf
+
+    case .none(.float16):
+      // Prefill GEMM 等の 16 倍数タイルかつ Cooperative Matrix 有効時は Tensor Core 経路を選択する。
+      if cooperativeMatrixTile16Enabled,
+        rows >= 16,
+        rows % 16 == 0,
+        outFeatures % 16 == 0,
+        inFeatures % 16 == 0,
+        byteOffset % 2 == 0
+      {
+        return .cooperativeMatrixF16
+      }
+      return .baselineHalf
+
+    case .ggmlQ80:
+      return .baselineQ80
+
+    case .ggmlIQ4NL:
+      return .baselineIQ4NL
+
+    case .ggmlQ4K:
+      return .baselineQ4K
+
+    case .fp8Block128:
+      return .fp8Block128
+
+    default:
+      throw BackendError.unsupportedQuantFormat(operation: "linear", format: format)
+    }
+  }
+
+  // 将来のネイティブ FP4（RTX 5000 Blackwell 等）拡張判定スロット。
+  public var supportsNativeFP4Path: Bool {
+    capabilities.supportsFloat4 && capabilities.maxKernelTier >= .nativeFP4
+  }
+
+  public func recordDispatch(_ kernel: SelectedLinearKernel) {
+    lock.lock()
+    counts[kernel, default: 0] += 1
+    lock.unlock()
+  }
+
+  public func dispatchStats() -> [SelectedLinearKernel: UInt64] {
+    lock.lock()
+    defer { lock.unlock() }
+    return counts
+  }
+}

@@ -1,0 +1,96 @@
+#version 450
+
+// OCP FP8 E4M3FN（128x128 ブロック FP32 スケール付き）レジスタ内展開 GEMV/GEMM。
+// 公式 Qwen/Qwen4-35B-A3B-FP8 の重み + weight_scale_inv レイアウトに準拠する。
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) readonly buffer ScaleBuf {
+  float scaleData[];
+};
+layout(set = 0, binding = 3) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint outFeatures;
+  uint inFeatures;
+  uint xOffset;
+  uint wByteOffset;
+  uint scaleOffset;
+  uint yOffset;
+  uint outColStride;
+  uint scaleBlockRows;
+  uint scaleBlockCols;
+  uint scaleCols;
+  uint hasScale;
+} pc;
+
+shared float sdata[64];
+
+uint readU8(uint byteIdx) {
+  uint word = wU32[byteIdx >> 2u];
+  return (word >> ((byteIdx & 3u) * 8u)) & 0xFFu;
+}
+
+// OCP FP8 E4M3FN (1 sign, 4 exp bias=7, 3 mant, 0x7F/0xFF=NaN) -> FP32
+float decodeFP8E4M3(uint bits) {
+  float sign = ((bits & 0x80u) != 0u) ? -1.0 : 1.0;
+  uint expBits = (bits >> 3u) & 0x0Fu;
+  uint mantBits = bits & 0x07u;
+  if (expBits == 0u) {
+    if (mantBits == 0u) {
+      return sign * 0.0;
+    }
+    // 非正規化数: 2^(-6) * (mant / 8) = mant * 2^(-9)
+    return sign * float(mantBits) * (1.0 / 512.0);
+  }
+  if (expBits == 15u && mantBits == 7u) {
+    return 0.0;
+  }
+  float scale = exp2(float(int(expBits) - 7));
+  return sign * scale * (1.0 + float(mantBits) * 0.125);
+}
+
+void main() {
+  uint outCol = gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride;
+  uint row = gl_WorkGroupID.z;
+  if (outCol >= pc.outFeatures || row >= pc.rows) {
+    return;
+  }
+
+  uint tid = gl_LocalInvocationID.x;
+  uint xBase = pc.xOffset + row * pc.inFeatures;
+  uint wRowBase = pc.wByteOffset + outCol * pc.inFeatures;
+  uint scaleRow = (pc.hasScale != 0u) ? (outCol / pc.scaleBlockRows) : 0u;
+
+  float acc = 0.0;
+  for (uint k = tid; k < pc.inFeatures; k += 64u) {
+    float wVal = decodeFP8E4M3(readU8(wRowBase + k));
+    if (pc.hasScale != 0u) {
+      uint scaleCol = k / pc.scaleBlockCols;
+      wVal *= scaleData[pc.scaleOffset + scaleRow * pc.scaleCols + scaleCol];
+    }
+    acc += xData[xBase + k] * wVal;
+  }
+
+  sdata[tid] = acc;
+  barrier();
+
+  for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      sdata[tid] += sdata[tid + stride];
+    }
+    barrier();
+  }
+
+  if (tid == 0u) {
+    yData[pc.yOffset + row * pc.outFeatures + outCol] = sdata[0];
+  }
+}
