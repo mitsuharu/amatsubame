@@ -1,0 +1,28 @@
+#version 450
+
+// 単項要素演算（op=0: SiLU, op=1: Sigmoid）。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint count;
+  uint op; // 0 = silu, 1 = sigmoid
+  uint xOffset;
+  uint yOffset;
+} pc;
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= pc.count) {
+    return;
+  }
+  float v = xData[pc.xOffset + idx];
+  float sig = 1.0 / (1.0 + exp(-v));
+  yData[pc.yOffset + idx] = (pc.op == 0u) ? (v * sig) : sig;
+}

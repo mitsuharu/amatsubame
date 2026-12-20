@@ -1,0 +1,364 @@
+import AmatsubameBackend
+import AmatsubameCPU
+import AmatsubameCore
+import AmatsubameVulkan
+import Foundation
+import Testing
+
+private func isVulkanKernelTestEnabled() -> Bool {
+  ProcessInfo.processInfo.environment["AMATSUBAME_RUN_VULKAN_TESTS"] == "1"
+    && VulkanDevice.isSupportedPlatform
+}
+
+private func maxAbsDiff(_ lhs: [Float], _ rhs: [Float]) -> Float {
+  guard lhs.count == rhs.count else { return .infinity }
+  var maxErr: Float = 0
+  for i in 0..<lhs.count {
+    let diff = abs(lhs[i] - rhs[i])
+    if diff > maxErr { maxErr = diff }
+  }
+  return maxErr
+}
+
+@Suite("Vulkan Baseline Compute Kernels vs CPUBackend Parity Tests")
+struct VulkanKernelTests {
+  @Test(
+    "Vulkan RMSNorm matches CPUBackend for standard, Qwen4 (1+w), grouped, and BF16/F16 weights",
+    .enabled(if: isVulkanKernelTestEnabled())
+  )
+  func testRMSNormParity() throws {
+    let cpu = CPUBackend()
+    let gpu = try VulkanBackend(enableValidation: true)
+
+    let rows = 3
+    let hcWidth = 64
+    let groupSize = 16
+    let shape = try TensorShape([rows, hcWidth])
+    let wShape = try TensorShape([hcWidth])
+
+    let inputVals: [Float] = (0..<(rows * hcWidth)).map { i in
+      sin(Float(i) * 0.13) * 2.5 - 0.3
+    }
+    let weightF32: [Float] = (0..<hcWidth).map { i in
+      cos(Float(i) * 0.17) * 0.4
+    }
+
+    for (dtype, weightBytes): (DType, [UInt8]) in [
+      (.float32, weightF32.withUnsafeBytes { Array($0) }),
+      (
+        .bfloat16,
+        weightF32.flatMap { v -> [UInt8] in
+          let b = BFloat16Bits(v).bitPattern
+          return [UInt8(b & 0xFF), UInt8(b >> 8)]
+        }
+      ),
+      (
+        .float16,
+        weightF32.flatMap { v -> [UInt8] in
+          let b = Float16Bits(v).bitPattern
+          return [UInt8(b & 0xFF), UInt8(b >> 8)]
+        }
+      ),
+    ] {
+      let cpuX = try cpu.uploadFloat32(inputVals, shape: shape)
+      let gpuX = try gpu.uploadFloat32(inputVals, shape: shape)
+      defer {
+        cpu.release(cpuX.buffer)
+        gpu.release(gpuX.buffer)
+      }
+
+      let cpuWBuf = try cpu.allocate(bytes: weightBytes.count, usage: .weights)
+      let gpuWBuf = try gpu.allocate(bytes: weightBytes.count, usage: .weights)
+      defer {
+        cpu.release(cpuWBuf)
+        gpu.release(gpuWBuf)
+      }
+      try weightBytes.withUnsafeBytes { raw in
+        try cpu.upload(raw, to: cpuWBuf, offset: 0)
+        try gpu.upload(raw, to: gpuWBuf, offset: 0)
+      }
+      let cpuW = try TensorView(buffer: cpuWBuf, shape: wShape, dtype: dtype)
+      let gpuW = try TensorView(buffer: gpuWBuf, shape: wShape, dtype: dtype)
+
+      let cpuY = try cpu.allocateTensor(shape: shape)
+      let gpuY = try gpu.allocateTensor(shape: shape)
+      defer {
+        cpu.release(cpuY.buffer)
+        gpu.release(gpuY.buffer)
+      }
+
+      // Qwen4 グループ RMSNorm（weightOffset = 1.0, groupSize = 16）
+      try cpu.rmsNorm(
+        input: cpuX,
+        weight: cpuW,
+        eps: 1e-6,
+        weightOffset: 1.0,
+        groupSize: groupSize,
+        output: cpuY
+      )
+      try gpu.rmsNorm(
+        input: gpuX,
+        weight: gpuW,
+        eps: 1e-6,
+        weightOffset: 1.0,
+        groupSize: groupSize,
+        output: gpuY
+      )
+
+      let cpuOut = try cpu.downloadFloat32(cpuY)
+      let gpuOut = try gpu.downloadFloat32(gpuY)
+      #expect(maxAbsDiff(cpuOut, gpuOut) < 1e-4)
+    }
+  }
+
+  @Test(
+    "Vulkan Linear matches CPUBackend across F32, BF16, F16, Q8_0, IQ4_NL, and Q4_K weights",
+    .enabled(if: isVulkanKernelTestEnabled())
+  )
+  func testLinearParityAllBaselineFormats() throws {
+    let cpu = CPUBackend()
+    let gpu = try VulkanBackend(enableValidation: true)
+
+    let rows = 2
+    let inFeatures = 256
+    let outFeatures = 19
+    let xShape = try TensorShape([rows, inFeatures])
+    let yShape = try TensorShape([rows, outFeatures])
+
+    let xVals: [Float] = (0..<(rows * inFeatures)).map { i in
+      sin(Float(i) * 0.09) * 0.75
+    }
+    let wVals: [Float] = (0..<(outFeatures * inFeatures)).map { i in
+      cos(Float(i) * 0.05) * 0.5
+    }
+
+    // 1. F32 / BF16 / F16
+    let f32Bytes = wVals.withUnsafeBytes { Array($0) }
+    let bf16Bytes = wVals.flatMap { v -> [UInt8] in
+      let b = BFloat16Bits(v).bitPattern
+      return [UInt8(b & 0xFF), UInt8(b >> 8)]
+    }
+    let f16Bytes = wVals.flatMap { v -> [UInt8] in
+      let b = Float16Bits(v).bitPattern
+      return [UInt8(b & 0xFF), UInt8(b >> 8)]
+    }
+
+    // 2. Q8_0 / IQ4_NL
+    var q80Bytes: [UInt8] = []
+    var iq4Bytes: [UInt8] = []
+    for o in 0..<outFeatures {
+      let rowSlice = Array(wVals[(o * inFeatures)..<((o + 1) * inFeatures)])
+      q80Bytes.append(contentsOf: try GGMLDequantizer.quantizeQ80(rowSlice))
+      iq4Bytes.append(contentsOf: try GGMLDequantizer.quantizeIQ4NL(rowSlice))
+    }
+
+    // 3. Q4_K（1 行 = 144 バイトの実モデル相当スケールのスーパーブロックを outFeatures 行分作成）
+    var q4kBytes = [UInt8](repeating: 0, count: outFeatures * 144)
+    for o in 0..<outFeatures {
+      let base = o * 144
+      let dBits = Float16Bits(0.01 + Float(o % 3) * 0.005).bitPattern
+      let dminBits = Float16Bits(0.005).bitPattern
+      q4kBytes[base] = UInt8(dBits & 0xFF)
+      q4kBytes[base + 1] = UInt8(dBits >> 8)
+      q4kBytes[base + 2] = UInt8(dminBits & 0xFF)
+      q4kBytes[base + 3] = UInt8(dminBits >> 8)
+      for s in 0..<12 {
+        q4kBytes[base + 4 + s] = UInt8((o * 7 + s * 13 + 5) & 0xFF)
+      }
+      for q in 0..<128 {
+        q4kBytes[base + 16 + q] = UInt8((o * 11 + q * 3) & 0xFF)
+      }
+    }
+
+    let formats: [(QuantFormat, [UInt8])] = [
+      (.none(.float32), f32Bytes),
+      (.none(.bfloat16), bf16Bytes),
+      (.none(.float16), f16Bytes),
+      (.ggmlQ80, q80Bytes),
+      (.ggmlIQ4NL, iq4Bytes),
+      (.ggmlQ4K, q4kBytes),
+    ]
+
+    let cpuX = try cpu.uploadFloat32(xVals, shape: xShape)
+    let gpuX = try gpu.uploadFloat32(xVals, shape: xShape)
+    let cpuY = try cpu.allocateTensor(shape: yShape)
+    let gpuY = try gpu.allocateTensor(shape: yShape)
+    defer {
+      cpu.release(cpuX.buffer)
+      gpu.release(gpuX.buffer)
+      cpu.release(cpuY.buffer)
+      gpu.release(gpuY.buffer)
+    }
+
+    for (format, bytes) in formats {
+      // MoE エキスパートのスライスオフセット（非 0 の任意バイトオフセット）も同時に検証する
+      let prefixPad = (format == .none(.float32)) ? 12 : 18
+      let paddedBytes = [UInt8](repeating: 0xAA, count: prefixPad) + bytes
+
+      let cpuWBuf = try cpu.allocate(bytes: paddedBytes.count, usage: .weights)
+      let gpuWBuf = try gpu.allocate(bytes: paddedBytes.count, usage: .weights)
+      defer {
+        cpu.release(cpuWBuf)
+        gpu.release(gpuWBuf)
+      }
+      try paddedBytes.withUnsafeBytes { raw in
+        try cpu.upload(raw, to: cpuWBuf, offset: 0)
+        try gpu.upload(raw, to: gpuWBuf, offset: 0)
+      }
+
+      let cpuW = try MatrixWeightView(
+        buffer: cpuWBuf,
+        outFeatures: outFeatures,
+        inFeatures: inFeatures,
+        quantFormat: format,
+        byteOffset: prefixPad
+      )
+      let gpuW = try MatrixWeightView(
+        buffer: gpuWBuf,
+        outFeatures: outFeatures,
+        inFeatures: inFeatures,
+        quantFormat: format,
+        byteOffset: prefixPad
+      )
+
+      try cpu.linear(input: cpuX, weight: cpuW, output: cpuY)
+      try gpu.linear(input: gpuX, weight: gpuW, output: gpuY)
+
+      let cpuOut = try cpu.downloadFloat32(cpuY)
+      let gpuOut = try gpu.downloadFloat32(gpuY)
+      let err = maxAbsDiff(cpuOut, gpuOut)
+      let maxMag = max(cpuOut.map { abs($0) }.max() ?? 1.0, 1.0)
+      let tol = max(Float(1e-4), maxMag * Float(1e-5))
+      #expect(
+        err < tol,
+        "Linear parity mismatch for \(format.displayName): maxAbsDiff=\(err), maxMag=\(maxMag)"
+      )
+    }
+  }
+
+  @Test(
+    "Vulkan elementwise, softmax, embeddingLookup, and partialRoPE match CPUBackend",
+    .enabled(if: isVulkanKernelTestEnabled())
+  )
+  func testElementwiseSoftmaxEmbeddingAndPartialRoPEParity() throws {
+    let cpu = CPUBackend()
+    let gpu = try VulkanBackend(enableValidation: true)
+
+    // 1. Elementwise (silu, sigmoid, siluMul, add, mul) + Softmax
+    let shape = try TensorShape([3, 73])
+    let aVals: [Float] = (0..<(3 * 73)).map { sin(Float($0) * 0.11) * 3.0 }
+    let bVals: [Float] = (0..<(3 * 73)).map { cos(Float($0) * 0.07) * 2.0 }
+
+    let cpuA = try cpu.uploadFloat32(aVals, shape: shape)
+    let cpuB = try cpu.uploadFloat32(bVals, shape: shape)
+    let cpuY = try cpu.allocateTensor(shape: shape)
+    let gpuA = try gpu.uploadFloat32(aVals, shape: shape)
+    let gpuB = try gpu.uploadFloat32(bVals, shape: shape)
+    let gpuY = try gpu.allocateTensor(shape: shape)
+    defer {
+      cpu.release(cpuA.buffer)
+      cpu.release(cpuB.buffer)
+      cpu.release(cpuY.buffer)
+      gpu.release(gpuA.buffer)
+      gpu.release(gpuB.buffer)
+      gpu.release(gpuY.buffer)
+    }
+
+    try cpu.silu(input: cpuA, output: cpuY)
+    try gpu.silu(input: gpuA, output: gpuY)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuY), try gpu.downloadFloat32(gpuY)) < 1e-5)
+
+    try cpu.sigmoid(input: cpuA, output: cpuY)
+    try gpu.sigmoid(input: gpuA, output: gpuY)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuY), try gpu.downloadFloat32(gpuY)) < 1e-5)
+
+    try cpu.siluMul(gate: cpuA, up: cpuB, output: cpuY)
+    try gpu.siluMul(gate: gpuA, up: gpuB, output: gpuY)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuY), try gpu.downloadFloat32(gpuY)) < 1e-5)
+
+    try cpu.elementwiseAdd(lhs: cpuA, rhs: cpuB, output: cpuY)
+    try gpu.elementwiseAdd(lhs: gpuA, rhs: gpuB, output: gpuY)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuY), try gpu.downloadFloat32(gpuY)) < 1e-5)
+
+    try cpu.elementwiseMul(lhs: cpuA, rhs: cpuB, output: cpuY)
+    try gpu.elementwiseMul(lhs: gpuA, rhs: gpuB, output: gpuY)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuY), try gpu.downloadFloat32(gpuY)) < 1e-5)
+
+    try cpu.softmax(input: cpuA, output: cpuY)
+    try gpu.softmax(input: gpuA, output: gpuY)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuY), try gpu.downloadFloat32(gpuY)) < 1e-5)
+
+    // 2. Embedding lookup（BF16 テーブル）
+    let vocab = 16
+    let dim = 24
+    let tableF32: [Float] = (0..<(vocab * dim)).map { Float($0) * 0.05 - 2.0 }
+    let tableBF16: [UInt8] = tableF32.flatMap { v in
+      let bits = BFloat16Bits(v).bitPattern
+      return [UInt8(bits & 0xFF), UInt8(bits >> 8)]
+    }
+    let tokenIds = [0, 7, 15, 3]
+    let embOutShape = try TensorShape([tokenIds.count, dim])
+
+    let cpuTBuf = try cpu.allocate(bytes: tableBF16.count, usage: .weights)
+    let gpuTBuf = try gpu.allocate(bytes: tableBF16.count, usage: .weights)
+    let cpuEmbY = try cpu.allocateTensor(shape: embOutShape)
+    let gpuEmbY = try gpu.allocateTensor(shape: embOutShape)
+    defer {
+      cpu.release(cpuTBuf)
+      gpu.release(gpuTBuf)
+      cpu.release(cpuEmbY.buffer)
+      gpu.release(gpuEmbY.buffer)
+    }
+    try tableBF16.withUnsafeBytes { raw in
+      try cpu.upload(raw, to: cpuTBuf, offset: 0)
+      try gpu.upload(raw, to: gpuTBuf, offset: 0)
+    }
+    let cpuTable = try TensorView(
+      buffer: cpuTBuf,
+      shape: try TensorShape([vocab, dim]),
+      dtype: .bfloat16
+    )
+    let gpuTable = try TensorView(
+      buffer: gpuTBuf,
+      shape: try TensorShape([vocab, dim]),
+      dtype: .bfloat16
+    )
+
+    try cpu.embeddingLookup(table: cpuTable, tokenIds: tokenIds, output: cpuEmbY)
+    try gpu.embeddingLookup(table: gpuTable, tokenIds: tokenIds, output: gpuEmbY)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuEmbY), try gpu.downloadFloat32(gpuEmbY)) < 1e-6)
+
+    // 3. Partial RoPE（Qwen4 と同じ rope_theta = 10_000_000, partial_rotary_factor = 0.25）
+    let ropeShape = try TensorShape([4, 4, 32])
+    let ropeIn: [Float] = (0..<(4 * 4 * 32)).map { sin(Float($0) * 0.19) }
+    let positions = [0, 1, 17, 128]
+    let cpuRoPEIn = try cpu.uploadFloat32(ropeIn, shape: ropeShape)
+    let gpuRoPEIn = try gpu.uploadFloat32(ropeIn, shape: ropeShape)
+    let cpuRoPEOut = try cpu.allocateTensor(shape: ropeShape)
+    let gpuRoPEOut = try gpu.allocateTensor(shape: ropeShape)
+    defer {
+      cpu.release(cpuRoPEIn.buffer)
+      gpu.release(gpuRoPEIn.buffer)
+      cpu.release(cpuRoPEOut.buffer)
+      gpu.release(gpuRoPEOut.buffer)
+    }
+
+    try cpu.applyPartialRoPE(
+      tensor: cpuRoPEIn,
+      positions: positions,
+      rotaryDim: 8,
+      ropeTheta: 10_000_000.0,
+      output: cpuRoPEOut
+    )
+    try gpu.applyPartialRoPE(
+      tensor: gpuRoPEIn,
+      positions: positions,
+      rotaryDim: 8,
+      ropeTheta: 10_000_000.0,
+      output: gpuRoPEOut
+    )
+    #expect(
+      maxAbsDiff(try cpu.downloadFloat32(cpuRoPEOut), try gpu.downloadFloat32(gpuRoPEOut)) < 1e-4
+    )
+  }
+}

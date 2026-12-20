@@ -207,8 +207,9 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       guard bytes >= 0 else {
         throw VulkanError.outOfBoundsAccess(offset: 0, length: bytes, capacity: 0)
       }
-      // Vulkan 仕様では VkBufferCreateInfo.size > 0 が必須のため、0 バイト要求は最小 4 バイトを確保する。
-      let allocBytes = max(bytes, 4)
+      // Vulkan 仕様では size > 0 が必須であり、シェーダーの uint32 パック読み出しを
+      // 常にバッファ境界内へ収めるため 4 バイト境界に切り上げて確保する。
+      let allocBytes = (max(bytes, 4) + 3) & ~3
       let wantStaging = usage.contains(.staging)
 
       let vkUsage = VkBufferUsageFlags(

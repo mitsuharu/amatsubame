@@ -1,0 +1,720 @@
+import AmatsubameBackend
+import AmatsubameCore
+import Foundation
+
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#elseif canImport(ucrt)
+  import ucrt
+#endif
+
+#if canImport(CVulkan)
+  import CVulkan
+
+  // GLSL Compute Shader（SPIR-V 1.5 / Vulkan 1.2）で ComputeBackend 全プリミティブを実行するバックエンド。
+  // Lavapipe（CI）および RTX 4070 実機の両方で CPUBackend と数値一致するベースライン経路を提供する。
+  public final class VulkanBackend: ComputeBackend, @unchecked Sendable {
+    public let device: VulkanDevice
+    public var capabilities: DeviceCapabilities { device.capabilities }
+
+    private let pipelines: VulkanPipelineCache
+
+    public init(device: VulkanDevice) {
+      self.device = device
+      self.pipelines = VulkanPipelineCache(device: device)
+    }
+
+    public convenience init(
+      preference: VulkanDevicePreference = .automatic,
+      enableValidation: Bool? = nil
+    ) throws {
+      let dev = try VulkanDevice(preference: preference, enableValidation: enableValidation)
+      self.init(device: dev)
+    }
+
+    // MARK: - メモリ管理・転送
+
+    public func allocate(bytes: Int, usage: BufferUsage) throws -> DeviceBuffer {
+      try device.allocateBuffer(bytes: bytes, usage: usage)
+    }
+
+    public func release(_ buffer: DeviceBuffer) {
+      device.releaseBuffer(buffer)
+    }
+
+    public func upload(
+      _ data: UnsafeRawBufferPointer,
+      to buffer: DeviceBuffer,
+      offset: Int
+    ) throws {
+      try device.upload(data, to: buffer, offset: offset)
+    }
+
+    public func download(
+      from buffer: DeviceBuffer,
+      offset: Int,
+      into dest: UnsafeMutableRawBufferPointer
+    ) throws {
+      try device.download(from: buffer, offset: offset, into: dest)
+    }
+
+    // MARK: - 基本演算プリミティブ（すべて SPIR-V Compute Shader で実行）
+
+    public func rmsNorm(
+      input: TensorView,
+      weight: TensorView,
+      eps: Float,
+      weightOffset: Float = 1.0,
+      groupSize: Int? = nil,
+      output: TensorView
+    ) throws {
+      try requireFloat32(input, operation: "rmsNorm.input")
+      try requireFloat32(output, operation: "rmsNorm.output")
+      guard input.shape == output.shape, !input.shape.dimensions.isEmpty else {
+        throw BackendError.shapeMismatch(
+          operation: "rmsNorm",
+          expected: "\(input.shape)",
+          actual: "\(output.shape)"
+        )
+      }
+      let lastDim = input.shape.dimensions[input.shape.rank - 1]
+      guard weight.shape.dimensions == [lastDim] else {
+        throw BackendError.shapeMismatch(
+          operation: "rmsNorm.weight",
+          expected: "[\(lastDim)]",
+          actual: "\(weight.shape)"
+        )
+      }
+      let effectiveGroupSize = groupSize ?? lastDim
+      guard effectiveGroupSize > 0, lastDim % effectiveGroupSize == 0 else {
+        throw BackendError.invalidGroupSize(lastDim: lastDim, groupSize: effectiveGroupSize)
+      }
+
+      let wMode = try dtypeMode(weight.dtype, operation: "rmsNorm.weight")
+      let numRows = input.shape.elementCount / lastDim
+      let groupsPerRow = lastDim / effectiveGroupSize
+      let totalGroups = numRows * groupsPerRow
+      if totalGroups == 0 { return }
+
+      let xAlloc = try device.lookupAllocation(for: input.buffer)
+      let wAlloc = try device.lookupAllocation(for: weight.buffer)
+      let yAlloc = try device.lookupAllocation(for: output.buffer)
+
+      struct RMSNormPC {
+        let numRows: UInt32
+        let rowWidth: UInt32
+        let groupSize: UInt32
+        let xOffset: UInt32
+        let wByteOffset: UInt32
+        let yOffset: UInt32
+        let wDtypeMode: UInt32
+        let eps: Float
+        let weightOffset: Float
+      }
+
+      let pipe = try pipelines.pipeline(
+        named: "rmsnorm",
+        bindingCount: 3,
+        pushConstantSize: MemoryLayout<RMSNormPC>.size
+      )
+      let pc = RMSNormPC(
+        numRows: UInt32(numRows),
+        rowWidth: UInt32(lastDim),
+        groupSize: UInt32(effectiveGroupSize),
+        xOffset: UInt32(input.byteOffset / 4),
+        wByteOffset: UInt32(weight.byteOffset),
+        yOffset: UInt32(output.byteOffset / 4),
+        wDtypeMode: wMode,
+        eps: eps,
+        weightOffset: weightOffset
+      )
+      try pipe.dispatch(
+        buffers: [xAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32(totalGroups)
+      )
+    }
+
+    public func linear(
+      input: TensorView,
+      weight: MatrixWeightView,
+      output: TensorView
+    ) throws {
+      try requireFloat32(input, operation: "linear.input")
+      try requireFloat32(output, operation: "linear.output")
+      guard !input.shape.dimensions.isEmpty else {
+        throw BackendError.shapeMismatch(
+          operation: "linear",
+          expected: "rank >= 1",
+          actual: "\(input.shape)"
+        )
+      }
+      let inDim = input.shape.dimensions[input.shape.rank - 1]
+      guard inDim == weight.inFeatures else {
+        throw BackendError.shapeMismatch(
+          operation: "linear.input",
+          expected: "last dim \(weight.inFeatures)",
+          actual: "\(inDim)"
+        )
+      }
+      var expectedOutDims = input.shape.dimensions
+      expectedOutDims[expectedOutDims.count - 1] = weight.outFeatures
+      guard output.shape.dimensions == expectedOutDims else {
+        throw BackendError.shapeMismatch(
+          operation: "linear.output",
+          expected: "\(expectedOutDims)",
+          actual: "\(output.shape)"
+        )
+      }
+
+      let rows = input.shape.elementCount / inDim
+      let outFeatures = weight.outFeatures
+      if rows == 0 || outFeatures == 0 { return }
+
+      let xAlloc = try device.lookupAllocation(for: input.buffer)
+      let wAlloc = try device.lookupAllocation(for: weight.buffer)
+      let yAlloc = try device.lookupAllocation(for: output.buffer)
+
+      // 巨大語彙（lm_head 248,320 等）でも maxComputeWorkGroupCount.x (65535 下限) を超えない 2D 展開。
+      let outColStride = min(outFeatures, 32768)
+      let groupsX = UInt32(outColStride)
+      let groupsY = UInt32((outFeatures + outColStride - 1) / outColStride)
+      let groupsZ = UInt32(rows)
+
+      switch weight.quantFormat {
+      case .none(.float32):
+        struct LinearPC {
+          let rows: UInt32
+          let outFeatures: UInt32
+          let inFeatures: UInt32
+          let xOffset: UInt32
+          let wOffset: UInt32
+          let yOffset: UInt32
+          let outColStride: UInt32
+        }
+        let pipe = try pipelines.pipeline(
+          named: "linear_f32",
+          bindingCount: 3,
+          pushConstantSize: MemoryLayout<LinearPC>.size
+        )
+        let pc = LinearPC(
+          rows: UInt32(rows),
+          outFeatures: UInt32(outFeatures),
+          inFeatures: UInt32(inDim),
+          xOffset: UInt32(input.byteOffset / 4),
+          wOffset: UInt32(weight.byteOffset / 4),
+          yOffset: UInt32(output.byteOffset / 4),
+          outColStride: UInt32(outColStride)
+        )
+        try pipe.dispatch(
+          buffers: [xAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+          pushConstants: pc,
+          groupCountX: groupsX,
+          groupCountY: groupsY,
+          groupCountZ: groupsZ
+        )
+
+      case .none(.bfloat16), .none(.float16):
+        struct LinearHalfPC {
+          let rows: UInt32
+          let outFeatures: UInt32
+          let inFeatures: UInt32
+          let xOffset: UInt32
+          let wByteOffset: UInt32
+          let yOffset: UInt32
+          let outColStride: UInt32
+          let dtypeMode: UInt32
+        }
+        let mode: UInt32 = (weight.quantFormat == .none(.bfloat16)) ? 1 : 2
+        let pipe = try pipelines.pipeline(
+          named: "linear_bf16_f16",
+          bindingCount: 3,
+          pushConstantSize: MemoryLayout<LinearHalfPC>.size
+        )
+        let pc = LinearHalfPC(
+          rows: UInt32(rows),
+          outFeatures: UInt32(outFeatures),
+          inFeatures: UInt32(inDim),
+          xOffset: UInt32(input.byteOffset / 4),
+          wByteOffset: UInt32(weight.byteOffset),
+          yOffset: UInt32(output.byteOffset / 4),
+          outColStride: UInt32(outColStride),
+          dtypeMode: mode
+        )
+        try pipe.dispatch(
+          buffers: [xAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+          pushConstants: pc,
+          groupCountX: groupsX,
+          groupCountY: groupsY,
+          groupCountZ: groupsZ
+        )
+
+      case .ggmlQ80, .ggmlIQ4NL, .ggmlQ4K:
+        struct LinearQuantPC {
+          let rows: UInt32
+          let outFeatures: UInt32
+          let inFeatures: UInt32
+          let xOffset: UInt32
+          let wByteOffset: UInt32
+          let yOffset: UInt32
+          let outColStride: UInt32
+        }
+        let shaderName: String
+        switch weight.quantFormat {
+        case .ggmlQ80: shaderName = "linear_q8_0"
+        case .ggmlIQ4NL: shaderName = "linear_iq4_nl"
+        case .ggmlQ4K: shaderName = "linear_q4_k"
+        default:
+          throw BackendError.unsupportedQuantFormat(operation: "linear", format: weight.quantFormat)
+        }
+        let pipe = try pipelines.pipeline(
+          named: shaderName,
+          bindingCount: 3,
+          pushConstantSize: MemoryLayout<LinearQuantPC>.size
+        )
+        let pc = LinearQuantPC(
+          rows: UInt32(rows),
+          outFeatures: UInt32(outFeatures),
+          inFeatures: UInt32(inDim),
+          xOffset: UInt32(input.byteOffset / 4),
+          wByteOffset: UInt32(weight.byteOffset),
+          yOffset: UInt32(output.byteOffset / 4),
+          outColStride: UInt32(outColStride)
+        )
+        try pipe.dispatch(
+          buffers: [xAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+          pushConstants: pc,
+          groupCountX: groupsX,
+          groupCountY: groupsY,
+          groupCountZ: groupsZ
+        )
+
+      default:
+        throw BackendError.unsupportedQuantFormat(operation: "linear", format: weight.quantFormat)
+      }
+    }
+
+    public func silu(input: TensorView, output: TensorView) throws {
+      try dispatchUnary(input: input, output: output, op: 0, name: "silu")
+    }
+
+    public func sigmoid(input: TensorView, output: TensorView) throws {
+      try dispatchUnary(input: input, output: output, op: 1, name: "sigmoid")
+    }
+
+    public func elementwiseAdd(lhs: TensorView, rhs: TensorView, output: TensorView) throws {
+      try dispatchBinary(lhs: lhs, rhs: rhs, output: output, op: 0, name: "elementwiseAdd")
+    }
+
+    public func elementwiseMul(lhs: TensorView, rhs: TensorView, output: TensorView) throws {
+      try dispatchBinary(lhs: lhs, rhs: rhs, output: output, op: 1, name: "elementwiseMul")
+    }
+
+    public func siluMul(gate: TensorView, up: TensorView, output: TensorView) throws {
+      try dispatchBinary(lhs: gate, rhs: up, output: output, op: 2, name: "siluMul")
+    }
+
+    public func softmax(input: TensorView, output: TensorView) throws {
+      try requireMatchingFloat32(input, output, operation: "softmax")
+      guard !input.shape.dimensions.isEmpty else {
+        throw BackendError.shapeMismatch(
+          operation: "softmax",
+          expected: "rank >= 1",
+          actual: "\(input.shape)"
+        )
+      }
+      let lastDim = input.shape.dimensions[input.shape.rank - 1]
+      if lastDim == 0 { return }
+      let numRows = input.shape.elementCount / lastDim
+      if numRows == 0 { return }
+
+      let xAlloc = try device.lookupAllocation(for: input.buffer)
+      let yAlloc = try device.lookupAllocation(for: output.buffer)
+
+      struct SoftmaxPC {
+        let numRows: UInt32
+        let rowWidth: UInt32
+        let xOffset: UInt32
+        let yOffset: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "softmax",
+        bindingCount: 2,
+        pushConstantSize: MemoryLayout<SoftmaxPC>.size
+      )
+      let pc = SoftmaxPC(
+        numRows: UInt32(numRows),
+        rowWidth: UInt32(lastDim),
+        xOffset: UInt32(input.byteOffset / 4),
+        yOffset: UInt32(output.byteOffset / 4)
+      )
+      try pipe.dispatch(
+        buffers: [xAlloc.buffer, yAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32(numRows)
+      )
+    }
+
+    public func embeddingLookup(
+      table: TensorView,
+      tokenIds: [Int],
+      output: TensorView
+    ) throws {
+      try requireFloat32(output, operation: "embeddingLookup.output")
+      guard table.shape.rank == 2 else {
+        throw BackendError.shapeMismatch(
+          operation: "embeddingLookup.table",
+          expected: "rank 2 [vocabSize, dim]",
+          actual: "\(table.shape)"
+        )
+      }
+      let vocabSize = table.shape.dimensions[0]
+      let dim = table.shape.dimensions[1]
+      guard output.shape.dimensions == [tokenIds.count, dim] else {
+        throw BackendError.shapeMismatch(
+          operation: "embeddingLookup.output",
+          expected: "[\(tokenIds.count), \(dim)]",
+          actual: "\(output.shape)"
+        )
+      }
+      if tokenIds.isEmpty || dim == 0 { return }
+
+      var ids32: [Int32] = []
+      ids32.reserveCapacity(tokenIds.count)
+      for id in tokenIds {
+        guard id >= 0, id < vocabSize else {
+          throw BackendError.tokenIndexOutOfRange(tokenId: id, vocabSize: vocabSize)
+        }
+        ids32.append(Int32(id))
+      }
+
+      let mode = try dtypeMode(table.dtype, operation: "embeddingLookup.table")
+      let idsBuf = try allocate(bytes: ids32.count * MemoryLayout<Int32>.stride, usage: .staging)
+      defer { release(idsBuf) }
+      try ids32.withUnsafeBytes { raw in
+        try upload(raw, to: idsBuf, offset: 0)
+      }
+
+      let tAlloc = try device.lookupAllocation(for: table.buffer)
+      let iAlloc = try device.lookupAllocation(for: idsBuf)
+      let yAlloc = try device.lookupAllocation(for: output.buffer)
+
+      struct EmbedPC {
+        let seqLen: UInt32
+        let dim: UInt32
+        let tableByteOffset: UInt32
+        let yOffset: UInt32
+        let dtypeMode: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "embedding_lookup",
+        bindingCount: 3,
+        pushConstantSize: MemoryLayout<EmbedPC>.size
+      )
+      let pc = EmbedPC(
+        seqLen: UInt32(tokenIds.count),
+        dim: UInt32(dim),
+        tableByteOffset: UInt32(table.byteOffset),
+        yOffset: UInt32(output.byteOffset / 4),
+        dtypeMode: mode
+      )
+      let groupsX = UInt32((dim + 255) / 256)
+      try pipe.dispatch(
+        buffers: [tAlloc.buffer, iAlloc.buffer, yAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: groupsX,
+        groupCountY: UInt32(tokenIds.count)
+      )
+    }
+
+    public func applyPartialRoPE(
+      tensor: TensorView,
+      positions: [Int],
+      rotaryDim: Int,
+      ropeTheta: Double,
+      output: TensorView
+    ) throws {
+      try requireMatchingFloat32(tensor, output, operation: "applyPartialRoPE")
+      guard tensor.shape.rank == 3 else {
+        throw BackendError.shapeMismatch(
+          operation: "applyPartialRoPE",
+          expected: "rank 3 [seqLen, numHeads, headDim]",
+          actual: "\(tensor.shape)"
+        )
+      }
+      let seqLen = tensor.shape.dimensions[0]
+      let numHeads = tensor.shape.dimensions[1]
+      let headDim = tensor.shape.dimensions[2]
+
+      guard positions.count == seqLen else {
+        throw BackendError.invalidRoPEConfiguration(
+          reason: "positions count \(positions.count) != seqLen \(seqLen)."
+        )
+      }
+      guard rotaryDim > 0, rotaryDim <= headDim, rotaryDim % 2 == 0 else {
+        throw BackendError.invalidRoPEConfiguration(
+          reason: "rotaryDim \(rotaryDim) must be positive, even, and <= headDim \(headDim)."
+        )
+      }
+      if seqLen == 0 || numHeads == 0 { return }
+
+      let pos32 = positions.map { Int32($0) }
+      let posBuf = try allocate(bytes: pos32.count * MemoryLayout<Int32>.stride, usage: .staging)
+      defer { release(posBuf) }
+      try pos32.withUnsafeBytes { raw in
+        try upload(raw, to: posBuf, offset: 0)
+      }
+
+      let xAlloc = try device.lookupAllocation(for: tensor.buffer)
+      let pAlloc = try device.lookupAllocation(for: posBuf)
+      let yAlloc = try device.lookupAllocation(for: output.buffer)
+
+      struct RoPEPC {
+        let seqLen: UInt32
+        let numHeads: UInt32
+        let headDim: UInt32
+        let rotaryDim: UInt32
+        let xOffset: UInt32
+        let yOffset: UInt32
+        let logRopeTheta: Float
+      }
+      let pipe = try pipelines.pipeline(
+        named: "partial_rope",
+        bindingCount: 3,
+        pushConstantSize: MemoryLayout<RoPEPC>.size
+      )
+      let pc = RoPEPC(
+        seqLen: UInt32(seqLen),
+        numHeads: UInt32(numHeads),
+        headDim: UInt32(headDim),
+        rotaryDim: UInt32(rotaryDim),
+        xOffset: UInt32(tensor.byteOffset / 4),
+        yOffset: UInt32(output.byteOffset / 4),
+        logRopeTheta: Float(log(ropeTheta))
+      )
+      let groupsX = UInt32((headDim + 63) / 64)
+      try pipe.dispatch(
+        buffers: [xAlloc.buffer, pAlloc.buffer, yAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: groupsX,
+        groupCountY: UInt32(numHeads),
+        groupCountZ: UInt32(seqLen)
+      )
+    }
+
+    // MARK: - 内部ヘルパ
+
+    private func dispatchUnary(
+      input: TensorView,
+      output: TensorView,
+      op: UInt32,
+      name: String
+    ) throws {
+      try requireMatchingFloat32(input, output, operation: name)
+      let count = input.shape.elementCount
+      if count == 0 { return }
+
+      let xAlloc = try device.lookupAllocation(for: input.buffer)
+      let yAlloc = try device.lookupAllocation(for: output.buffer)
+
+      struct UnaryPC {
+        let count: UInt32
+        let op: UInt32
+        let xOffset: UInt32
+        let yOffset: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "elementwise_unary",
+        bindingCount: 2,
+        pushConstantSize: MemoryLayout<UnaryPC>.size
+      )
+      let pc = UnaryPC(
+        count: UInt32(count),
+        op: op,
+        xOffset: UInt32(input.byteOffset / 4),
+        yOffset: UInt32(output.byteOffset / 4)
+      )
+      try pipe.dispatch(
+        buffers: [xAlloc.buffer, yAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32((count + 255) / 256)
+      )
+    }
+
+    private func dispatchBinary(
+      lhs: TensorView,
+      rhs: TensorView,
+      output: TensorView,
+      op: UInt32,
+      name: String
+    ) throws {
+      try requireMatchingFloat32(lhs, rhs, operation: "\(name).inputs")
+      try requireMatchingFloat32(lhs, output, operation: "\(name).output")
+      let count = lhs.shape.elementCount
+      if count == 0 { return }
+
+      let aAlloc = try device.lookupAllocation(for: lhs.buffer)
+      let bAlloc = try device.lookupAllocation(for: rhs.buffer)
+      let yAlloc = try device.lookupAllocation(for: output.buffer)
+
+      struct BinaryPC {
+        let count: UInt32
+        let op: UInt32
+        let aOffset: UInt32
+        let bOffset: UInt32
+        let yOffset: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "elementwise_binary",
+        bindingCount: 3,
+        pushConstantSize: MemoryLayout<BinaryPC>.size
+      )
+      let pc = BinaryPC(
+        count: UInt32(count),
+        op: op,
+        aOffset: UInt32(lhs.byteOffset / 4),
+        bOffset: UInt32(rhs.byteOffset / 4),
+        yOffset: UInt32(output.byteOffset / 4)
+      )
+      try pipe.dispatch(
+        buffers: [aAlloc.buffer, bAlloc.buffer, yAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32((count + 255) / 256)
+      )
+    }
+
+    private func requireFloat32(_ view: TensorView, operation: String) throws {
+      guard view.dtype == .float32 else {
+        throw BackendError.unsupportedDType(operation: operation, dtype: view.dtype)
+      }
+    }
+
+    private func requireMatchingFloat32(
+      _ lhs: TensorView,
+      _ rhs: TensorView,
+      operation: String
+    ) throws {
+      try requireFloat32(lhs, operation: operation)
+      try requireFloat32(rhs, operation: operation)
+      guard lhs.shape == rhs.shape else {
+        throw BackendError.shapeMismatch(
+          operation: operation,
+          expected: "\(lhs.shape)",
+          actual: "\(rhs.shape)"
+        )
+      }
+    }
+
+    private func dtypeMode(_ dtype: DType, operation: String) throws -> UInt32 {
+      switch dtype {
+      case .float32: return 0
+      case .bfloat16: return 1
+      case .float16: return 2
+      default:
+        throw BackendError.unsupportedDType(operation: operation, dtype: dtype)
+      }
+    }
+  }
+
+#else
+
+  // macOS や Vulkan SDK 未導入環境用のフォールバックスタブ。
+  public final class VulkanBackend: ComputeBackend, @unchecked Sendable {
+    public let device: VulkanDevice
+    public var capabilities: DeviceCapabilities { device.capabilities }
+
+    public init(device: VulkanDevice) {
+      self.device = device
+    }
+
+    public convenience init(
+      preference: VulkanDevicePreference = .automatic,
+      enableValidation: Bool? = nil
+    ) throws {
+      let dev = try VulkanDevice(preference: preference, enableValidation: enableValidation)
+      self.init(device: dev)
+    }
+
+    public func allocate(bytes: Int, usage: BufferUsage) throws -> DeviceBuffer {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func release(_ buffer: DeviceBuffer) {}
+
+    public func upload(
+      _ data: UnsafeRawBufferPointer,
+      to buffer: DeviceBuffer,
+      offset: Int
+    ) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func download(
+      from buffer: DeviceBuffer,
+      offset: Int,
+      into dest: UnsafeMutableRawBufferPointer
+    ) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func rmsNorm(
+      input: TensorView,
+      weight: TensorView,
+      eps: Float,
+      weightOffset: Float,
+      groupSize: Int?,
+      output: TensorView
+    ) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func linear(
+      input: TensorView,
+      weight: MatrixWeightView,
+      output: TensorView
+    ) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func silu(input: TensorView, output: TensorView) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func sigmoid(input: TensorView, output: TensorView) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func siluMul(gate: TensorView, up: TensorView, output: TensorView) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func softmax(input: TensorView, output: TensorView) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func elementwiseAdd(lhs: TensorView, rhs: TensorView, output: TensorView) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func elementwiseMul(lhs: TensorView, rhs: TensorView, output: TensorView) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func embeddingLookup(table: TensorView, tokenIds: [Int], output: TensorView) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func applyPartialRoPE(
+      tensor: TensorView,
+      positions: [Int],
+      rotaryDim: Int,
+      ropeTheta: Double,
+      output: TensorView
+    ) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+  }
+
+#endif

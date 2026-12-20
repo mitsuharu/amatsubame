@@ -1,0 +1,79 @@
+#version 450
+
+// GGML Q8_0（32 要素 = 34 バイト: FP16 scale + int8[32]）レジスタ内展開 GEMV/GEMM。
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint outFeatures;
+  uint inFeatures;
+  uint xOffset;
+  uint wByteOffset;
+  uint yOffset;
+  uint outColStride;
+} pc;
+
+shared float sdata[64];
+
+uint readU8(uint byteIdx) {
+  uint word = wU32[byteIdx >> 2u];
+  return (word >> ((byteIdx & 3u) * 8u)) & 0xFFu;
+}
+
+uint readU16LE(uint byteIdx) {
+  return readU8(byteIdx) | (readU8(byteIdx + 1u) << 8u);
+}
+
+void main() {
+  uint outCol = gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride;
+  uint row = gl_WorkGroupID.z;
+  if (outCol >= pc.outFeatures || row >= pc.rows) {
+    return;
+  }
+
+  uint tid = gl_LocalInvocationID.x;
+  uint numBlocks = pc.inFeatures / 32u;
+  uint rowWeightBytes = numBlocks * 34u;
+  uint xBase = pc.xOffset + row * pc.inFeatures;
+  uint wRowBase = pc.wByteOffset + outCol * rowWeightBytes;
+
+  float acc = 0.0;
+  for (uint b = tid; b < numBlocks; b += 64u) {
+    uint blockBase = wRowBase + b * 34u;
+    float d = unpackHalf2x16(readU16LE(blockBase)).x;
+    uint xBlockBase = xBase + b * 32u;
+    float blockAcc = 0.0;
+    for (uint i = 0u; i < 32u; ++i) {
+      int q = int(readU8(blockBase + 2u + i));
+      if (q >= 128) {
+        q -= 256;
+      }
+      blockAcc += xData[xBlockBase + i] * float(q);
+    }
+    acc += d * blockAcc;
+  }
+
+  sdata[tid] = acc;
+  barrier();
+
+  for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      sdata[tid] += sdata[tid + stride];
+    }
+    barrier();
+  }
+
+  if (tid == 0u) {
+    yData[pc.yOffset + row * pc.outFeatures + outCol] = sdata[0];
+  }
+}

@@ -1,0 +1,52 @@
+#version 450
+
+// Qwen4 Partial RoPE（先頭 rotaryDim 次元のみ NeoX 方式 rotate-half を適用し残りは透過）。
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) readonly buffer PositionsBuf {
+  int positions[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint numHeads;
+  uint headDim;
+  uint rotaryDim;
+  uint xOffset;
+  uint yOffset;
+  float logRopeTheta;
+} pc;
+
+void main() {
+  uint d = gl_GlobalInvocationID.x;
+  uint head = gl_WorkGroupID.y;
+  uint t = gl_WorkGroupID.z;
+  if (t >= pc.seqLen || head >= pc.numHeads || d >= pc.headDim) {
+    return;
+  }
+
+  uint base = (t * pc.numHeads + head) * pc.headDim;
+  uint halfDim = pc.rotaryDim >> 1u;
+
+  if (d < halfDim) {
+    float pos = float(positions[t]);
+    float exponent = float(2u * d) / float(pc.rotaryDim);
+    float invFreq = exp(-exponent * pc.logRopeTheta);
+    float angle = pos * invFreq;
+    float c = cos(angle);
+    float s = sin(angle);
+
+    float x0 = xData[pc.xOffset + base + d];
+    float x1 = xData[pc.xOffset + base + halfDim + d];
+    yData[pc.yOffset + base + d] = x0 * c - x1 * s;
+    yData[pc.yOffset + base + halfDim + d] = x1 * c + x0 * s;
+  } else if (d >= pc.rotaryDim) {
+    yData[pc.yOffset + base + d] = xData[pc.xOffset + base + d];
+  }
+}

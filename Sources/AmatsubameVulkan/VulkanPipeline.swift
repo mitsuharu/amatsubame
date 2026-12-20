@@ -1,0 +1,342 @@
+import Foundation
+
+#if canImport(CVulkan)
+  import CVulkan
+
+  // 単一の SPIR-V Compute Shader に対応する Vulkan パイプラインとディスクリプタ一式。
+  // 同期ディスパッチ単位でロックを保持して VkDescriptorSet を再利用するため、
+  // 大量の推論ステップでもディスクリプタプールが枯渇せず Validation Layer も通過する。
+  internal final class VulkanComputePipeline: @unchecked Sendable {
+    let name: String
+    let bindingCount: Int
+    let pushConstantSize: Int
+
+    private let device: VulkanDevice
+    private let shaderModule: VkShaderModule
+    private let descriptorSetLayout: VkDescriptorSetLayout
+    private let pipelineLayout: VkPipelineLayout
+    private let pipeline: VkPipeline
+    private let descriptorPool: VkDescriptorPool
+    private let descriptorSet: VkDescriptorSet
+    private let dispatchLock = NSLock()
+
+    init(
+      device: VulkanDevice,
+      name: String,
+      spirvBytes: Data,
+      bindingCount: Int,
+      pushConstantSize: Int
+    ) throws {
+      guard !spirvBytes.isEmpty, spirvBytes.count % 4 == 0 else {
+        throw VulkanError.invalidShaderModule(
+          name: name,
+          reason: "SPIR-V byte size (\(spirvBytes.count)) must be a non-zero multiple of 4."
+        )
+      }
+
+      self.name = name
+      self.device = device
+      self.bindingCount = bindingCount
+      self.pushConstantSize = pushConstantSize
+
+      let vkDev = device.device
+
+      // 1. VkShaderModule
+      var rawModule: VkShaderModule?
+      let modRes: VkResult = spirvBytes.withUnsafeBytes { raw in
+        let u32Ptr = raw.bindMemory(to: UInt32.self).baseAddress
+        var createInfo = VkShaderModuleCreateInfo()
+        createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO
+        createInfo.codeSize = spirvBytes.count
+        createInfo.pCode = u32Ptr
+        return vkCreateShaderModule(vkDev, &createInfo, nil, &rawModule)
+      }
+      guard modRes == VK_SUCCESS, let module = rawModule else {
+        throw VulkanError.vkCallFailed(
+          function: "vkCreateShaderModule(\(name))",
+          code: modRes.rawValue
+        )
+      }
+
+      // 2. VkDescriptorSetLayout（binding 0..<bindingCount をすべて STORAGE_BUFFER に設定）
+      var bindings: [VkDescriptorSetLayoutBinding] = []
+      bindings.reserveCapacity(bindingCount)
+      for idx in 0..<bindingCount {
+        var b = VkDescriptorSetLayoutBinding()
+        b.binding = UInt32(idx)
+        b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        b.descriptorCount = 1
+        b.stageFlags = VkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT.rawValue)
+        bindings.append(b)
+      }
+
+      var rawSetLayout: VkDescriptorSetLayout?
+      let layoutRes: VkResult = bindings.withUnsafeBufferPointer { bBuf in
+        var info = VkDescriptorSetLayoutCreateInfo()
+        info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+        info.bindingCount = UInt32(bBuf.count)
+        info.pBindings = bBuf.baseAddress
+        return vkCreateDescriptorSetLayout(vkDev, &info, nil, &rawSetLayout)
+      }
+      guard layoutRes == VK_SUCCESS, let setLayout = rawSetLayout else {
+        vkDestroyShaderModule(vkDev, module, nil)
+        throw VulkanError.vkCallFailed(
+          function: "vkCreateDescriptorSetLayout",
+          code: layoutRes.rawValue
+        )
+      }
+
+      // 3. VkPipelineLayout（Push Constants 対応）
+      var pushRange = VkPushConstantRange(
+        stageFlags: VkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT.rawValue),
+        offset: 0,
+        size: UInt32(pushConstantSize)
+      )
+      var setLayoutOpt: VkDescriptorSetLayout? = setLayout
+      var rawPipeLayout: VkPipelineLayout?
+      let pipeLayoutRes: VkResult = withUnsafePointer(to: &setLayoutOpt) { slPtr in
+        withUnsafePointer(to: &pushRange) { pcPtr in
+          var info = VkPipelineLayoutCreateInfo()
+          info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
+          info.setLayoutCount = 1
+          info.pSetLayouts = slPtr
+          if pushConstantSize > 0 {
+            info.pushConstantRangeCount = 1
+            info.pPushConstantRanges = pcPtr
+          }
+          return vkCreatePipelineLayout(vkDev, &info, nil, &rawPipeLayout)
+        }
+      }
+      guard pipeLayoutRes == VK_SUCCESS, let pipeLayout = rawPipeLayout else {
+        vkDestroyDescriptorSetLayout(vkDev, setLayout, nil)
+        vkDestroyShaderModule(vkDev, module, nil)
+        throw VulkanError.vkCallFailed(
+          function: "vkCreatePipelineLayout",
+          code: pipeLayoutRes.rawValue
+        )
+      }
+
+      // 4. VkPipeline（Compute）
+      let entryName = Array("main".utf8CString)
+      var rawPipeline: VkPipeline?
+      let pipeRes: VkResult = entryName.withUnsafeBufferPointer { namePtr in
+        var stage = VkPipelineShaderStageCreateInfo()
+        stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
+        stage.stage = VK_SHADER_STAGE_COMPUTE_BIT
+        stage.module = module
+        stage.pName = namePtr.baseAddress
+
+        var info = VkComputePipelineCreateInfo()
+        info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
+        info.stage = stage
+        info.layout = pipeLayout
+        return vkCreateComputePipelines(vkDev, nil, 1, &info, nil, &rawPipeline)
+      }
+      guard pipeRes == VK_SUCCESS, let computePipe = rawPipeline else {
+        vkDestroyPipelineLayout(vkDev, pipeLayout, nil)
+        vkDestroyDescriptorSetLayout(vkDev, setLayout, nil)
+        vkDestroyShaderModule(vkDev, module, nil)
+        throw VulkanError.vkCallFailed(
+          function: "vkCreateComputePipelines(\(name))",
+          code: pipeRes.rawValue
+        )
+      }
+
+      // 5. VkDescriptorPool & VkDescriptorSet
+      var poolSize = VkDescriptorPoolSize(
+        type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        descriptorCount: UInt32(max(bindingCount, 1))
+      )
+      var rawPool: VkDescriptorPool?
+      let poolRes: VkResult = withUnsafePointer(to: &poolSize) { psPtr in
+        var info = VkDescriptorPoolCreateInfo()
+        info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
+        info.maxSets = 1
+        info.poolSizeCount = 1
+        info.pPoolSizes = psPtr
+        return vkCreateDescriptorPool(vkDev, &info, nil, &rawPool)
+      }
+      guard poolRes == VK_SUCCESS, let pool = rawPool else {
+        vkDestroyPipeline(vkDev, computePipe, nil)
+        vkDestroyPipelineLayout(vkDev, pipeLayout, nil)
+        vkDestroyDescriptorSetLayout(vkDev, setLayout, nil)
+        vkDestroyShaderModule(vkDev, module, nil)
+        throw VulkanError.vkCallFailed(function: "vkCreateDescriptorPool", code: poolRes.rawValue)
+      }
+
+      var rawSet: VkDescriptorSet?
+      let setAllocRes: VkResult = withUnsafePointer(to: &setLayoutOpt) { slPtr in
+        var info = VkDescriptorSetAllocateInfo()
+        info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
+        info.descriptorPool = pool
+        info.descriptorSetCount = 1
+        info.pSetLayouts = slPtr
+        return vkAllocateDescriptorSets(vkDev, &info, &rawSet)
+      }
+      guard setAllocRes == VK_SUCCESS, let descSet = rawSet else {
+        vkDestroyDescriptorPool(vkDev, pool, nil)
+        vkDestroyPipeline(vkDev, computePipe, nil)
+        vkDestroyPipelineLayout(vkDev, pipeLayout, nil)
+        vkDestroyDescriptorSetLayout(vkDev, setLayout, nil)
+        vkDestroyShaderModule(vkDev, module, nil)
+        throw VulkanError.vkCallFailed(
+          function: "vkAllocateDescriptorSets",
+          code: setAllocRes.rawValue
+        )
+      }
+
+      self.shaderModule = module
+      self.descriptorSetLayout = setLayout
+      self.pipelineLayout = pipeLayout
+      self.pipeline = computePipe
+      self.descriptorPool = pool
+      self.descriptorSet = descSet
+    }
+
+    deinit {
+      let vkDev = device.device
+      vkDeviceWaitIdle(vkDev)
+      vkDestroyDescriptorPool(vkDev, descriptorPool, nil)
+      vkDestroyPipeline(vkDev, pipeline, nil)
+      vkDestroyPipelineLayout(vkDev, pipelineLayout, nil)
+      vkDestroyDescriptorSetLayout(vkDev, descriptorSetLayout, nil)
+      vkDestroyShaderModule(vkDev, shaderModule, nil)
+    }
+
+    func dispatch<PC>(
+      buffers: [VkBuffer],
+      pushConstants: PC,
+      groupCountX: UInt32,
+      groupCountY: UInt32 = 1,
+      groupCountZ: UInt32 = 1
+    ) throws {
+      guard buffers.count == bindingCount else {
+        throw VulkanError.invalidDispatch(
+          reason:
+            "Pipeline '\(name)' expects \(bindingCount) buffers, got \(buffers.count)."
+        )
+      }
+      guard groupCountX > 0, groupCountY > 0, groupCountZ > 0 else {
+        return
+      }
+
+      dispatchLock.lock()
+      defer { dispatchLock.unlock() }
+
+      // 各バッファは offset=0 / range=VK_WHOLE_SIZE でバインドし、
+      // 論理オフセットは Push Constant で渡すことで minStorageBufferOffsetAlignment 制約を回避する。
+      let bufferInfos: [VkDescriptorBufferInfo] = buffers.map { buf in
+        VkDescriptorBufferInfo(buffer: buf, offset: 0, range: UInt64.max)
+      }
+
+      bufferInfos.withUnsafeBufferPointer { infoBuf in
+        var writes: [VkWriteDescriptorSet] = []
+        writes.reserveCapacity(bindingCount)
+        for idx in 0..<bindingCount {
+          var w = VkWriteDescriptorSet()
+          w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+          w.dstSet = descriptorSet
+          w.dstBinding = UInt32(idx)
+          w.descriptorCount = 1
+          w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+          w.pBufferInfo = infoBuf.baseAddress?.advanced(by: idx)
+          writes.append(w)
+        }
+        vkUpdateDescriptorSets(device.device, UInt32(writes.count), &writes, 0, nil)
+      }
+
+      var pcCopy = pushConstants
+      try device.submitSingleTimeCommands { cmd in
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline)
+        var setOpt: VkDescriptorSet? = descriptorSet
+        vkCmdBindDescriptorSets(
+          cmd,
+          VK_PIPELINE_BIND_POINT_COMPUTE,
+          pipelineLayout,
+          0,
+          1,
+          &setOpt,
+          0,
+          nil
+        )
+        if pushConstantSize > 0 {
+          withUnsafeBytes(of: &pcCopy) { rawPC in
+            vkCmdPushConstants(
+              cmd,
+              pipelineLayout,
+              VkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT.rawValue),
+              0,
+              UInt32(pushConstantSize),
+              rawPC.baseAddress
+            )
+          }
+        }
+        vkCmdDispatch(cmd, groupCountX, groupCountY, groupCountZ)
+      }
+    }
+  }
+
+  // SPIR-V バイナリ（Bundle.module/Shaders/*.spv）からパイプラインを遅延生成・キャッシュする。
+  internal final class VulkanPipelineCache: @unchecked Sendable {
+    private let device: VulkanDevice
+    private let lock = NSLock()
+    private var cache: [String: VulkanComputePipeline] = [:]
+
+    init(device: VulkanDevice) {
+      self.device = device
+    }
+
+    func pipeline(
+      named name: String,
+      bindingCount: Int,
+      pushConstantSize: Int
+    ) throws -> VulkanComputePipeline {
+      lock.lock()
+      if let existing = cache[name] {
+        lock.unlock()
+        return existing
+      }
+      lock.unlock()
+
+      guard
+        let url = Bundle.module.url(
+          forResource: name,
+          withExtension: "spv",
+          subdirectory: "Shaders"
+        )
+      else {
+        throw VulkanError.invalidShaderModule(
+          name: name,
+          reason: "Bundled SPIR-V resource 'Shaders/\(name).spv' not found."
+        )
+      }
+
+      let data: Data
+      do {
+        data = try Data(contentsOf: url)
+      } catch {
+        throw VulkanError.invalidShaderModule(
+          name: name,
+          reason: "Failed to read '\(url.path)': \(error)"
+        )
+      }
+
+      let created = try VulkanComputePipeline(
+        device: device,
+        name: name,
+        spirvBytes: data,
+        bindingCount: bindingCount,
+        pushConstantSize: pushConstantSize
+      )
+
+      lock.lock()
+      if let existing = cache[name] {
+        lock.unlock()
+        return existing
+      }
+      cache[name] = created
+      lock.unlock()
+      return created
+    }
+  }
+#endif

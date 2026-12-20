@@ -1,0 +1,58 @@
+#version 450
+
+// FP32 線形変換 Y = X * W^T（GEMV / GEMM 共通）。
+// 1 Workgroup (64 threads) が 1 出力要素 (row, outCol) の内積を共有メモリ木構造リダクションで求める。
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  float wData[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint outFeatures;
+  uint inFeatures;
+  uint xOffset;
+  uint wOffset; // float 要素オフセット (byteOffset / 4)
+  uint yOffset;
+  uint outColStride; // 2D グリッド展開用 (= min(outFeatures, 32768))
+} pc;
+
+shared float sdata[64];
+
+void main() {
+  uint outCol = gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride;
+  uint row = gl_WorkGroupID.z;
+  if (outCol >= pc.outFeatures || row >= pc.rows) {
+    return;
+  }
+
+  uint tid = gl_LocalInvocationID.x;
+  uint xBase = pc.xOffset + row * pc.inFeatures;
+  uint wBase = pc.wOffset + outCol * pc.inFeatures;
+
+  float acc = 0.0;
+  for (uint k = tid; k < pc.inFeatures; k += 64u) {
+    acc += xData[xBase + k] * wData[wBase + k];
+  }
+
+  sdata[tid] = acc;
+  barrier();
+
+  for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      sdata[tid] += sdata[tid + stride];
+    }
+    barrier();
+  }
+
+  if (tid == 0u) {
+    yData[pc.yOffset + row * pc.outFeatures + outCol] = sdata[0];
+  }
+}

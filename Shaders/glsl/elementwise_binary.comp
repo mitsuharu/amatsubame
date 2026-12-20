@@ -1,0 +1,38 @@
+#version 450
+
+// 二項要素演算（op=0: Add, op=1: Mul, op=2: SiLU(a) * b）。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer LhsBuf {
+  float aData[];
+};
+layout(set = 0, binding = 1) readonly buffer RhsBuf {
+  float bData[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint count;
+  uint op; // 0 = add, 1 = mul, 2 = siluMul
+  uint aOffset;
+  uint bOffset;
+  uint yOffset;
+} pc;
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= pc.count) {
+    return;
+  }
+  float a = aData[pc.aOffset + idx];
+  float b = bData[pc.bOffset + idx];
+  if (pc.op == 0u) {
+    yData[pc.yOffset + idx] = a + b;
+  } else if (pc.op == 1u) {
+    yData[pc.yOffset + idx] = a * b;
+  } else {
+    yData[pc.yOffset + idx] = (a / (1.0 + exp(-a))) * b;
+  }
+}

@@ -1,0 +1,47 @@
+#version 450
+
+// トークン埋め込み参照（F32 / BF16 / F16 テーブル対応）。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer TableBuf {
+  uint tableU32[];
+};
+layout(set = 0, binding = 1) readonly buffer TokenIdsBuf {
+  int tokenIds[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint dim;
+  uint tableByteOffset;
+  uint yOffset;
+  uint dtypeMode; // 0 = F32, 1 = BF16, 2 = F16
+} pc;
+
+float loadTableElem(uint elemIdx) {
+  if (pc.dtypeMode == 0u) {
+    uint idx = (pc.tableByteOffset >> 2u) + elemIdx;
+    return uintBitsToFloat(tableU32[idx]);
+  }
+  uint byteIdx = pc.tableByteOffset + elemIdx * 2u;
+  uint word = tableU32[byteIdx >> 2u];
+  uint shift = (byteIdx & 2u) * 8u;
+  uint bits16 = (word >> shift) & 0xFFFFu;
+  if (pc.dtypeMode == 1u) {
+    return uintBitsToFloat(bits16 << 16u);
+  }
+  return unpackHalf2x16(bits16).x;
+}
+
+void main() {
+  uint d = gl_GlobalInvocationID.x;
+  uint row = gl_WorkGroupID.y;
+  if (d >= pc.dim || row >= pc.seqLen) {
+    return;
+  }
+  uint tokenId = uint(tokenIds[row]);
+  yData[pc.yOffset + row * pc.dim + d] = loadTableElem(tokenId * pc.dim + d);
+}
