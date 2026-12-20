@@ -78,12 +78,48 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     internal let commandPool: VkCommandPool
     internal let transferCommandPool: VkCommandPool
     internal let submitFence: VkFence
+    private let batchCommandBuffer: VkCommandBuffer
 
     internal let transferQueueLock: NSLock
     private let queueLock = NSLock()
     private let bufferLock = NSLock()
     private var nextBufferId: UInt64 = 1
     private var allocations: [UInt64: BufferAllocation] = [:]
+
+    // 一時計算バッファ（DEVICE_LOCAL .storage）の電源2サイズ別再利用プール。
+    // 推論中の vkAllocateMemory / vkFreeMemory（カーネル ioctl）をゼロにする。
+    private struct PooledRawBuffer {
+      let buffer: VkBuffer
+      let memory: VkDeviceMemory
+      let allocatedByteCount: Int
+      let isHostVisible: Bool
+    }
+    private var freeBufferPool: [Int: [PooledRawBuffer]] = [:]
+    private var pooledByteCount: Int = 0
+    private let maxPoolableBufferBytes: Int = 64 * 1024 * 1024
+    private let maxTotalPoolBytes: Int = 256 * 1024 * 1024
+
+    // コマンドバッファのバッチ記録状態（queueLock 保護下）。
+    private var batchActive: Bool = false
+    private var batchCommandCount: Int = 0
+    internal var batchEpoch: UInt64 = 1
+    private let maxBatchCommands: Int = 512
+    private var pendingBatchReleases: [BufferAllocation] = []
+    // RAW / WAW / WAR ハザード追跡により、互いに独立なディスパッチ間の不要な GPU パイプライン停止を省く。
+    private var dirtyReadBuffers: Set<UInt> = []
+    private var dirtyWriteBuffers: Set<UInt> = []
+
+    // 永続マップ済み（Persistently Mapped）転送用ステージングバッファ（queueLock 保護下）。
+    private var uploadStagingBuffer: VkBuffer?
+    private var uploadStagingMemory: VkDeviceMemory?
+    private var uploadStagingPtr: UnsafeMutableRawPointer?
+    private var uploadStagingCapacity: Int = 0
+    private var uploadStagingCursor: Int = 0
+
+    private var downloadStagingBuffer: VkBuffer?
+    private var downloadStagingMemory: VkDeviceMemory?
+    private var downloadStagingPtr: UnsafeMutableRawPointer?
+    private var downloadStagingCapacity: Int = 0
 
     private typealias DeviceCandidate = (
       physicalDevice: VkPhysicalDevice,
@@ -218,6 +254,25 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         throw VulkanError.vkCallFailed(function: "vkCreateFence", code: fenceResult.rawValue)
       }
 
+      var batchAllocInfo = VkCommandBufferAllocateInfo()
+      batchAllocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO
+      batchAllocInfo.commandPool = pool
+      batchAllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY
+      batchAllocInfo.commandBufferCount = 1
+      var rawBatchCmd: VkCommandBuffer?
+      let batchCmdRes = vkAllocateCommandBuffers(createdDevice, &batchAllocInfo, &rawBatchCmd)
+      guard batchCmdRes == VK_SUCCESS, let batchCmd = rawBatchCmd else {
+        vkDestroyFence(createdDevice, fence, nil)
+        vkDestroyCommandPool(createdDevice, tPool, nil)
+        vkDestroyCommandPool(createdDevice, pool, nil)
+        vkDestroyDevice(createdDevice, nil)
+        vkDestroyInstance(createdInstance, nil)
+        throw VulkanError.vkCallFailed(
+          function: "vkAllocateCommandBuffers(batch)",
+          code: batchCmdRes.rawValue
+        )
+      }
+
       self.instance = createdInstance
       self.physicalDevice = selected.physicalDevice
       self.device = createdDevice
@@ -230,6 +285,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       self.commandPool = pool
       self.transferCommandPool = tPool
       self.submitFence = fence
+      self.batchCommandBuffer = batchCmd
       self.deviceInfo = selected.info
       self.capabilities = selected.info.capabilities
       self.validationEnabled = shouldEnableValidation
@@ -237,18 +293,52 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     }
 
     deinit {
+      try? flushPendingCommands()
       vkDeviceWaitIdle(device)
+
+      queueLock.lock()
+      if let upMem = uploadStagingMemory, let upBuf = uploadStagingBuffer {
+        vkUnmapMemory(device, upMem)
+        vkDestroyBuffer(device, upBuf, nil)
+        vkFreeMemory(device, upMem, nil)
+        uploadStagingBuffer = nil
+        uploadStagingMemory = nil
+        uploadStagingPtr = nil
+      }
+      if let dnMem = downloadStagingMemory, let dnBuf = downloadStagingBuffer {
+        vkUnmapMemory(device, dnMem)
+        vkDestroyBuffer(device, dnBuf, nil)
+        vkFreeMemory(device, dnMem, nil)
+        downloadStagingBuffer = nil
+        downloadStagingMemory = nil
+        downloadStagingPtr = nil
+      }
+      for alloc in pendingBatchReleases {
+        vkDestroyBuffer(device, alloc.buffer, nil)
+        vkFreeMemory(device, alloc.memory, nil)
+      }
+      pendingBatchReleases.removeAll()
+      queueLock.unlock()
 
       bufferLock.lock()
       let remaining = Array(allocations.values)
       allocations.removeAll()
+      let pooledAll = freeBufferPool.values.flatMap { $0 }
+      freeBufferPool.removeAll()
+      pooledByteCount = 0
       bufferLock.unlock()
 
       for alloc in remaining {
         vkDestroyBuffer(device, alloc.buffer, nil)
         vkFreeMemory(device, alloc.memory, nil)
       }
+      for pooled in pooledAll {
+        vkDestroyBuffer(device, pooled.buffer, nil)
+        vkFreeMemory(device, pooled.memory, nil)
+      }
 
+      var mutableBatchCmd: VkCommandBuffer? = batchCommandBuffer
+      vkFreeCommandBuffers(device, commandPool, 1, &mutableBatchCmd)
       vkDestroyFence(device, submitFence, nil)
       vkDestroyCommandPool(device, transferCommandPool, nil)
       vkDestroyCommandPool(device, commandPool, nil)
@@ -258,14 +348,63 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
     // MARK: - バッファ確保・解放・転送
 
+    private static func nextPowerOfTwo(_ n: Int) -> Int {
+      var v = max(n, 4096) - 1
+      v |= v >> 1
+      v |= v >> 2
+      v |= v >> 4
+      v |= v >> 8
+      v |= v >> 16
+      v |= v >> 32
+      return v + 1
+    }
+
+    private func isPoolable(usage: BufferUsage, allocatedBytes: Int) -> Bool {
+      !usage.contains(.staging) && !usage.contains(.weights)
+        && allocatedBytes <= maxPoolableBufferBytes
+    }
+
     public func allocateBuffer(bytes: Int, usage: BufferUsage) throws -> DeviceBuffer {
       guard bytes >= 0 else {
         throw VulkanError.outOfBoundsAccess(offset: 0, length: bytes, capacity: 0)
       }
       // Vulkan 仕様では size > 0 が必須であり、シェーダーの uint32 パック読み出しを
       // 常にバッファ境界内へ収めるため 4 バイト境界に切り上げて確保する。
-      let allocBytes = (max(bytes, 4) + 3) & ~3
+      let minAllocBytes = (max(bytes, 4) + 3) & ~3
       let wantStaging = usage.contains(.staging)
+      let usePool =
+        !wantStaging && !usage.contains(.weights) && minAllocBytes <= maxPoolableBufferBytes
+      let allocBytes = usePool ? Self.nextPowerOfTwo(minAllocBytes) : minAllocBytes
+
+      if usePool {
+        bufferLock.lock()
+        if var bucket = freeBufferPool[allocBytes], let reused = bucket.popLast() {
+          if bucket.isEmpty {
+            freeBufferPool.removeValue(forKey: allocBytes)
+          } else {
+            freeBufferPool[allocBytes] = bucket
+          }
+          pooledByteCount -= reused.allocatedByteCount
+          let id = nextBufferId
+          nextBufferId &+= 1
+          allocations[id] = BufferAllocation(
+            buffer: reused.buffer,
+            memory: reused.memory,
+            logicalByteCount: bytes,
+            allocatedByteCount: reused.allocatedByteCount,
+            isHostVisible: reused.isHostVisible,
+            usage: usage
+          )
+          bufferLock.unlock()
+          return DeviceBuffer(
+            id: id,
+            byteCount: bytes,
+            usage: usage,
+            backendTag: Self.backendTag
+          )
+        }
+        bufferLock.unlock()
+      }
 
       let vkUsage = VkBufferUsageFlags(
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT.rawValue
@@ -317,6 +456,27 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       )
     }
 
+    private func recycleOrDestroyAllocation(_ alloc: BufferAllocation) {
+      if isPoolable(usage: alloc.usage, allocatedBytes: alloc.allocatedByteCount) {
+        bufferLock.lock()
+        if pooledByteCount + alloc.allocatedByteCount <= maxTotalPoolBytes {
+          let pooled = PooledRawBuffer(
+            buffer: alloc.buffer,
+            memory: alloc.memory,
+            allocatedByteCount: alloc.allocatedByteCount,
+            isHostVisible: alloc.isHostVisible
+          )
+          freeBufferPool[alloc.allocatedByteCount, default: []].append(pooled)
+          pooledByteCount += alloc.allocatedByteCount
+          bufferLock.unlock()
+          return
+        }
+        bufferLock.unlock()
+      }
+      vkDestroyBuffer(device, alloc.buffer, nil)
+      vkFreeMemory(device, alloc.memory, nil)
+    }
+
     public func releaseBuffer(_ buffer: DeviceBuffer) {
       guard buffer.backendTag == Self.backendTag else { return }
       bufferLock.lock()
@@ -325,10 +485,99 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
       if let alloc = removed {
         queueLock.lock()
-        vkDestroyBuffer(device, alloc.buffer, nil)
-        vkFreeMemory(device, alloc.memory, nil)
-        queueLock.unlock()
+        if batchActive {
+          // 未フラッシュのコマンドバッファが参照中の可能性があるため、フラッシュ完了後に返却・破棄する。
+          pendingBatchReleases.append(alloc)
+          queueLock.unlock()
+        } else {
+          queueLock.unlock()
+          recycleOrDestroyAllocation(alloc)
+        }
       }
+    }
+
+    private func ensureUploadStagingLocked(minCapacity: Int) throws {
+      let target = max(16 * 1024 * 1024, minCapacity)
+      if uploadStagingBuffer != nil && uploadStagingCapacity >= target {
+        return
+      }
+      if batchActive {
+        try flushBatchLocked()
+      }
+      if let oldMem = uploadStagingMemory, let oldBuf = uploadStagingBuffer {
+        vkUnmapMemory(device, oldMem)
+        vkDestroyBuffer(device, oldBuf, nil)
+        vkFreeMemory(device, oldMem, nil)
+        uploadStagingBuffer = nil
+        uploadStagingMemory = nil
+        uploadStagingPtr = nil
+        uploadStagingCapacity = 0
+        uploadStagingCursor = 0
+      }
+      let hostProps =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
+        | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue
+      let raw = try createRawBuffer(
+        byteCount: target,
+        vkUsage: VkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT.rawValue),
+        preferredMemoryProps: hostProps,
+        fallbackMemoryProps: hostProps
+      )
+      var mapped: UnsafeMutableRawPointer?
+      let mapRes = vkMapMemory(device, raw.memory, 0, VkDeviceSize(target), 0, &mapped)
+      guard mapRes == VK_SUCCESS, let ptr = mapped else {
+        vkDestroyBuffer(device, raw.buffer, nil)
+        vkFreeMemory(device, raw.memory, nil)
+        throw VulkanError.vkCallFailed(
+          function: "vkMapMemory(uploadStaging)", code: mapRes.rawValue)
+      }
+      uploadStagingBuffer = raw.buffer
+      uploadStagingMemory = raw.memory
+      uploadStagingPtr = ptr
+      uploadStagingCapacity = target
+      uploadStagingCursor = 0
+    }
+
+    private func ensureDownloadStagingLocked(minCapacity: Int) throws {
+      let target = max(8 * 1024 * 1024, (minCapacity + 4095) & ~4095)
+      if downloadStagingBuffer != nil && downloadStagingCapacity >= target {
+        return
+      }
+      if batchActive {
+        try flushBatchLocked()
+      }
+      if let oldMem = downloadStagingMemory, let oldBuf = downloadStagingBuffer {
+        vkUnmapMemory(device, oldMem)
+        vkDestroyBuffer(device, oldBuf, nil)
+        vkFreeMemory(device, oldMem, nil)
+        downloadStagingBuffer = nil
+        downloadStagingMemory = nil
+        downloadStagingPtr = nil
+        downloadStagingCapacity = 0
+      }
+      let hostProps =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
+        | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue
+      let raw = try createRawBuffer(
+        byteCount: target,
+        vkUsage: VkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT.rawValue),
+        preferredMemoryProps: hostProps,
+        fallbackMemoryProps: hostProps
+      )
+      var mapped: UnsafeMutableRawPointer?
+      let mapRes = vkMapMemory(device, raw.memory, 0, VkDeviceSize(target), 0, &mapped)
+      guard mapRes == VK_SUCCESS, let ptr = mapped else {
+        vkDestroyBuffer(device, raw.buffer, nil)
+        vkFreeMemory(device, raw.memory, nil)
+        throw VulkanError.vkCallFailed(
+          function: "vkMapMemory(downloadStaging)",
+          code: mapRes.rawValue
+        )
+      }
+      downloadStagingBuffer = raw.buffer
+      downloadStagingMemory = raw.memory
+      downloadStagingPtr = ptr
+      downloadStagingCapacity = target
     }
 
     public func upload(
@@ -348,8 +597,48 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       if data.isEmpty { return }
 
       if alloc.isHostVisible {
+        queueLock.lock()
+        defer { queueLock.unlock() }
+        if batchActive {
+          try flushBatchLocked()
+        }
         try mapAndWrite(memory: alloc.memory, offset: offset, data: data)
+      } else if data.count <= 16 * 1024 * 1024 {
+        queueLock.lock()
+        defer { queueLock.unlock() }
+        try ensureUploadStagingLocked(minCapacity: 16 * 1024 * 1024)
+        let alignedCursor = (uploadStagingCursor + 15) & ~15
+        if alignedCursor + data.count > uploadStagingCapacity
+          || batchCommandCount >= maxBatchCommands
+        {
+          try flushBatchLocked()
+        }
+        let startOffset = (uploadStagingCursor + 15) & ~15
+        guard let dstPtr = uploadStagingPtr, let stagingBuf = uploadStagingBuffer else {
+          throw VulkanError.invalidDispatch(reason: "Upload staging buffer unavailable.")
+        }
+        if let srcBase = data.baseAddress {
+          UnsafeMutableRawBufferPointer(start: dstPtr.advanced(by: startOffset), count: data.count)
+            .copyMemory(from: UnsafeRawBufferPointer(start: srcBase, count: data.count))
+        }
+        try ensureBatchOpenLocked()
+        let dstKey = UInt(bitPattern: alloc.buffer)
+        if dirtyWriteBuffers.contains(dstKey) || dirtyReadBuffers.contains(dstKey) {
+          insertFullPipelineBarrier(cmd: batchCommandBuffer)
+          dirtyReadBuffers.removeAll(keepingCapacity: true)
+          dirtyWriteBuffers.removeAll(keepingCapacity: true)
+        }
+        var region = VkBufferCopy(
+          srcOffset: VkDeviceSize(startOffset),
+          dstOffset: VkDeviceSize(offset),
+          size: VkDeviceSize(data.count)
+        )
+        vkCmdCopyBuffer(batchCommandBuffer, stagingBuf, alloc.buffer, 1, &region)
+        dirtyWriteBuffers.insert(dstKey)
+        uploadStagingCursor = startOffset + data.count
+        batchCommandCount += 1
       } else {
+        try flushPendingCommands()
         let staging = try createRawBuffer(
           byteCount: data.count,
           vkUsage: VkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT.rawValue),
@@ -390,28 +679,35 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       if dest.isEmpty { return }
 
       if alloc.isHostVisible {
+        queueLock.lock()
+        defer { queueLock.unlock() }
+        if batchActive {
+          try flushBatchLocked()
+        }
         try mapAndRead(memory: alloc.memory, offset: offset, into: dest)
       } else {
-        let staging = try createRawBuffer(
-          byteCount: dest.count,
-          vkUsage: VkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT.rawValue),
-          preferredMemoryProps: VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
-            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue,
-          fallbackMemoryProps: VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
-            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue
-        )
-        defer {
-          vkDestroyBuffer(device, staging.buffer, nil)
-          vkFreeMemory(device, staging.memory, nil)
+        queueLock.lock()
+        defer { queueLock.unlock() }
+        try ensureDownloadStagingLocked(minCapacity: dest.count)
+        guard let dstBuf = downloadStagingBuffer, let mappedPtr = downloadStagingPtr else {
+          throw VulkanError.invalidDispatch(reason: "Download staging buffer unavailable.")
         }
-        try copyRawBuffer(
-          src: alloc.buffer,
-          srcOffset: UInt64(offset),
-          dst: staging.buffer,
+        try ensureBatchOpenLocked()
+        let srcKey = UInt(bitPattern: alloc.buffer)
+        if dirtyWriteBuffers.contains(srcKey) {
+          insertFullPipelineBarrier(cmd: batchCommandBuffer)
+          dirtyReadBuffers.removeAll(keepingCapacity: true)
+          dirtyWriteBuffers.removeAll(keepingCapacity: true)
+        }
+        var region = VkBufferCopy(
+          srcOffset: VkDeviceSize(offset),
           dstOffset: 0,
-          size: UInt64(dest.count)
+          size: VkDeviceSize(dest.count)
         )
-        try mapAndRead(memory: staging.memory, offset: 0, into: dest)
+        vkCmdCopyBuffer(batchCommandBuffer, alloc.buffer, dstBuf, 1, &region)
+        batchCommandCount += 1
+        try flushBatchLocked()
+        dest.copyMemory(from: UnsafeRawBufferPointer(start: mappedPtr, count: dest.count))
       }
     }
 
@@ -430,11 +726,169 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       return alloc
     }
 
+    // MARK: - バッチコマンド記録・フラッシュ（queueLock 保護）
+
+    private func insertFullPipelineBarrier(cmd: VkCommandBuffer) {
+      var barrier = VkMemoryBarrier()
+      barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER
+      barrier.srcAccessMask = VkAccessFlags(
+        VK_ACCESS_SHADER_WRITE_BIT.rawValue | VK_ACCESS_TRANSFER_WRITE_BIT.rawValue
+      )
+      barrier.dstAccessMask = VkAccessFlags(
+        VK_ACCESS_SHADER_READ_BIT.rawValue | VK_ACCESS_SHADER_WRITE_BIT.rawValue
+          | VK_ACCESS_TRANSFER_READ_BIT.rawValue | VK_ACCESS_TRANSFER_WRITE_BIT.rawValue
+      )
+      vkCmdPipelineBarrier(
+        cmd,
+        VkPipelineStageFlags(
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT.rawValue | VK_PIPELINE_STAGE_TRANSFER_BIT.rawValue
+        ),
+        VkPipelineStageFlags(
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT.rawValue | VK_PIPELINE_STAGE_TRANSFER_BIT.rawValue
+        ),
+        0,
+        1,
+        &barrier,
+        0,
+        nil,
+        0,
+        nil
+      )
+    }
+
+    private func ensureBatchOpenLocked() throws {
+      if batchActive { return }
+      let resetRes = vkResetCommandBuffer(batchCommandBuffer, 0)
+      guard resetRes == VK_SUCCESS else {
+        throw VulkanError.vkCallFailed(function: "vkResetCommandBuffer", code: resetRes.rawValue)
+      }
+      var beginInfo = VkCommandBufferBeginInfo()
+      beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+      beginInfo.flags = VkCommandBufferUsageFlags(
+        VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT.rawValue
+      )
+      let beginRes = vkBeginCommandBuffer(batchCommandBuffer, &beginInfo)
+      guard beginRes == VK_SUCCESS else {
+        throw VulkanError.vkCallFailed(function: "vkBeginCommandBuffer", code: beginRes.rawValue)
+      }
+      batchActive = true
+      batchCommandCount = 0
+      dirtyReadBuffers.removeAll(keepingCapacity: true)
+      dirtyWriteBuffers.removeAll(keepingCapacity: true)
+    }
+
+    internal func flushBatchLocked() throws {
+      guard batchActive else { return }
+      let endRes = vkEndCommandBuffer(batchCommandBuffer)
+      batchActive = false
+      batchCommandCount = 0
+      uploadStagingCursor = 0
+      dirtyReadBuffers.removeAll(keepingCapacity: true)
+      dirtyWriteBuffers.removeAll(keepingCapacity: true)
+      guard endRes == VK_SUCCESS else {
+        throw VulkanError.vkCallFailed(function: "vkEndCommandBuffer", code: endRes.rawValue)
+      }
+
+      var fenceOpt: VkFence? = submitFence
+      let resetRes = vkResetFences(device, 1, &fenceOpt)
+      guard resetRes == VK_SUCCESS else {
+        throw VulkanError.vkCallFailed(function: "vkResetFences", code: resetRes.rawValue)
+      }
+
+      var cmdOpt: VkCommandBuffer? = batchCommandBuffer
+      let submitRes: VkResult = withUnsafePointer(to: &cmdOpt) { cmdPtr in
+        var submitInfo = VkSubmitInfo()
+        submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO
+        submitInfo.commandBufferCount = 1
+        submitInfo.pCommandBuffers = cmdPtr
+        return vkQueueSubmit(computeQueue, 1, &submitInfo, submitFence)
+      }
+      guard submitRes == VK_SUCCESS else {
+        throw VulkanError.vkCallFailed(function: "vkQueueSubmit", code: submitRes.rawValue)
+      }
+
+      let waitRes = vkWaitForFences(device, 1, &fenceOpt, VkBool32(VK_TRUE), UInt64.max)
+      guard waitRes == VK_SUCCESS else {
+        throw VulkanError.vkCallFailed(function: "vkWaitForFences", code: waitRes.rawValue)
+      }
+
+      batchEpoch &+= 1
+      let toRelease = pendingBatchReleases
+      pendingBatchReleases.removeAll(keepingCapacity: true)
+      for alloc in toRelease {
+        recycleOrDestroyAllocation(alloc)
+      }
+    }
+
+    public func flushPendingCommands() throws {
+      queueLock.lock()
+      defer { queueLock.unlock() }
+      try flushBatchLocked()
+    }
+
+    // パイプラインのディスクリプタリングとコマンド記録を単一の queueLock 下で原子的かつバッチ実行する。
+    internal func recordBatchedCompute(
+      buffers: [VkBuffer],
+      writeMask: UInt32,
+      _ record: (VkCommandBuffer, UInt64, () throws -> UInt64) throws -> Void
+    ) throws {
+      queueLock.lock()
+      defer { queueLock.unlock() }
+
+      if batchCommandCount >= maxBatchCommands {
+        try flushBatchLocked()
+      }
+      let flushCallback: () throws -> UInt64 = {
+        try self.flushBatchLocked()
+        try self.ensureBatchOpenLocked()
+        return self.batchEpoch
+      }
+      try ensureBatchOpenLocked()
+
+      var needsBarrier = false
+      for (idx, buf) in buffers.enumerated() {
+        let key = UInt(bitPattern: buf)
+        let isWrite = (writeMask & (1 << UInt32(idx))) != 0
+        if isWrite {
+          if dirtyWriteBuffers.contains(key) || dirtyReadBuffers.contains(key) {
+            needsBarrier = true
+            break
+          }
+        } else {
+          if dirtyWriteBuffers.contains(key) {
+            needsBarrier = true
+            break
+          }
+        }
+      }
+      if needsBarrier {
+        insertFullPipelineBarrier(cmd: batchCommandBuffer)
+        dirtyReadBuffers.removeAll(keepingCapacity: true)
+        dirtyWriteBuffers.removeAll(keepingCapacity: true)
+      }
+
+      try record(batchCommandBuffer, batchEpoch, flushCallback)
+
+      for (idx, buf) in buffers.enumerated() {
+        let key = UInt(bitPattern: buf)
+        let isWrite = (writeMask & (1 << UInt32(idx))) != 0
+        if isWrite {
+          dirtyWriteBuffers.insert(key)
+        } else {
+          dirtyReadBuffers.insert(key)
+        }
+      }
+      batchCommandCount += 1
+    }
+
     internal func submitSingleTimeCommands(
       _ record: (VkCommandBuffer) throws -> Void
     ) throws {
       queueLock.lock()
       defer { queueLock.unlock() }
+      if batchActive {
+        try flushBatchLocked()
+      }
 
       var allocInfo = VkCommandBufferAllocateInfo()
       allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO

@@ -282,10 +282,16 @@ public struct Qwen4Model: Sendable {
       }
     }
 
+    let deviceStateBox: DeltaNetDeviceStateBox? =
+      backend.capabilities.vramBytes > 0
+      ? DeltaNetDeviceStateBox(backend: backend)
+      : nil
+
     return Qwen4Cache(
       kvCaches: kvCaches,
       deltaNetStates: deltaStates,
-      pleStates: pleStates
+      pleStates: pleStates,
+      deltaNetDeviceStates: deviceStateBox
     )
   }
 
@@ -308,7 +314,8 @@ public struct Qwen4Model: Sendable {
     inputIds: [Int],
     cache: inout Qwen4Cache?,
     captureFinalHyperHidden: Bool,
-    captureStepSnapshots: Bool
+    captureStepSnapshots: Bool,
+    lastTokenOnly: Bool = false
   ) throws -> Qwen4ForwardOutput {
     guard !inputIds.isEmpty else {
       throw ModelError.invalidInputShape(
@@ -384,6 +391,7 @@ public struct Qwen4Model: Sendable {
           hiddenStates: attnMix.mixedInput,
           state: &deltaState,
           stepCheckpoints: &deltaCheckpoints,
+          deviceStateBox: cache?.deltaNetDeviceStates,
           backend: backend
         )
         if let updated = deltaState {
@@ -453,12 +461,28 @@ public struct Qwen4Model: Sendable {
     let capturedHyper: [Float]? =
       captureFinalHyperHidden ? try backend.downloadFloat32(hiddenStates) : nil
 
-    // 3. 最終 Hyper-Connection 集約 -> LM Head
-    let finalMix = try finalMixer.mix(hyperInput: hiddenStates, backend: backend)
+    // 3. 最終 Hyper-Connection 集約 -> LM Head（lastTokenOnly 時は最終トークン 1 行のみ計算）
+    let finalInput: TensorView
+    let logitRows: Int
+    if lastTokenOnly && seqLen > 1 {
+      let hcWidth = config.hyperConnectionWidth
+      finalInput = try TensorView(
+        buffer: hiddenStates.buffer,
+        shape: try TensorShape([1, hcWidth]),
+        dtype: .float32,
+        byteOffset: hiddenStates.byteOffset + (seqLen - 1) * hcWidth * 4
+      )
+      logitRows = 1
+    } else {
+      finalInput = hiddenStates
+      logitRows = seqLen
+    }
+
+    let finalMix = try finalMixer.mix(hyperInput: finalInput, backend: backend)
     defer { backend.release(finalMix.mixedInput.buffer) }
 
     let logitsView = try backend.allocateTensor(
-      shape: try TensorShape([seqLen, config.vocabSize])
+      shape: try TensorShape([logitRows, config.vocabSize])
     )
     defer { backend.release(logitsView.buffer) }
     try backend.linear(input: finalMix.mixedInput, weight: lmHead, output: logitsView)
@@ -475,9 +499,14 @@ public struct Qwen4Model: Sendable {
     inputIds: [Int],
     cache: inout Qwen4Cache?
   ) throws -> [Float] {
-    let allLogits = try forward(inputIds: inputIds, cache: &cache)
-    let lastStart = (inputIds.count - 1) * config.vocabSize
-    return Array(allLogits[lastStart..<(lastStart + config.vocabSize)])
+    let detailed = try forwardDetailed(
+      inputIds: inputIds,
+      cache: &cache,
+      captureFinalHyperHidden: false,
+      captureStepSnapshots: false,
+      lastTokenOnly: true
+    )
+    return detailed.logits
   }
 
   // Prefill -> Decode の自己回帰生成ループ。生成した新規トークン ID 列を返す。

@@ -7,6 +7,7 @@ public final class OffloadManager: @unchecked Sendable {
       key: ExpertKey,
       slabIndex: Int,
       buffer: DeviceBuffer,
+      byteOffset: Int,
       byteLength: Int,
       cacheHit: Bool
     )
@@ -14,7 +15,7 @@ public final class OffloadManager: @unchecked Sendable {
 
     public var key: ExpertKey {
       switch self {
-      case .vramSlab(let key, _, _, _, _):
+      case .vramSlab(let key, _, _, _, _, _):
         return key
       case .cpuFallback(let key):
         return key
@@ -33,34 +34,57 @@ public final class OffloadManager: @unchecked Sendable {
   public let backend: any ComputeBackend
 
   private let cache: ExpertLRUCache
-  private let slabBuffers: [DeviceBuffer]
+  private let arenaBuffers: [DeviceBuffer]
+  private let alignedSlabStride: Int
+  private let slabsPerArena: Int
 
   public init(policy: OffloadPolicy, backend: any ComputeBackend) throws {
     self.policy = policy
     self.backend = backend
     self.cache = try ExpertLRUCache(capacity: policy.expertSlabCount)
 
+    // 複数スラブを最大 256 MiB 単位のアリーナバッファへまとめてサブ割り当てすることで、
+    // NVIDIA Vulkan の maxMemoryAllocationCount (4096) 制約を受けずに数千スラブを確保できる。
+    let alignedStride = max(256, (policy.expertSlabBytes + 255) & ~255)
+    let maxArenaBytes = 256 * 1024 * 1024
+    let perArena = max(1, maxArenaBytes / alignedStride)
+    self.alignedSlabStride = alignedStride
+    self.slabsPerArena = perArena
+
     var allocated: [DeviceBuffer] = []
-    allocated.reserveCapacity(policy.expertSlabCount)
-    do {
-      for _ in 0..<policy.expertSlabCount {
-        let buffer = try backend.allocate(bytes: policy.expertSlabBytes, usage: .weights)
-        allocated.append(buffer)
+    if policy.expertSlabCount > 0 {
+      let arenaCount = (policy.expertSlabCount + perArena - 1) / perArena
+      allocated.reserveCapacity(arenaCount)
+      do {
+        var remainingSlabs = policy.expertSlabCount
+        for _ in 0..<arenaCount {
+          let chunkSlabs = min(remainingSlabs, perArena)
+          let chunkBytes = chunkSlabs * alignedStride
+          let buffer = try backend.allocate(bytes: chunkBytes, usage: .weights)
+          allocated.append(buffer)
+          remainingSlabs -= chunkSlabs
+        }
+      } catch {
+        // 途中で確保に失敗した場合は確保済みアリーナをすべて解放してリークを防ぐ。
+        for buf in allocated {
+          backend.release(buf)
+        }
+        throw error
       }
-    } catch {
-      // 途中で確保に失敗した場合は確保済みスラブをすべて解放してリークを防ぐ。
-      for buf in allocated {
-        backend.release(buf)
-      }
-      throw error
     }
-    self.slabBuffers = allocated
+    self.arenaBuffers = allocated
   }
 
   deinit {
-    for buf in slabBuffers {
+    for buf in arenaBuffers {
       backend.release(buf)
     }
+  }
+
+  private func slabLocation(for slabIndex: Int) -> (buffer: DeviceBuffer, byteOffset: Int) {
+    let arenaIdx = slabIndex / slabsPerArena
+    let localIdx = slabIndex % slabsPerArena
+    return (arenaBuffers[arenaIdx], localIdx * alignedSlabStride)
   }
 
   public func placementTier(for category: WeightCategory) -> MemoryTier {
@@ -135,9 +159,55 @@ public final class OffloadManager: @unchecked Sendable {
     return try body(acquired)
   }
 
+  // 複数セグメント（gate / up / down）を中間コピーなしで mmap からスラブへ直接 DMA アップロードして取得する。
+  public func acquireExpertSegmented(
+    key: ExpertKey,
+    byteLength: Int,
+    provideSegments: ((Int, UnsafeRawBufferPointer) throws -> Void) throws -> Void
+  ) throws -> AcquiredExpert {
+    let allocateOnMiss: Bool
+    let allowCPUFallback: Bool
+    switch policy.missStrategy {
+    case .dmaToVRAM:
+      allocateOnMiss = true
+      allowCPUFallback = false
+    case .hybridCPUFallback:
+      allocateOnMiss = false
+      allowCPUFallback = true
+    case .dmaWithCPUFallback:
+      allocateOnMiss = true
+      allowCPUFallback = true
+    }
+    return try acquireSegmentedInternal(
+      key: key,
+      byteLength: byteLength,
+      allocateOnMiss: allocateOnMiss,
+      allowCPUFallback: allowCPUFallback,
+      provideSegments: provideSegments
+    )
+  }
+
+  // 複数セグメント（gate / up / down）を中間コピーなしで mmap からスラブへ直接 DMA アップロードする RAII ヘルパ。
+  public func withExpertSegmented<T>(
+    key: ExpertKey,
+    byteLength: Int,
+    provideSegments: ((Int, UnsafeRawBufferPointer) throws -> Void) throws -> Void,
+    body: (AcquiredExpert) throws -> T
+  ) throws -> T {
+    let acquired = try acquireExpertSegmented(
+      key: key,
+      byteLength: byteLength,
+      provideSegments: provideSegments
+    )
+    defer {
+      try? releaseExpert(acquired)
+    }
+    return try body(acquired)
+  }
+
   public func releaseExpert(_ acquired: AcquiredExpert) throws {
     switch acquired {
-    case .vramSlab(let key, _, _, _, _):
+    case .vramSlab(let key, _, _, _, _, _):
       try cache.unpin(key: key)
     case .cpuFallback:
       break
@@ -187,16 +257,18 @@ public final class OffloadManager: @unchecked Sendable {
 
     switch decision {
     case .hit(let slabIndex):
+      let loc = slabLocation(for: slabIndex)
       return .vramSlab(
         key: key,
         slabIndex: slabIndex,
-        buffer: slabBuffers[slabIndex],
+        buffer: loc.buffer,
+        byteOffset: loc.byteOffset,
         byteLength: byteLength,
         cacheHit: true
       )
 
     case .missNeedsLoad(let slabIndex, _):
-      let targetBuffer = slabBuffers[slabIndex]
+      let loc = slabLocation(for: slabIndex)
       var uploadedBytes = 0
       do {
         try provideBytes { raw in
@@ -206,7 +278,7 @@ public final class OffloadManager: @unchecked Sendable {
                 "Expert \(key) byte provider returned \(raw.count) bytes, expected \(byteLength)."
             )
           }
-          try backend.upload(raw, to: targetBuffer, offset: 0)
+          try backend.upload(raw, to: loc.buffer, offset: loc.byteOffset)
           uploadedBytes = raw.count
         }
         guard uploadedBytes == byteLength else {
@@ -222,7 +294,82 @@ public final class OffloadManager: @unchecked Sendable {
       return .vramSlab(
         key: key,
         slabIndex: slabIndex,
-        buffer: targetBuffer,
+        buffer: loc.buffer,
+        byteOffset: loc.byteOffset,
+        byteLength: byteLength,
+        cacheHit: false
+      )
+
+    case .cpuFallback:
+      return .cpuFallback(key: key)
+    }
+  }
+
+  private func acquireSegmentedInternal(
+    key: ExpertKey,
+    byteLength: Int,
+    allocateOnMiss: Bool,
+    allowCPUFallback: Bool,
+    provideSegments: ((Int, UnsafeRawBufferPointer) throws -> Void) throws -> Void
+  ) throws -> AcquiredExpert {
+    guard byteLength >= 0 else {
+      throw OffloadError.invalidConfiguration(reason: "byteLength must be >= 0.")
+    }
+    if policy.expertSlabCount > 0 && byteLength > policy.expertSlabBytes {
+      throw OffloadError.slabPayloadTooLarge(
+        requestedBytes: byteLength,
+        slabCapacityBytes: policy.expertSlabBytes
+      )
+    }
+
+    let decision = try cache.acquire(
+      key: key,
+      allocateOnMiss: allocateOnMiss,
+      allowCPUFallback: allowCPUFallback
+    )
+
+    switch decision {
+    case .hit(let slabIndex):
+      let loc = slabLocation(for: slabIndex)
+      return .vramSlab(
+        key: key,
+        slabIndex: slabIndex,
+        buffer: loc.buffer,
+        byteOffset: loc.byteOffset,
+        byteLength: byteLength,
+        cacheHit: true
+      )
+
+    case .missNeedsLoad(let slabIndex, _):
+      let loc = slabLocation(for: slabIndex)
+      var uploadedBytes = 0
+      do {
+        try provideSegments { relOffset, raw in
+          guard relOffset >= 0, relOffset + raw.count <= byteLength else {
+            throw OffloadError.invalidConfiguration(
+              reason:
+                "Expert \(key) segment [\(relOffset)..<\(relOffset + raw.count)] exceeds \(byteLength)."
+            )
+          }
+          try backend.upload(raw, to: loc.buffer, offset: loc.byteOffset + relOffset)
+          uploadedBytes += raw.count
+        }
+        guard uploadedBytes == byteLength else {
+          throw OffloadError.invalidConfiguration(
+            reason:
+              "Expert \(key) uploaded \(uploadedBytes) bytes, expected \(byteLength)."
+          )
+        }
+      } catch {
+        cache.abortLoad(key: key, slabIndex: slabIndex)
+        throw error
+      }
+      cache.finishLoad(key: key, slabIndex: slabIndex, bytesTransferred: UInt64(uploadedBytes))
+      return .vramSlab(
+        key: key,
+        slabIndex: slabIndex,
+        buffer: loc.buffer,
+        byteOffset: loc.byteOffset,
         byteLength: byteLength,
         cacheHit: false
       )

@@ -79,7 +79,7 @@ struct OffloadManagerTests {
         byteLength: slabBytes,
         provideBytes: { upload in try bytes.withUnsafeBytes(upload) },
         body: { acquired in
-          guard case .vramSlab(_, _, _, _, let hit) = acquired else {
+          guard case .vramSlab(_, _, _, _, _, let hit) = acquired else {
             Issue.record("Expected VRAM slab")
             return
           }
@@ -95,14 +95,14 @@ struct OffloadManagerTests {
       byteLength: slabBytes,
       provideBytes: { _ in Issue.record("Should not reload on cache hit") },
       body: { acquired in
-        guard case .vramSlab(_, _, let buf, _, let hit) = acquired else {
+        guard case .vramSlab(_, _, let buf, let byteOffset, _, let hit) = acquired else {
           Issue.record("Expected VRAM slab")
           return
         }
         #expect(hit)
         var downloaded = [UInt8](repeating: 0, count: slabBytes)
         try downloaded.withUnsafeMutableBytes { dest in
-          try backend.download(from: buf, offset: 0, into: dest)
+          try backend.download(from: buf, offset: byteOffset, into: dest)
         }
         #expect(downloaded == makeBytes(1))
       }
@@ -240,7 +240,7 @@ struct OffloadManagerTests {
       byteLength: slabBytes,
       provideBytes: { _ in Issue.record("Hot expert should hit VRAM") },
       body: { acquired in
-        guard case .vramSlab(_, _, _, _, let hit) = acquired else {
+        guard case .vramSlab(_, _, _, _, _, let hit) = acquired else {
           Issue.record("Expected VRAM hit")
           return
         }
@@ -379,12 +379,13 @@ struct OffloadManagerTests {
               },
               body: { acquired in
                 switch acquired {
-                case .vramSlab(_, _, let slabBuffer, _, _):
+                case .vramSlab(_, _, let slabBuffer, let byteOffset, _, _):
                   let weightView = try MatrixWeightView(
                     buffer: slabBuffer,
                     outFeatures: outFeatures,
                     inFeatures: inFeatures,
-                    quantFormat: .none(.float32)
+                    quantFormat: .none(.float32),
+                    byteOffset: byteOffset
                   )
                   try backend.linear(input: inView, weight: weightView, output: outView)
                   let result = try backend.downloadFloat32(outView)
@@ -420,5 +421,56 @@ struct OffloadManagerTests {
     let evicted = manager.evictAllUnpinned()
     #expect(evicted == stats.currentResidentSlabs)
     #expect(manager.stats().currentResidentSlabs == 0)
+  }
+
+  @Test(
+    "Arena multi-slab sub-allocation isolates byte offsets and supports segmented zero-copy upload")
+  func arenaMultiSlabAndSegmentedUpload() throws {
+    let backend = CPUBackend()
+    let slabBytes = 384
+    let policy = try OffloadPolicy(
+      totalVRAMBudgetBytes: 16 * 1024,
+      residentReserveBytes: 0,
+      expertSlabBytes: slabBytes,
+      expertSlabCount: 4,
+      missStrategy: .dmaToVRAM
+    )
+    let manager = try OffloadManager(policy: policy, backend: backend)
+
+    // 4 つのエキスパートを 3 セグメント（128B x 3）ずつアップロードし、
+    // 同一アリーナ上の異なる byteOffset へ互いに干渉せず格納されることを検証する。
+    var seenOffsets: Set<Int> = []
+    for e in 0..<4 {
+      let key = ExpertKey(layerIndex: 0, expertIndex: e)
+      let seg0 = [UInt8](repeating: UInt8(e * 3 + 1), count: 128)
+      let seg1 = [UInt8](repeating: UInt8(e * 3 + 2), count: 128)
+      let seg2 = [UInt8](repeating: UInt8(e * 3 + 3), count: 128)
+
+      try manager.withExpertSegmented(
+        key: key,
+        byteLength: slabBytes,
+        provideSegments: { uploadSeg in
+          try seg0.withUnsafeBytes { try uploadSeg(0, $0) }
+          try seg1.withUnsafeBytes { try uploadSeg(128, $0) }
+          try seg2.withUnsafeBytes { try uploadSeg(256, $0) }
+        },
+        body: { acquired in
+          guard case .vramSlab(_, _, let buf, let byteOffset, let len, let hit) = acquired else {
+            Issue.record("Expected VRAM slab")
+            return
+          }
+          #expect(!hit)
+          #expect(len == slabBytes)
+          seenOffsets.insert(byteOffset)
+
+          var downloaded = [UInt8](repeating: 0, count: slabBytes)
+          try downloaded.withUnsafeMutableBytes { dest in
+            try backend.download(from: buf, offset: byteOffset, into: dest)
+          }
+          #expect(downloaded == seg0 + seg1 + seg2)
+        }
+      )
+    }
+    #expect(seenOffsets.count == 4)
   }
 }

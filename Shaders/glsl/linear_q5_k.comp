@@ -30,8 +30,15 @@ uint readU8(uint byteIdx) {
   return (word >> ((byteIdx & 3u) * 8u)) & 0xFFu;
 }
 
-uint readU16LE(uint byteIdx) {
-  return readU8(byteIdx) | (readU8(byteIdx + 1u) << 8u);
+uint readU32LE(uint byteIdx) {
+  uint wordIdx = byteIdx >> 2u;
+  uint shift = (byteIdx & 3u) * 8u;
+  uint lo = wU32[wordIdx];
+  if (shift == 0u) {
+    return lo;
+  }
+  uint hi = wU32[wordIdx + 1u];
+  return (lo >> shift) | (hi << (32u - shift));
 }
 
 void getScaleMinK4(uint j, uint scalesBase, out uint sc, out uint m) {
@@ -57,43 +64,46 @@ void main() {
   uint xBase = pc.xOffset + row * pc.inFeatures;
   uint wRowBase = pc.wByteOffset + outCol * rowWeightBytes;
 
+  // 1 スーパーブロック（256 要素）を 4 ペア × 8 レーン = 32 レーンへ分割し、
+  // 32-bit パックロード（readU32LE）で d/dmin・qh・ql を一括取得する。
+  uint totalLanes = numBlocks * 32u;
   float acc = 0.0;
-  for (uint b = tid; b < numBlocks; b += 64u) {
+  for (uint lane = tid; lane < totalLanes; lane += 64u) {
+    uint b = lane >> 5u;
+    uint subPair = (lane >> 3u) & 3u;
+    uint lBase = (lane & 7u) * 4u;
+
     uint base = wRowBase + b * 176u;
-    float d = unpackHalf2x16(readU16LE(base)).x;
-    float dmin = unpackHalf2x16(readU16LE(base + 2u)).x;
+    vec2 dm = unpackHalf2x16(readU32LE(base));
+    float d = dm.x;
+    float dmin = dm.y;
     uint scalesBase = base + 4u;
-    uint qhBase = base + 16u;
-    uint qlBase = base + 48u;
-    uint xBlockBase = xBase + b * 256u;
+    uint qhWord = readU32LE(base + 16u + lBase);
+    uint qlWord = readU32LE(base + 48u + subPair * 32u + lBase);
+    uint xOff = xBase + b * 256u + subPair * 64u + lBase;
 
-    uint u1 = 1u;
-    uint u2 = 2u;
-    for (uint subPair = 0u; subPair < 4u; ++subPair) {
-      uint sc1, m1Raw, sc2, m2Raw;
-      getScaleMinK4(subPair * 2u, scalesBase, sc1, m1Raw);
-      getScaleMinK4(subPair * 2u + 1u, scalesBase, sc2, m2Raw);
-      float d1 = d * float(sc1);
-      float m1 = dmin * float(m1Raw);
-      float d2 = d * float(sc2);
-      float m2 = dmin * float(m2Raw);
+    uint sc1, m1Raw, sc2, m2Raw;
+    getScaleMinK4(subPair * 2u, scalesBase, sc1, m1Raw);
+    getScaleMinK4(subPair * 2u + 1u, scalesBase, sc2, m2Raw);
+    float d1 = d * float(sc1);
+    float m1 = dmin * float(m1Raw);
+    float d2 = d * float(sc2);
+    float m2 = dmin * float(m2Raw);
 
-      uint qlOff = qlBase + subPair * 32u;
-      uint xOff = xBlockBase + subPair * 64u;
-      for (uint l = 0u; l < 32u; ++l) {
-        uint qByte = readU8(qlOff + l);
-        uint qhByte = readU8(qhBase + l);
-        uint low1 = qByte & 0x0Fu;
-        uint high1 = ((qhByte & u1) != 0u) ? 16u : 0u;
-        uint low2 = qByte >> 4u;
-        uint high2 = ((qhByte & u2) != 0u) ? 16u : 0u;
-        float w1 = d1 * float(low1 + high1) - m1;
-        float w2 = d2 * float(low2 + high2) - m2;
-        acc += xData[xOff + l] * w1;
-        acc += xData[xOff + 32u + l] * w2;
-      }
-      u1 <<= 2u;
-      u2 <<= 2u;
+    uint u1 = 1u << (subPair * 2u);
+    uint u2 = u1 << 1u;
+    for (uint k = 0u; k < 4u; ++k) {
+      uint shift = k * 8u;
+      uint qByte = (qlWord >> shift) & 0xFFu;
+      uint qhByte = (qhWord >> shift) & 0xFFu;
+      uint low1 = qByte & 0x0Fu;
+      uint high1 = ((qhByte & u1) != 0u) ? 16u : 0u;
+      uint low2 = qByte >> 4u;
+      uint high2 = ((qhByte & u2) != 0u) ? 16u : 0u;
+      float w1 = d1 * float(low1 + high1) - m1;
+      float w2 = d2 * float(low2 + high2) - m2;
+      acc += xData[xOff + k] * w1;
+      acc += xData[xOff + 32u + k] * w2;
     }
   }
 

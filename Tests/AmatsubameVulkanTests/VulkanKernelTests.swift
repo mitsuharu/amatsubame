@@ -284,6 +284,87 @@ struct VulkanKernelTests {
     try gpu.elementwiseMul(lhs: gpuA, rhs: gpuB, output: gpuY)
     #expect(maxAbsDiff(try cpu.downloadFloat32(cpuY), try gpu.downloadFloat32(gpuY)) < 1e-5)
 
+    try cpu.elementwiseScale(input: cpuA, scale: 0.25, output: cpuY)
+    try gpu.elementwiseScale(input: gpuA, scale: 0.25, output: gpuY)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuY), try gpu.downloadFloat32(gpuY)) < 1e-5)
+
+    try cpu.elementwiseAddScaled(lhs: cpuA, rhs: cpuB, scale: 0.75, output: cpuY)
+    try gpu.elementwiseAddScaled(lhs: gpuA, rhs: gpuB, scale: 0.75, output: gpuY)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuY), try gpu.downloadFloat32(gpuY)) < 1e-5)
+
+    // 1b. Causal Conv1D + SiLU + 履歴インプレース更新（2 ステップ連続実行で CPU と一致）
+    let convDim = 32
+    let kernelSize = 4
+    let histLen = kernelSize - 1
+    let convW: [Float] = (0..<(convDim * kernelSize)).map { sin(Float($0) * 0.13) * 0.4 }
+    let initHist: [Float] = (0..<(convDim * histLen)).map { cos(Float($0) * 0.09) * 0.2 }
+    let step1X: [Float] = (0..<(3 * convDim)).map { sin(Float($0) * 0.17) }
+    let step2X: [Float] = (0..<(1 * convDim)).map { cos(Float($0) * 0.23) }
+
+    let cpuConvW = try cpu.uploadFloat32(convW, shape: try TensorShape([convDim, kernelSize]))
+    let gpuConvW = try gpu.uploadFloat32(convW, shape: try TensorShape([convDim, kernelSize]))
+    let cpuHist = try cpu.uploadFloat32(initHist, shape: try TensorShape([convDim, histLen]))
+    let gpuHist = try gpu.uploadFloat32(initHist, shape: try TensorShape([convDim, histLen]))
+    let cpuX1 = try cpu.uploadFloat32(step1X, shape: try TensorShape([3, convDim]))
+    let gpuX1 = try gpu.uploadFloat32(step1X, shape: try TensorShape([3, convDim]))
+    let cpuY1 = try cpu.allocateTensor(shape: try TensorShape([3, convDim]))
+    let gpuY1 = try gpu.allocateTensor(shape: try TensorShape([3, convDim]))
+    let cpuX2 = try cpu.uploadFloat32(step2X, shape: try TensorShape([1, convDim]))
+    let gpuX2 = try gpu.uploadFloat32(step2X, shape: try TensorShape([1, convDim]))
+    let cpuY2 = try cpu.allocateTensor(shape: try TensorShape([1, convDim]))
+    let gpuY2 = try gpu.allocateTensor(shape: try TensorShape([1, convDim]))
+    defer {
+      cpu.release(cpuConvW.buffer)
+      gpu.release(gpuConvW.buffer)
+      cpu.release(cpuHist.buffer)
+      gpu.release(gpuHist.buffer)
+      cpu.release(cpuX1.buffer)
+      gpu.release(gpuX1.buffer)
+      cpu.release(cpuY1.buffer)
+      gpu.release(gpuY1.buffer)
+      cpu.release(cpuX2.buffer)
+      gpu.release(gpuX2.buffer)
+      cpu.release(cpuY2.buffer)
+      gpu.release(gpuY2.buffer)
+    }
+
+    try cpu.causalConv1DSiLU(
+      input: cpuX1,
+      weight: cpuConvW,
+      history: cpuHist,
+      kernelSize: kernelSize,
+      updateHistory: true,
+      output: cpuY1
+    )
+    try gpu.causalConv1DSiLU(
+      input: gpuX1,
+      weight: gpuConvW,
+      history: gpuHist,
+      kernelSize: kernelSize,
+      updateHistory: true,
+      output: gpuY1
+    )
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuY1), try gpu.downloadFloat32(gpuY1)) < 1e-5)
+
+    try cpu.causalConv1DSiLU(
+      input: cpuX2,
+      weight: cpuConvW,
+      history: cpuHist,
+      kernelSize: kernelSize,
+      updateHistory: true,
+      output: cpuY2
+    )
+    try gpu.causalConv1DSiLU(
+      input: gpuX2,
+      weight: gpuConvW,
+      history: gpuHist,
+      kernelSize: kernelSize,
+      updateHistory: true,
+      output: gpuY2
+    )
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuY2), try gpu.downloadFloat32(gpuY2)) < 1e-5)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuHist), try gpu.downloadFloat32(gpuHist)) < 1e-5)
+
     try cpu.softmax(input: cpuA, output: cpuY)
     try gpu.softmax(input: gpuA, output: gpuY)
     #expect(maxAbsDiff(try cpu.downloadFloat32(cpuY), try gpu.downloadFloat32(gpuY)) < 1e-5)

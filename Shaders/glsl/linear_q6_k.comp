@@ -55,42 +55,41 @@ void main() {
   uint xBase = pc.xOffset + row * pc.inFeatures;
   uint wRowBase = pc.wByteOffset + outCol * rowWeightBytes;
 
+  // 1 スーパーブロック（256 要素）を 2 ハーフ × 16 レーン = 32 レーンへ分割し全スレッドを並列稼働させる。
+  uint totalLanes = numBlocks * 32u;
   float acc = 0.0;
-  for (uint b = tid; b < numBlocks; b += 64u) {
+  for (uint lane = tid; lane < totalLanes; lane += 64u) {
+    uint b = lane >> 5u;
+    uint halfIdx = (lane >> 4u) & 1u;
+    uint lBase = (lane & 15u) * 2u;
+
     uint base = wRowBase + b * 210u;
     float d = unpackHalf2x16(readU16LE(base + 208u)).x;
-    uint qlBase = base;
-    uint qhBase = base + 128u;
-    uint scBase = base + 192u;
-    uint xBlockBase = xBase + b * 256u;
+    uint qlOff = base + halfIdx * 64u + lBase;
+    uint qhOff = base + 128u + halfIdx * 32u + lBase;
+    uint scOff = base + 192u + halfIdx * 8u;
+    uint xOff = xBase + b * 256u + halfIdx * 128u + lBase;
 
-    for (uint halfIdx = 0u; halfIdx < 2u; ++halfIdx) {
-      uint qlOff = qlBase + halfIdx * 64u;
-      uint qhOff = qhBase + halfIdx * 32u;
-      uint scOff = scBase + halfIdx * 8u;
-      uint xOff = xBlockBase + halfIdx * 128u;
+    uint isIdx = lBase >> 4u;
+    float ds0 = d * readI8(scOff + isIdx);
+    float ds2 = d * readI8(scOff + isIdx + 2u);
+    float ds4 = d * readI8(scOff + isIdx + 4u);
+    float ds6 = d * readI8(scOff + isIdx + 6u);
 
-      for (uint l = 0u; l < 32u; ++l) {
-        uint isIdx = l >> 4u;
-        uint ql0 = readU8(qlOff + l);
-        uint ql32 = readU8(qlOff + l + 32u);
-        uint qh = readU8(qhOff + l);
+    for (uint k = 0u; k < 2u; ++k) {
+      uint ql0 = readU8(qlOff + k);
+      uint ql32 = readU8(qlOff + 32u + k);
+      uint qh = readU8(qhOff + k);
 
-        int q1 = int((ql0 & 0x0Fu) | (((qh >> 0u) & 3u) << 4u)) - 32;
-        int q2 = int((ql32 & 0x0Fu) | (((qh >> 2u) & 3u) << 4u)) - 32;
-        int q3 = int((ql0 >> 4u) | (((qh >> 4u) & 3u) << 4u)) - 32;
-        int q4 = int((ql32 >> 4u) | (((qh >> 6u) & 3u) << 4u)) - 32;
+      int q1 = int((ql0 & 0x0Fu) | (((qh >> 0u) & 3u) << 4u)) - 32;
+      int q2 = int((ql32 & 0x0Fu) | (((qh >> 2u) & 3u) << 4u)) - 32;
+      int q3 = int((ql0 >> 4u) | (((qh >> 4u) & 3u) << 4u)) - 32;
+      int q4 = int((ql32 >> 4u) | (((qh >> 6u) & 3u) << 4u)) - 32;
 
-        float sc0 = readI8(scOff + isIdx);
-        float sc2 = readI8(scOff + isIdx + 2u);
-        float sc4 = readI8(scOff + isIdx + 4u);
-        float sc6 = readI8(scOff + isIdx + 6u);
-
-        acc += xData[xOff + l] * (d * sc0 * float(q1));
-        acc += xData[xOff + l + 32u] * (d * sc2 * float(q2));
-        acc += xData[xOff + l + 64u] * (d * sc4 * float(q3));
-        acc += xData[xOff + l + 96u] * (d * sc6 * float(q4));
-      }
+      acc += xData[xOff + k] * (ds0 * float(q1));
+      acc += xData[xOff + 32u + k] * (ds2 * float(q2));
+      acc += xData[xOff + 64u + k] * (ds4 * float(q3));
+      acc += xData[xOff + 96u + k] * (ds6 * float(q4));
     }
   }
 

@@ -47,18 +47,23 @@ void main() {
   uint xBase = pc.xOffset + row * pc.inFeatures;
   uint wRowBase = pc.wByteOffset + outCol * rowWeightBytes;
 
+  // 1 ブロック（32 要素）を 4 レーン × 8 要素へ分割し全スレッドを並列稼働させる。
+  uint totalLanes = numBlocks * 4u;
   float acc = 0.0;
-  for (uint b = tid; b < numBlocks; b += 64u) {
+  for (uint lane = tid; lane < totalLanes; lane += 64u) {
+    uint b = lane >> 2u;
+    uint iBase = (lane & 3u) * 8u;
     uint blockBase = wRowBase + b * 34u;
     float d = unpackHalf2x16(readU16LE(blockBase)).x;
-    uint xBlockBase = xBase + b * 32u;
+    uint xBlockBase = xBase + b * 32u + iBase;
+    uint qBase = blockBase + 2u + iBase;
     float blockAcc = 0.0;
-    for (uint i = 0u; i < 32u; ++i) {
-      int q = int(readU8(blockBase + 2u + i));
+    for (uint k = 0u; k < 8u; ++k) {
+      int q = int(readU8(qBase + k));
       if (q >= 128) {
         q -= 256;
       }
-      blockAcc += xData[xBlockBase + i] * float(q);
+      blockAcc += xData[xBlockBase + k] * float(q);
     }
     acc += d * blockAcc;
   }

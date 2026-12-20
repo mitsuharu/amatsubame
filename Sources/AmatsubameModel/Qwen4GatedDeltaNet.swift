@@ -13,6 +13,7 @@ import Foundation
 
 // Qwen4 の linear_attention 層（公式 modeling_qwen4_moe.py の Qwen4MoeTextGatedDeltaNet）。
 public struct Qwen4GatedDeltaNet: Sendable {
+  public let layerIndex: Int
   public let hiddenSize: Int
   public let numKHeads: Int
   public let numVHeads: Int
@@ -31,8 +32,11 @@ public struct Qwen4GatedDeltaNet: Sendable {
   public let inProjA: MatrixWeightView
   public let inProjB: MatrixWeightView
   public let conv1dWeight: [Float]
+  public let conv1dWeightView: TensorView
   public let dtBias: [Float]
+  public let dtBiasView: TensorView
   public let aLog: [Float]
+  public let aLogView: TensorView
   public let normWeight: TensorView
   public let outProj: MatrixWeightView
 
@@ -42,6 +46,7 @@ public struct Qwen4GatedDeltaNet: Sendable {
     from store: any WeightStore,
     onto backend: any ComputeBackend
   ) throws {
+    self.layerIndex = layerIndex
     self.hiddenSize = config.hiddenSize
     self.numKHeads = config.linearNumKeyHeads
     self.numVHeads = config.linearNumValueHeads
@@ -97,6 +102,11 @@ public struct Qwen4GatedDeltaNet: Sendable {
       )
     }
     self.conv1dWeight = try store.loadFloat32(for: convKey)
+    self.conv1dWeightView = try backend.uploadFloat32(
+      self.conv1dWeight,
+      shape: try TensorShape([convDim, convKernelDim]),
+      usage: .weights
+    )
 
     let dtKey = "\(prefix).dt_bias"
     let aLogKey = "\(prefix).A_log"
@@ -124,6 +134,16 @@ public struct Qwen4GatedDeltaNet: Sendable {
         actual: [aLog.count]
       )
     }
+    self.dtBiasView = try backend.uploadFloat32(
+      self.dtBias,
+      shape: try TensorShape([numVHeads]),
+      usage: .weights
+    )
+    self.aLogView = try backend.uploadFloat32(
+      self.aLog,
+      shape: try TensorShape([numVHeads]),
+      usage: .weights
+    )
 
     self.normWeight = try WeightLoader.loadTensor(
       named: "\(prefix).norm.weight",
@@ -168,6 +188,7 @@ public struct Qwen4GatedDeltaNet: Sendable {
     hiddenStates: TensorView,
     state: inout GatedDeltaNetState?,
     stepCheckpoints: inout [GatedDeltaNetState]?,
+    deviceStateBox: DeltaNetDeviceStateBox? = nil,
     backend: any ComputeBackend
   ) throws -> TensorView {
     guard hiddenStates.shape.rank == 2, hiddenStates.shape.dimensions[1] == hiddenSize else {
@@ -196,123 +217,24 @@ public struct Qwen4GatedDeltaNet: Sendable {
     defer { backend.release(bView.buffer) }
     try backend.linear(input: hiddenStates, weight: inProjB, output: bView)
 
-    let rawQKV = try backend.downloadFloat32(qkvView)
-
-    var localState = state ?? makeInitialState()
-    let initialConvHistory = localState.convHistory
-
-    // 2. Depthwise Causal Conv1D + SiLU（履歴状態を更新）
-    let histLen = localState.convHistoryLength
-    var convOut = [Float](repeating: 0, count: seqLen * convDim)
-
-    for c in 0..<convDim {
-      let wBase = c * convKernelDim
-      let hBase = c * histLen
-      for t in 0..<seqLen {
-        var acc: Float = 0
-        for k in 0..<convKernelDim {
-          let srcT = t - (convKernelDim - 1 - k)
-          let val: Float
-          if srcT >= 0 {
-            val = rawQKV[srcT * convDim + c]
-          } else {
-            let histIdx = histLen + srcT
-            val = histIdx >= 0 ? initialConvHistory[hBase + histIdx] : 0
-          }
-          acc += val * conv1dWeight[wBase + k]
-        }
-        convOut[t * convDim + c] = acc / (1.0 + expf(-acc))
-      }
-    }
-    localState.convHistory = Self.computeUpdatedConvHistory(
-      initial: initialConvHistory,
-      rawQKV: rawQKV,
-      convDim: convDim,
-      histLen: histLen,
-      tokenCount: seqLen
-    )
-
-    // 3. FP32 Recurrent Gated Delta Rule（Vulkan では専用 SPIR-V カーネルでヘッド・列並列実行）
-    let aLogView = try backend.uploadFloat32(aLog, shape: try TensorShape([numVHeads]))
-    defer { backend.release(aLogView.buffer) }
-    let dtBiasView = try backend.uploadFloat32(dtBias, shape: try TensorShape([numVHeads]))
-    defer { backend.release(dtBiasView.buffer) }
-    let stateView = try backend.uploadFloat32(
-      localState.recurrentState,
-      shape: try TensorShape([numVHeads, headKDim, headVDim])
-    )
-    defer { backend.release(stateView.buffer) }
-
     let normShape = try TensorShape([seqLen * numVHeads, headVDim])
     let coreView: TensorView
-    if stepCheckpoints != nil {
-      // 投機的検証バッチ時: 重い線形射影はすべてバッチ実行したうえで、
-      // 軽量な再帰更新のみトークン単位でスナップショットを採取し、任意位置への正確な巻き戻しを保証する。
-      let rawAValues = try backend.downloadFloat32(aView)
-      let rawBValues = try backend.downloadFloat32(bView)
-      var combinedCore = [Float](repeating: 0, count: seqLen * numVHeads * headVDim)
-      var checkpoints: [GatedDeltaNetState] = []
-      checkpoints.reserveCapacity(seqLen)
 
-      let singleConvShape = try TensorShape([1, convDim])
-      let singleHeadShape = try TensorShape([1, numVHeads])
-      let singleCoreShape = try TensorShape([numVHeads, headVDim])
-
-      for t in 0..<seqLen {
-        let convSlice = Array(convOut[(t * convDim)..<((t + 1) * convDim)])
-        let aSlice = Array(rawAValues[(t * numVHeads)..<((t + 1) * numVHeads)])
-        let bSlice = Array(rawBValues[(t * numVHeads)..<((t + 1) * numVHeads)])
-
-        let stepConvView = try backend.uploadFloat32(convSlice, shape: singleConvShape)
-        defer { backend.release(stepConvView.buffer) }
-        let stepAView = try backend.uploadFloat32(aSlice, shape: singleHeadShape)
-        defer { backend.release(stepAView.buffer) }
-        let stepBView = try backend.uploadFloat32(bSlice, shape: singleHeadShape)
-        defer { backend.release(stepBView.buffer) }
-        let stepCoreView = try backend.allocateTensor(shape: singleCoreShape)
-        defer { backend.release(stepCoreView.buffer) }
-
-        try backend.gatedDeltaNetRecurrence(
-          convOut: stepConvView,
-          rawA: stepAView,
-          rawB: stepBView,
-          aLog: aLogView,
-          dtBias: dtBiasView,
-          numKHeads: numKHeads,
-          numVHeads: numVHeads,
-          headKDim: headKDim,
-          headVDim: headVDim,
-          tiledKeyHeads: usesTiledKeyHeads,
-          state: stateView,
-          output: stepCoreView
-        )
-
-        let stepCore = try backend.downloadFloat32(stepCoreView)
-        let dstBase = t * numVHeads * headVDim
-        for i in 0..<stepCore.count {
-          combinedCore[dstBase + i] = stepCore[i]
-        }
-
-        var snap = localState
-        snap.convHistory = Self.computeUpdatedConvHistory(
-          initial: initialConvHistory,
-          rawQKV: rawQKV,
-          convDim: convDim,
-          histLen: histLen,
-          tokenCount: t + 1
-        )
-        snap.recurrentState = try backend.downloadFloat32(stateView)
-        checkpoints.append(snap)
-      }
-
-      stepCheckpoints = checkpoints
-      coreView = try backend.uploadFloat32(combinedCore, shape: normShape)
-    } else {
-      let convOutView = try backend.uploadFloat32(
-        convOut,
-        shape: try TensorShape([seqLen, convDim])
-      )
+    if stepCheckpoints == nil, let deviceStateBox, let hostInitial = state {
+      // GPU 常駐高速経路: Conv1D 履歴と 2 MB 再帰状態 S を VRAM 上で直接インプレース更新し、
+      // トークンごとの 120 MB PCIe 転送と CPU 往復を完全にゼロにする。
+      let devState = try deviceStateBox.getOrCreate(layerIndex: layerIndex, initial: hostInitial)
+      let convOutView = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
       defer { backend.release(convOutView.buffer) }
+      try backend.causalConv1DSiLU(
+        input: qkvView,
+        weight: conv1dWeightView,
+        history: devState.convHistory,
+        kernelSize: convKernelDim,
+        updateHistory: true,
+        output: convOutView
+      )
+
       let allocatedCore = try backend.allocateTensor(shape: normShape)
       try backend.gatedDeltaNetRecurrence(
         convOut: convOutView,
@@ -325,17 +247,147 @@ public struct Qwen4GatedDeltaNet: Sendable {
         headKDim: headKDim,
         headVDim: headVDim,
         tiledKeyHeads: usesTiledKeyHeads,
-        state: stateView,
+        state: devState.recurrentState,
         output: allocatedCore
       )
       coreView = allocatedCore
+    } else {
+      var localState = state ?? makeInitialState()
+      if let deviceStateBox, state != nil {
+        try deviceStateBox.syncLayerToHost(layerIndex: layerIndex, into: &localState)
+        deviceStateBox.invalidateLayer(layerIndex)
+      }
+      let rawQKV = try backend.downloadFloat32(qkvView)
+      let initialConvHistory = localState.convHistory
+
+      // 2. Depthwise Causal Conv1D + SiLU（履歴状態を更新）
+      let histLen = localState.convHistoryLength
+      var convOut = [Float](repeating: 0, count: seqLen * convDim)
+
+      for c in 0..<convDim {
+        let wBase = c * convKernelDim
+        let hBase = c * histLen
+        for t in 0..<seqLen {
+          var acc: Float = 0
+          for k in 0..<convKernelDim {
+            let srcT = t - (convKernelDim - 1 - k)
+            let val: Float
+            if srcT >= 0 {
+              val = rawQKV[srcT * convDim + c]
+            } else {
+              let histIdx = histLen + srcT
+              val = histIdx >= 0 ? initialConvHistory[hBase + histIdx] : 0
+            }
+            acc += val * conv1dWeight[wBase + k]
+          }
+          convOut[t * convDim + c] = acc / (1.0 + expf(-acc))
+        }
+      }
+      localState.convHistory = Self.computeUpdatedConvHistory(
+        initial: initialConvHistory,
+        rawQKV: rawQKV,
+        convDim: convDim,
+        histLen: histLen,
+        tokenCount: seqLen
+      )
+
+      // 3. FP32 Recurrent Gated Delta Rule
+      let stateView = try backend.uploadFloat32(
+        localState.recurrentState,
+        shape: try TensorShape([numVHeads, headKDim, headVDim])
+      )
+      defer { backend.release(stateView.buffer) }
+
+      if stepCheckpoints != nil {
+        let rawAValues = try backend.downloadFloat32(aView)
+        let rawBValues = try backend.downloadFloat32(bView)
+        var combinedCore = [Float](repeating: 0, count: seqLen * numVHeads * headVDim)
+        var checkpoints: [GatedDeltaNetState] = []
+        checkpoints.reserveCapacity(seqLen)
+
+        let singleConvShape = try TensorShape([1, convDim])
+        let singleHeadShape = try TensorShape([1, numVHeads])
+        let singleCoreShape = try TensorShape([numVHeads, headVDim])
+
+        for t in 0..<seqLen {
+          let convSlice = Array(convOut[(t * convDim)..<((t + 1) * convDim)])
+          let aSlice = Array(rawAValues[(t * numVHeads)..<((t + 1) * numVHeads)])
+          let bSlice = Array(rawBValues[(t * numVHeads)..<((t + 1) * numVHeads)])
+
+          let stepConvView = try backend.uploadFloat32(convSlice, shape: singleConvShape)
+          defer { backend.release(stepConvView.buffer) }
+          let stepAView = try backend.uploadFloat32(aSlice, shape: singleHeadShape)
+          defer { backend.release(stepAView.buffer) }
+          let stepBView = try backend.uploadFloat32(bSlice, shape: singleHeadShape)
+          defer { backend.release(stepBView.buffer) }
+          let stepCoreView = try backend.allocateTensor(shape: singleCoreShape)
+          defer { backend.release(stepCoreView.buffer) }
+
+          try backend.gatedDeltaNetRecurrence(
+            convOut: stepConvView,
+            rawA: stepAView,
+            rawB: stepBView,
+            aLog: aLogView,
+            dtBias: dtBiasView,
+            numKHeads: numKHeads,
+            numVHeads: numVHeads,
+            headKDim: headKDim,
+            headVDim: headVDim,
+            tiledKeyHeads: usesTiledKeyHeads,
+            state: stateView,
+            output: stepCoreView
+          )
+
+          let stepCore = try backend.downloadFloat32(stepCoreView)
+          let dstBase = t * numVHeads * headVDim
+          for i in 0..<stepCore.count {
+            combinedCore[dstBase + i] = stepCore[i]
+          }
+
+          var snap = localState
+          snap.convHistory = Self.computeUpdatedConvHistory(
+            initial: initialConvHistory,
+            rawQKV: rawQKV,
+            convDim: convDim,
+            histLen: histLen,
+            tokenCount: t + 1
+          )
+          snap.recurrentState = try backend.downloadFloat32(stateView)
+          checkpoints.append(snap)
+        }
+
+        stepCheckpoints = checkpoints
+        coreView = try backend.uploadFloat32(combinedCore, shape: normShape)
+      } else {
+        let convOutView = try backend.uploadFloat32(
+          convOut,
+          shape: try TensorShape([seqLen, convDim])
+        )
+        defer { backend.release(convOutView.buffer) }
+        let allocatedCore = try backend.allocateTensor(shape: normShape)
+        try backend.gatedDeltaNetRecurrence(
+          convOut: convOutView,
+          rawA: aView,
+          rawB: bView,
+          aLog: aLogView,
+          dtBias: dtBiasView,
+          numKHeads: numKHeads,
+          numVHeads: numVHeads,
+          headKDim: headKDim,
+          headVDim: headVDim,
+          tiledKeyHeads: usesTiledKeyHeads,
+          state: stateView,
+          output: allocatedCore
+        )
+        coreView = allocatedCore
+      }
+
+      if state != nil {
+        localState.recurrentState = try backend.downloadFloat32(stateView)
+        state = localState
+      }
     }
     defer { backend.release(coreView.buffer) }
-
-    if state != nil {
-      localState.recurrentState = try backend.downloadFloat32(stateView)
-      state = localState
-    }
 
     // 4. Qwen4RMSNormGated（weightOffset = 0.0）* gate_act(z) -> out_proj
     let normedView = try backend.allocateTensor(shape: normShape)
