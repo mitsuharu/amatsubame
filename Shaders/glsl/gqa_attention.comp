@@ -1,0 +1,96 @@
+#version 450
+
+// Flash-style Online Softmax 因果 GQA Scaled Dot-Product Attention。
+// O(T^2) スコア行列を VRAM に確保せず、1 Workgroup = (qHead, qIdx) で
+// runningMax / runningSum / outAcc を逐次更新しながら KV 全長を走査する。
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf {
+  float qData[];
+};
+layout(set = 0, binding = 1) readonly buffer KBuf {
+  float kData[];
+};
+layout(set = 0, binding = 2) readonly buffer VBuf {
+  float vData[];
+};
+layout(set = 0, binding = 3) writeonly buffer OutBuf {
+  float outData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint totalKVLen;
+  uint pastLen;
+  uint numQHeads;
+  uint numKVHeads;
+  uint headDim;
+  uint qOffset;
+  uint kOffset;
+  uint vOffset;
+  uint outOffset;
+  float scale;
+} pc;
+
+shared float sDot[64];
+shared float outAcc[512];
+
+void main() {
+  uint qHead = gl_WorkGroupID.x;
+  uint qIdx = gl_WorkGroupID.y;
+  if (qHead >= pc.numQHeads || qIdx >= pc.seqLen) {
+    return;
+  }
+
+  uint tid = gl_LocalInvocationID.x;
+  uint gqaGroup = pc.numQHeads / pc.numKVHeads;
+  uint kvHead = qHead / gqaGroup;
+  uint validKeyCount = min(pc.pastLen + qIdx + 1u, pc.totalKVLen);
+  uint qBase = pc.qOffset + (qIdx * pc.numQHeads + qHead) * pc.headDim;
+
+  for (uint d = tid; d < pc.headDim; d += 64u) {
+    outAcc[d] = 0.0;
+  }
+  barrier();
+
+  float runningMax = -3.402823466e+38;
+  float runningSum = 0.0;
+
+  for (uint kIdx = 0u; kIdx < validKeyCount; ++kIdx) {
+    uint kBase = pc.kOffset + (kIdx * pc.numKVHeads + kvHead) * pc.headDim;
+    float partial = 0.0;
+    for (uint d = tid; d < pc.headDim; d += 64u) {
+      partial += qData[qBase + d] * kData[kBase + d];
+    }
+    sDot[tid] = partial;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+      if (tid < stride) {
+        sDot[tid] += sDot[tid + stride];
+      }
+      barrier();
+    }
+
+    float score = sDot[0] * pc.scale;
+    barrier();
+
+    float newMax = max(runningMax, score);
+    float alpha = (kIdx == 0u) ? 0.0 : exp(runningMax - newMax);
+    float beta = exp(score - newMax);
+    runningSum = runningSum * alpha + beta;
+    runningMax = newMax;
+
+    uint vBase = pc.vOffset + (kIdx * pc.numKVHeads + kvHead) * pc.headDim;
+    for (uint d = tid; d < pc.headDim; d += 64u) {
+      outAcc[d] = outAcc[d] * alpha + beta * vData[vBase + d];
+    }
+    barrier();
+  }
+
+  uint outBase = pc.outOffset + (qIdx * pc.numQHeads + qHead) * pc.headDim;
+  float invSum = (runningSum > 0.0) ? (1.0 / runningSum) : 0.0;
+  for (uint d = tid; d < pc.headDim; d += 64u) {
+    outData[outBase + d] = outAcc[d] * invSum;
+  }
+}

@@ -504,6 +504,236 @@ import Foundation
       )
     }
 
+    // MARK: - Qwen4 固有複合カーネル（SPIR-V 実行）
+
+    public func hyperConnectionStreamMean(
+      weighted: TensorView,
+      hcCount: Int,
+      output: TensorView
+    ) throws {
+      try requireFloat32(weighted, operation: "hyperConnectionStreamMean.weighted")
+      try requireFloat32(output, operation: "hyperConnectionStreamMean.output")
+      let seqLen = output.shape.dimensions[0]
+      let hiddenSize = output.shape.dimensions[1]
+      if seqLen == 0 || hiddenSize == 0 { return }
+
+      let xAlloc = try device.lookupAllocation(for: weighted.buffer)
+      let yAlloc = try device.lookupAllocation(for: output.buffer)
+
+      struct HCReducePC {
+        let seqLen: UInt32
+        let hcCount: UInt32
+        let hiddenSize: UInt32
+        let xOffset: UInt32
+        let yOffset: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "hc_stream_reduce",
+        bindingCount: 2,
+        pushConstantSize: MemoryLayout<HCReducePC>.size
+      )
+      let pc = HCReducePC(
+        seqLen: UInt32(seqLen),
+        hcCount: UInt32(hcCount),
+        hiddenSize: UInt32(hiddenSize),
+        xOffset: UInt32(weighted.byteOffset / 4),
+        yOffset: UInt32(output.byteOffset / 4)
+      )
+      try pipe.dispatch(
+        buffers: [xAlloc.buffer, yAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32((hiddenSize + 255) / 256),
+        groupCountY: UInt32(seqLen)
+      )
+    }
+
+    public func hyperConnectionStreamInject(
+      residual: TensorView,
+      blockOutput: TensorView,
+      injectionWeights: TensorView,
+      output: TensorView
+    ) throws {
+      try requireMatchingFloat32(residual, output, operation: "hyperConnectionStreamInject")
+      try requireFloat32(blockOutput, operation: "hyperConnectionStreamInject.block")
+      try requireFloat32(injectionWeights, operation: "hyperConnectionStreamInject.weights")
+      let seqLen = blockOutput.shape.dimensions[0]
+      let hiddenSize = blockOutput.shape.dimensions[1]
+      let hcCount = injectionWeights.shape.dimensions[1]
+      let hcWidth = hcCount * hiddenSize
+      if seqLen == 0 || hcWidth == 0 { return }
+
+      let rAlloc = try device.lookupAllocation(for: residual.buffer)
+      let bAlloc = try device.lookupAllocation(for: blockOutput.buffer)
+      let wAlloc = try device.lookupAllocation(for: injectionWeights.buffer)
+      let oAlloc = try device.lookupAllocation(for: output.buffer)
+
+      struct HCInjectPC {
+        let seqLen: UInt32
+        let hcCount: UInt32
+        let hiddenSize: UInt32
+        let resOffset: UInt32
+        let blockOffset: UInt32
+        let weightOffset: UInt32
+        let outOffset: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "hc_stream_inject",
+        bindingCount: 4,
+        pushConstantSize: MemoryLayout<HCInjectPC>.size
+      )
+      let pc = HCInjectPC(
+        seqLen: UInt32(seqLen),
+        hcCount: UInt32(hcCount),
+        hiddenSize: UInt32(hiddenSize),
+        resOffset: UInt32(residual.byteOffset / 4),
+        blockOffset: UInt32(blockOutput.byteOffset / 4),
+        weightOffset: UInt32(injectionWeights.byteOffset / 4),
+        outOffset: UInt32(output.byteOffset / 4)
+      )
+      try pipe.dispatch(
+        buffers: [rAlloc.buffer, bAlloc.buffer, wAlloc.buffer, oAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32((hcWidth + 255) / 256),
+        groupCountY: UInt32(seqLen)
+      )
+    }
+
+    public func causalGQAAttention(
+      q: TensorView,
+      k: TensorView,
+      v: TensorView,
+      pastLen: Int,
+      scale: Float,
+      output: TensorView
+    ) throws {
+      try requireFloat32(q, operation: "causalGQAAttention.q")
+      try requireFloat32(k, operation: "causalGQAAttention.k")
+      try requireFloat32(v, operation: "causalGQAAttention.v")
+      try requireFloat32(output, operation: "causalGQAAttention.output")
+      let seqLen = q.shape.dimensions[0]
+      let numQHeads = q.shape.dimensions[1]
+      let headDim = q.shape.dimensions[2]
+      let totalKVLen = k.shape.dimensions[0]
+      let numKVHeads = k.shape.dimensions[1]
+      if seqLen == 0 || numQHeads == 0 || totalKVLen == 0 { return }
+      guard headDim <= 512 else {
+        throw VulkanError.invalidDispatch(
+          reason: "causalGQAAttention headDim \(headDim) exceeds shared memory limit 512."
+        )
+      }
+
+      let qAlloc = try device.lookupAllocation(for: q.buffer)
+      let kAlloc = try device.lookupAllocation(for: k.buffer)
+      let vAlloc = try device.lookupAllocation(for: v.buffer)
+      let oAlloc = try device.lookupAllocation(for: output.buffer)
+
+      struct GQAAttnPC {
+        let seqLen: UInt32
+        let totalKVLen: UInt32
+        let pastLen: UInt32
+        let numQHeads: UInt32
+        let numKVHeads: UInt32
+        let headDim: UInt32
+        let qOffset: UInt32
+        let kOffset: UInt32
+        let vOffset: UInt32
+        let outOffset: UInt32
+        let scale: Float
+      }
+      let pipe = try pipelines.pipeline(
+        named: "gqa_attention",
+        bindingCount: 4,
+        pushConstantSize: MemoryLayout<GQAAttnPC>.size
+      )
+      let pc = GQAAttnPC(
+        seqLen: UInt32(seqLen),
+        totalKVLen: UInt32(totalKVLen),
+        pastLen: UInt32(pastLen),
+        numQHeads: UInt32(numQHeads),
+        numKVHeads: UInt32(numKVHeads),
+        headDim: UInt32(headDim),
+        qOffset: UInt32(q.byteOffset / 4),
+        kOffset: UInt32(k.byteOffset / 4),
+        vOffset: UInt32(v.byteOffset / 4),
+        outOffset: UInt32(output.byteOffset / 4),
+        scale: scale
+      )
+      try pipe.dispatch(
+        buffers: [qAlloc.buffer, kAlloc.buffer, vAlloc.buffer, oAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32(numQHeads),
+        groupCountY: UInt32(seqLen)
+      )
+    }
+
+    public func gatedDeltaNetRecurrence(
+      convOut: TensorView,
+      rawA: TensorView,
+      rawB: TensorView,
+      aLog: TensorView,
+      dtBias: TensorView,
+      numKHeads: Int,
+      numVHeads: Int,
+      headKDim: Int,
+      headVDim: Int,
+      state: TensorView,
+      output: TensorView
+    ) throws {
+      try requireFloat32(convOut, operation: "gatedDeltaNetRecurrence.convOut")
+      try requireFloat32(state, operation: "gatedDeltaNetRecurrence.state")
+      try requireFloat32(output, operation: "gatedDeltaNetRecurrence.output")
+      let seqLen = convOut.shape.dimensions[0]
+      if seqLen == 0 || numVHeads == 0 { return }
+      guard headKDim <= 256 else {
+        throw VulkanError.invalidDispatch(
+          reason: "gatedDeltaNetRecurrence headKDim \(headKDim) exceeds shared memory limit 256."
+        )
+      }
+
+      let convAlloc = try device.lookupAllocation(for: convOut.buffer)
+      let aAlloc = try device.lookupAllocation(for: rawA.buffer)
+      let bAlloc = try device.lookupAllocation(for: rawB.buffer)
+      let aLogAlloc = try device.lookupAllocation(for: aLog.buffer)
+      let dtAlloc = try device.lookupAllocation(for: dtBias.buffer)
+      let stateAlloc = try device.lookupAllocation(for: state.buffer)
+      let outAlloc = try device.lookupAllocation(for: output.buffer)
+
+      struct DeltaNetPC {
+        let seqLen: UInt32
+        let numKHeads: UInt32
+        let numVHeads: UInt32
+        let headKDim: UInt32
+        let headVDim: UInt32
+        let qScale: Float
+      }
+      let pipe = try pipelines.pipeline(
+        named: "gated_deltanet_step",
+        bindingCount: 7,
+        pushConstantSize: MemoryLayout<DeltaNetPC>.size
+      )
+      let pc = DeltaNetPC(
+        seqLen: UInt32(seqLen),
+        numKHeads: UInt32(numKHeads),
+        numVHeads: UInt32(numVHeads),
+        headKDim: UInt32(headKDim),
+        headVDim: UInt32(headVDim),
+        qScale: 1.0 / sqrtf(Float(headKDim))
+      )
+      try pipe.dispatch(
+        buffers: [
+          convAlloc.buffer,
+          aAlloc.buffer,
+          bAlloc.buffer,
+          aLogAlloc.buffer,
+          dtAlloc.buffer,
+          stateAlloc.buffer,
+          outAlloc.buffer,
+        ],
+        pushConstants: pc,
+        groupCountX: UInt32(numVHeads)
+      )
+    }
+
     // MARK: - 内部ヘルパ
 
     private func dispatchUnary(

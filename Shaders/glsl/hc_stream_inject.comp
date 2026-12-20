@@ -1,0 +1,43 @@
+#version 450
+
+// Hyper-Connections 残差注入: out[t, s, d] = residual[t, s, d] + blockOut[t, d] * weights[t, s]。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer ResidualBuf {
+  float residualData[];
+};
+layout(set = 0, binding = 1) readonly buffer BlockBuf {
+  float blockData[];
+};
+layout(set = 0, binding = 2) readonly buffer WeightsBuf {
+  float weightData[];
+};
+layout(set = 0, binding = 3) writeonly buffer OutputBuf {
+  float outData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint hcCount;
+  uint hiddenSize;
+  uint resOffset;
+  uint blockOffset;
+  uint weightOffset;
+  uint outOffset;
+} pc;
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint hcWidth = pc.hcCount * pc.hiddenSize;
+  uint t = gl_WorkGroupID.y;
+  if (idx >= hcWidth || t >= pc.seqLen) {
+    return;
+  }
+
+  uint s = idx / pc.hiddenSize;
+  uint d = idx % pc.hiddenSize;
+  uint fullIdx = t * hcWidth + idx;
+  float scale = weightData[pc.weightOffset + t * pc.hcCount + s];
+  float blk = blockData[pc.blockOffset + t * pc.hiddenSize + d];
+  outData[pc.outOffset + fullIdx] = residualData[pc.resOffset + fullIdx] + blk * scale;
+}

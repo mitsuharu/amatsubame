@@ -1,0 +1,130 @@
+#version 450
+
+// Qwen4 GatedDeltaNet FP32 再帰状態更新カーネル（30 層線形アテンション）。
+// 1 Workgroup = 1 Value Head（hv）を担当し、状態行列 S[hv, headKDim, headVDim] の
+// 各列 dv を 64 スレッドで並列更新しながら seqLen ステップを進める。
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer ConvOutBuf {
+  float convData[];
+};
+layout(set = 0, binding = 1) readonly buffer RawABuf {
+  float rawAData[];
+};
+layout(set = 0, binding = 2) readonly buffer RawBBuf {
+  float rawBData[];
+};
+layout(set = 0, binding = 3) readonly buffer ALogBuf {
+  float aLogData[];
+};
+layout(set = 0, binding = 4) readonly buffer DtBiasBuf {
+  float dtBiasData[];
+};
+layout(set = 0, binding = 5) buffer StateBuf {
+  float stateData[];
+};
+layout(set = 0, binding = 6) writeonly buffer OutBuf {
+  float outData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint numKHeads;
+  uint numVHeads;
+  uint headKDim;
+  uint headVDim;
+  float qScale;
+} pc;
+
+shared float qShared[256];
+shared float kShared[256];
+shared float sNormQ[64];
+shared float sNormK[64];
+
+void main() {
+  uint hv = gl_WorkGroupID.x;
+  if (hv >= pc.numVHeads) {
+    return;
+  }
+
+  uint tid = gl_LocalInvocationID.x;
+  uint gvaRepeat = pc.numVHeads / pc.numKHeads;
+  uint hk = hv / gvaRepeat;
+  uint keyDim = pc.numKHeads * pc.headKDim;
+  uint valueDim = pc.numVHeads * pc.headVDim;
+  uint convDim = keyDim * 2u + valueDim;
+  uint stateBase = hv * pc.headKDim * pc.headVDim;
+
+  float aLogVal = aLogData[hv];
+  float dtBiasVal = dtBiasData[hv];
+
+  for (uint t = 0u; t < pc.seqLen; ++t) {
+    uint convBase = t * convDim;
+    uint qStart = convBase + hk * pc.headKDim;
+    uint kStart = convBase + keyDim + hk * pc.headKDim;
+    uint vStart = convBase + keyDim * 2u + hv * pc.headVDim;
+
+    // 1. Q / K の L2 正規化（FLA 準拠: rsqrt(sum(x^2) + 1e-6)）+ Q スケーリング
+    float qSq = 0.0;
+    float kSq = 0.0;
+    for (uint d = tid; d < pc.headKDim; d += 64u) {
+      float qv = convData[qStart + d];
+      float kv = convData[kStart + d];
+      qShared[d] = qv;
+      kShared[d] = kv;
+      qSq += qv * qv;
+      kSq += kv * kv;
+    }
+    sNormQ[tid] = qSq;
+    sNormK[tid] = kSq;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+      if (tid < stride) {
+        sNormQ[tid] += sNormQ[tid + stride];
+        sNormK[tid] += sNormK[tid + stride];
+      }
+      barrier();
+    }
+
+    float qInv = inversesqrt(sNormQ[0] + 1e-6) * pc.qScale;
+    float kInv = inversesqrt(sNormK[0] + 1e-6);
+    barrier();
+
+    for (uint d = tid; d < pc.headKDim; d += 64u) {
+      qShared[d] *= qInv;
+      kShared[d] *= kInv;
+    }
+    barrier();
+
+    // 2. 減衰率 decay と Delta 学習率 beta
+    uint abIdx = t * pc.numVHeads + hv;
+    float aPlusBias = rawAData[abIdx] + dtBiasVal;
+    float softplus = (aPlusBias > 20.0) ? aPlusBias : log(1.0 + exp(aPlusBias));
+    float decay = exp(-exp(aLogVal) * softplus);
+    float beta = 1.0 / (1.0 + exp(-rawBData[abIdx]));
+
+    // 3. 状態行列 S[hv, headKDim, headVDim] の列 dv ごとの並列 Delta 更新
+    uint outHeadBase = t * valueDim + hv * pc.headVDim;
+    for (uint dv = tid; dv < pc.headVDim; dv += 64u) {
+      float kvMem = 0.0;
+      for (uint dk = 0u; dk < pc.headKDim; ++dk) {
+        uint idx = stateBase + dk * pc.headVDim + dv;
+        float decayed = stateData[idx] * decay;
+        stateData[idx] = decayed;
+        kvMem += decayed * kShared[dk];
+      }
+
+      float delta = (convData[vStart + dv] - kvMem) * beta;
+      float oVal = 0.0;
+      for (uint dk = 0u; dk < pc.headKDim; ++dk) {
+        uint idx = stateBase + dk * pc.headVDim + dv;
+        float updated = stateData[idx] + kShared[dk] * delta;
+        stateData[idx] = updated;
+        oVal += updated * qShared[dk];
+      }
+      outData[outHeadBase + dv] = oVal;
+    }
+    barrier();
+  }
+}
