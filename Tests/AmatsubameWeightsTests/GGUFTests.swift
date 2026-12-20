@@ -182,6 +182,30 @@ struct GGUFTests {
           quantFormat: .none(.float32),
           data: encodeF32(idxK)
         ),
+        try GGUFWriteEntry(
+          name: "blk.2.nextn.enorm.weight",
+          shape: try TensorShape([4]),
+          quantFormat: .none(.float32),
+          data: encodeF32([0.1, 0.2, 0.3, 0.4])
+        ),
+        try GGUFWriteEntry(
+          name: "blk.2.nextn.hnorm.weight",
+          shape: try TensorShape([8]),
+          quantFormat: .none(.float32),
+          data: encodeF32([0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2])
+        ),
+        try GGUFWriteEntry(
+          name: "blk.2.nextn.eh_proj.weight",
+          shape: try TensorShape([4, 8]),
+          quantFormat: .none(.float32),
+          data: encodeF32((0..<32).map { Float($0) * 0.1 })
+        ),
+        try GGUFWriteEntry(
+          name: "blk.2.hc_attn_down_inject.weight",
+          shape: try TensorShape([5, 8]),
+          quantFormat: .none(.float32),
+          data: encodeF32(hcDownInject)
+        ),
       ],
       metadata: [
         ("general.architecture", .string("qwen4exp")),
@@ -267,5 +291,16 @@ struct GGUFTests {
       Array(raw.bindMemory(to: Int64.self))
     }
     #expect(mults == [11, 13, 17])
+
+    // 6. blk.2（nextn_predict_layers = 1）が mtp.* / mtp.layers.0.* へ正規化され config.mtp が復元される
+    #expect(config.mtp?.numHiddenLayers == 1)
+    #expect(config.mtp?.layerTypes == [.fullAttention])
+    #expect(store.metadata(for: "mtp.pre_fc_norm_embedding.weight")?.shape.dimensions == [4])
+    #expect(store.metadata(for: "mtp.pre_fc_norm_hidden.weight")?.shape.dimensions == [8])
+    #expect(store.metadata(for: "mtp.eh_proj.weight")?.shape.dimensions == [4, 8])
+    let mtpInjectVals = try store.loadFloat32(
+      for: "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight"
+    )
+    #expect(mtpInjectVals == Array(hcDownInject[(3 * 8)..<(5 * 8)]))
   }
 }

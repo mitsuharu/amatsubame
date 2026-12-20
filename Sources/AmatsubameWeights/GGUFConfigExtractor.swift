@@ -48,6 +48,7 @@ public enum GGUFConfigExtractor {
     let headsPerNgram: Int
     let splitNgramParts: Int
     let makeNgramVocabSizeDivisibleBy: Int
+    let mtp: Qwen4MTPConfig?
 
     enum CodingKeys: String, CodingKey {
       case modelType = "model_type"
@@ -93,6 +94,7 @@ public enum GGUFConfigExtractor {
       case headsPerNgram = "heads_per_ngram"
       case splitNgramParts = "split_ngram_parts"
       case makeNgramVocabSizeDivisibleBy = "make_ngram_vocab_size_divisible_by"
+      case mtp
     }
   }
 
@@ -253,6 +255,26 @@ public enum GGUFConfigExtractor {
       ]
     }
 
+    let mtpConfig: Qwen4MTPConfig?
+    if nextnLayers > 0 {
+      let recurrent = meta["\(arch).attention.recurrent_layers"]?.boolArrayValue
+      let mtpLayerTypes: [Qwen4LayerType] = (0..<nextnLayers).map { idx in
+        let globalIdx = numLayers + idx
+        if let recurrent, globalIdx < recurrent.count {
+          return recurrent[globalIdx] ? .linearAttention : .fullAttention
+        }
+        return .fullAttention
+      }
+      mtpConfig = Qwen4MTPConfig(
+        hybrid: true,
+        layerTypes: mtpLayerTypes,
+        numHiddenLayers: nextnLayers,
+        ropeTheta: ropeTheta
+      )
+    } else {
+      mtpConfig = nil
+    }
+
     let payload = RawConfigPayload(
       modelType: "qwen4_moe_text",
       hiddenSize: hiddenSize,
@@ -302,7 +324,8 @@ public enum GGUFConfigExtractor {
       ngramVocabSizeBase: 10_000_000,
       headsPerNgram: headsPerNgram,
       splitNgramParts: 128,
-      makeNgramVocabSizeDivisibleBy: 128
+      makeNgramVocabSizeDivisibleBy: 128,
+      mtp: mtpConfig
     )
 
     let encoded = try JSONEncoder().encode(payload)

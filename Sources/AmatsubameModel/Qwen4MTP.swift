@@ -6,10 +6,15 @@ import AmatsubameWeights
 // 投機的デコードでドラフトが棄却されたときは truncate(to:) で正確に巻き戻す。
 public struct Qwen4MTPCache: Sendable {
   public var kvCaches: [Int: LayerKVCache]
+  public let attentionDeviceKV: AttentionDeviceKVBox?
   public private(set) var processedTokens: Int
 
-  public init(kvCaches: [Int: LayerKVCache]) {
+  public init(
+    kvCaches: [Int: LayerKVCache],
+    attentionDeviceKV: AttentionDeviceKVBox? = nil
+  ) {
     self.kvCaches = kvCaches
+    self.attentionDeviceKV = attentionDeviceKV
     self.processedTokens = 0
   }
 
@@ -24,8 +29,12 @@ public struct Qwen4MTPCache: Sendable {
       )
     }
     for key in kvCaches.keys {
+      if attentionDeviceKV?.hasLayer(key) == true {
+        continue
+      }
       try kvCaches[key]?.truncate(to: newLength)
     }
+    attentionDeviceKV?.truncateAll(to: newLength)
     processedTokens = newLength
   }
 
@@ -33,6 +42,7 @@ public struct Qwen4MTPCache: Sendable {
     for key in kvCaches.keys {
       kvCaches[key]?.reset()
     }
+    attentionDeviceKV?.clear()
     processedTokens = 0
   }
 }
@@ -88,9 +98,10 @@ public struct Qwen4MTPLayer: Sendable {
       from: store,
       onto: backend
     )
+    // OffloadManager の ExpertKey が本体層（0..<numHiddenLayers）と衝突しないよう層番号をオフセットする。
     self.mlp = try Qwen4SparseMoE(
       config: config,
-      layerIndex: layerIndex,
+      layerIndex: config.numHiddenLayers + layerIndex,
       from: store,
       onto: backend,
       offloadContext: moeOffloadContext,
@@ -100,24 +111,34 @@ public struct Qwen4MTPLayer: Sendable {
 }
 
 // Qwen4 公式 MTP（Multi-Token Prediction）モジュール。
-// 実テンソル（Qwen/Qwen4-35B-A3B の mtp.* 全 31 テンソル）に準拠し、
-// メインモデルの 4 ストリーム隠れ状態 h_t と次トークン埋め込み e_{t+1} を
-// pre_fc_norm_{hidden, embedding} + fc_{hidden, embedding} で融合して先読みロジットを算出する。
+// Safetensors 形式（fc_embedding + fc_hidden 分離）および
+// GGUF 形式（blk.40.nextn.eh_proj 融合 [H, 2H]）の双方に対応する。
 public struct Qwen4MTPModule: Sendable {
+  public enum InputProjection: Sendable {
+    case split(fcEmbedding: MatrixWeightView, fcHidden: MatrixWeightView)
+    case fused(ehProj: MatrixWeightView)
+  }
+
   public let config: Qwen4Config
   public let mtpConfig: Qwen4MTPConfig
+  public let normWeightOffset: Float
   public let preFcNormEmbedding: TensorView
   public let preFcNormHidden: TensorView
-  public let fcEmbedding: MatrixWeightView
-  public let fcHidden: MatrixWeightView
+  public let inputProjection: InputProjection
   public let layers: [Qwen4MTPLayer]
   public let finalMixer: HyperConnection
 
   public static func hasWeights(in store: any WeightStore) -> Bool {
-    store.metadata(for: "mtp.fc_embedding.weight") != nil
+    guard store.metadata(for: "mtp.pre_fc_norm_embedding.weight") != nil,
+      store.metadata(for: "mtp.pre_fc_norm_hidden.weight") != nil
+    else {
+      return false
+    }
+    if store.metadata(for: "mtp.eh_proj.weight") != nil {
+      return true
+    }
+    return store.metadata(for: "mtp.fc_embedding.weight") != nil
       && store.metadata(for: "mtp.fc_hidden.weight") != nil
-      && store.metadata(for: "mtp.pre_fc_norm_embedding.weight") != nil
-      && store.metadata(for: "mtp.pre_fc_norm_hidden.weight") != nil
   }
 
   public init(
@@ -129,6 +150,7 @@ public struct Qwen4MTPModule: Sendable {
   ) throws {
     self.config = config
     self.mtpConfig = mtpConfig
+    self.normWeightOffset = store.usesGGUFFoldedWeights ? 0.0 : 1.0
 
     self.preFcNormEmbedding = try WeightLoader.loadTensor(
       named: "mtp.pre_fc_norm_embedding.weight",
@@ -142,20 +164,32 @@ public struct Qwen4MTPModule: Sendable {
       from: store,
       onto: backend
     )
-    self.fcEmbedding = try WeightLoader.loadMatrix(
-      named: "mtp.fc_embedding.weight",
-      outFeatures: config.hiddenSize,
-      inFeatures: config.hiddenSize,
-      from: store,
-      onto: backend
-    )
-    self.fcHidden = try WeightLoader.loadMatrix(
-      named: "mtp.fc_hidden.weight",
-      outFeatures: config.hiddenSize,
-      inFeatures: config.hiddenSize,
-      from: store,
-      onto: backend
-    )
+    if store.metadata(for: "mtp.eh_proj.weight") != nil {
+      let ehProj = try WeightLoader.loadMatrix(
+        named: "mtp.eh_proj.weight",
+        outFeatures: config.hiddenSize,
+        inFeatures: config.hiddenSize * 2,
+        from: store,
+        onto: backend
+      )
+      self.inputProjection = .fused(ehProj: ehProj)
+    } else {
+      let fcEmbedding = try WeightLoader.loadMatrix(
+        named: "mtp.fc_embedding.weight",
+        outFeatures: config.hiddenSize,
+        inFeatures: config.hiddenSize,
+        from: store,
+        onto: backend
+      )
+      let fcHidden = try WeightLoader.loadMatrix(
+        named: "mtp.fc_hidden.weight",
+        outFeatures: config.hiddenSize,
+        inFeatures: config.hiddenSize,
+        from: store,
+        onto: backend
+      )
+      self.inputProjection = .split(fcEmbedding: fcEmbedding, fcHidden: fcHidden)
+    }
 
     var mtpLayers: [Qwen4MTPLayer] = []
     mtpLayers.reserveCapacity(mtpConfig.numHiddenLayers)
@@ -182,15 +216,24 @@ public struct Qwen4MTPModule: Sendable {
     )
   }
 
-  public func makeCache() -> Qwen4MTPCache {
+  public func makeCache(backend: (any ComputeBackend)? = nil) -> Qwen4MTPCache {
     var kvCaches: [Int: LayerKVCache] = [:]
     for layer in layers {
       kvCaches[layer.layerIndex] = LayerKVCache(
         numKVHeads: config.numKeyValueHeads,
-        headDim: config.headDim
+        headDim: config.headDim,
+        indexerKVHeads: layer.selfAttention.indexer?.numKVHeads,
+        indexerHeadDim: layer.selfAttention.indexer?.headDim,
+        indexerCompressRatio: layer.selfAttention.indexer?.compressRatio
       )
     }
-    return Qwen4MTPCache(kvCaches: kvCaches)
+    let deviceKV: AttentionDeviceKVBox? =
+      if let backend, backend.capabilities.vramBytes > 0 {
+        AttentionDeviceKVBox(backend: backend)
+      } else {
+        nil
+      }
+    return Qwen4MTPCache(kvCaches: kvCaches, attentionDeviceKV: deviceKV)
   }
 
   // hyperHiddenStates: [seqLen * hcCount * hiddenSize]（メインモデルまたは前段 MTP の 4 ストリーム隠れ状態）
@@ -201,7 +244,9 @@ public struct Qwen4MTPModule: Sendable {
     embedTokens: TokenEmbeddingTable,
     lmHead: MatrixWeightView,
     cache: inout Qwen4MTPCache?,
-    backend: any ComputeBackend
+    backend: any ComputeBackend,
+    skipLogits: Bool = false,
+    captureFinalHyperHidden: Bool = true
   ) throws -> MTPForwardOutput {
     let seqLen = nextTokenIds.count
     let hcWidth = config.hyperConnectionWidth
@@ -215,7 +260,7 @@ public struct Qwen4MTPModule: Sendable {
 
     let eps = Float(config.rmsNormEps)
 
-    // 1. 次トークン埋め込みを正規化 + fc_embedding 射影 -> 4 ストリームへブロードキャスト展開
+    // 1. 次トークン埋め込みと 4 ストリーム隠れ状態を正規化
     let rawEmbed = try backend.allocateTensor(shape: try TensorShape([seqLen, config.hiddenSize]))
     defer { backend.release(rawEmbed.buffer) }
     try embedTokens.lookup(tokenIds: nextTokenIds, into: rawEmbed, backend: backend)
@@ -226,23 +271,11 @@ public struct Qwen4MTPModule: Sendable {
       input: rawEmbed,
       weight: preFcNormEmbedding,
       eps: eps,
-      weightOffset: 1.0,
+      weightOffset: normWeightOffset,
       groupSize: nil,
       output: normEmbed
     )
 
-    let projEmbed = try backend.allocateTensor(shape: rawEmbed.shape)
-    defer { backend.release(projEmbed.buffer) }
-    try backend.linear(input: normEmbed, weight: fcEmbedding, output: projEmbed)
-
-    let expandedEmbed = try HyperConnection.expandStreams(
-      embeddings: projEmbed,
-      hcCount: config.hcCount,
-      backend: backend
-    )
-    defer { backend.release(expandedEmbed.buffer) }
-
-    // 2. 4 ストリーム隠れ状態をストリーム別に正規化 + fc_hidden 射影
     let hyperShape = try TensorShape([seqLen, hcWidth])
     let rawHidden = try backend.uploadFloat32(hyperHiddenStates, shape: hyperShape)
     defer { backend.release(rawHidden.buffer) }
@@ -253,31 +286,65 @@ public struct Qwen4MTPModule: Sendable {
       input: rawHidden,
       weight: preFcNormHidden,
       eps: eps,
-      weightOffset: 1.0,
+      weightOffset: normWeightOffset,
       groupSize: config.hiddenSize,
       output: normHidden
     )
 
-    let streamBatchShape = try TensorShape([seqLen * config.hcCount, config.hiddenSize])
-    let normHiddenStreams = try TensorView(
-      buffer: normHidden.buffer,
-      shape: streamBatchShape,
-      dtype: .float32
-    )
-    let projHiddenStreams = try backend.allocateTensor(shape: streamBatchShape)
-    defer { backend.release(projHiddenStreams.buffer) }
-    try backend.linear(input: normHiddenStreams, weight: fcHidden, output: projHiddenStreams)
-
-    let projHiddenFlat = try TensorView(
-      buffer: projHiddenStreams.buffer,
-      shape: hyperShape,
-      dtype: .float32
-    )
-
-    // 3. 融合入力: hidden = fc_hidden(norm_h) + broadcast(fc_embedding(norm_e))
+    // 2. 融合入力の生成:
+    //    split: fc_hidden(norm_h) + broadcast(fc_embedding(norm_e))
+    //    fused: eh_proj([norm_e; norm_h_s]) を全ストリーム一括 GEMM
     var hiddenStates = try backend.allocateTensor(shape: hyperShape)
     defer { backend.release(hiddenStates.buffer) }
-    try backend.elementwiseAdd(lhs: projHiddenFlat, rhs: expandedEmbed, output: hiddenStates)
+
+    let streamBatchShape = try TensorShape([seqLen * config.hcCount, config.hiddenSize])
+    switch inputProjection {
+    case .split(let fcEmbedding, let fcHidden):
+      let projEmbed = try backend.allocateTensor(shape: rawEmbed.shape)
+      defer { backend.release(projEmbed.buffer) }
+      try backend.linear(input: normEmbed, weight: fcEmbedding, output: projEmbed)
+
+      let expandedEmbed = try HyperConnection.expandStreams(
+        embeddings: projEmbed,
+        hcCount: config.hcCount,
+        backend: backend
+      )
+      defer { backend.release(expandedEmbed.buffer) }
+
+      let normHiddenStreams = try TensorView(
+        buffer: normHidden.buffer,
+        shape: streamBatchShape,
+        dtype: .float32
+      )
+      let projHiddenStreams = try backend.allocateTensor(shape: streamBatchShape)
+      defer { backend.release(projHiddenStreams.buffer) }
+      try backend.linear(input: normHiddenStreams, weight: fcHidden, output: projHiddenStreams)
+
+      let projHiddenFlat = try TensorView(
+        buffer: projHiddenStreams.buffer,
+        shape: hyperShape,
+        dtype: .float32
+      )
+      try backend.elementwiseAdd(lhs: projHiddenFlat, rhs: expandedEmbed, output: hiddenStates)
+
+    case .fused(let ehProj):
+      let concatShape = try TensorShape([seqLen * config.hcCount, config.hiddenSize * 2])
+      let concatView = try backend.allocateTensor(shape: concatShape)
+      defer { backend.release(concatView.buffer) }
+      try backend.concatMTPEmbedHidden(
+        normEmbed: normEmbed,
+        normHidden: normHidden,
+        hcCount: config.hcCount,
+        embedFirst: true,
+        output: concatView
+      )
+      let outStreams = try TensorView(
+        buffer: hiddenStates.buffer,
+        shape: streamBatchShape,
+        dtype: .float32
+      )
+      try backend.linear(input: concatView, weight: ehProj, output: outStreams)
+    }
 
     // 4. MTP デコーダ層（full_attention + Sparse MoE + Hyper-Connections）
     for layer in layers {
@@ -291,6 +358,7 @@ public struct Qwen4MTPModule: Sendable {
       let attnOut = try layer.selfAttention.forward(
         hiddenStates: attnMix.mixedInput,
         cache: &kvCache,
+        deviceKVBox: cache?.attentionDeviceKV,
         backend: backend
       )
       defer { backend.release(attnOut.buffer) }
@@ -335,7 +403,12 @@ public struct Qwen4MTPModule: Sendable {
     cache?.recordProcessed(tokens: seqLen)
 
     // 2 トークン先以降の連続ドラフトのため、mixer 前の 4 ストリーム状態を返す
-    let finalHyper = try backend.downloadFloat32(hiddenStates)
+    let finalHyper =
+      captureFinalHyperHidden ? try backend.downloadFloat32(hiddenStates) : []
+
+    if skipLogits {
+      return MTPForwardOutput(logits: [], finalHyperHidden: finalHyper)
+    }
 
     let finalMix = try finalMixer.mix(hyperInput: hiddenStates, backend: backend)
     defer { backend.release(finalMix.mixedInput.buffer) }

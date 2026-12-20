@@ -14,7 +14,7 @@ private final class MTPOverlayWeightStore: WeightStore {
 
   let tensorNames: [String]
 
-  init(base: any WeightStore, config: Qwen4Config) throws {
+  init(base: any WeightStore, config: Qwen4Config, useFusedEHProj: Bool = false) throws {
     self.base = base
 
     // Layer 3（full_attention + SparseMoE）および finalMixer の重みを mtp.layers.0.* として再利用する。
@@ -117,16 +117,29 @@ private final class MTPOverlayWeightStore: WeightStore {
       shape: [hcW],
       values: [Float](repeating: 0, count: hcW)
     )
-    extras["mtp.fc_embedding.weight"] = try makeFloatTensor(
-      name: "mtp.fc_embedding.weight",
-      shape: [h, h],
-      values: eye
-    )
-    extras["mtp.fc_hidden.weight"] = try makeFloatTensor(
-      name: "mtp.fc_hidden.weight",
-      shape: [h, h],
-      values: eye
-    )
+    if useFusedEHProj {
+      var fused = [Float](repeating: 0, count: h * 2 * h)
+      for r in 0..<h {
+        fused[r * (2 * h) + r] = 0.5
+        fused[r * (2 * h) + h + r] = 0.5
+      }
+      extras["mtp.eh_proj.weight"] = try makeFloatTensor(
+        name: "mtp.eh_proj.weight",
+        shape: [h, 2 * h],
+        values: fused
+      )
+    } else {
+      extras["mtp.fc_embedding.weight"] = try makeFloatTensor(
+        name: "mtp.fc_embedding.weight",
+        shape: [h, h],
+        values: eye
+      )
+      extras["mtp.fc_hidden.weight"] = try makeFloatTensor(
+        name: "mtp.fc_hidden.weight",
+        shape: [h, h],
+        values: eye
+      )
+    }
     self.extraTensors = extras
     self.tensorNames = (base.tensorNames + aliases.keys + extras.keys).sorted()
   }
@@ -213,7 +226,10 @@ struct SpeculativeDecodingTests {
     return base.appendingPathComponent("Fixtures").appendingPathComponent("tiny-qwen4")
   }
 
-  private func loadTinyModel(withMTP: Bool) throws -> (Qwen4Model, Qwen4Config) {
+  private func loadTinyModel(
+    withMTP: Bool,
+    useFusedEHProj: Bool = false
+  ) throws -> (Qwen4Model, Qwen4Config) {
     let dir = try tinyFixtureDirectory()
     let configData = try Data(contentsOf: dir.appendingPathComponent("config.json"))
     let config = try Qwen4Config.decode(from: configData)
@@ -221,7 +237,9 @@ struct SpeculativeDecodingTests {
       url: dir.appendingPathComponent("model.safetensors")
     )
     let store: any WeightStore =
-      withMTP ? try MTPOverlayWeightStore(base: baseStore, config: config) : baseStore
+      withMTP
+      ? try MTPOverlayWeightStore(base: baseStore, config: config, useFusedEHProj: useFusedEHProj)
+      : baseStore
     let model = try Qwen4Model(config: config, from: store, backend: CPUBackend())
     return (model, config)
   }
@@ -468,5 +486,55 @@ struct SpeculativeDecodingTests {
     )
     #expect(result.tokens == baseline)
     #expect(result.metrics.drafterName == "NGramPromptFallback")
+  }
+
+  @Test("GGUF 融合 eh_proj 形式の MTP が分離 fc_embedding + fc_hidden と数値・出力完全一致する")
+  func fusedEHProjMatchesSplitProjection() throws {
+    let (splitModel, config) = try loadTinyModel(withMTP: true, useFusedEHProj: false)
+    let (fusedModel, _) = try loadTinyModel(withMTP: true, useFusedEHProj: true)
+    let splitMTP = try #require(splitModel.mtp)
+    let fusedMTP = try #require(fusedModel.mtp)
+
+    let prompt = [1, 5, 12, 34]
+    var splitCache: Qwen4MTPCache? = splitMTP.makeCache()
+    var fusedCache: Qwen4MTPCache? = fusedMTP.makeCache()
+    let dummyHidden: [Float] = (0..<(prompt.count * config.hyperConnectionWidth)).map {
+      sin(Float($0) * 0.13)
+    }
+
+    let splitOut = try splitMTP.forward(
+      hyperHiddenStates: dummyHidden,
+      nextTokenIds: prompt,
+      embedTokens: splitModel.embedTokens,
+      lmHead: splitModel.lmHead,
+      cache: &splitCache,
+      backend: splitModel.backend
+    )
+    let fusedOut = try fusedMTP.forward(
+      hyperHiddenStates: dummyHidden,
+      nextTokenIds: prompt,
+      embedTokens: fusedModel.embedTokens,
+      lmHead: fusedModel.lmHead,
+      cache: &fusedCache,
+      backend: fusedModel.backend
+    )
+
+    #expect(splitOut.logits.count == fusedOut.logits.count)
+    var maxDiff: Float = 0
+    for i in 0..<splitOut.logits.count {
+      maxDiff = max(maxDiff, abs(splitOut.logits[i] - fusedOut.logits[i]))
+    }
+    #expect(maxDiff < 1e-4)
+
+    let baseline = try fusedModel.generate(
+      promptTokens: prompt, maxNewTokens: 6, parameters: .greedy)
+    let specResult = try fusedModel.generateSpeculative(
+      promptTokens: prompt,
+      maxNewTokens: 6,
+      parameters: .greedy,
+      speculativeConfig: SpeculativeConfig(draftTokens: 2)
+    )
+    #expect(specResult.tokens == baseline)
+    #expect(specResult.metrics.drafterName == "Qwen4MTP")
   }
 }

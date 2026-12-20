@@ -13,6 +13,7 @@ public final class DeltaNetDeviceStateBox: @unchecked Sendable {
   private let backend: any ComputeBackend
   private let lock = NSLock()
   private var states: [Int: LayerDeviceState] = [:]
+  private var snapshots: [Int: [LayerDeviceState]] = [:]
 
   public init(backend: any ComputeBackend) {
     self.backend = backend
@@ -20,6 +21,12 @@ public final class DeltaNetDeviceStateBox: @unchecked Sendable {
 
   deinit {
     clear()
+  }
+
+  public var hasSnapshots: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return !snapshots.isEmpty
   }
 
   public func getOrCreate(
@@ -71,24 +78,116 @@ public final class DeltaNetDeviceStateBox: @unchecked Sendable {
     state.recurrentState = try backend.downloadFloat32(existing.recurrentState)
   }
 
+  // 投機的デコード検証バッチ内の各位置 t の直後に、GPU->GPU コピーのみで
+  // Conv1D 履歴と再帰状態 S のスナップショットを保存する（PCIe 転送ゼロ）。
+  public func captureSnapshot(layerIndex: Int, slotIndex: Int) throws {
+    lock.lock()
+    guard let current = states[layerIndex] else {
+      lock.unlock()
+      return
+    }
+    var layerSnaps = snapshots[layerIndex] ?? []
+    lock.unlock()
+
+    while layerSnaps.count <= slotIndex {
+      let histBuf = try backend.allocateTensor(shape: current.convHistory.shape, usage: .state)
+      let stateBuf: TensorView
+      do {
+        stateBuf = try backend.allocateTensor(shape: current.recurrentState.shape, usage: .state)
+      } catch {
+        backend.release(histBuf.buffer)
+        throw error
+      }
+      layerSnaps.append(LayerDeviceState(convHistory: histBuf, recurrentState: stateBuf))
+    }
+
+    let target = layerSnaps[slotIndex]
+    try backend.copyTensorSlice(
+      srcK: current.convHistory,
+      srcV: nil,
+      dstK: target.convHistory.buffer,
+      dstV: nil,
+      dstElementOffset: 0
+    )
+    try backend.copyTensorSlice(
+      srcK: current.recurrentState,
+      srcV: nil,
+      dstK: target.recurrentState.buffer,
+      dstV: nil,
+      dstElementOffset: 0
+    )
+
+    lock.lock()
+    snapshots[layerIndex] = layerSnaps
+    lock.unlock()
+  }
+
+  // 棄却発生時に GPU スナップショットスロット slotIndex から全 GDN 層の状態を GPU->GPU コピーで即座に復元する。
+  public func restoreAllFromSnapshot(slotIndex: Int) throws -> Bool {
+    lock.lock()
+    let pairs: [(LayerDeviceState, LayerDeviceState)] = states.compactMap { (layerIdx, current) in
+      guard let layerSnaps = snapshots[layerIdx], slotIndex >= 0, slotIndex < layerSnaps.count
+      else {
+        return nil
+      }
+      return (layerSnaps[slotIndex], current)
+    }
+    let expectedCount = states.count
+    lock.unlock()
+
+    guard expectedCount > 0, pairs.count == expectedCount else {
+      return false
+    }
+    for (src, dst) in pairs {
+      try backend.copyTensorSlice(
+        srcK: src.convHistory,
+        srcV: nil,
+        dstK: dst.convHistory.buffer,
+        dstV: nil,
+        dstElementOffset: 0
+      )
+      try backend.copyTensorSlice(
+        srcK: src.recurrentState,
+        srcV: nil,
+        dstK: dst.recurrentState.buffer,
+        dstV: nil,
+        dstElementOffset: 0
+      )
+    }
+    return true
+  }
+
   public func invalidateLayer(_ layerIndex: Int) {
     lock.lock()
     let removed = states.removeValue(forKey: layerIndex)
+    let removedSnaps = snapshots.removeValue(forKey: layerIndex)
     lock.unlock()
     if let removed {
       backend.release(removed.convHistory.buffer)
       backend.release(removed.recurrentState.buffer)
+    }
+    if let removedSnaps {
+      for snap in removedSnaps {
+        backend.release(snap.convHistory.buffer)
+        backend.release(snap.recurrentState.buffer)
+      }
     }
   }
 
   public func clear() {
     lock.lock()
     let all = Array(states.values)
+    let allSnaps = snapshots.values.flatMap { $0 }
     states.removeAll()
+    snapshots.removeAll()
     lock.unlock()
     for entry in all {
       backend.release(entry.convHistory.buffer)
       backend.release(entry.recurrentState.buffer)
+    }
+    for snap in allSnaps {
+      backend.release(snap.convHistory.buffer)
+      backend.release(snap.recurrentState.buffer)
     }
   }
 }
@@ -418,7 +517,8 @@ public struct Qwen4Cache: Sendable {
 
   public mutating func rollback(
     to newProcessedTokens: Int,
-    snapshot: Qwen4StepStateSnapshot
+    snapshot: Qwen4StepStateSnapshot,
+    snapshotIndex: Int? = nil
   ) throws {
     guard newProcessedTokens >= 0 && newProcessedTokens <= processedTokens else {
       throw ModelError.invalidCacheState(
@@ -432,8 +532,17 @@ public struct Qwen4Cache: Sendable {
       try kvCaches[key]?.truncate(to: newProcessedTokens)
     }
     self.attentionDeviceKV?.truncateAll(to: newProcessedTokens)
-    self.deltaNetStates = snapshot.deltaNetStates
-    self.deltaNetDeviceStates?.clear()
+    if let snapshotIndex,
+      let restoredOnDevice = try self.deltaNetDeviceStates?.restoreAllFromSnapshot(
+        slotIndex: snapshotIndex
+      ),
+      restoredOnDevice
+    {
+      // GPU 常駐 GDN 状態は GPU->GPU スナップショットコピーで復元済み（ホスト往復ゼロ）。
+    } else {
+      self.deltaNetStates = snapshot.deltaNetStates
+      self.deltaNetDeviceStates?.clear()
+    }
     self.pleStates = snapshot.pleStates
     self.processedTokens = newProcessedTokens
   }

@@ -1,0 +1,144 @@
+#version 450
+
+// MoE ルーターの Softmax + Top-K 選択 + 重み正規化を 1 パスで完結させる GPU カーネル。
+// 従来の Softmax 出力（256 要素）ダウンロード + CPU ソートを撤廃し、
+// 選択済み topK インデックスと正規化済み重みのみ（64 バイト/トークン）へ圧縮して返す。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer LogitsBuf {
+  float logitsData[];
+};
+layout(set = 0, binding = 1) writeonly buffer OutPackedBuf {
+  uint outPacked[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint numExperts;
+  uint topK;
+  uint normalizeWeights;
+  uint logitsOffset;
+} pc;
+
+shared float sVal[256];
+shared uint sIdx[256];
+shared uint sPickedIdx[16];
+shared float sPickedProb[16];
+shared float sMaxVal;
+shared float sInvSumExp;
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= pc.seqLen) {
+    return;
+  }
+  uint tid = gl_LocalInvocationID.x;
+  uint base = pc.logitsOffset + row * pc.numExperts;
+
+  // 1. 数値安定化のため行内最大値を求める
+  float localMax = -3.402823466e38;
+  for (uint e = tid; e < pc.numExperts; e += 256u) {
+    localMax = max(localMax, logitsData[base + e]);
+  }
+  sVal[tid] = localMax;
+  barrier();
+
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      sVal[tid] = max(sVal[tid], sVal[tid + stride]);
+    }
+    barrier();
+  }
+  if (tid == 0u) {
+    sMaxVal = sVal[0];
+  }
+  barrier();
+  float maxVal = sMaxVal;
+
+  // 2. Softmax 分母 sum(exp(x - maxVal)) を求める
+  float localSum = 0.0;
+  for (uint e = tid; e < pc.numExperts; e += 256u) {
+    localSum += exp(logitsData[base + e] - maxVal);
+  }
+  sVal[tid] = localSum;
+  barrier();
+
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      sVal[tid] += sVal[tid + stride];
+    }
+    barrier();
+  }
+  if (tid == 0u) {
+    sInvSumExp = (sVal[0] > 0.0) ? (1.0 / sVal[0]) : 0.0;
+  }
+  barrier();
+  float invSum = sInvSumExp;
+
+  // 3. Top-K 選択（値降順、同値はインデックス昇順で決定的タイブレーク）
+  uint kLimit = min(pc.topK, min(pc.numExperts, 16u));
+  for (uint k = 0u; k < kLimit; ++k) {
+    float bestVal = -3.402823466e38;
+    uint bestIdx = 0xffffffffu;
+    for (uint e = tid; e < pc.numExperts; e += 256u) {
+      bool alreadyPicked = false;
+      for (uint prev = 0u; prev < k; ++prev) {
+        if (sPickedIdx[prev] == e) {
+          alreadyPicked = true;
+          break;
+        }
+      }
+      if (!alreadyPicked) {
+        float v = logitsData[base + e];
+        if (bestIdx == 0xffffffffu || v > bestVal || (v == bestVal && e < bestIdx)) {
+          bestVal = v;
+          bestIdx = e;
+        }
+      }
+    }
+    sVal[tid] = bestVal;
+    sIdx[tid] = bestIdx;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+      if (tid < stride) {
+        uint otherIdx = sIdx[tid + stride];
+        float otherVal = sVal[tid + stride];
+        uint curIdx = sIdx[tid];
+        float curVal = sVal[tid];
+        if (otherIdx != 0xffffffffu) {
+          if (curIdx == 0xffffffffu || otherVal > curVal || (otherVal == curVal && otherIdx < curIdx)) {
+            sVal[tid] = otherVal;
+            sIdx[tid] = otherIdx;
+          }
+        }
+      }
+      barrier();
+    }
+
+    if (tid == 0u) {
+      sPickedIdx[k] = sIdx[0];
+      sPickedProb[k] = exp(sVal[0] - maxVal) * invSum;
+    }
+    barrier();
+  }
+
+  // 4. 任意正規化とパック出力: [idx_0..k-1, floatBitsToUint(weight_0..k-1)]
+  if (tid == 0u) {
+    float normScale = 1.0;
+    if (pc.normalizeWeights != 0u) {
+      float sumW = 0.0;
+      for (uint k = 0u; k < kLimit; ++k) {
+        sumW += sPickedProb[k];
+      }
+      if (sumW > 0.0) {
+        normScale = 1.0 / sumW;
+      }
+    }
+    uint outBase = row * (2u * pc.topK);
+    for (uint k = 0u; k < kLimit; ++k) {
+      outPacked[outBase + k] = sPickedIdx[k];
+      outPacked[outBase + pc.topK + k] = floatBitsToUint(sPickedProb[k] * normScale);
+    }
+  }
+}

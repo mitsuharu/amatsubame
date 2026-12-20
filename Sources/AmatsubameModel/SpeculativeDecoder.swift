@@ -264,9 +264,9 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
   private var cache: Qwen4MTPCache?
   private var committedCacheLength: Int = 0
 
-  public init(mtp: Qwen4MTPModule) {
+  public init(mtp: Qwen4MTPModule, backend: (any ComputeBackend)? = nil) {
     self.mtp = mtp
-    self.cache = mtp.makeCache()
+    self.cache = mtp.makeCache(backend: backend)
   }
 
   public mutating func reset() {
@@ -291,7 +291,9 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
       embedTokens: model.embedTokens,
       lmHead: model.lmHead,
       cache: &cache,
-      backend: model.backend
+      backend: model.backend,
+      skipLogits: true,
+      captureFinalHyperHidden: false
     )
     committedCacheLength = cache?.processedTokens ?? 0
   }
@@ -315,14 +317,16 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
     var hidden = currentHyperHidden
     let needProbs = !(parameters.temperature == 0 || parameters.topK == 1)
 
-    for _ in 0..<count {
+    for stepIdx in 0..<count {
       let out = try mtp.forward(
         hyperHiddenStates: hidden,
         nextTokenIds: [token],
         embedTokens: model.embedTokens,
         lmHead: model.lmHead,
         cache: &cache,
-        backend: model.backend
+        backend: model.backend,
+        skipLogits: false,
+        captureFinalHyperHidden: stepIdx + 1 < count
       )
       let nextTok = try TokenSampler.sample(
         logits: out.logits,
@@ -362,7 +366,9 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
         embedTokens: model.embedTokens,
         lmHead: model.lmHead,
         cache: &cache,
-        backend: model.backend
+        backend: model.backend,
+        skipLogits: true,
+        captureFinalHyperHidden: false
       )
     }
     committedCacheLength = cache?.processedTokens ?? 0
