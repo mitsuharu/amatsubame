@@ -115,7 +115,7 @@ swift run amatsubame inspect /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gg
 - [docs/architecture.md](docs/architecture.md): アーキテクチャ設計、`Qwen4-35B-A3B` 実仕様、`ComputeBackend`・`VulkanBackend`・3 階層オフロード設計
 - [docs/roadmap.md](docs/roadmap.md): PR 分割ロードマップ（PR #1〜#25+）と推奨モデル区分
 - [AGENTS.md](AGENTS.md): 開発ルール（Git / PR / CI / テスト / モデル使い分け方針）
-- `docs/learn/`: PR と同期した技術解説シリーズ（`00-engine-overview.md` 〜 `12-quantization-and-gguf-blocks.md`）
+- `docs/learn/`: PR と同期した技術解説シリーズ（`00-engine-overview.md` 〜 `13-tiered-offloading.md`）
 
 ## ライセンス
 

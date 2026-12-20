@@ -15,13 +15,6 @@ import Foundation
 // 巨大な N-gram 埋め込みテーブルは ComputeBackend（VRAM）へ載せず、
 // WeightStore（RAM / mmap）からトークンごとに O(1) で必要行だけを引くゼロ VRAM 設計とする。
 public struct Qwen4PLELayer: Sendable {
-  private struct ShardDescriptor: Sendable {
-    let tensorName: String
-    let startRow: Int
-    let rowCount: Int
-    let dtype: DType
-  }
-
   public let layerIndex: Int
   public let hiddenSize: Int
   public let hcCount: Int
@@ -40,8 +33,7 @@ public struct Qwen4PLELayer: Sendable {
   public let ngramHeadsVocabSizes: [Int64]
   public let ngramHeadsOffsets: [Int64]
 
-  private let weightStore: any WeightStore
-  private let shardDescriptors: [ShardDescriptor]
+  public let engramLoader: EngramHostLoader
 
   public let keyProj: MatrixWeightView
   public let valueProj: MatrixWeightView
@@ -69,7 +61,6 @@ public struct Qwen4PLELayer: Sendable {
     self.convKernelSize = config.pleConvKernelSize
     self.convDilation = config.ngramSize
     self.rmsNormEps = Float(config.rmsNormEps)
-    self.weightStore = store
 
     let prefix = "model.language_model.layers.\(layerIndex).ple"
     let embPrefix = "\(prefix).ple_embedding"
@@ -87,40 +78,13 @@ public struct Qwen4PLELayer: Sendable {
       from: store
     )
 
-    // シャード化された N-gram テーブルの行オフセット索引を構築する（重み本体はコピーしない）
-    var descriptors: [ShardDescriptor] = []
-    descriptors.reserveCapacity(config.splitNgramParts)
-    var runningRow = 0
-    for shardIdx in 0..<config.splitNgramParts {
-      let shardTensor = "\(embPrefix).ngram_embedding.shard_\(shardIdx).weight"
-      guard let meta = store.metadata(for: shardTensor) else {
-        throw ModelError.missingTensor(shardTensor)
-      }
-      guard meta.shape.rank == 2, meta.shape.dimensions[1] == headDimPerNgram else {
-        throw ModelError.unexpectedTensorShape(
-          tensor: shardTensor,
-          expected: [-1, headDimPerNgram],
-          actual: meta.shape.dimensions
-        )
-      }
-      guard case .none(let dtype) = meta.quantFormat else {
-        throw WeightsError.unsupportedFloatConversion(
-          tensor: shardTensor,
-          format: meta.quantFormat
-        )
-      }
-      let rows = meta.shape.dimensions[0]
-      descriptors.append(
-        ShardDescriptor(
-          tensorName: shardTensor,
-          startRow: runningRow,
-          rowCount: rows,
-          dtype: dtype
-        )
-      )
-      runningRow += rows
-    }
-    self.shardDescriptors = descriptors
+    // N-gram テーブル本体は VRAM へ一切載せず EngramHostLoader（RAM / mmap 専用）へ委譲する。
+    self.engramLoader = try EngramHostLoader(
+      from: store,
+      layerIndex: layerIndex,
+      headDim: headDimPerNgram,
+      splitParts: config.splitNgramParts
+    )
 
     self.keyProj = try WeightLoader.loadMatrix(
       named: "\(prefix).key_proj.weight",
@@ -243,7 +207,7 @@ public struct Qwen4PLELayer: Sendable {
           let rowId = Int(remainder + baseOffset)
 
           let dstBase = tokenOutBase + headIdx * headDimPerNgram
-          try gatherRow(rowId: rowId, into: &output, offset: dstBase)
+          try engramLoader.gatherRow(rowId: rowId, into: &output, offset: dstBase)
         }
       }
     }
@@ -397,54 +361,5 @@ public struct Qwen4PLELayer: Sendable {
       state = localState
     }
     return try backend.uploadFloat32(output, shape: hiddenStates.shape)
-  }
-
-  // 単一行だけを mmap 済みシャードから読み出して FP32 へ展開する（O(1) 参照）。
-  private func gatherRow(rowId: Int, into output: inout [Float], offset: Int) throws {
-    let matchedShard = shardDescriptors.first {
-      rowId >= $0.startRow && rowId < ($0.startRow + $0.rowCount)
-    }
-    guard let shard = matchedShard else {
-      throw ModelError.invalidInputShape(
-        component: "Qwen4PLELayer.gatherRow",
-        expected: "valid ngram row index",
-        actual: "\(rowId)"
-      )
-    }
-
-    let localRow = rowId - shard.startRow
-    let rowByteStart = localRow * headDimPerNgram * shard.dtype.byteSize
-
-    try weightStore.withTensorBytes(for: shard.tensorName) { raw in
-      switch shard.dtype {
-      case .float32:
-        for d in 0..<headDimPerNgram {
-          let off = rowByteStart + d * 4
-          let bits =
-            UInt32(raw[off])
-            | (UInt32(raw[off + 1]) << 8)
-            | (UInt32(raw[off + 2]) << 16)
-            | (UInt32(raw[off + 3]) << 24)
-          output[offset + d] = Float(bitPattern: bits)
-        }
-      case .bfloat16:
-        for d in 0..<headDimPerNgram {
-          let off = rowByteStart + d * 2
-          let bits = UInt16(raw[off]) | (UInt16(raw[off + 1]) << 8)
-          output[offset + d] = BFloat16Bits(bitPattern: bits).floatValue
-        }
-      case .float16:
-        for d in 0..<headDimPerNgram {
-          let off = rowByteStart + d * 2
-          let bits = UInt16(raw[off]) | (UInt16(raw[off + 1]) << 8)
-          output[offset + d] = Float16Bits(bitPattern: bits).floatValue
-        }
-      default:
-        throw WeightsError.unsupportedFloatConversion(
-          tensor: shard.tensorName,
-          format: .none(shard.dtype)
-        )
-      }
-    }
   }
 }

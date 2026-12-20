@@ -13,6 +13,8 @@ public enum WeightsError: Error, Sendable, Equatable, CustomStringConvertible {
   case noWeightsFound(path: String)
   case invalidGGUFFile(path: String, reason: String)
   case unsupportedGGMLType(tensor: String, rawType: UInt32)
+  case invalidEngramRow(rowId: Int, totalRows: Int)
+  case invalidEngramTableShape(tensor: String, expectedHeadDim: Int, actualShape: [Int])
 
   public var description: String {
     switch self {
@@ -40,6 +42,12 @@ public enum WeightsError: Error, Sendable, Equatable, CustomStringConvertible {
       return "Invalid GGUF file '\(path)': \(reason)"
     case .unsupportedGGMLType(let tensor, let rawType):
       return "Unsupported GGML tensor type \(rawType) for '\(tensor)'."
+    case .invalidEngramRow(let rowId, let totalRows):
+      return "Engram row index \(rowId) out of range 0..<\(totalRows)."
+    case .invalidEngramTableShape(let tensor, let expectedHeadDim, let actualShape):
+      return
+        "Invalid Engram table shape for '\(tensor)': expected [rows, \(expectedHeadDim)], "
+        + "got \(actualShape)."
     }
   }
 }
