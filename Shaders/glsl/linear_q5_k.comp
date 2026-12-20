@@ -1,0 +1,113 @@
+#version 450
+
+// GGML Q5_K（256 要素 = 176 バイト: d + dmin + scales[12] + qh[32] + qs[128]）GEMV/GEMM。
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint outFeatures;
+  uint inFeatures;
+  uint xOffset;
+  uint wByteOffset;
+  uint yOffset;
+  uint outColStride;
+} pc;
+
+shared float sdata[64];
+
+uint readU8(uint byteIdx) {
+  uint word = wU32[byteIdx >> 2u];
+  return (word >> ((byteIdx & 3u) * 8u)) & 0xFFu;
+}
+
+uint readU16LE(uint byteIdx) {
+  return readU8(byteIdx) | (readU8(byteIdx + 1u) << 8u);
+}
+
+void getScaleMinK4(uint j, uint scalesBase, out uint sc, out uint m) {
+  if (j < 4u) {
+    sc = readU8(scalesBase + j) & 63u;
+    m = readU8(scalesBase + j + 4u) & 63u;
+  } else {
+    sc = (readU8(scalesBase + j + 4u) & 0x0Fu) | ((readU8(scalesBase + j - 4u) >> 6u) << 4u);
+    m = (readU8(scalesBase + j + 4u) >> 4u) | ((readU8(scalesBase + j) >> 6u) << 4u);
+  }
+}
+
+void main() {
+  uint outCol = gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride;
+  uint row = gl_WorkGroupID.z;
+  if (outCol >= pc.outFeatures || row >= pc.rows) {
+    return;
+  }
+
+  uint tid = gl_LocalInvocationID.x;
+  uint numBlocks = pc.inFeatures / 256u;
+  uint rowWeightBytes = numBlocks * 176u;
+  uint xBase = pc.xOffset + row * pc.inFeatures;
+  uint wRowBase = pc.wByteOffset + outCol * rowWeightBytes;
+
+  float acc = 0.0;
+  for (uint b = tid; b < numBlocks; b += 64u) {
+    uint base = wRowBase + b * 176u;
+    float d = unpackHalf2x16(readU16LE(base)).x;
+    float dmin = unpackHalf2x16(readU16LE(base + 2u)).x;
+    uint scalesBase = base + 4u;
+    uint qhBase = base + 16u;
+    uint qlBase = base + 48u;
+    uint xBlockBase = xBase + b * 256u;
+
+    uint u1 = 1u;
+    uint u2 = 2u;
+    for (uint subPair = 0u; subPair < 4u; ++subPair) {
+      uint sc1, m1Raw, sc2, m2Raw;
+      getScaleMinK4(subPair * 2u, scalesBase, sc1, m1Raw);
+      getScaleMinK4(subPair * 2u + 1u, scalesBase, sc2, m2Raw);
+      float d1 = d * float(sc1);
+      float m1 = dmin * float(m1Raw);
+      float d2 = d * float(sc2);
+      float m2 = dmin * float(m2Raw);
+
+      uint qlOff = qlBase + subPair * 32u;
+      uint xOff = xBlockBase + subPair * 64u;
+      for (uint l = 0u; l < 32u; ++l) {
+        uint qByte = readU8(qlOff + l);
+        uint qhByte = readU8(qhBase + l);
+        uint low1 = qByte & 0x0Fu;
+        uint high1 = ((qhByte & u1) != 0u) ? 16u : 0u;
+        uint low2 = qByte >> 4u;
+        uint high2 = ((qhByte & u2) != 0u) ? 16u : 0u;
+        float w1 = d1 * float(low1 + high1) - m1;
+        float w2 = d2 * float(low2 + high2) - m2;
+        acc += xData[xOff + l] * w1;
+        acc += xData[xOff + 32u + l] * w2;
+      }
+      u1 <<= 2u;
+      u2 <<= 2u;
+    }
+  }
+
+  sdata[tid] = acc;
+  barrier();
+
+  for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      sdata[tid] += sdata[tid + stride];
+    }
+    barrier();
+  }
+
+  if (tid == 0u) {
+    yData[pc.yOffset + row * pc.outFeatures + outCol] = sdata[0];
+  }
+}
