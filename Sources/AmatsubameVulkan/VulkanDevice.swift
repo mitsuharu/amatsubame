@@ -1,0 +1,926 @@
+import AmatsubameBackend
+import AmatsubameCore
+import Foundation
+
+#if canImport(CVulkan)
+  import CVulkan
+#endif
+
+// 物理デバイスの選択優先ポリシー。
+public enum VulkanDevicePreference: Sendable, Equatable {
+  // Discrete GPU > Integrated GPU > Virtual GPU > CPU（Lavapipe）の順で自動選択する。
+  case automatic
+  // 列挙順インデックスを明示指定する。
+  case deviceIndex(Int)
+  // デバイス名の部分一致（大文字小文字無視）で選択する（例: "RTX 4070", "llvmpipe"）。
+  case nameContains(String)
+}
+
+// 検出された Vulkan 物理デバイスの詳細情報（Capability 判定結果を含む）。
+public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
+  public let index: Int
+  public let deviceName: String
+  public let deviceType: String
+  public let apiVersion: String
+  public let vendorID: UInt32
+  public let deviceID: UInt32
+  public let capabilities: DeviceCapabilities
+  public let supportedExtensions: Set<String>
+  public let computeQueueFamilyIndex: UInt32
+  public let transferQueueFamilyIndex: UInt32?
+
+  public init(
+    index: Int,
+    deviceName: String,
+    deviceType: String,
+    apiVersion: String,
+    vendorID: UInt32,
+    deviceID: UInt32,
+    capabilities: DeviceCapabilities,
+    supportedExtensions: Set<String>,
+    computeQueueFamilyIndex: UInt32,
+    transferQueueFamilyIndex: UInt32?
+  ) {
+    self.index = index
+    self.deviceName = deviceName
+    self.deviceType = deviceType
+    self.apiVersion = apiVersion
+    self.vendorID = vendorID
+    self.deviceID = deviceID
+    self.capabilities = capabilities
+    self.supportedExtensions = supportedExtensions
+    self.computeQueueFamilyIndex = computeQueueFamilyIndex
+    self.transferQueueFamilyIndex = transferQueueFamilyIndex
+  }
+}
+
+#if canImport(CVulkan)
+
+  // Vulkan インスタンス・物理/論理デバイス・キュー・メモリ確保を管理する中核クラス。
+  // Compute / Staging 転送・Capability 判定を担い、deinit で逆順に全ハンドルを破棄する。
+  public final class VulkanDevice: @unchecked Sendable {
+    public static let backendTag = "vulkan"
+    public static let isSupportedPlatform = true
+
+    public let capabilities: DeviceCapabilities
+    public let deviceInfo: VulkanPhysicalDeviceInfo
+    public let validationEnabled: Bool
+
+    internal let instance: VkInstance
+    internal let physicalDevice: VkPhysicalDevice
+    internal let device: VkDevice
+    internal let computeQueue: VkQueue
+    internal let commandPool: VkCommandPool
+    internal let submitFence: VkFence
+
+    private let queueLock = NSLock()
+    private let bufferLock = NSLock()
+    private var nextBufferId: UInt64 = 1
+    private var allocations: [UInt64: BufferAllocation] = [:]
+
+    private typealias DeviceCandidate = (
+      physicalDevice: VkPhysicalDevice,
+      info: VulkanPhysicalDeviceInfo,
+      score: Int
+    )
+
+    internal struct BufferAllocation {
+      let buffer: VkBuffer
+      let memory: VkDeviceMemory
+      let logicalByteCount: Int
+      let allocatedByteCount: Int
+      let isHostVisible: Bool
+      let usage: BufferUsage
+    }
+
+    public init(
+      preference: VulkanDevicePreference = .automatic,
+      enableValidation: Bool? = nil
+    ) throws {
+      let requestedValidation =
+        enableValidation
+        ?? (ProcessInfo.processInfo.environment["AMATSUBAME_VULKAN_VALIDATION"] == "1")
+
+      // 1. Instance 作成（要求された場合かつ利用可能な場合のみ Khronos Validation Layer を有効化）
+      let validationLayerName = "VK_LAYER_KHRONOS_validation"
+      let shouldEnableValidation =
+        requestedValidation && Self.isInstanceLayerAvailable(validationLayerName)
+
+      let createdInstance = try Self.createInstance(
+        enableValidation: shouldEnableValidation,
+        validationLayerName: validationLayerName
+      )
+
+      // 2. 物理デバイス列挙と Capability 判定
+      let candidates: [DeviceCandidate]
+      do {
+        candidates = try Self.enumeratePhysicalDevices(instance: createdInstance)
+      } catch {
+        vkDestroyInstance(createdInstance, nil)
+        throw error
+      }
+
+      guard let selected = Self.selectDevice(from: candidates, preference: preference) else {
+        vkDestroyInstance(createdInstance, nil)
+        throw VulkanError.noSuitableDevice
+      }
+
+      // 3. 論理デバイス・Compute キュー・コマンドプール・フェンスの作成
+      let createdDevice: VkDevice
+      do {
+        createdDevice = try Self.createLogicalDevice(
+          physicalDevice: selected.physicalDevice,
+          computeQueueFamilyIndex: selected.info.computeQueueFamilyIndex
+        )
+      } catch {
+        vkDestroyInstance(createdInstance, nil)
+        throw error
+      }
+
+      var rawQueue: VkQueue?
+      vkGetDeviceQueue(createdDevice, selected.info.computeQueueFamilyIndex, 0, &rawQueue)
+      guard let queue = rawQueue else {
+        vkDestroyDevice(createdDevice, nil)
+        vkDestroyInstance(createdInstance, nil)
+        throw VulkanError.noComputeQueue
+      }
+
+      var poolInfo = VkCommandPoolCreateInfo()
+      poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO
+      poolInfo.flags = VkCommandPoolCreateFlags(
+        VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT.rawValue
+      )
+      poolInfo.queueFamilyIndex = selected.info.computeQueueFamilyIndex
+
+      var rawPool: VkCommandPool?
+      let poolResult = vkCreateCommandPool(createdDevice, &poolInfo, nil, &rawPool)
+      guard poolResult == VK_SUCCESS, let pool = rawPool else {
+        vkDestroyDevice(createdDevice, nil)
+        vkDestroyInstance(createdInstance, nil)
+        throw VulkanError.vkCallFailed(function: "vkCreateCommandPool", code: poolResult.rawValue)
+      }
+
+      var fenceInfo = VkFenceCreateInfo()
+      fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO
+      var rawFence: VkFence?
+      let fenceResult = vkCreateFence(createdDevice, &fenceInfo, nil, &rawFence)
+      guard fenceResult == VK_SUCCESS, let fence = rawFence else {
+        vkDestroyCommandPool(createdDevice, pool, nil)
+        vkDestroyDevice(createdDevice, nil)
+        vkDestroyInstance(createdInstance, nil)
+        throw VulkanError.vkCallFailed(function: "vkCreateFence", code: fenceResult.rawValue)
+      }
+
+      self.instance = createdInstance
+      self.physicalDevice = selected.physicalDevice
+      self.device = createdDevice
+      self.computeQueue = queue
+      self.commandPool = pool
+      self.submitFence = fence
+      self.deviceInfo = selected.info
+      self.capabilities = selected.info.capabilities
+      self.validationEnabled = shouldEnableValidation
+    }
+
+    deinit {
+      vkDeviceWaitIdle(device)
+
+      bufferLock.lock()
+      let remaining = Array(allocations.values)
+      allocations.removeAll()
+      bufferLock.unlock()
+
+      for alloc in remaining {
+        vkDestroyBuffer(device, alloc.buffer, nil)
+        vkFreeMemory(device, alloc.memory, nil)
+      }
+
+      vkDestroyFence(device, submitFence, nil)
+      vkDestroyCommandPool(device, commandPool, nil)
+      vkDestroyDevice(device, nil)
+      vkDestroyInstance(instance, nil)
+    }
+
+    // MARK: - バッファ確保・解放・転送
+
+    public func allocateBuffer(bytes: Int, usage: BufferUsage) throws -> DeviceBuffer {
+      guard bytes >= 0 else {
+        throw VulkanError.outOfBoundsAccess(offset: 0, length: bytes, capacity: 0)
+      }
+      // Vulkan 仕様では VkBufferCreateInfo.size > 0 が必須のため、0 バイト要求は最小 4 バイトを確保する。
+      let allocBytes = max(bytes, 4)
+      let wantStaging = usage.contains(.staging)
+
+      let vkUsage = VkBufferUsageFlags(
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT.rawValue
+          | VK_BUFFER_USAGE_TRANSFER_SRC_BIT.rawValue
+          | VK_BUFFER_USAGE_TRANSFER_DST_BIT.rawValue
+      )
+
+      let preferredProps: UInt32
+      let fallbackProps: UInt32
+      if wantStaging {
+        preferredProps =
+          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
+          | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue
+        fallbackProps = preferredProps
+      } else {
+        preferredProps = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT.rawValue
+        fallbackProps =
+          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
+          | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue
+      }
+
+      let rawAlloc = try createRawBuffer(
+        byteCount: allocBytes,
+        vkUsage: vkUsage,
+        preferredMemoryProps: preferredProps,
+        fallbackMemoryProps: fallbackProps
+      )
+
+      let entry = BufferAllocation(
+        buffer: rawAlloc.buffer,
+        memory: rawAlloc.memory,
+        logicalByteCount: bytes,
+        allocatedByteCount: allocBytes,
+        isHostVisible: rawAlloc.isHostVisible,
+        usage: usage
+      )
+
+      bufferLock.lock()
+      let id = nextBufferId
+      nextBufferId &+= 1
+      allocations[id] = entry
+      bufferLock.unlock()
+
+      return DeviceBuffer(
+        id: id,
+        byteCount: bytes,
+        usage: usage,
+        backendTag: Self.backendTag
+      )
+    }
+
+    public func releaseBuffer(_ buffer: DeviceBuffer) {
+      guard buffer.backendTag == Self.backendTag else { return }
+      bufferLock.lock()
+      let removed = allocations.removeValue(forKey: buffer.id)
+      bufferLock.unlock()
+
+      if let alloc = removed {
+        queueLock.lock()
+        vkDestroyBuffer(device, alloc.buffer, nil)
+        vkFreeMemory(device, alloc.memory, nil)
+        queueLock.unlock()
+      }
+    }
+
+    public func upload(
+      _ data: UnsafeRawBufferPointer,
+      to buffer: DeviceBuffer,
+      offset: Int
+    ) throws {
+      let alloc = try lookupAllocation(for: buffer)
+      let (end, overflow) = offset.addingReportingOverflow(data.count)
+      guard offset >= 0, !overflow, end <= alloc.logicalByteCount else {
+        throw VulkanError.outOfBoundsAccess(
+          offset: offset,
+          length: data.count,
+          capacity: alloc.logicalByteCount
+        )
+      }
+      if data.isEmpty { return }
+
+      if alloc.isHostVisible {
+        try mapAndWrite(memory: alloc.memory, offset: offset, data: data)
+      } else {
+        let staging = try createRawBuffer(
+          byteCount: data.count,
+          vkUsage: VkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT.rawValue),
+          preferredMemoryProps: VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
+            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue,
+          fallbackMemoryProps: VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
+            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue
+        )
+        defer {
+          vkDestroyBuffer(device, staging.buffer, nil)
+          vkFreeMemory(device, staging.memory, nil)
+        }
+        try mapAndWrite(memory: staging.memory, offset: 0, data: data)
+        try copyRawBuffer(
+          src: staging.buffer,
+          srcOffset: 0,
+          dst: alloc.buffer,
+          dstOffset: UInt64(offset),
+          size: UInt64(data.count)
+        )
+      }
+    }
+
+    public func download(
+      from buffer: DeviceBuffer,
+      offset: Int,
+      into dest: UnsafeMutableRawBufferPointer
+    ) throws {
+      let alloc = try lookupAllocation(for: buffer)
+      let (end, overflow) = offset.addingReportingOverflow(dest.count)
+      guard offset >= 0, !overflow, end <= alloc.logicalByteCount else {
+        throw VulkanError.outOfBoundsAccess(
+          offset: offset,
+          length: dest.count,
+          capacity: alloc.logicalByteCount
+        )
+      }
+      if dest.isEmpty { return }
+
+      if alloc.isHostVisible {
+        try mapAndRead(memory: alloc.memory, offset: offset, into: dest)
+      } else {
+        let staging = try createRawBuffer(
+          byteCount: dest.count,
+          vkUsage: VkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT.rawValue),
+          preferredMemoryProps: VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
+            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue,
+          fallbackMemoryProps: VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
+            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue
+        )
+        defer {
+          vkDestroyBuffer(device, staging.buffer, nil)
+          vkFreeMemory(device, staging.memory, nil)
+        }
+        try copyRawBuffer(
+          src: alloc.buffer,
+          srcOffset: UInt64(offset),
+          dst: staging.buffer,
+          dstOffset: 0,
+          size: UInt64(dest.count)
+        )
+        try mapAndRead(memory: staging.memory, offset: 0, into: dest)
+      }
+    }
+
+    // MARK: - 内部ヘルパ（PR #16 以降の Compute パイプラインでも共有）
+
+    internal func lookupAllocation(for buffer: DeviceBuffer) throws -> BufferAllocation {
+      guard buffer.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: buffer.id)
+      }
+      bufferLock.lock()
+      let alloc = allocations[buffer.id]
+      bufferLock.unlock()
+      guard let alloc else {
+        throw VulkanError.invalidBufferHandle(id: buffer.id)
+      }
+      return alloc
+    }
+
+    internal func submitSingleTimeCommands(
+      _ record: (VkCommandBuffer) throws -> Void
+    ) throws {
+      queueLock.lock()
+      defer { queueLock.unlock() }
+
+      var allocInfo = VkCommandBufferAllocateInfo()
+      allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO
+      allocInfo.commandPool = commandPool
+      allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY
+      allocInfo.commandBufferCount = 1
+
+      var rawCmd: VkCommandBuffer?
+      let allocRes = vkAllocateCommandBuffers(device, &allocInfo, &rawCmd)
+      guard allocRes == VK_SUCCESS, let cmd = rawCmd else {
+        throw VulkanError.vkCallFailed(
+          function: "vkAllocateCommandBuffers",
+          code: allocRes.rawValue
+        )
+      }
+      defer {
+        var mutableCmd: VkCommandBuffer? = cmd
+        vkFreeCommandBuffers(device, commandPool, 1, &mutableCmd)
+      }
+
+      var beginInfo = VkCommandBufferBeginInfo()
+      beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+      beginInfo.flags = VkCommandBufferUsageFlags(
+        VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT.rawValue
+      )
+      let beginRes = vkBeginCommandBuffer(cmd, &beginInfo)
+      guard beginRes == VK_SUCCESS else {
+        throw VulkanError.vkCallFailed(function: "vkBeginCommandBuffer", code: beginRes.rawValue)
+      }
+
+      try record(cmd)
+
+      let endRes = vkEndCommandBuffer(cmd)
+      guard endRes == VK_SUCCESS else {
+        throw VulkanError.vkCallFailed(function: "vkEndCommandBuffer", code: endRes.rawValue)
+      }
+
+      var fenceOpt: VkFence? = submitFence
+      let resetRes = vkResetFences(device, 1, &fenceOpt)
+      guard resetRes == VK_SUCCESS else {
+        throw VulkanError.vkCallFailed(function: "vkResetFences", code: resetRes.rawValue)
+      }
+
+      var cmdOpt: VkCommandBuffer? = cmd
+      let submitRes: VkResult = withUnsafePointer(to: &cmdOpt) { cmdPtr in
+        var submitInfo = VkSubmitInfo()
+        submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO
+        submitInfo.commandBufferCount = 1
+        submitInfo.pCommandBuffers = cmdPtr
+        return vkQueueSubmit(computeQueue, 1, &submitInfo, submitFence)
+      }
+      guard submitRes == VK_SUCCESS else {
+        throw VulkanError.vkCallFailed(function: "vkQueueSubmit", code: submitRes.rawValue)
+      }
+
+      let waitRes = vkWaitForFences(device, 1, &fenceOpt, VkBool32(VK_TRUE), UInt64.max)
+      guard waitRes == VK_SUCCESS else {
+        throw VulkanError.vkCallFailed(function: "vkWaitForFences", code: waitRes.rawValue)
+      }
+    }
+
+    // MARK: - プライベート低レベル操作
+
+    private func createRawBuffer(
+      byteCount: Int,
+      vkUsage: VkBufferUsageFlags,
+      preferredMemoryProps: UInt32,
+      fallbackMemoryProps: UInt32
+    ) throws -> (buffer: VkBuffer, memory: VkDeviceMemory, isHostVisible: Bool) {
+      var bufferInfo = VkBufferCreateInfo()
+      bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO
+      bufferInfo.size = VkDeviceSize(byteCount)
+      bufferInfo.usage = vkUsage
+      bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE
+
+      var rawBuffer: VkBuffer?
+      let bufRes = vkCreateBuffer(device, &bufferInfo, nil, &rawBuffer)
+      guard bufRes == VK_SUCCESS, let vkBuffer = rawBuffer else {
+        throw VulkanError.vkCallFailed(function: "vkCreateBuffer", code: bufRes.rawValue)
+      }
+
+      var memReqs = VkMemoryRequirements()
+      vkGetBufferMemoryRequirements(device, vkBuffer, &memReqs)
+
+      let selectedMem: (index: UInt32, flags: UInt32)
+      do {
+        if let preferred = findMemoryType(
+          typeFilter: memReqs.memoryTypeBits,
+          requiredProperties: preferredMemoryProps
+        ) {
+          selectedMem = preferred
+        } else if let fallback = findMemoryType(
+          typeFilter: memReqs.memoryTypeBits,
+          requiredProperties: fallbackMemoryProps
+        ) {
+          selectedMem = fallback
+        } else {
+          throw VulkanError.memoryTypeNotFound(requiredProperties: preferredMemoryProps)
+        }
+      } catch {
+        vkDestroyBuffer(device, vkBuffer, nil)
+        throw error
+      }
+
+      var allocInfo = VkMemoryAllocateInfo()
+      allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
+      allocInfo.allocationSize = memReqs.size
+      allocInfo.memoryTypeIndex = selectedMem.index
+
+      var rawMem: VkDeviceMemory?
+      let memRes = vkAllocateMemory(device, &allocInfo, nil, &rawMem)
+      guard memRes == VK_SUCCESS, let vkMemory = rawMem else {
+        vkDestroyBuffer(device, vkBuffer, nil)
+        throw VulkanError.vkCallFailed(function: "vkAllocateMemory", code: memRes.rawValue)
+      }
+
+      let bindRes = vkBindBufferMemory(device, vkBuffer, vkMemory, 0)
+      guard bindRes == VK_SUCCESS else {
+        vkFreeMemory(device, vkMemory, nil)
+        vkDestroyBuffer(device, vkBuffer, nil)
+        throw VulkanError.vkCallFailed(function: "vkBindBufferMemory", code: bindRes.rawValue)
+      }
+
+      let hostVisibleMask =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
+        | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue
+      let isHostVisible = (selectedMem.flags & hostVisibleMask) == hostVisibleMask
+      return (vkBuffer, vkMemory, isHostVisible)
+    }
+
+    private func findMemoryType(
+      typeFilter: UInt32,
+      requiredProperties: UInt32
+    ) -> (index: UInt32, flags: UInt32)? {
+      var memProps = VkPhysicalDeviceMemoryProperties()
+      vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProps)
+
+      return withUnsafeBytes(of: memProps.memoryTypes) { raw in
+        let types = raw.bindMemory(to: VkMemoryType.self)
+        for i in 0..<Int(memProps.memoryTypeCount) {
+          let bitSupported = (typeFilter & (1 << UInt32(i))) != 0
+          let flags = types[i].propertyFlags
+          if bitSupported && (flags & requiredProperties) == requiredProperties {
+            return (UInt32(i), flags)
+          }
+        }
+        return nil
+      }
+    }
+
+    private func mapAndWrite(
+      memory: VkDeviceMemory,
+      offset: Int,
+      data: UnsafeRawBufferPointer
+    ) throws {
+      var mapped: UnsafeMutableRawPointer?
+      let mapRes = vkMapMemory(
+        device,
+        memory,
+        VkDeviceSize(offset),
+        VkDeviceSize(data.count),
+        0,
+        &mapped
+      )
+      guard mapRes == VK_SUCCESS, let ptr = mapped else {
+        throw VulkanError.vkCallFailed(function: "vkMapMemory", code: mapRes.rawValue)
+      }
+      if let srcBase = data.baseAddress {
+        UnsafeMutableRawBufferPointer(start: ptr, count: data.count)
+          .copyMemory(from: UnsafeRawBufferPointer(start: srcBase, count: data.count))
+      }
+      vkUnmapMemory(device, memory)
+    }
+
+    private func mapAndRead(
+      memory: VkDeviceMemory,
+      offset: Int,
+      into dest: UnsafeMutableRawBufferPointer
+    ) throws {
+      var mapped: UnsafeMutableRawPointer?
+      let mapRes = vkMapMemory(
+        device,
+        memory,
+        VkDeviceSize(offset),
+        VkDeviceSize(dest.count),
+        0,
+        &mapped
+      )
+      guard mapRes == VK_SUCCESS, let ptr = mapped else {
+        throw VulkanError.vkCallFailed(function: "vkMapMemory", code: mapRes.rawValue)
+      }
+      dest.copyMemory(from: UnsafeRawBufferPointer(start: ptr, count: dest.count))
+      vkUnmapMemory(device, memory)
+    }
+
+    private func copyRawBuffer(
+      src: VkBuffer,
+      srcOffset: UInt64,
+      dst: VkBuffer,
+      dstOffset: UInt64,
+      size: UInt64
+    ) throws {
+      try submitSingleTimeCommands { cmd in
+        var region = VkBufferCopy(
+          srcOffset: VkDeviceSize(srcOffset),
+          dstOffset: VkDeviceSize(dstOffset),
+          size: VkDeviceSize(size)
+        )
+        vkCmdCopyBuffer(cmd, src, dst, 1, &region)
+      }
+    }
+
+    // MARK: - 初期化静的ヘルパ
+
+    private static func isInstanceLayerAvailable(_ targetLayer: String) -> Bool {
+      var count: UInt32 = 0
+      guard vkEnumerateInstanceLayerProperties(&count, nil) == VK_SUCCESS, count > 0 else {
+        return false
+      }
+      var props = Array(repeating: VkLayerProperties(), count: Int(count))
+      guard vkEnumerateInstanceLayerProperties(&count, &props) == VK_SUCCESS else {
+        return false
+      }
+      for prop in props {
+        let name = cString(from: prop.layerName)
+        if name == targetLayer {
+          return true
+        }
+      }
+      return false
+    }
+
+    private static func createInstance(
+      enableValidation: Bool,
+      validationLayerName: String
+    ) throws -> VkInstance {
+      let appName = Array("amatsubame".utf8CString)
+      let engineName = Array("amatsubame".utf8CString)
+      let layerNameChars = Array(validationLayerName.utf8CString)
+
+      var rawInstance: VkInstance?
+      let result: VkResult = appName.withUnsafeBufferPointer { appPtr in
+        engineName.withUnsafeBufferPointer { engPtr in
+          layerNameChars.withUnsafeBufferPointer { layerPtr in
+            var appInfo = VkApplicationInfo()
+            appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO
+            appInfo.pApplicationName = appPtr.baseAddress
+            appInfo.applicationVersion = amatsubame_vk_make_api_version(0, 0, 1, 0)
+            appInfo.pEngineName = engPtr.baseAddress
+            appInfo.engineVersion = amatsubame_vk_make_api_version(0, 0, 1, 0)
+            // Compute + Subgroup + 16bit storage の標準ベースラインとして Vulkan 1.2 を要求する。
+            appInfo.apiVersion = amatsubame_vk_make_api_version(0, 1, 2, 0)
+
+            let layerPtrArray: [UnsafePointer<CChar>?] =
+              enableValidation ? [layerPtr.baseAddress] : []
+            return layerPtrArray.withUnsafeBufferPointer { layersBuf in
+              withUnsafePointer(to: &appInfo) { appInfoPtr in
+                var createInfo = VkInstanceCreateInfo()
+                createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
+                createInfo.pApplicationInfo = appInfoPtr
+                createInfo.enabledLayerCount = UInt32(layersBuf.count)
+                createInfo.ppEnabledLayerNames = layersBuf.baseAddress
+                return vkCreateInstance(&createInfo, nil, &rawInstance)
+              }
+            }
+          }
+        }
+      }
+
+      guard result == VK_SUCCESS, let instance = rawInstance else {
+        throw VulkanError.vkCallFailed(function: "vkCreateInstance", code: result.rawValue)
+      }
+      return instance
+    }
+
+    private static func enumeratePhysicalDevices(
+      instance: VkInstance
+    ) throws -> [DeviceCandidate] {
+      var count: UInt32 = 0
+      let countRes = vkEnumeratePhysicalDevices(instance, &count, nil)
+      guard countRes == VK_SUCCESS else {
+        throw VulkanError.vkCallFailed(
+          function: "vkEnumeratePhysicalDevices",
+          code: countRes.rawValue
+        )
+      }
+      guard count > 0 else {
+        throw VulkanError.noSuitableDevice
+      }
+
+      var rawDevices = [VkPhysicalDevice?](repeating: nil, count: Int(count))
+      let enumRes = vkEnumeratePhysicalDevices(instance, &count, &rawDevices)
+      guard enumRes == VK_SUCCESS else {
+        throw VulkanError.vkCallFailed(
+          function: "vkEnumeratePhysicalDevices",
+          code: enumRes.rawValue
+        )
+      }
+
+      var results: [(VkPhysicalDevice, VulkanPhysicalDeviceInfo, Int)] = []
+      for (index, maybeDev) in rawDevices.enumerated() {
+        guard let phys = maybeDev else { continue }
+        if let inspected = inspectPhysicalDevice(phys, index: index) {
+          results.append(inspected)
+        }
+      }
+      return results
+    }
+
+    private static func inspectPhysicalDevice(
+      _ phys: VkPhysicalDevice,
+      index: Int
+    ) -> (VkPhysicalDevice, VulkanPhysicalDeviceInfo, Int)? {
+      // キューファミリ調査（Compute 必須、専用 Transfer は任意）
+      var qCount: UInt32 = 0
+      vkGetPhysicalDeviceQueueFamilyProperties(phys, &qCount, nil)
+      guard qCount > 0 else { return nil }
+      var qProps = Array(repeating: VkQueueFamilyProperties(), count: Int(qCount))
+      vkGetPhysicalDeviceQueueFamilyProperties(phys, &qCount, &qProps)
+
+      var computeFamily: UInt32?
+      var dedicatedTransferFamily: UInt32?
+      for (i, q) in qProps.enumerated() where q.queueCount > 0 {
+        let hasCompute = (q.queueFlags & VK_QUEUE_COMPUTE_BIT.rawValue) != 0
+        let hasTransfer = (q.queueFlags & VK_QUEUE_TRANSFER_BIT.rawValue) != 0
+        let hasGraphics = (q.queueFlags & VK_QUEUE_GRAPHICS_BIT.rawValue) != 0
+        if hasCompute && computeFamily == nil {
+          computeFamily = UInt32(i)
+        }
+        if hasTransfer && !hasGraphics && !hasCompute && dedicatedTransferFamily == nil {
+          dedicatedTransferFamily = UInt32(i)
+        }
+      }
+      guard let computeIdx = computeFamily else { return nil }
+
+      // デバイス基本プロパティ + Subgroup プロパティ（Vulkan 1.1+ pNext チェーン）
+      var subgroupProps = VkPhysicalDeviceSubgroupProperties()
+      subgroupProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES
+      var props2 = VkPhysicalDeviceProperties2()
+      props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
+      withUnsafeMutablePointer(to: &subgroupProps) { sgPtr in
+        props2.pNext = UnsafeMutableRawPointer(sgPtr)
+        vkGetPhysicalDeviceProperties2(phys, &props2)
+      }
+      let baseProps = props2.properties
+      let devName = cString(from: baseProps.deviceName)
+      let apiMajor = amatsubame_vk_api_version_major(baseProps.apiVersion)
+      let apiMinor = amatsubame_vk_api_version_minor(baseProps.apiVersion)
+      let apiPatch = amatsubame_vk_api_version_patch(baseProps.apiVersion)
+      let apiString = "\(apiMajor).\(apiMinor).\(apiPatch)"
+
+      // デバイス拡張機能の列挙
+      var extCount: UInt32 = 0
+      var extensions: Set<String> = []
+      if vkEnumerateDeviceExtensionProperties(phys, nil, &extCount, nil) == VK_SUCCESS,
+        extCount > 0
+      {
+        var extProps = Array(repeating: VkExtensionProperties(), count: Int(extCount))
+        if vkEnumerateDeviceExtensionProperties(phys, nil, &extCount, &extProps) == VK_SUCCESS {
+          for ext in extProps {
+            extensions.insert(cString(from: ext.extensionName))
+          }
+        }
+      }
+
+      // VRAM 容量（DEVICE_LOCAL ヒープの合計）
+      var memProps = VkPhysicalDeviceMemoryProperties()
+      vkGetPhysicalDeviceMemoryProperties(phys, &memProps)
+      let vramBytes: UInt64 = withUnsafeBytes(of: memProps.memoryHeaps) { raw in
+        let heaps = raw.bindMemory(to: VkMemoryHeap.self)
+        var total: UInt64 = 0
+        for i in 0..<Int(memProps.memoryHeapCount) {
+          if (heaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT.rawValue) != 0 {
+            total &+= UInt64(heaps[i].size)
+          }
+        }
+        return total
+      }
+
+      let supportsFloat16 =
+        extensions.contains("VK_KHR_shader_float16_int8")
+        || apiMajor > 1
+        || (apiMajor == 1 && apiMinor >= 2)
+      let supportsBFloat16 = extensions.contains("VK_KHR_shader_bfloat16")
+      let supportsCoopMatrix = extensions.contains("VK_KHR_cooperative_matrix")
+      let supportsFloat8 = extensions.contains("VK_EXT_shader_float8")
+      let supportsFloat4 = false
+
+      // 将来のネイティブ FP4（Blackwell 世代等）対応時に .nativeFP4 判定を追加する。
+      let maxTier: KernelTier
+      if supportsFloat8 {
+        maxTier = .nativeFP8
+      } else if supportsCoopMatrix {
+        maxTier = .cooperativeMatrix
+      } else {
+        maxTier = .baselineCompute
+      }
+
+      let (typeString, baseScore): (String, Int)
+      switch baseProps.deviceType {
+      case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
+        typeString = "discrete_gpu"
+        baseScore = 1000
+      case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
+        typeString = "integrated_gpu"
+        baseScore = 500
+      case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
+        typeString = "virtual_gpu"
+        baseScore = 200
+      case VK_PHYSICAL_DEVICE_TYPE_CPU:
+        typeString = "cpu"
+        baseScore = 100
+      default:
+        typeString = "other"
+        baseScore = 10
+      }
+
+      let caps = DeviceCapabilities(
+        deviceName: devName,
+        vramBytes: vramBytes,
+        maxKernelTier: maxTier,
+        subgroupSize: max(subgroupProps.subgroupSize, 1),
+        supportsFloat16: supportsFloat16,
+        supportsBFloat16: supportsBFloat16,
+        supportsCooperativeMatrix: supportsCoopMatrix,
+        supportsFloat8: supportsFloat8,
+        supportsFloat4: supportsFloat4
+      )
+
+      let info = VulkanPhysicalDeviceInfo(
+        index: index,
+        deviceName: devName,
+        deviceType: typeString,
+        apiVersion: apiString,
+        vendorID: baseProps.vendorID,
+        deviceID: baseProps.deviceID,
+        capabilities: caps,
+        supportedExtensions: extensions,
+        computeQueueFamilyIndex: computeIdx,
+        transferQueueFamilyIndex: dedicatedTransferFamily
+      )
+
+      return (phys, info, baseScore)
+    }
+
+    private static func selectDevice(
+      from candidates: [DeviceCandidate],
+      preference: VulkanDevicePreference
+    ) -> DeviceCandidate? {
+      switch preference {
+      case .automatic:
+        return candidates.max { lhs, rhs in
+          if lhs.score != rhs.score {
+            return lhs.score < rhs.score
+          }
+          return lhs.info.capabilities.vramBytes < rhs.info.capabilities.vramBytes
+        }
+      case .deviceIndex(let targetIdx):
+        return candidates.first { $0.info.index == targetIdx }
+      case .nameContains(let needle):
+        let lowered = needle.lowercased()
+        return candidates.first { $0.info.deviceName.lowercased().contains(lowered) }
+      }
+    }
+
+    private static func createLogicalDevice(
+      physicalDevice: VkPhysicalDevice,
+      computeQueueFamilyIndex: UInt32
+    ) throws -> VkDevice {
+      var queuePriority: Float = 1.0
+      var rawDevice: VkDevice?
+      let result: VkResult = withUnsafePointer(to: &queuePriority) { prioPtr in
+        var queueCreateInfo = VkDeviceQueueCreateInfo()
+        queueCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
+        queueCreateInfo.queueFamilyIndex = computeQueueFamilyIndex
+        queueCreateInfo.queueCount = 1
+        queueCreateInfo.pQueuePriorities = prioPtr
+
+        return withUnsafePointer(to: &queueCreateInfo) { qPtr in
+          var deviceCreateInfo = VkDeviceCreateInfo()
+          deviceCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
+          deviceCreateInfo.queueCreateInfoCount = 1
+          deviceCreateInfo.pQueueCreateInfos = qPtr
+          return vkCreateDevice(physicalDevice, &deviceCreateInfo, nil, &rawDevice)
+        }
+      }
+
+      guard result == VK_SUCCESS, let device = rawDevice else {
+        throw VulkanError.vkCallFailed(function: "vkCreateDevice", code: result.rawValue)
+      }
+      return device
+    }
+
+    private static func cString<T>(from tuple: T) -> String {
+      withUnsafeBytes(of: tuple) { raw in
+        let bytes = raw.prefix { $0 != 0 }
+        return String(decoding: bytes, as: UTF8.self)
+      }
+    }
+  }
+
+#else
+
+  // macOS や Vulkan SDK 未導入環境でもパッケージ全体がビルドできるよう提供するフォールバックスタブ。
+  public final class VulkanDevice: @unchecked Sendable {
+    public static let backendTag = "vulkan"
+    public static let isSupportedPlatform = false
+
+    public let capabilities: DeviceCapabilities
+    public let deviceInfo: VulkanPhysicalDeviceInfo
+    public let validationEnabled: Bool
+
+    public init(
+      preference: VulkanDevicePreference = .automatic,
+      enableValidation: Bool? = nil
+    ) throws {
+      throw VulkanError.unavailableOnPlatform(
+        reason: "CVulkan system library is not linked on this target platform."
+      )
+    }
+
+    public func allocateBuffer(bytes: Int, usage: BufferUsage) throws -> DeviceBuffer {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func releaseBuffer(_ buffer: DeviceBuffer) {}
+
+    public func upload(
+      _ data: UnsafeRawBufferPointer,
+      to buffer: DeviceBuffer,
+      offset: Int
+    ) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func download(
+      from buffer: DeviceBuffer,
+      offset: Int,
+      into dest: UnsafeMutableRawBufferPointer
+    ) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+  }
+
+#endif
