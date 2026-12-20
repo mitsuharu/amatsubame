@@ -36,21 +36,35 @@ public enum Qwen4GGUFNameMapper {
 
     switch suffix {
     case "hc_attn_norm.weight": return "\(prefix).attn_hyper_connection.hc_norm.weight"
+    case "hc_attn_down.weight":
+      return "\(prefix).attn_hyper_connection.input_mix_weight_down.weight"
     case "hc_attn_up.weight": return "\(prefix).attn_hyper_connection.input_mix_weight_up.weight"
+    case "hc_attn_inject.weight":
+      return "\(prefix).attn_hyper_connection.block_inject_weight.weight"
     case "hc_ffn_norm.weight": return "\(prefix).mlp_hyper_connection.hc_norm.weight"
+    case "hc_ffn_down.weight": return "\(prefix).mlp_hyper_connection.input_mix_weight_down.weight"
     case "hc_ffn_up.weight": return "\(prefix).mlp_hyper_connection.input_mix_weight_up.weight"
+    case "hc_ffn_inject.weight": return "\(prefix).mlp_hyper_connection.block_inject_weight.weight"
     case "attn_q.weight": return "\(prefix).self_attn.q_proj.weight"
     case "attn_k.weight": return "\(prefix).self_attn.k_proj.weight"
     case "attn_v.weight": return "\(prefix).self_attn.v_proj.weight"
     case "attn_output.weight": return "\(prefix).self_attn.o_proj.weight"
     case "attn_q_norm.weight": return "\(prefix).self_attn.q_norm.weight"
     case "attn_k_norm.weight": return "\(prefix).self_attn.k_norm.weight"
+    case "indexer.q_norm.weight": return "\(prefix).self_attn.indexer.q_layernorm.weight"
+    case "indexer.k_norm.weight": return "\(prefix).self_attn.indexer.k_layernorm.weight"
+    case "attn_qkv.weight": return "\(prefix).linear_attn.in_proj_qkv.weight"
+    case "attn_gate.weight": return "\(prefix).linear_attn.in_proj_z.weight"
+    case "ssm_beta.weight": return "\(prefix).linear_attn.in_proj_b.weight"
+    case "ssm_alpha.weight": return "\(prefix).linear_attn.in_proj_a.weight"
     case "ssm_conv1d.weight": return "\(prefix).linear_attn.conv1d.weight"
     case "ssm_dt.bias": return "\(prefix).linear_attn.dt_bias"
     case "ssm_a": return "\(prefix).linear_attn.A_log"
     case "ssm_norm.weight": return "\(prefix).linear_attn.norm.weight"
     case "ssm_out.weight": return "\(prefix).linear_attn.out_proj.weight"
     case "ffn_gate_inp.weight": return "\(prefix).mlp.gate.weight"
+    case "ffn_gate_exps.weight": return "\(prefix).mlp.experts.gate_proj"
+    case "ffn_up_exps.weight": return "\(prefix).mlp.experts.up_proj"
     case "ffn_down_exps.weight": return "\(prefix).mlp.experts.down_proj"
     case "ffn_gate_shexp.weight": return "\(prefix).mlp.shared_expert.gate_proj.weight"
     case "ffn_up_shexp.weight": return "\(prefix).mlp.shared_expert.up_proj.weight"
@@ -64,28 +78,40 @@ public enum Qwen4GGUFNameMapper {
     case "ple_conv1d.weight": return "\(prefix).ple.conv1d.weight"
     default:
       // 結合テンソル（hc_attn_down_inject, attn_qkv_gate, ssm_beta_alpha 等）は
-      // プレフィックス付きの明確な論理名で保持する。
+      // プレフィックス付きの明確な論理名でも参照しつつ、GGUFWeightStore がゼロコピー仮想スライスを提供する。
       return "\(prefix).gguf.\(suffix)"
     }
   }
 }
 
 // 1 つ以上の GGUF ファイル（分割 GGUF や別添 --ple Engram ファイルを含む）を統合する WeightStore。
+// 実モデル（unsloth/Qwen4-35B-A3B-GGUF）の結合テンソル（hc_*_down_inject, attn_qkv_gate, ssm_beta_alpha）は
+// mmap バイト列に対するゼロコピー仮想スライスとして公開し、PLE ハッシュ定数メタデータも論理テンソルとして提供する。
 public final class GGUFWeightStore: WeightStore {
+  private enum EntrySource: Sendable {
+    case fileSlice(fileIndex: Int, rawName: String, byteSubrange: Range<Int>?)
+    case concatenated([(fileIndex: Int, rawName: String)])
+    case syntheticData(Data)
+  }
+
   public let files: [GGUFFile]
   public let tensorNames: [String]
   public let metadata: [String: GGUFMetadataValue]
+  public let usesGGUFFoldedWeights: Bool
 
-  private let lookupTable: [String: (fileIndex: Int, rawName: String, meta: TensorMetadata)]
+  private let lookupTable: [String: (source: EntrySource, meta: TensorMetadata)]
 
   public init(urls: [URL], mapQwen4Names: Bool = true) throws {
     guard !urls.isEmpty else {
       throw WeightsError.noWeightsFound(path: "<empty GGUF file list>")
     }
+    self.usesGGUFFoldedWeights = mapQwen4Names
+
     var loadedFiles: [GGUFFile] = []
     loadedFiles.reserveCapacity(urls.count)
     var mergedMeta: [String: GGUFMetadataValue] = [:]
-    var table: [String: (Int, String, TensorMetadata)] = [:]
+    var table: [String: (source: EntrySource, meta: TensorMetadata)] = [:]
+    var rawEntriesByName: [String: (fileIndex: Int, meta: TensorMetadata)] = [:]
 
     for (fileIndex, url) in urls.enumerated() {
       let file = try GGUFFile(contentsOf: url)
@@ -95,17 +121,182 @@ public final class GGUFWeightStore: WeightStore {
       }
       for rawName in file.tensorNames {
         guard let rawMeta = file.metadata(for: rawName) else { continue }
+        rawEntriesByName[rawName] = (fileIndex, rawMeta)
         let logicalName =
           mapQwen4Names ? Qwen4GGUFNameMapper.canonicalName(forGGUFName: rawName) : rawName
+        let normalizedShape =
+          mapQwen4Names
+          ? Self.normalizedShape(forLogicalName: logicalName, rawShape: rawMeta.shape)
+          : rawMeta.shape
         let normalizedMeta = TensorMetadata(
           name: logicalName,
-          shape: rawMeta.shape,
+          shape: normalizedShape,
           quantFormat: rawMeta.quantFormat,
           byteOffset: rawMeta.byteOffset,
           byteLength: rawMeta.byteLength,
           shardName: rawMeta.shardName
         )
-        table[logicalName] = (fileIndex, rawName, normalizedMeta)
+        table[logicalName] = (
+          .fileSlice(fileIndex: fileIndex, rawName: rawName, byteSubrange: nil),
+          normalizedMeta
+        )
+      }
+    }
+
+    if mapQwen4Names {
+      let arch = mergedMeta["general.architecture"]?.stringValue ?? "qwen4exp"
+      let hcCount = mergedMeta["\(arch).hyper_connection.count"]?.intValue ?? 4
+      let hcLowrank = mergedMeta["\(arch).hyper_connection.low_rank"]?.intValue ?? 256
+      let ssmKeyDim =
+        (mergedMeta["\(arch).ssm.group_count"]?.intValue ?? 16)
+        * (mergedMeta["\(arch).ssm.state_size"]?.intValue ?? 128)
+      let ssmValDim = mergedMeta["\(arch).ssm.inner_size"]?.intValue ?? 4096
+      let ssmQKVDim = ssmKeyDim * 2 + ssmValDim
+      let ssmVHeads = mergedMeta["\(arch).ssm.time_step_rank"]?.intValue ?? 32
+
+      // 1. 結合テンソルのゼロコピー行スライス展開（hc_*_down_inject, attn_qkv_gate, ssm_beta_alpha）
+      for (rawName, entry) in rawEntriesByName {
+        guard rawName.hasPrefix("blk.") else { continue }
+        let rest = rawName.dropFirst(4)
+        guard let dotIdx = rest.firstIndex(of: "."),
+          let layerIdx = Int(rest[..<dotIdx])
+        else { continue }
+        let suffix = String(rest[rest.index(after: dotIdx)...])
+        let prefix = "model.language_model.layers.\(layerIdx)"
+
+        func registerRowSplit(
+          firstName: String,
+          firstRows: Int,
+          secondName: String,
+          secondRows: Int
+        ) throws {
+          guard entry.meta.shape.rank == 2,
+            entry.meta.shape.dimensions[0] == firstRows + secondRows
+          else { return }
+          let cols = entry.meta.shape.dimensions[1]
+          let rowBytes = try entry.meta.quantFormat.byteCount(forElementCount: cols)
+          let firstBytes = firstRows * rowBytes
+          let secondBytes = secondRows * rowBytes
+          guard firstBytes + secondBytes <= entry.meta.byteLength else { return }
+
+          let firstMeta = TensorMetadata(
+            name: firstName,
+            shape: try TensorShape([firstRows, cols]),
+            quantFormat: entry.meta.quantFormat,
+            byteOffset: entry.meta.byteOffset,
+            byteLength: firstBytes,
+            shardName: entry.meta.shardName
+          )
+          let secondMeta = TensorMetadata(
+            name: secondName,
+            shape: try TensorShape([secondRows, cols]),
+            quantFormat: entry.meta.quantFormat,
+            byteOffset: entry.meta.byteOffset + firstBytes,
+            byteLength: secondBytes,
+            shardName: entry.meta.shardName
+          )
+          table[firstName] = (
+            .fileSlice(fileIndex: entry.fileIndex, rawName: rawName, byteSubrange: 0..<firstBytes),
+            firstMeta
+          )
+          table[secondName] = (
+            .fileSlice(
+              fileIndex: entry.fileIndex,
+              rawName: rawName,
+              byteSubrange: firstBytes..<(firstBytes + secondBytes)
+            ),
+            secondMeta
+          )
+        }
+
+        switch suffix {
+        case "hc_attn_down_inject.weight":
+          try registerRowSplit(
+            firstName: "\(prefix).attn_hyper_connection.input_mix_weight_down.weight",
+            firstRows: hcLowrank,
+            secondName: "\(prefix).attn_hyper_connection.block_inject_weight.weight",
+            secondRows: hcCount
+          )
+        case "hc_ffn_down_inject.weight":
+          try registerRowSplit(
+            firstName: "\(prefix).mlp_hyper_connection.input_mix_weight_down.weight",
+            firstRows: hcLowrank,
+            secondName: "\(prefix).mlp_hyper_connection.block_inject_weight.weight",
+            secondRows: hcCount
+          )
+        case "attn_qkv_gate.weight":
+          try registerRowSplit(
+            firstName: "\(prefix).linear_attn.in_proj_qkv.weight",
+            firstRows: ssmQKVDim,
+            secondName: "\(prefix).linear_attn.in_proj_z.weight",
+            secondRows: ssmValDim
+          )
+        case "ssm_beta_alpha.weight":
+          try registerRowSplit(
+            firstName: "\(prefix).linear_attn.in_proj_b.weight",
+            firstRows: ssmVHeads,
+            secondName: "\(prefix).linear_attn.in_proj_a.weight",
+            secondRows: ssmVHeads
+          )
+        case "indexer.q_proj.weight":
+          // indexer.q_proj + indexer.k_proj を連結した仮想 index_qk_proj.weight を登録する
+          let kRaw = "blk.\(layerIdx).indexer.k_proj.weight"
+          if let kEntry = rawEntriesByName[kRaw],
+            entry.meta.quantFormat == kEntry.meta.quantFormat,
+            entry.meta.shape.rank == 2,
+            kEntry.meta.shape.rank == 2,
+            entry.meta.shape.dimensions[1] == kEntry.meta.shape.dimensions[1]
+          {
+            let totalRows = entry.meta.shape.dimensions[0] + kEntry.meta.shape.dimensions[0]
+            let cols = entry.meta.shape.dimensions[1]
+            let fusedName = "\(prefix).self_attn.indexer.index_qk_proj.weight"
+            let fusedMeta = TensorMetadata(
+              name: fusedName,
+              shape: try TensorShape([totalRows, cols]),
+              quantFormat: entry.meta.quantFormat,
+              byteOffset: 0,
+              byteLength: entry.meta.byteLength + kEntry.meta.byteLength,
+              shardName: entry.meta.shardName
+            )
+            table[fusedName] = (
+              .concatenated([(entry.fileIndex, rawName), (kEntry.fileIndex, kRaw)]),
+              fusedMeta
+            )
+          }
+        default:
+          break
+        }
+      }
+
+      // 2. GGUF メタデータ内の PLE N-gram ハッシュ定数配列を論理 Int64 テンソルとして公開する
+      let pleLayerIndices =
+        mergedMeta["\(arch).ple.layers"]?.int64ArrayValue?.map(Int.init) ?? [1]
+      if let mults = mergedMeta["\(arch).ple.layer_multipliers"]?.int64ArrayValue,
+        let vocabs = mergedMeta["\(arch).ple.head_vocab_sizes"]?.int64ArrayValue,
+        let offsets = mergedMeta["\(arch).ple.head_offsets"]?.int64ArrayValue
+      {
+        func encodeInt64Tensor(_ name: String, _ values: [Int64]) throws {
+          var bytes = Data()
+          bytes.reserveCapacity(values.count * 8)
+          for v in values {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { bytes.append(contentsOf: $0) }
+          }
+          let meta = TensorMetadata(
+            name: name,
+            shape: try TensorShape([values.count]),
+            quantFormat: .none(.int64),
+            byteOffset: 0,
+            byteLength: bytes.count
+          )
+          table[name] = (.syntheticData(bytes), meta)
+        }
+        for pleLayer in pleLayerIndices {
+          let embPrefix = "model.language_model.layers.\(pleLayer).ple.ple_embedding"
+          try encodeInt64Tensor("\(embPrefix).layer_multipliers", mults)
+          try encodeInt64Tensor("\(embPrefix).ngram_heads_vocab_sizes", vocabs)
+          try encodeInt64Tensor("\(embPrefix).ngram_heads_offsets", offsets)
+        }
       }
     }
 
@@ -138,6 +329,51 @@ public final class GGUFWeightStore: WeightStore {
     guard let entry = lookupTable[name] else {
       throw WeightsError.tensorNotFound(name)
     }
-    return try files[entry.fileIndex].withTensorBytes(for: entry.rawName, body)
+    switch entry.source {
+    case .fileSlice(let fileIndex, let rawName, let subrange):
+      return try files[fileIndex].withTensorBytes(for: rawName) { fullRaw in
+        guard let subrange else {
+          return try body(fullRaw)
+        }
+        let slice = UnsafeRawBufferPointer(rebasing: fullRaw[subrange])
+        return try body(slice)
+      }
+
+    case .concatenated(let parts):
+      var combined = Data()
+      combined.reserveCapacity(entry.meta.byteLength)
+      for (fileIndex, rawName) in parts {
+        try files[fileIndex].withTensorBytes(for: rawName) { raw in
+          if let base = raw.baseAddress {
+            combined.append(base.assumingMemoryBound(to: UInt8.self), count: raw.count)
+          }
+        }
+      }
+      return try combined.withUnsafeBytes(body)
+
+    case .syntheticData(let data):
+      return try data.withUnsafeBytes(body)
+    }
+  }
+
+  private static func normalizedShape(
+    forLogicalName name: String,
+    rawShape: TensorShape
+  ) -> TensorShape {
+    // GGUF の 2D Conv1D 重み [C, K] を Safetensors 規約の [C, 1, K] へ正規化する
+    if name.hasSuffix(".linear_attn.conv1d.weight") || name.hasSuffix(".ple.conv1d.weight"),
+      rawShape.rank == 2,
+      let normalized = try? TensorShape([rawShape.dimensions[0], 1, rawShape.dimensions[1]])
+    {
+      return normalized
+    }
+    // GGUF の 1D shared_expert_gate [H] を [1, H] へ正規化する
+    if name.hasSuffix(".mlp.shared_expert_gate.weight"),
+      rawShape.rank == 1,
+      let normalized = try? TensorShape([1, rawShape.dimensions[0]])
+    {
+      return normalized
+    }
+    return rawShape
   }
 }

@@ -69,6 +69,7 @@ public struct Qwen4SparseAttention: Sendable {
   public let rotaryDim: Int
   public let ropeTheta: Double
   public let rmsNormEps: Float
+  public let normWeightOffset: Float
   public let indexerBudget: Int
   public let indexerCompressRatio: Int
 
@@ -95,6 +96,7 @@ public struct Qwen4SparseAttention: Sendable {
     self.rotaryDim = config.rotaryDim
     self.ropeTheta = ropeThetaOverride ?? config.ropeParameters.ropeTheta
     self.rmsNormEps = Float(config.rmsNormEps)
+    self.normWeightOffset = store.usesGGUFFoldedWeights ? 0.0 : 1.0
     self.indexerBudget = config.indexerBudget
     self.indexerCompressRatio = config.indexerCompressRatio
 
@@ -213,7 +215,7 @@ public struct Qwen4SparseAttention: Sendable {
       input: qUnnormed,
       weight: qNorm,
       eps: rmsNormEps,
-      weightOffset: 1.0,
+      weightOffset: normWeightOffset,
       groupSize: nil,
       output: qNormed
     )
@@ -224,7 +226,7 @@ public struct Qwen4SparseAttention: Sendable {
       input: kUnnormed,
       weight: kNorm,
       eps: rmsNormEps,
-      weightOffset: 1.0,
+      weightOffset: normWeightOffset,
       groupSize: nil,
       output: kNormed
     )

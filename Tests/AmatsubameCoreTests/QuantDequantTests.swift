@@ -111,4 +111,42 @@ struct QuantDequantTests {
     }
     #expect(abs(y6k[0] - 3.0) < 1e-4)
   }
+
+  @Test("IQ4_XS スーパーブロック展開が GGML ビット仕様（136B / 256要素）と一致する")
+  func iq4xsSuperBlockExact() throws {
+    // 136 バイト構成: d(2B) + scales_h(2B) + scales_l(4B) + qs(128B)
+    // d = 0.5, subblock 0: lo=2, hi=1 -> ls=18 -> dl = 0.5 * (18 - 32) = -7.0
+    // subblock 1: lo=5, hi=2 -> ls=37 -> dl = 0.5 * (37 - 32) = +2.5
+    // qs[0] = (15 << 4) | 0 -> y[0] = dl0 * (-127) = 889.0, y[16] = dl0 * (+113) = -791.0
+    // qs[16] = (8 << 4) | 8 -> y[32] = dl1 * (+1) = 2.5, y[48] = dl1 * (+1) = 2.5
+    var iq4xs = [UInt8](repeating: 0, count: 136)
+    let dHalf = Float16Bits(0.5).bitPattern
+    iq4xs[0] = UInt8(dHalf & 0xFF)
+    iq4xs[1] = UInt8(dHalf >> 8)
+    // scales_h: subblock 0 hi=1 (bits 0..1 = 0b01), subblock 1 hi=2 (bits 2..3 = 0b10) -> 0b1001 = 0x09
+    iq4xs[2] = 0x09
+    iq4xs[3] = 0x00
+    // scales_l[0]: subblock 0 lo=2 (low nibble), subblock 1 lo=5 (high nibble) -> (5 << 4) | 2 = 0x52
+    iq4xs[4] = 0x52
+    // qs は offset 8 から開始
+    iq4xs[8 + 0] = 0xF0
+    iq4xs[8 + 16] = 0x88
+
+    let y = try iq4xs.withUnsafeBytes { raw in
+      try GGMLDequantizer.dequantizeRow(bytes: raw, elementCount: 256, format: .ggmlIQ4XS)
+    }
+    #expect(y.count == 256)
+    #expect(abs(y[0] - 889.0) < 1e-3)
+    #expect(abs(y[16] - (-791.0)) < 1e-3)
+    #expect(abs(y[32] - 2.5) < 1e-4)
+    #expect(abs(y[48] - 2.5) < 1e-4)
+
+    // ブロック長不足はエラーを返す
+    #expect(throws: AmatsubameError.self) {
+      let shortBytes = [UInt8](repeating: 0, count: 100)
+      _ = try shortBytes.withUnsafeBytes { raw in
+        try GGMLDequantizer.dequantizeRow(bytes: raw, elementCount: 256, format: .ggmlIQ4XS)
+      }
+    }
+  }
 }

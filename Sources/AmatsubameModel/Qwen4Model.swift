@@ -98,11 +98,71 @@ public struct Qwen4ForwardOutput: Sendable {
   }
 }
 
+// トークン埋め込みテーブル。
+// 非量子化重み（Safetensors 等）はバックエンドへ常駐させ、
+// 量子化 GGUF（Q5_K / Q8_0 等）はホスト mmap から O(1) で必要行だけデクォンタイズして VRAM を節約する。
+public enum TokenEmbeddingTable: Sendable {
+  case deviceTensor(TensorView)
+  case hostQuantized(
+    store: any WeightStore,
+    tensorName: String,
+    vocabSize: Int,
+    hiddenSize: Int,
+    format: QuantFormat,
+    rowByteSize: Int
+  )
+
+  public func lookup(
+    tokenIds: [Int],
+    into output: TensorView,
+    backend: any ComputeBackend
+  ) throws {
+    switch self {
+    case .deviceTensor(let table):
+      try backend.embeddingLookup(table: table, tokenIds: tokenIds, output: output)
+    case .hostQuantized(
+      let store,
+      let tensorName,
+      let vocabSize,
+      let hiddenSize,
+      let format,
+      let rowByteSize
+    ):
+      var gathered = [Float](repeating: 0, count: tokenIds.count * hiddenSize)
+      try store.withTensorBytes(for: tensorName) { raw in
+        for (idx, tokenId) in tokenIds.enumerated() {
+          guard tokenId >= 0 && tokenId < vocabSize else {
+            throw ModelError.invalidInputShape(
+              component: "TokenEmbeddingTable.lookup",
+              expected: "0..<\(vocabSize)",
+              actual: "tokenId=\(tokenId)"
+            )
+          }
+          let byteStart = tokenId * rowByteSize
+          let rowRaw = UnsafeRawBufferPointer(rebasing: raw[byteStart..<(byteStart + rowByteSize)])
+          let rowFloats = try GGMLDequantizer.dequantizeRow(
+            bytes: rowRaw,
+            elementCount: hiddenSize,
+            format: format
+          )
+          let dstBase = idx * hiddenSize
+          for d in 0..<hiddenSize {
+            gathered[dstBase + d] = rowFloats[d]
+          }
+        }
+      }
+      try gathered.withUnsafeBytes { raw in
+        try backend.upload(raw, to: output.buffer, offset: output.byteOffset)
+      }
+    }
+  }
+}
+
 // Qwen4 テキスト推論デコーダ全体（Embed -> N 層 -> HyperConnectionMixer -> LM Head + 任意 MTP）。
 public struct Qwen4Model: Sendable {
   public let config: Qwen4Config
   public let backend: any ComputeBackend
-  public let embedTokens: TensorView
+  public let embedTokens: TokenEmbeddingTable
   public let layers: [Qwen4DecoderLayer]
   public let finalMixer: HyperConnection
   public let lmHead: MatrixWeightView
@@ -118,12 +178,37 @@ public struct Qwen4Model: Sendable {
     self.config = config
     self.backend = backend
 
-    self.embedTokens = try WeightLoader.loadTensor(
-      named: "model.language_model.embed_tokens.weight",
-      expectedShape: [config.vocabSize, config.hiddenSize],
-      from: store,
-      onto: backend
-    )
+    let embedKey = "model.language_model.embed_tokens.weight"
+    guard let embedMeta = store.metadata(for: embedKey) else {
+      throw ModelError.missingTensor(embedKey)
+    }
+    guard embedMeta.shape.dimensions == [config.vocabSize, config.hiddenSize] else {
+      throw ModelError.unexpectedTensorShape(
+        tensor: embedKey,
+        expected: [config.vocabSize, config.hiddenSize],
+        actual: embedMeta.shape.dimensions
+      )
+    }
+    if case .none = embedMeta.quantFormat {
+      self.embedTokens = .deviceTensor(
+        try WeightLoader.loadTensor(
+          named: embedKey,
+          expectedShape: [config.vocabSize, config.hiddenSize],
+          from: store,
+          onto: backend
+        )
+      )
+    } else {
+      let rowByteSize = try embedMeta.quantFormat.byteCount(forElementCount: config.hiddenSize)
+      self.embedTokens = .hostQuantized(
+        store: store,
+        tensorName: embedKey,
+        vocabSize: config.vocabSize,
+        hiddenSize: config.hiddenSize,
+        format: embedMeta.quantFormat,
+        rowByteSize: rowByteSize
+      )
+    }
 
     var loadedLayers: [Qwen4DecoderLayer] = []
     loadedLayers.reserveCapacity(config.numHiddenLayers)
@@ -243,7 +328,7 @@ public struct Qwen4Model: Sendable {
       shape: try TensorShape([seqLen, config.hiddenSize])
     )
     defer { backend.release(embeds.buffer) }
-    try backend.embeddingLookup(table: embedTokens, tokenIds: inputIds, output: embeds)
+    try embedTokens.lookup(tokenIds: inputIds, into: embeds, backend: backend)
 
     var hiddenStates = try HyperConnection.expandStreams(
       embeddings: embeds,

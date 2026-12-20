@@ -20,10 +20,10 @@ private func maxAbsDiff(_ lhs: [Float], _ rhs: [Float]) -> Float {
   return best
 }
 
-@Suite("Vulkan Q5_K & Q6_K K-Quant Linear Parity Tests (UD-Q4_K_XL Complete)")
+@Suite("Vulkan Q5_K, Q6_K & IQ4_XS Quant Linear Parity Tests (UD-Q4_K_M / XL)")
 struct VulkanKQuantTests {
   @Test(
-    "Vulkan Q5_K and Q6_K Linear kernels match CPUBackend with non-zero byte offsets",
+    "Vulkan Q5_K, Q6_K and IQ4_XS Linear kernels match CPUBackend with non-zero byte offsets",
     .enabled(if: isKQuantVulkanEnabled())
   )
   func testQ5KAndQ6KLinearParity() throws {
@@ -77,6 +77,23 @@ struct VulkanKQuantTests {
       q6kBytes[base + 209] = UInt8(dBits >> 8)
     }
 
+    // 3. IQ4_XS（136 バイト / 256 要素）
+    var iq4xsBytes = [UInt8](repeating: 0, count: outFeatures * 136)
+    for o in 0..<outFeatures {
+      let base = o * 136
+      let dBits = Float16Bits(0.015 + Float(o % 4) * 0.004).bitPattern
+      iq4xsBytes[base] = UInt8(dBits & 0xFF)
+      iq4xsBytes[base + 1] = UInt8(dBits >> 8)
+      iq4xsBytes[base + 2] = UInt8((o * 17 + 5) & 0xFF)
+      iq4xsBytes[base + 3] = UInt8((o * 23 + 9) & 0xFF)
+      for s in 0..<4 {
+        iq4xsBytes[base + 4 + s] = UInt8((o * 11 + s * 19 + 3) & 0xFF)
+      }
+      for q in 0..<128 {
+        iq4xsBytes[base + 8 + q] = UInt8((o * 13 + q * 7) & 0xFF)
+      }
+    }
+
     let cpuX = try cpu.uploadFloat32(xVals, shape: xShape)
     let gpuX = try gpu.uploadFloat32(xVals, shape: xShape)
     let cpuY = try cpu.allocateTensor(shape: yShape)
@@ -91,6 +108,7 @@ struct VulkanKQuantTests {
     for (format, bytes): (QuantFormat, [UInt8]) in [
       (.ggmlQ5K, q5kBytes),
       (.ggmlQ6K, q6kBytes),
+      (.ggmlIQ4XS, iq4xsBytes),
     ] {
       // 非アラインの任意オフセット（18 バイト）でも正確に動作することを確認
       let prefixPad = 18
@@ -136,5 +154,6 @@ struct VulkanKQuantTests {
     let stats = gpu.dispatcher.dispatchStats()
     #expect((stats[.baselineQ5K] ?? 0) >= 1)
     #expect((stats[.baselineQ6K] ?? 0) >= 1)
+    #expect((stats[.baselineIQ4XS] ?? 0) >= 1)
   }
 }

@@ -336,7 +336,7 @@ import Foundation
           groupCountZ: groupsZ
         )
 
-      case .baselineQ80, .baselineIQ4NL, .baselineQ4K, .baselineQ5K, .baselineQ6K:
+      case .baselineQ80, .baselineIQ4NL, .baselineIQ4XS, .baselineQ4K, .baselineQ5K, .baselineQ6K:
         struct LinearQuantPC {
           let rows: UInt32
           let outFeatures: UInt32
@@ -806,6 +806,7 @@ import Foundation
       numVHeads: Int,
       headKDim: Int,
       headVDim: Int,
+      tiledKeyHeads: Bool,
       state: TensorView,
       output: TensorView
     ) throws {
@@ -835,6 +836,7 @@ import Foundation
         let headKDim: UInt32
         let headVDim: UInt32
         let qScale: Float
+        let tiledKeyHeads: UInt32
       }
       let pipe = try pipelines.pipeline(
         named: "gated_deltanet_step",
@@ -847,7 +849,8 @@ import Foundation
         numVHeads: UInt32(numVHeads),
         headKDim: UInt32(headKDim),
         headVDim: UInt32(headVDim),
-        qScale: 1.0 / sqrtf(Float(headKDim))
+        qScale: 1.0 / sqrtf(Float(headKDim)),
+        tiledKeyHeads: tiledKeyHeads ? 1 : 0
       )
       try pipe.dispatch(
         buffers: [

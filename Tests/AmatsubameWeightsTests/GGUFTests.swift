@@ -108,4 +108,164 @@ struct GGUFTests {
       _ = try GGUFFile(contentsOf: tinyURL)
     }
   }
+
+  @Test("実モデル qwen4exp の融合テンソル行スライス・分割 MoE・仮想 PLE 定数・設定抽出が動作する")
+  func qwen4ExpFusedSlicingAndConfigExtraction() throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    func encodeF32(_ values: [Float]) -> Data {
+      Data(
+        values.flatMap { v -> [UInt8] in
+          let b = v.bitPattern.littleEndian
+          return [
+            UInt8(b & 0xFF), UInt8((b >> 8) & 0xFF),
+            UInt8((b >> 16) & 0xFF), UInt8((b >> 24) & 0xFF),
+          ]
+        }
+      )
+    }
+
+    let url = dir.appendingPathComponent("qwen4exp-real-schema.gguf")
+    // hc_count=2, hc_lowrank=3, hidden=4 -> hcWidth=8
+    // hc_attn_down_inject: [3 + 2, 8] = [5, 8]
+    let hcDownInject: [Float] = (0..<(5 * 8)).map { Float($0) }
+    // ssm_beta_alpha: [4 + 4, 4] = [8, 4] (numVHeads=4, hidden=4)
+    let betaAlpha: [Float] = (0..<(8 * 4)).map { Float($0 + 100) }
+    // attn_qkv_gate: [12 + 4, 4] = [16, 4] (keyDim=4 -> convDim=12, valueDim=4)
+    let qkvGate: [Float] = (0..<(16 * 4)).map { Float($0 + 200) }
+    // indexer q_proj [4, 4] + k_proj [2, 4] -> index_qk_proj [6, 4]
+    let idxQ: [Float] = (0..<(4 * 4)).map { Float($0 + 1) }
+    let idxK: [Float] = (0..<(2 * 4)).map { Float($0 + 50) }
+
+    try GGUFWriter.write(
+      entries: [
+        try GGUFWriteEntry(
+          name: "blk.0.hc_attn_down_inject.weight",
+          shape: try TensorShape([5, 8]),
+          quantFormat: .none(.float32),
+          data: encodeF32(hcDownInject)
+        ),
+        try GGUFWriteEntry(
+          name: "blk.0.ssm_beta_alpha.weight",
+          shape: try TensorShape([8, 4]),
+          quantFormat: .none(.float32),
+          data: encodeF32(betaAlpha)
+        ),
+        try GGUFWriteEntry(
+          name: "blk.0.attn_qkv_gate.weight",
+          shape: try TensorShape([16, 4]),
+          quantFormat: .none(.float32),
+          data: encodeF32(qkvGate)
+        ),
+        try GGUFWriteEntry(
+          name: "blk.0.ffn_gate_exps.weight",
+          shape: try TensorShape([2, 4, 4]),
+          quantFormat: .none(.float32),
+          data: encodeF32([Float](repeating: 1.5, count: 32))
+        ),
+        try GGUFWriteEntry(
+          name: "blk.0.ffn_up_exps.weight",
+          shape: try TensorShape([2, 4, 4]),
+          quantFormat: .none(.float32),
+          data: encodeF32([Float](repeating: 2.5, count: 32))
+        ),
+        try GGUFWriteEntry(
+          name: "blk.1.indexer.q_proj.weight",
+          shape: try TensorShape([4, 4]),
+          quantFormat: .none(.float32),
+          data: encodeF32(idxQ)
+        ),
+        try GGUFWriteEntry(
+          name: "blk.1.indexer.k_proj.weight",
+          shape: try TensorShape([2, 4]),
+          quantFormat: .none(.float32),
+          data: encodeF32(idxK)
+        ),
+      ],
+      metadata: [
+        ("general.architecture", .string("qwen4exp")),
+        ("qwen4exp.embedding_length", .uint32(4)),
+        ("qwen4exp.block_count", .uint32(3)),
+        ("qwen4exp.nextn_predict_layers", .uint32(1)),
+        ("qwen4exp.vocab_size", .uint32(64)),
+        ("qwen4exp.hyper_connection.count", .uint32(2)),
+        ("qwen4exp.hyper_connection.low_rank", .uint32(3)),
+        ("qwen4exp.ssm.state_size", .uint32(2)),
+        ("qwen4exp.ssm.group_count", .uint32(2)),
+        ("qwen4exp.ssm.time_step_rank", .uint32(4)),
+        ("qwen4exp.ssm.inner_size", .uint32(4)),
+        ("qwen4exp.attention.recurrent_layers", .array([.bool(true), .bool(false)])),
+        ("qwen4exp.ple.layers", .array([.uint32(1)])),
+        ("qwen4exp.ple.ngram_size", .uint32(3)),
+        ("qwen4exp.ple.heads_per_ngram", .uint32(2)),
+        ("qwen4exp.ple.layer_multipliers", .array([.uint64(11), .uint64(13), .uint64(17)])),
+        (
+          "qwen4exp.ple.head_vocab_sizes",
+          .array([.uint64(101), .uint64(103), .uint64(107), .uint64(109)])
+        ),
+        (
+          "qwen4exp.ple.head_offsets",
+          .array([.uint64(0), .uint64(101), .uint64(204), .uint64(311)])
+        ),
+      ],
+      to: url
+    )
+
+    let store = try GGUFWeightStore(url: url)
+    #expect(store.usesGGUFFoldedWeights)
+
+    // 1. GGUFConfigExtractor が nextn_predict_layers を差し引き ple.layers を 1-based に変換する
+    let config = try GGUFConfigExtractor.extract(from: store)
+    #expect(config.numHiddenLayers == 2)
+    #expect(config.layerTypes == [.linearAttention, .fullAttention])
+    #expect(config.pleLayerIds == [2])
+
+    // 2. hc_attn_down_inject のゼロコピー行スライス検証
+    let downVals = try store.loadFloat32(
+      for: "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight"
+    )
+    let injectVals = try store.loadFloat32(
+      for: "model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight"
+    )
+    #expect(downVals == Array(hcDownInject[0..<(3 * 8)]))
+    #expect(injectVals == Array(hcDownInject[(3 * 8)..<(5 * 8)]))
+
+    // 3. ssm_beta_alpha と attn_qkv_gate のゼロコピー行スライス検証
+    let betaVals = try store.loadFloat32(
+      for: "model.language_model.layers.0.linear_attn.in_proj_b.weight")
+    let alphaVals = try store.loadFloat32(
+      for: "model.language_model.layers.0.linear_attn.in_proj_a.weight")
+    #expect(betaVals == Array(betaAlpha[0..<(4 * 4)]))
+    #expect(alphaVals == Array(betaAlpha[(4 * 4)..<(8 * 4)]))
+
+    let qkvVals = try store.loadFloat32(
+      for: "model.language_model.layers.0.linear_attn.in_proj_qkv.weight")
+    let zVals = try store.loadFloat32(
+      for: "model.language_model.layers.0.linear_attn.in_proj_z.weight")
+    #expect(qkvVals == Array(qkvGate[0..<(12 * 4)]))
+    #expect(zVals == Array(qkvGate[(12 * 4)..<(16 * 4)]))
+
+    // 4. 分割 MoE エキスパート（ffn_gate_exps / ffn_up_exps）と連結 Indexer QK
+    #expect(
+      store.metadata(for: "model.language_model.layers.0.mlp.experts.gate_proj")?.shape.dimensions
+        == [2, 4, 4]
+    )
+    #expect(
+      store.metadata(for: "model.language_model.layers.0.mlp.experts.up_proj")?.shape.dimensions
+        == [2, 4, 4]
+    )
+    let qkVals = try store.loadFloat32(
+      for: "model.language_model.layers.1.self_attn.indexer.index_qk_proj.weight"
+    )
+    #expect(qkVals == idxQ + idxK)
+
+    // 5. メタデータから合成された仮想 Int64 PLE ハッシュ定数テンソル
+    let mults: [Int64] = try store.withTensorBytes(
+      for: "model.language_model.layers.1.ple.ple_embedding.layer_multipliers"
+    ) { raw in
+      Array(raw.bindMemory(to: Int64.self))
+    }
+    #expect(mults == [11, 13, 17])
+  }
 }

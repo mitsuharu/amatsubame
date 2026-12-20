@@ -242,6 +242,49 @@ struct VulkanQwen4ParityTests {
     #expect(
       maxAbsError(try cpu.downloadFloat32(cpuState), try gpu.downloadFloat32(gpuState)) < 1e-4
     )
+
+    // GGUF タイル配置（tiledKeyHeads = true: hk = hv % numKHeads）でも CPU / Vulkan が一致すること
+    let cpuTiledState = try cpu.uploadFloat32(initState, shape: stateShape)
+    let gpuTiledState = try gpu.uploadFloat32(initState, shape: stateShape)
+    defer {
+      cpu.release(cpuTiledState.buffer)
+      gpu.release(gpuTiledState.buffer)
+    }
+    try cpu.gatedDeltaNetRecurrence(
+      convOut: cpuConv,
+      rawA: cpuA,
+      rawB: cpuB,
+      aLog: cpuALog,
+      dtBias: cpuDt,
+      numKHeads: numKHeads,
+      numVHeads: numVHeads,
+      headKDim: headKDim,
+      headVDim: headVDim,
+      tiledKeyHeads: true,
+      state: cpuTiledState,
+      output: cpuDnOut
+    )
+    try gpu.gatedDeltaNetRecurrence(
+      convOut: gpuConv,
+      rawA: gpuA,
+      rawB: gpuB,
+      aLog: gpuALog,
+      dtBias: gpuDt,
+      numKHeads: numKHeads,
+      numVHeads: numVHeads,
+      headKDim: headKDim,
+      headVDim: headVDim,
+      tiledKeyHeads: true,
+      state: gpuTiledState,
+      output: gpuDnOut
+    )
+    #expect(
+      maxAbsError(try cpu.downloadFloat32(cpuDnOut), try gpu.downloadFloat32(gpuDnOut)) < 1e-4
+    )
+    #expect(
+      maxAbsError(try cpu.downloadFloat32(cpuTiledState), try gpu.downloadFloat32(gpuTiledState))
+        < 1e-4
+    )
   }
 
   @Test(

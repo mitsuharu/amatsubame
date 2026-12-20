@@ -95,6 +95,7 @@ public protocol ComputeBackend: Sendable {
     numVHeads: Int,
     headKDim: Int,
     headVDim: Int,
+    tiledKeyHeads: Bool,
     state: TensorView,
     output: TensorView
   ) throws
@@ -270,6 +271,36 @@ extension ComputeBackend {
     state: TensorView,
     output: TensorView
   ) throws {
+    try gatedDeltaNetRecurrence(
+      convOut: convOut,
+      rawA: rawA,
+      rawB: rawB,
+      aLog: aLog,
+      dtBias: dtBias,
+      numKHeads: numKHeads,
+      numVHeads: numVHeads,
+      headKDim: headKDim,
+      headVDim: headVDim,
+      tiledKeyHeads: false,
+      state: state,
+      output: output
+    )
+  }
+
+  public func gatedDeltaNetRecurrence(
+    convOut: TensorView,
+    rawA: TensorView,
+    rawB: TensorView,
+    aLog: TensorView,
+    dtBias: TensorView,
+    numKHeads: Int,
+    numVHeads: Int,
+    headKDim: Int,
+    headVDim: Int,
+    tiledKeyHeads: Bool,
+    state: TensorView,
+    output: TensorView
+  ) throws {
     let seqLen = convOut.shape.dimensions[0]
     let keyDim = numKHeads * headKDim
     let valueDim = numVHeads * headVDim
@@ -293,7 +324,9 @@ extension ComputeBackend {
       let abBase = t * numVHeads
       let outTimeBase = t * valueDim
       for hv in 0..<numVHeads {
-        let hk = hv / gvaRepeat
+        // HF Safetensors は repeat_interleave（hv / gvaRepeat）、
+        // GGUF は ggml_repeat_4d 準拠のタイル配置（hv % numKHeads）で V ヘッドが並ぶ。
+        let hk = tiledKeyHeads ? (hv % numKHeads) : (hv / gvaRepeat)
         let qStart = convBase + hk * headKDim
         let kStart = convBase + keyDim + hk * headKDim
         let vStart = convBase + keyDim * 2 + hv * headVDim

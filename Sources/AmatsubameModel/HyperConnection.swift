@@ -19,6 +19,7 @@ public struct HyperConnection: Sendable {
   public let hiddenSize: Int
   public let hcLowrank: Int
   public let rmsNormEps: Float
+  public let normWeightOffset: Float
 
   public let hcNorm: TensorView
   public let inputMixWeightDown: MatrixWeightView
@@ -40,6 +41,7 @@ public struct HyperConnection: Sendable {
     self.hiddenSize = config.hiddenSize
     self.hcLowrank = config.hcLowrank
     self.rmsNormEps = Float(config.rmsNormEps)
+    self.normWeightOffset = store.usesGGUFFoldedWeights ? 0.0 : 1.0
 
     let width = config.hyperConnectionWidth
     self.hcNorm = try WeightLoader.loadTensor(
@@ -130,7 +132,7 @@ public struct HyperConnection: Sendable {
       input: hyperInput,
       weight: hcNorm,
       eps: rmsNormEps,
-      weightOffset: 1.0,
+      weightOffset: normWeightOffset,
       groupSize: hiddenSize,
       output: normed
     )

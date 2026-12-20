@@ -83,7 +83,12 @@ swift --version
 swift format --version
 ```
 
-> 注: `swiftly` の実行後に `~/.bashrc`（または `~/.zshrc`）へ `env.sh` の読み込みが追記されます。新しいターミナルを開き直すか `source` を実行してください。
+> 注: Ubuntu デスクトップ環境では、`swiftly init` が `~/.profile` にのみ `env.sh` 読み込みを追記し、通常の非ログイン対話シェル（GNOME Terminal 等）が読む `~/.bashrc` には追記されないことがあります。`コマンド 'swift' が見つかりません` と出る場合は、以下を実行して `~/.bashrc` に恒久反映してください。
+>
+> ```sh
+> echo 'if [ -f "$HOME/.local/share/swiftly/env.sh" ]; then . "$HOME/.local/share/swiftly/env.sh"; fi' >> ~/.bashrc
+> source ~/.bashrc
+> ```
 
 ### 2.3 Python 検証環境のセットアップ（Tier 2 Golden Parity 用・任意）
 

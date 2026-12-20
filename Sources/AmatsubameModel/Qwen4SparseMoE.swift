@@ -50,18 +50,37 @@ public enum MoERouter {
 // offloadContext が nil の場合は全エキスパートを backend 常駐させ、
 // 指定時は VRAM スラブ LRU キャッシュ（DMA）＋ CPU ハイブリッド実行を行う。
 public struct Qwen4SparseMoE: Sendable {
+  private enum ExpertGateUpLayout: Sendable {
+    case fused(key: String, format: QuantFormat, sliceBytes: Int)
+    case split(
+      gateKey: String,
+      upKey: String,
+      gateFormat: QuantFormat,
+      upFormat: QuantFormat,
+      gateSliceBytes: Int,
+      upSliceBytes: Int
+    )
+
+    var totalSliceBytes: Int {
+      switch self {
+      case .fused(_, _, let sliceBytes):
+        return sliceBytes
+      case .split(_, _, _, _, let gateSliceBytes, let upSliceBytes):
+        return gateSliceBytes + upSliceBytes
+      }
+    }
+  }
+
   private struct OffloadedExpertSource: Sendable {
     let store: any WeightStore
     let context: MoEOffloadContext
-    let gateUpKey: String
+    let gateUpLayout: ExpertGateUpLayout
     let downKey: String
-    let gateUpFormat: QuantFormat
     let downFormat: QuantFormat
-    let gateUpSliceBytes: Int
     let downSliceBytes: Int
 
     var slabByteLength: Int {
-      gateUpSliceBytes + downSliceBytes
+      gateUpLayout.totalSliceBytes + downSliceBytes
     }
   }
 
@@ -75,7 +94,10 @@ public struct Qwen4SparseMoE: Sendable {
 
   public let routerGate: MatrixWeightView
   // 常駐モード時のみ埋まるエキスパート単位ビュー（オフロード時は空にして VRAM を節約する）
+  // Safetensors は fused（expertGateUpViews）、GGUF は split（expertGateViews / expertUpViews）を使用する。
   public let expertGateUpViews: [MatrixWeightView]
+  public let expertGateViews: [MatrixWeightView]
+  public let expertUpViews: [MatrixWeightView]
   public let expertDownViews: [MatrixWeightView]
   private let offloadedSource: OffloadedExpertSource?
 
@@ -111,18 +133,53 @@ public struct Qwen4SparseMoE: Sendable {
     )
 
     let gateUpKey = "\(prefix).experts.gate_up_proj"
-    guard let gateUpMeta = store.metadata(for: gateUpKey) else {
+    let splitGateKey = "\(prefix).experts.gate_proj"
+    let splitUpKey = "\(prefix).experts.up_proj"
+
+    let gateUpLayout: ExpertGateUpLayout
+    if let gateUpMeta = store.metadata(for: gateUpKey) {
+      let expectedGateUp = [numExperts, 2 * moeIntermediateSize, hiddenSize]
+      guard gateUpMeta.shape.dimensions == expectedGateUp else {
+        throw ModelError.unexpectedTensorShape(
+          tensor: gateUpKey,
+          expected: expectedGateUp,
+          actual: gateUpMeta.shape.dimensions
+        )
+      }
+      gateUpLayout = .fused(
+        key: gateUpKey,
+        format: gateUpMeta.quantFormat,
+        sliceBytes: gateUpMeta.byteLength / numExperts
+      )
+    } else if let gateMeta = store.metadata(for: splitGateKey),
+      let upMeta = store.metadata(for: splitUpKey)
+    {
+      let expectedSplit = [numExperts, moeIntermediateSize, hiddenSize]
+      guard gateMeta.shape.dimensions == expectedSplit else {
+        throw ModelError.unexpectedTensorShape(
+          tensor: splitGateKey,
+          expected: expectedSplit,
+          actual: gateMeta.shape.dimensions
+        )
+      }
+      guard upMeta.shape.dimensions == expectedSplit else {
+        throw ModelError.unexpectedTensorShape(
+          tensor: splitUpKey,
+          expected: expectedSplit,
+          actual: upMeta.shape.dimensions
+        )
+      }
+      gateUpLayout = .split(
+        gateKey: splitGateKey,
+        upKey: splitUpKey,
+        gateFormat: gateMeta.quantFormat,
+        upFormat: upMeta.quantFormat,
+        gateSliceBytes: gateMeta.byteLength / numExperts,
+        upSliceBytes: upMeta.byteLength / numExperts
+      )
+    } else {
       throw ModelError.missingTensor(gateUpKey)
     }
-    let expectedGateUp = [numExperts, 2 * moeIntermediateSize, hiddenSize]
-    guard gateUpMeta.shape.dimensions == expectedGateUp else {
-      throw ModelError.unexpectedTensorShape(
-        tensor: gateUpKey,
-        expected: expectedGateUp,
-        actual: gateUpMeta.shape.dimensions
-      )
-    }
-    let gateUpSliceBytes = gateUpMeta.byteLength / numExperts
 
     let downKey = "\(prefix).experts.down_proj"
     guard let downMeta = store.metadata(for: downKey) else {
@@ -141,36 +198,79 @@ public struct Qwen4SparseMoE: Sendable {
     if let offloadContext {
       // オフロードモード: 全エキスパート重みはホスト RAM / mmap に留め、起動時 VRAM を消費しない。
       self.expertGateUpViews = []
+      self.expertGateViews = []
+      self.expertUpViews = []
       self.expertDownViews = []
       self.offloadedSource = OffloadedExpertSource(
         store: store,
         context: offloadContext,
-        gateUpKey: gateUpKey,
+        gateUpLayout: gateUpLayout,
         downKey: downKey,
-        gateUpFormat: gateUpMeta.quantFormat,
         downFormat: downMeta.quantFormat,
-        gateUpSliceBytes: gateUpSliceBytes,
         downSliceBytes: downSliceBytes
       )
     } else {
-      let gateUpBuf = try backend.allocate(bytes: gateUpMeta.byteLength, usage: .weights)
-      try store.withTensorBytes(for: gateUpKey) { raw in
-        try backend.upload(raw, to: gateUpBuf, offset: 0)
-      }
-      var gateUpViews: [MatrixWeightView] = []
-      gateUpViews.reserveCapacity(numExperts)
-      for e in 0..<numExperts {
-        gateUpViews.append(
-          try MatrixWeightView(
-            buffer: gateUpBuf,
-            outFeatures: 2 * moeIntermediateSize,
-            inFeatures: hiddenSize,
-            quantFormat: gateUpMeta.quantFormat,
-            byteOffset: e * gateUpSliceBytes
+      switch gateUpLayout {
+      case .fused(let key, let format, let sliceBytes):
+        let totalBytes = sliceBytes * numExperts
+        let gateUpBuf = try backend.allocate(bytes: totalBytes, usage: .weights)
+        try store.withTensorBytes(for: key) { raw in
+          try backend.upload(raw, to: gateUpBuf, offset: 0)
+        }
+        var gateUpViews: [MatrixWeightView] = []
+        gateUpViews.reserveCapacity(numExperts)
+        for e in 0..<numExperts {
+          gateUpViews.append(
+            try MatrixWeightView(
+              buffer: gateUpBuf,
+              outFeatures: 2 * moeIntermediateSize,
+              inFeatures: hiddenSize,
+              quantFormat: format,
+              byteOffset: e * sliceBytes
+            )
           )
-        )
+        }
+        self.expertGateUpViews = gateUpViews
+        self.expertGateViews = []
+        self.expertUpViews = []
+
+      case .split(let gKey, let uKey, let gFormat, let uFormat, let gSlice, let uSlice):
+        let gateBuf = try backend.allocate(bytes: gSlice * numExperts, usage: .weights)
+        try store.withTensorBytes(for: gKey) { raw in
+          try backend.upload(raw, to: gateBuf, offset: 0)
+        }
+        let upBuf = try backend.allocate(bytes: uSlice * numExperts, usage: .weights)
+        try store.withTensorBytes(for: uKey) { raw in
+          try backend.upload(raw, to: upBuf, offset: 0)
+        }
+        var gViews: [MatrixWeightView] = []
+        var uViews: [MatrixWeightView] = []
+        gViews.reserveCapacity(numExperts)
+        uViews.reserveCapacity(numExperts)
+        for e in 0..<numExperts {
+          gViews.append(
+            try MatrixWeightView(
+              buffer: gateBuf,
+              outFeatures: moeIntermediateSize,
+              inFeatures: hiddenSize,
+              quantFormat: gFormat,
+              byteOffset: e * gSlice
+            )
+          )
+          uViews.append(
+            try MatrixWeightView(
+              buffer: upBuf,
+              outFeatures: moeIntermediateSize,
+              inFeatures: hiddenSize,
+              quantFormat: uFormat,
+              byteOffset: e * uSlice
+            )
+          )
+        }
+        self.expertGateUpViews = []
+        self.expertGateViews = gViews
+        self.expertUpViews = uViews
       }
-      self.expertGateUpViews = gateUpViews
 
       let downBuf = try backend.allocate(bytes: downMeta.byteLength, usage: .weights)
       try store.withTensorBytes(for: downKey) { raw in
@@ -299,12 +399,24 @@ public struct Qwen4SparseMoE: Sendable {
             source: offloadedSource,
             gpuBackend: backend
           )
-        } else {
+        } else if !expertGateUpViews.isEmpty {
           expertValues = try runExpertWithViews(
             tokenInView: tokenInView,
             gateUpView: expertGateUpViews[e],
             downView: expertDownViews[e],
             gateUpOut: gateUpOut,
+            gateHalfView: gateHalfView,
+            upHalfView: upHalfView,
+            actView: actView,
+            expertOutView: expertOutView,
+            backend: backend
+          )
+        } else {
+          expertValues = try runSplitExpertWithViews(
+            tokenInView: tokenInView,
+            gateView: expertGateViews[e],
+            upView: expertUpViews[e],
+            downView: expertDownViews[e],
             gateHalfView: gateHalfView,
             upHalfView: upHalfView,
             actView: actView,
@@ -397,6 +509,24 @@ public struct Qwen4SparseMoE: Sendable {
     return try backend.downloadFloat32(expertOutView)
   }
 
+  private func runSplitExpertWithViews(
+    tokenInView: TensorView,
+    gateView: MatrixWeightView,
+    upView: MatrixWeightView,
+    downView: MatrixWeightView,
+    gateHalfView: TensorView,
+    upHalfView: TensorView,
+    actView: TensorView,
+    expertOutView: TensorView,
+    backend: any ComputeBackend
+  ) throws -> [Float] {
+    try backend.linear(input: tokenInView, weight: gateView, output: gateHalfView)
+    try backend.linear(input: tokenInView, weight: upView, output: upHalfView)
+    try backend.siluMul(gate: gateHalfView, up: upHalfView, output: actView)
+    try backend.linear(input: actView, weight: downView, output: expertOutView)
+    return try backend.downloadFloat32(expertOutView)
+  }
+
   private func runOffloadedExpert(
     expertIndex: Int,
     tokenRow: [Float],
@@ -420,31 +550,60 @@ public struct Qwen4SparseMoE: Sendable {
       body: { acquired in
         switch acquired {
         case .vramSlab(_, _, let slabBuffer, _, _):
-          let gateUpView = try MatrixWeightView(
-            buffer: slabBuffer,
-            outFeatures: 2 * moeIntermediateSize,
-            inFeatures: hiddenSize,
-            quantFormat: source.gateUpFormat,
-            byteOffset: 0
-          )
           let downView = try MatrixWeightView(
             buffer: slabBuffer,
             outFeatures: hiddenSize,
             inFeatures: moeIntermediateSize,
             quantFormat: source.downFormat,
-            byteOffset: source.gateUpSliceBytes
+            byteOffset: source.gateUpLayout.totalSliceBytes
           )
-          return try runExpertWithViews(
-            tokenInView: tokenInView,
-            gateUpView: gateUpView,
-            downView: downView,
-            gateUpOut: gateUpOut,
-            gateHalfView: gateHalfView,
-            upHalfView: upHalfView,
-            actView: actView,
-            expertOutView: expertOutView,
-            backend: gpuBackend
-          )
+          switch source.gateUpLayout {
+          case .fused(_, let format, _):
+            let gateUpView = try MatrixWeightView(
+              buffer: slabBuffer,
+              outFeatures: 2 * moeIntermediateSize,
+              inFeatures: hiddenSize,
+              quantFormat: format,
+              byteOffset: 0
+            )
+            return try runExpertWithViews(
+              tokenInView: tokenInView,
+              gateUpView: gateUpView,
+              downView: downView,
+              gateUpOut: gateUpOut,
+              gateHalfView: gateHalfView,
+              upHalfView: upHalfView,
+              actView: actView,
+              expertOutView: expertOutView,
+              backend: gpuBackend
+            )
+          case .split(_, _, let gFormat, let uFormat, let gSlice, _):
+            let gateView = try MatrixWeightView(
+              buffer: slabBuffer,
+              outFeatures: moeIntermediateSize,
+              inFeatures: hiddenSize,
+              quantFormat: gFormat,
+              byteOffset: 0
+            )
+            let upView = try MatrixWeightView(
+              buffer: slabBuffer,
+              outFeatures: moeIntermediateSize,
+              inFeatures: hiddenSize,
+              quantFormat: uFormat,
+              byteOffset: gSlice
+            )
+            return try runSplitExpertWithViews(
+              tokenInView: tokenInView,
+              gateView: gateView,
+              upView: upView,
+              downView: downView,
+              gateHalfView: gateHalfView,
+              upHalfView: upHalfView,
+              actView: actView,
+              expertOutView: expertOutView,
+              backend: gpuBackend
+            )
+          }
 
         case .cpuFallback:
           // コールドエキスパートを PCIe 転送せずホスト CPU 上で直接計算し、
@@ -472,19 +631,12 @@ public struct Qwen4SparseMoE: Sendable {
       try cpu.upload(raw, to: weightBuf, offset: 0)
     }
 
-    let gateUpView = try MatrixWeightView(
-      buffer: weightBuf,
-      outFeatures: 2 * moeIntermediateSize,
-      inFeatures: hiddenSize,
-      quantFormat: source.gateUpFormat,
-      byteOffset: 0
-    )
     let downView = try MatrixWeightView(
       buffer: weightBuf,
       outFeatures: hiddenSize,
       inFeatures: moeIntermediateSize,
       quantFormat: source.downFormat,
-      byteOffset: source.gateUpSliceBytes
+      byteOffset: source.gateUpLayout.totalSliceBytes
     )
 
     let cpuIn = try cpu.uploadFloat32(tokenRow, shape: try TensorShape([1, hiddenSize]))
@@ -500,17 +652,54 @@ public struct Qwen4SparseMoE: Sendable {
     let cpuOut = try cpu.allocateTensor(shape: try TensorShape([1, hiddenSize]))
     defer { cpu.release(cpuOut.buffer) }
 
-    return try runExpertWithViews(
-      tokenInView: cpuIn,
-      gateUpView: gateUpView,
-      downView: downView,
-      gateUpOut: cpuGU,
-      gateHalfView: cpuGate,
-      upHalfView: cpuUp,
-      actView: cpuAct,
-      expertOutView: cpuOut,
-      backend: cpu
-    )
+    switch source.gateUpLayout {
+    case .fused(_, let format, _):
+      let gateUpView = try MatrixWeightView(
+        buffer: weightBuf,
+        outFeatures: 2 * moeIntermediateSize,
+        inFeatures: hiddenSize,
+        quantFormat: format,
+        byteOffset: 0
+      )
+      return try runExpertWithViews(
+        tokenInView: cpuIn,
+        gateUpView: gateUpView,
+        downView: downView,
+        gateUpOut: cpuGU,
+        gateHalfView: cpuGate,
+        upHalfView: cpuUp,
+        actView: cpuAct,
+        expertOutView: cpuOut,
+        backend: cpu
+      )
+
+    case .split(_, _, let gFormat, let uFormat, let gSlice, _):
+      let gateView = try MatrixWeightView(
+        buffer: weightBuf,
+        outFeatures: moeIntermediateSize,
+        inFeatures: hiddenSize,
+        quantFormat: gFormat,
+        byteOffset: 0
+      )
+      let upView = try MatrixWeightView(
+        buffer: weightBuf,
+        outFeatures: moeIntermediateSize,
+        inFeatures: hiddenSize,
+        quantFormat: uFormat,
+        byteOffset: gSlice
+      )
+      return try runSplitExpertWithViews(
+        tokenInView: cpuIn,
+        gateView: gateView,
+        upView: upView,
+        downView: downView,
+        gateHalfView: cpuGate,
+        upHalfView: cpuUp,
+        actView: cpuAct,
+        expertOutView: cpuOut,
+        backend: cpu
+      )
+    }
   }
 
   private func packExpertBytes(
@@ -518,21 +707,44 @@ public struct Qwen4SparseMoE: Sendable {
     source: OffloadedExpertSource
   ) throws -> [UInt8] {
     var packed = [UInt8](repeating: 0, count: source.slabByteLength)
-    let guStart = expertIndex * source.gateUpSliceBytes
-    let guEnd = guStart + source.gateUpSliceBytes
-    try source.store.withTensorBytes(for: source.gateUpKey) { raw in
-      packed.withUnsafeMutableBytes { dst in
-        let srcSlice = UnsafeRawBufferPointer(rebasing: raw[guStart..<guEnd])
-        UnsafeMutableRawBufferPointer(start: dst.baseAddress, count: source.gateUpSliceBytes)
-          .copyMemory(from: srcSlice)
+    switch source.gateUpLayout {
+    case .fused(let key, _, let sliceBytes):
+      let start = expertIndex * sliceBytes
+      let end = start + sliceBytes
+      try source.store.withTensorBytes(for: key) { raw in
+        packed.withUnsafeMutableBytes { dst in
+          let srcSlice = UnsafeRawBufferPointer(rebasing: raw[start..<end])
+          UnsafeMutableRawBufferPointer(start: dst.baseAddress, count: sliceBytes)
+            .copyMemory(from: srcSlice)
+        }
+      }
+
+    case .split(let gKey, let uKey, _, _, let gSlice, let uSlice):
+      let gStart = expertIndex * gSlice
+      try source.store.withTensorBytes(for: gKey) { raw in
+        packed.withUnsafeMutableBytes { dst in
+          let srcSlice = UnsafeRawBufferPointer(rebasing: raw[gStart..<(gStart + gSlice)])
+          UnsafeMutableRawBufferPointer(start: dst.baseAddress, count: gSlice)
+            .copyMemory(from: srcSlice)
+        }
+      }
+      let uStart = expertIndex * uSlice
+      try source.store.withTensorBytes(for: uKey) { raw in
+        packed.withUnsafeMutableBytes { dst in
+          let srcSlice = UnsafeRawBufferPointer(rebasing: raw[uStart..<(uStart + uSlice)])
+          let dstPtr = dst.baseAddress?.advanced(by: gSlice)
+          UnsafeMutableRawBufferPointer(start: dstPtr, count: uSlice)
+            .copyMemory(from: srcSlice)
+        }
       }
     }
+
     let downStart = expertIndex * source.downSliceBytes
     let downEnd = downStart + source.downSliceBytes
     try source.store.withTensorBytes(for: source.downKey) { raw in
       packed.withUnsafeMutableBytes { dst in
         let srcSlice = UnsafeRawBufferPointer(rebasing: raw[downStart..<downEnd])
-        let dstPtr = dst.baseAddress?.advanced(by: source.gateUpSliceBytes)
+        let dstPtr = dst.baseAddress?.advanced(by: source.gateUpLayout.totalSliceBytes)
         UnsafeMutableRawBufferPointer(start: dstPtr, count: source.downSliceBytes)
           .copyMemory(from: srcSlice)
       }

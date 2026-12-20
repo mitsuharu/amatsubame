@@ -107,6 +107,22 @@ struct TokenizerTests {
     #expect(tokenizer.decode(ids) == "<|im_start|>hi ")
   }
 
+  @Test("GGUF 埋め込み BPE メタデータ（tokens / token_type）を読み込める")
+  func ggufEmbeddedTokenizerLoading() throws {
+    // token_type: 1=NORMAL, 3=CONTROL
+    let tokens = ["h", "i", "hi", "Ġ", "<|im_start|>", "<|im_end|>"]
+    let types: [Int64] = [1, 1, 1, 1, 3, 3]
+    let tokenizer = try BPETokenizer.loadGGUF(
+      tokens: tokens,
+      tokenTypes: types
+    )
+    #expect(tokenizer.vocabSize == 6)
+    let ids = tokenizer.encode("<|im_start|>hi <|im_end|>", allowSpecial: true)
+    #expect(ids == [4, 2, 3, 5])
+    #expect(tokenizer.decode(ids) == "<|im_start|>hi <|im_end|>")
+    #expect(tokenizer.decode(ids, skipSpecialTokens: true) == "hi ")
+  }
+
   @Test("Qwen4ChatEncoder が reasoning_effort・注入防御・応答パースを仕様どおりに処理する")
   func qwen4ChatEncoderBehavior() throws {
     let tokenizer = try makeTestTokenizer()
