@@ -115,9 +115,11 @@ var targets: [Target] = [
     name: "AmatsubameVulkanTests",
     dependencies: [
       "AmatsubameCore",
+      "AmatsubameWeights",
       "AmatsubameBackend",
       "AmatsubameCPU",
       "AmatsubameVulkan",
+      "AmatsubameModel",
     ]
   ),
   .testTarget(

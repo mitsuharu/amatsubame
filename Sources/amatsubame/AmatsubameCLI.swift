@@ -1,7 +1,9 @@
+import AmatsubameBackend
 import AmatsubameCPU
 import AmatsubameCore
 import AmatsubameModel
 import AmatsubameTokenizer
+import AmatsubameVulkan
 import AmatsubameWeights
 import Foundation
 
@@ -54,7 +56,7 @@ struct AmatsubameCLI {
       \(AmatsubameInfo.name) \(AmatsubameInfo.version) (target: \(AmatsubameInfo.targetModel))
       Usage:
         amatsubame inspect <model-dir-or-safetensors> [--tensors]
-        amatsubame run <model-dir> (--tokens "1,2,3" | --prompt "text") [--max-tokens N] [--temp T]
+        amatsubame run <model-dir> (--tokens "1,2,3" | --prompt "text") [--backend cpu|vulkan|auto] [--max-tokens N] [--temp T]
         amatsubame --version
         amatsubame --help
       """
@@ -116,6 +118,7 @@ struct AmatsubameCLI {
     var modelPath: String?
     var tokensArg: String?
     var promptArg: String?
+    var backendName = "cpu"
     var maxTokens = 16
     var temperature: Float = 0.0
     var topK = 20
@@ -127,6 +130,9 @@ struct AmatsubameCLI {
     while idx < arguments.count {
       let arg = arguments[idx]
       switch arg {
+      case "--backend":
+        idx += 1
+        if idx < arguments.count { backendName = arguments[idx].lowercased() }
       case "--tokens":
         idx += 1
         if idx < arguments.count { tokensArg = arguments[idx] }
@@ -167,7 +173,23 @@ struct AmatsubameCLI {
     let configData = try Data(contentsOf: dirURL.appendingPathComponent("config.json"))
     let config = try Qwen4Config.decode(from: configData)
     let store = try SafetensorsWeightStore(url: dirURL)
-    let backend = CPUBackend()
+    let backend: any ComputeBackend
+    switch backendName {
+    case "cpu":
+      backend = CPUBackend()
+    case "vulkan":
+      backend = try VulkanBackend()
+    case "auto":
+      if VulkanDevice.isSupportedPlatform, let vk = try? VulkanBackend() {
+        backend = vk
+      } else {
+        backend = CPUBackend()
+      }
+    default:
+      throw ModelError.invalidSamplingParameter(
+        "Unknown --backend '\(backendName)'. Use cpu, vulkan, or auto."
+      )
+    }
     let model = try Qwen4Model(config: config, from: store, backend: backend)
 
     let params = SamplingParameters(

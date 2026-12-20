@@ -1,4 +1,13 @@
 import AmatsubameCore
+import Foundation
+
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#elseif canImport(ucrt)
+  import ucrt
+#endif
 
 // CPUBackend・VulkanBackend・将来の MetalBackend が共通で実装する演算抽象化プロトコル。
 public protocol ComputeBackend: Sendable {
@@ -52,6 +61,43 @@ public protocol ComputeBackend: Sendable {
     ropeTheta: Double,
     output: TensorView
   ) throws
+
+  // Qwen4 固有複合カーネル（既定実装は参照 CPU 経路、VulkanBackend は専用 SPIR-V で実行）
+  func hyperConnectionStreamMean(
+    weighted: TensorView,
+    hcCount: Int,
+    output: TensorView
+  ) throws
+
+  func hyperConnectionStreamInject(
+    residual: TensorView,
+    blockOutput: TensorView,
+    injectionWeights: TensorView,
+    output: TensorView
+  ) throws
+
+  func causalGQAAttention(
+    q: TensorView,
+    k: TensorView,
+    v: TensorView,
+    pastLen: Int,
+    scale: Float,
+    output: TensorView
+  ) throws
+
+  func gatedDeltaNetRecurrence(
+    convOut: TensorView,
+    rawA: TensorView,
+    rawB: TensorView,
+    aLog: TensorView,
+    dtBias: TensorView,
+    numKHeads: Int,
+    numVHeads: Int,
+    headKDim: Int,
+    headVDim: Int,
+    state: TensorView,
+    output: TensorView
+  ) throws
 }
 
 extension ComputeBackend {
@@ -93,5 +139,216 @@ extension ComputeBackend {
       try download(from: view.buffer, offset: view.byteOffset, into: dest)
     }
     return result
+  }
+
+  // MARK: - Qwen4 固有演算の既定参照実装（CPUBackend 等でそのまま利用可能）
+
+  public func hyperConnectionStreamMean(
+    weighted: TensorView,
+    hcCount: Int,
+    output: TensorView
+  ) throws {
+    let seqLen = output.shape.dimensions[0]
+    let hiddenSize = output.shape.dimensions[1]
+    let invHcCount: Float = 1.0 / Float(hcCount)
+    let weightedValues = try downloadFloat32(weighted)
+    var mixedValues = [Float](repeating: 0, count: seqLen * hiddenSize)
+    for t in 0..<seqLen {
+      let outBase = t * hiddenSize
+      for stream in 0..<hcCount {
+        let inBase = (t * hcCount + stream) * hiddenSize
+        for d in 0..<hiddenSize {
+          mixedValues[outBase + d] += weightedValues[inBase + d]
+        }
+      }
+      for d in 0..<hiddenSize {
+        mixedValues[outBase + d] *= invHcCount
+      }
+    }
+    try mixedValues.withUnsafeBytes { raw in
+      try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
+
+  public func hyperConnectionStreamInject(
+    residual: TensorView,
+    blockOutput: TensorView,
+    injectionWeights: TensorView,
+    output: TensorView
+  ) throws {
+    let seqLen = blockOutput.shape.dimensions[0]
+    let hiddenSize = blockOutput.shape.dimensions[1]
+    let hcCount = injectionWeights.shape.dimensions[1]
+    var outValues = try downloadFloat32(residual)
+    let blockValues = try downloadFloat32(blockOutput)
+    let weights = try downloadFloat32(injectionWeights)
+    for t in 0..<seqLen {
+      let blockBase = t * hiddenSize
+      let weightBase = t * hcCount
+      for stream in 0..<hcCount {
+        let scale = weights[weightBase + stream]
+        let outBase = (t * hcCount + stream) * hiddenSize
+        for d in 0..<hiddenSize {
+          outValues[outBase + d] += blockValues[blockBase + d] * scale
+        }
+      }
+    }
+    try outValues.withUnsafeBytes { raw in
+      try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
+
+  public func causalGQAAttention(
+    q: TensorView,
+    k: TensorView,
+    v: TensorView,
+    pastLen: Int,
+    scale: Float,
+    output: TensorView
+  ) throws {
+    let seqLen = q.shape.dimensions[0]
+    let numHeads = q.shape.dimensions[1]
+    let headDim = q.shape.dimensions[2]
+    let totalKVLen = k.shape.dimensions[0]
+    let numKVHeads = k.shape.dimensions[1]
+    let gqaGroup = numHeads / numKVHeads
+
+    let qVals = try downloadFloat32(q)
+    let kVals = try downloadFloat32(k)
+    let vVals = try downloadFloat32(v)
+    var attnOut = [Float](repeating: 0, count: seqLen * numHeads * headDim)
+
+    for qIdx in 0..<seqLen {
+      let validKeyCount = min(pastLen + qIdx + 1, totalKVLen)
+      var scores = [Float](repeating: 0, count: validKeyCount)
+      for h in 0..<numHeads {
+        let kvHead = h / gqaGroup
+        let qBase = (qIdx * numHeads + h) * headDim
+        var maxScore = -Float.infinity
+        for kIdx in 0..<validKeyCount {
+          let kBase = (kIdx * numKVHeads + kvHead) * headDim
+          var dot: Float = 0
+          for d in 0..<headDim {
+            dot += qVals[qBase + d] * kVals[kBase + d]
+          }
+          let s = dot * scale
+          scores[kIdx] = s
+          if s > maxScore { maxScore = s }
+        }
+        var sumExp: Float = 0
+        for kIdx in 0..<validKeyCount {
+          let e = expf(scores[kIdx] - maxScore)
+          scores[kIdx] = e
+          sumExp += e
+        }
+        let invSum = sumExp > 0 ? (1.0 / sumExp) : 0
+        let outBase = (qIdx * numHeads + h) * headDim
+        for kIdx in 0..<validKeyCount {
+          let w = scores[kIdx] * invSum
+          let vBase = (kIdx * numKVHeads + kvHead) * headDim
+          for d in 0..<headDim {
+            attnOut[outBase + d] += w * vVals[vBase + d]
+          }
+        }
+      }
+    }
+    try attnOut.withUnsafeBytes { raw in
+      try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
+
+  public func gatedDeltaNetRecurrence(
+    convOut: TensorView,
+    rawA: TensorView,
+    rawB: TensorView,
+    aLog: TensorView,
+    dtBias: TensorView,
+    numKHeads: Int,
+    numVHeads: Int,
+    headKDim: Int,
+    headVDim: Int,
+    state: TensorView,
+    output: TensorView
+  ) throws {
+    let seqLen = convOut.shape.dimensions[0]
+    let keyDim = numKHeads * headKDim
+    let valueDim = numVHeads * headVDim
+    let convDim = keyDim * 2 + valueDim
+    let gvaRepeat = numVHeads / numKHeads
+    let qScale: Float = 1.0 / sqrtf(Float(headKDim))
+
+    let convVals = try downloadFloat32(convOut)
+    let aVals = try downloadFloat32(rawA)
+    let bVals = try downloadFloat32(rawB)
+    let aLogVals = try downloadFloat32(aLog)
+    let dtBiasVals = try downloadFloat32(dtBias)
+    var stateVals = try downloadFloat32(state)
+    var coreOut = [Float](repeating: 0, count: seqLen * valueDim)
+    var qVec = [Float](repeating: 0, count: headKDim)
+    var kVec = [Float](repeating: 0, count: headKDim)
+    var kvMem = [Float](repeating: 0, count: headVDim)
+
+    for t in 0..<seqLen {
+      let convBase = t * convDim
+      let abBase = t * numVHeads
+      let outTimeBase = t * valueDim
+      for hv in 0..<numVHeads {
+        let hk = hv / gvaRepeat
+        let qStart = convBase + hk * headKDim
+        let kStart = convBase + keyDim + hk * headKDim
+        let vStart = convBase + keyDim * 2 + hv * headVDim
+
+        var qNormSq: Float = 0
+        var kNormSq: Float = 0
+        for d in 0..<headKDim {
+          let qv = convVals[qStart + d]
+          let kv = convVals[kStart + d]
+          qNormSq += qv * qv
+          kNormSq += kv * kv
+        }
+        let qInv = (1.0 / sqrtf(qNormSq + 1e-6)) * qScale
+        let kInv = 1.0 / sqrtf(kNormSq + 1e-6)
+        for d in 0..<headKDim {
+          qVec[d] = convVals[qStart + d] * qInv
+          kVec[d] = convVals[kStart + d] * kInv
+        }
+
+        let aPlusBias = aVals[abBase + hv] + dtBiasVals[hv]
+        let softplus = aPlusBias > 20.0 ? aPlusBias : log1pf(expf(aPlusBias))
+        let decay = expf(-expf(aLogVals[hv]) * softplus)
+        let beta = 1.0 / (1.0 + expf(-bVals[abBase + hv]))
+
+        let stateBase = hv * headKDim * headVDim
+        for dv in 0..<headVDim { kvMem[dv] = 0 }
+        for dk in 0..<headKDim {
+          let rowBase = stateBase + dk * headVDim
+          let kt = kVec[dk]
+          for dv in 0..<headVDim {
+            let decayed = stateVals[rowBase + dv] * decay
+            stateVals[rowBase + dv] = decayed
+            kvMem[dv] += decayed * kt
+          }
+        }
+        let outHeadBase = outTimeBase + hv * headVDim
+        for dk in 0..<headKDim {
+          let rowBase = stateBase + dk * headVDim
+          let kt = kVec[dk]
+          let qt = qVec[dk]
+          for dv in 0..<headVDim {
+            let delta = (convVals[vStart + dv] - kvMem[dv]) * beta
+            let updated = stateVals[rowBase + dv] + kt * delta
+            stateVals[rowBase + dv] = updated
+            coreOut[outHeadBase + dv] += updated * qt
+          }
+        }
+      }
+    }
+
+    try stateVals.withUnsafeBytes { raw in
+      try upload(raw, to: state.buffer, offset: state.byteOffset)
+    }
+    try coreOut.withUnsafeBytes { raw in
+      try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
   }
 }

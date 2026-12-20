@@ -172,8 +172,6 @@ public struct Qwen4GatedDeltaNet: Sendable {
     try backend.linear(input: hiddenStates, weight: inProjB, output: bView)
 
     let rawQKV = try backend.downloadFloat32(qkvView)
-    let rawA = try backend.downloadFloat32(aView)
-    let rawB = try backend.downloadFloat32(bView)
 
     var localState = state ?? makeInitialState()
 
@@ -217,89 +215,46 @@ public struct Qwen4GatedDeltaNet: Sendable {
       }
     }
 
-    // 3. FP32 Recurrent Gated Delta Rule（GVA: numVHeads / numKHeads ごとに Q/K を共有）
-    let gvaRepeat = numVHeads / numKHeads
-    let qScale: Float = 1.0 / sqrtf(Float(headKDim))
-    var coreOut = [Float](repeating: 0, count: seqLen * valueDim)
-    var qVec = [Float](repeating: 0, count: headKDim)
-    var kVec = [Float](repeating: 0, count: headKDim)
-    var kvMem = [Float](repeating: 0, count: headVDim)
+    // 3. FP32 Recurrent Gated Delta Rule（Vulkan では専用 SPIR-V カーネルでヘッド・列並列実行）
+    let convOutView = try backend.uploadFloat32(
+      convOut,
+      shape: try TensorShape([seqLen, convDim])
+    )
+    defer { backend.release(convOutView.buffer) }
+    let aLogView = try backend.uploadFloat32(aLog, shape: try TensorShape([numVHeads]))
+    defer { backend.release(aLogView.buffer) }
+    let dtBiasView = try backend.uploadFloat32(dtBias, shape: try TensorShape([numVHeads]))
+    defer { backend.release(dtBiasView.buffer) }
+    let stateView = try backend.uploadFloat32(
+      localState.recurrentState,
+      shape: try TensorShape([numVHeads, headKDim, headVDim])
+    )
+    defer { backend.release(stateView.buffer) }
 
-    for t in 0..<seqLen {
-      let convBase = t * convDim
-      let abBase = t * numVHeads
-      let outTimeBase = t * valueDim
+    let normShape = try TensorShape([seqLen * numVHeads, headVDim])
+    let coreView = try backend.allocateTensor(shape: normShape)
+    defer { backend.release(coreView.buffer) }
 
-      for hv in 0..<numVHeads {
-        let hk = hv / gvaRepeat
-        let qStart = convBase + hk * headKDim
-        let kStart = convBase + keyDim + hk * headKDim
-        let vStart = convBase + keyDim * 2 + hv * headVDim
-
-        // L2 正規化（FLA 準拠: inv = rsqrt(sum(x^2) + 1e-6)）+ Q スケーリング
-        var qNormSq: Float = 0
-        var kNormSq: Float = 0
-        for d in 0..<headKDim {
-          let qv = convOut[qStart + d]
-          let kv = convOut[kStart + d]
-          qNormSq += qv * qv
-          kNormSq += kv * kv
-        }
-        let qInv = (1.0 / sqrtf(qNormSq + 1e-6)) * qScale
-        let kInv = 1.0 / sqrtf(kNormSq + 1e-6)
-        for d in 0..<headKDim {
-          qVec[d] = convOut[qStart + d] * qInv
-          kVec[d] = convOut[kStart + d] * kInv
-        }
-
-        // 減衰率 decay = exp(-exp(A_log) * softplus(a + dt_bias)) と学習率 beta = sigmoid(b)
-        let aPlusBias = rawA[abBase + hv] + dtBias[hv]
-        let softplus = aPlusBias > 20.0 ? aPlusBias : log1pf(expf(aPlusBias))
-        let g = -expf(aLog[hv]) * softplus
-        let decay = expf(g)
-        let beta = 1.0 / (1.0 + expf(-rawB[abBase + hv]))
-
-        let stateBase = hv * headKDim * headVDim
-
-        // 減衰 + メモリ読み出し kv_mem = S^T k
-        for dv in 0..<headVDim {
-          kvMem[dv] = 0
-        }
-        for dk in 0..<headKDim {
-          let rowBase = stateBase + dk * headVDim
-          let kt = kVec[dk]
-          for dv in 0..<headVDim {
-            let decayed = localState.recurrentState[rowBase + dv] * decay
-            localState.recurrentState[rowBase + dv] = decayed
-            kvMem[dv] += decayed * kt
-          }
-        }
-
-        // Delta 更新 S += k * (beta * (v - kv_mem))^T と出力読み出し o = S^T q
-        let outHeadBase = outTimeBase + hv * headVDim
-        for dk in 0..<headKDim {
-          let rowBase = stateBase + dk * headVDim
-          let kt = kVec[dk]
-          let qt = qVec[dk]
-          for dv in 0..<headVDim {
-            let delta = (convOut[vStart + dv] - kvMem[dv]) * beta
-            let updated = localState.recurrentState[rowBase + dv] + kt * delta
-            localState.recurrentState[rowBase + dv] = updated
-            coreOut[outHeadBase + dv] += updated * qt
-          }
-        }
-      }
-    }
+    try backend.gatedDeltaNetRecurrence(
+      convOut: convOutView,
+      rawA: aView,
+      rawB: bView,
+      aLog: aLogView,
+      dtBias: dtBiasView,
+      numKHeads: numKHeads,
+      numVHeads: numVHeads,
+      headKDim: headKDim,
+      headVDim: headVDim,
+      state: stateView,
+      output: coreView
+    )
 
     if state != nil {
+      localState.recurrentState = try backend.downloadFloat32(stateView)
       state = localState
     }
 
     // 4. Qwen4RMSNormGated（weightOffset = 0.0）* gate_act(z) -> out_proj
-    let normShape = try TensorShape([seqLen * numVHeads, headVDim])
-    let coreView = try backend.uploadFloat32(coreOut, shape: normShape)
-    defer { backend.release(coreView.buffer) }
-
     let normedView = try backend.allocateTensor(shape: normShape)
     defer { backend.release(normedView.buffer) }
     try backend.rmsNorm(
