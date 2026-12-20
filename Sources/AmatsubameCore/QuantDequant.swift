@@ -1,0 +1,350 @@
+// GGML 各量子化ブロック（Q8_0 / Q4_K / Q5_K / Q6_K / IQ4_NL）および Affine Q4 の
+// 純 Swift デクォンタイズ・エンコード実装（ggml/src/ggml-quants.c の仕様に厳密準拠）。
+public enum GGMLDequantizer {
+  // 公式 ggml-common.h の kvalues_iq4nl（非線形 4-bit 量子化ルックアップテーブル）
+  public static let iq4nlValues: [Int8] = [
+    -127, -104, -83, -65, -49, -35, -22, -10,
+    1, 13, 25, 38, 53, 69, 89, 113,
+  ]
+
+  public static func dequantizeRow(
+    bytes: UnsafeRawBufferPointer,
+    elementCount: Int,
+    format: QuantFormat
+  ) throws -> [Float] {
+    let expectedBytes = try format.byteCount(forElementCount: elementCount)
+    guard bytes.count >= expectedBytes else {
+      throw AmatsubameError.invalidQuantizedSize(
+        format: format.displayName,
+        elementCount: elementCount,
+        blockSize: format.elementsPerBlock
+      )
+    }
+
+    var output = [Float](repeating: 0, count: elementCount)
+    switch format {
+    case .none(let dtype):
+      try dequantizeUnquantized(bytes: bytes, dtype: dtype, count: elementCount, into: &output)
+    case .ggmlQ80:
+      dequantizeQ80(bytes: bytes, count: elementCount, into: &output)
+    case .ggmlQ4K:
+      dequantizeQ4K(bytes: bytes, count: elementCount, into: &output)
+    case .ggmlQ5K:
+      dequantizeQ5K(bytes: bytes, count: elementCount, into: &output)
+    case .ggmlQ6K:
+      dequantizeQ6K(bytes: bytes, count: elementCount, into: &output)
+    case .ggmlIQ4NL:
+      dequantizeIQ4NL(bytes: bytes, count: elementCount, into: &output)
+    case .affineQ4(let groupSize):
+      dequantizeAffineQ4(bytes: bytes, count: elementCount, groupSize: groupSize, into: &output)
+    case .ggmlIQ4XS, .fp8Block128:
+      throw AmatsubameError.unsupportedDType(format.displayName)
+    }
+    return output
+  }
+
+  // MARK: - テスト・パッキング用エンコーダ（Q8_0 / IQ4_NL）
+
+  public static func quantizeQ80(_ values: [Float]) throws -> [UInt8] {
+    let count = values.count
+    let totalBytes = try QuantFormat.ggmlQ80.byteCount(forElementCount: count)
+    var out = [UInt8](repeating: 0, count: totalBytes)
+    let blockCount = count / 32
+
+    for b in 0..<blockCount {
+      let srcBase = b * 32
+      let dstBase = b * 34
+      var maxAbs: Float = 0
+      for i in 0..<32 {
+        let a = abs(values[srcBase + i])
+        if a > maxAbs { maxAbs = a }
+      }
+      let scale = maxAbs / 127.0
+      let invScale: Float = scale > 0 ? (1.0 / scale) : 0
+      let dBits = Float16Bits(scale).bitPattern
+      out[dstBase] = UInt8(dBits & 0xFF)
+      out[dstBase + 1] = UInt8(dBits >> 8)
+
+      for i in 0..<32 {
+        let scaled = (values[srcBase + i] * invScale).rounded()
+        let clamped = max(-127.0, min(127.0, scaled))
+        out[dstBase + 2 + i] = UInt8(bitPattern: Int8(clamped))
+      }
+    }
+    return out
+  }
+
+  public static func quantizeIQ4NL(_ values: [Float]) throws -> [UInt8] {
+    let count = values.count
+    let totalBytes = try QuantFormat.ggmlIQ4NL.byteCount(forElementCount: count)
+    var out = [UInt8](repeating: 0, count: totalBytes)
+    let blockCount = count / 32
+
+    for b in 0..<blockCount {
+      let srcBase = b * 32
+      let dstBase = b * 18
+      var maxAbs: Float = 0
+      for i in 0..<32 {
+        let a = abs(values[srcBase + i])
+        if a > maxAbs { maxAbs = a }
+      }
+      let scale = maxAbs / 127.0
+      let dBits = Float16Bits(scale).bitPattern
+      let effectiveScale = Float16Bits(bitPattern: dBits).floatValue
+      out[dstBase] = UInt8(dBits & 0xFF)
+      out[dstBase + 1] = UInt8(dBits >> 8)
+
+      for j in 0..<16 {
+        let lo = nearestIQ4NLIndex(values[srcBase + j], scale: effectiveScale)
+        let hi = nearestIQ4NLIndex(values[srcBase + j + 16], scale: effectiveScale)
+        out[dstBase + 2 + j] = lo | (hi << 4)
+      }
+    }
+    return out
+  }
+
+  private static func nearestIQ4NLIndex(_ value: Float, scale: Float) -> UInt8 {
+    guard scale > 0 else { return 8 }
+    let normalized = value / scale
+    var bestIdx: UInt8 = 0
+    var bestDist = Float.infinity
+    for idx in 0..<16 {
+      let dist = abs(normalized - Float(iq4nlValues[idx]))
+      if dist < bestDist {
+        bestDist = dist
+        bestIdx = UInt8(idx)
+      }
+    }
+    return bestIdx
+  }
+
+  // MARK: - フォーマット別デクォンタイズ
+
+  private static func dequantizeUnquantized(
+    bytes: UnsafeRawBufferPointer,
+    dtype: DType,
+    count: Int,
+    into out: inout [Float]
+  ) throws {
+    switch dtype {
+    case .float32:
+      for i in 0..<count {
+        out[i] = Float(bitPattern: readUInt32LE(bytes, at: i * 4))
+      }
+    case .bfloat16:
+      for i in 0..<count {
+        out[i] = BFloat16Bits(bitPattern: readUInt16LE(bytes, at: i * 2)).floatValue
+      }
+    case .float16:
+      for i in 0..<count {
+        out[i] = Float16Bits(bitPattern: readUInt16LE(bytes, at: i * 2)).floatValue
+      }
+    default:
+      throw AmatsubameError.unsupportedDType(dtype.safetensorsCode)
+    }
+  }
+
+  private static func dequantizeQ80(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: inout [Float]
+  ) {
+    let blockCount = count / 32
+    for b in 0..<blockCount {
+      let base = b * 34
+      let d = Float16Bits(bitPattern: readUInt16LE(bytes, at: base)).floatValue
+      let outBase = b * 32
+      for i in 0..<32 {
+        let q = Int8(bitPattern: bytes[base + 2 + i])
+        out[outBase + i] = d * Float(q)
+      }
+    }
+  }
+
+  private static func dequantizeQ4K(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: inout [Float]
+  ) {
+    let blockCount = count / 256
+    for b in 0..<blockCount {
+      let base = b * 144
+      let d = Float16Bits(bitPattern: readUInt16LE(bytes, at: base)).floatValue
+      let dmin = Float16Bits(bitPattern: readUInt16LE(bytes, at: base + 2)).floatValue
+      let scalesBase = base + 4
+      var qBase = base + 16
+      var yBase = b * 256
+
+      for subPair in 0..<4 {
+        let isIdx = subPair * 2
+        let (sc1, m1Raw) = getScaleMinK4(index: isIdx, bytes: bytes, scalesBase: scalesBase)
+        let (sc2, m2Raw) = getScaleMinK4(index: isIdx + 1, bytes: bytes, scalesBase: scalesBase)
+        let d1 = d * Float(sc1)
+        let m1 = dmin * Float(m1Raw)
+        let d2 = d * Float(sc2)
+        let m2 = dmin * Float(m2Raw)
+
+        for l in 0..<32 {
+          out[yBase + l] = d1 * Float(bytes[qBase + l] & 0x0F) - m1
+        }
+        for l in 0..<32 {
+          out[yBase + 32 + l] = d2 * Float(bytes[qBase + l] >> 4) - m2
+        }
+        qBase += 32
+        yBase += 64
+      }
+    }
+  }
+
+  private static func dequantizeQ5K(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: inout [Float]
+  ) {
+    let blockCount = count / 256
+    for b in 0..<blockCount {
+      let base = b * 176
+      let d = Float16Bits(bitPattern: readUInt16LE(bytes, at: base)).floatValue
+      let dmin = Float16Bits(bitPattern: readUInt16LE(bytes, at: base + 2)).floatValue
+      let scalesBase = base + 4
+      let qhBase = base + 16
+      var qlBase = base + 48
+      var yBase = b * 256
+      var u1: UInt8 = 1
+      var u2: UInt8 = 2
+
+      for subPair in 0..<4 {
+        let isIdx = subPair * 2
+        let (sc1, m1Raw) = getScaleMinK4(index: isIdx, bytes: bytes, scalesBase: scalesBase)
+        let (sc2, m2Raw) = getScaleMinK4(index: isIdx + 1, bytes: bytes, scalesBase: scalesBase)
+        let d1 = d * Float(sc1)
+        let m1 = dmin * Float(m1Raw)
+        let d2 = d * Float(sc2)
+        let m2 = dmin * Float(m2Raw)
+
+        for l in 0..<32 {
+          let low = Int(bytes[qlBase + l] & 0x0F)
+          let high = (bytes[qhBase + l] & u1) != 0 ? 16 : 0
+          out[yBase + l] = d1 * Float(low + high) - m1
+        }
+        for l in 0..<32 {
+          let low = Int(bytes[qlBase + l] >> 4)
+          let high = (bytes[qhBase + l] & u2) != 0 ? 16 : 0
+          out[yBase + 32 + l] = d2 * Float(low + high) - m2
+        }
+        qlBase += 32
+        yBase += 64
+        u1 <<= 2
+        u2 <<= 2
+      }
+    }
+  }
+
+  private static func dequantizeQ6K(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: inout [Float]
+  ) {
+    let blockCount = count / 256
+    for b in 0..<blockCount {
+      let base = b * 210
+      var qlBase = base
+      var qhBase = base + 128
+      var scBase = base + 192
+      let d = Float16Bits(bitPattern: readUInt16LE(bytes, at: base + 208)).floatValue
+      var yBase = b * 256
+
+      for _ in 0..<2 {
+        for l in 0..<32 {
+          let isIdx = l / 16
+          let ql0 = bytes[qlBase + l]
+          let ql32 = bytes[qlBase + l + 32]
+          let qh = bytes[qhBase + l]
+
+          let q1 = Int((ql0 & 0x0F) | (((qh >> 0) & 3) << 4)) - 32
+          let q2 = Int((ql32 & 0x0F) | (((qh >> 2) & 3) << 4)) - 32
+          let q3 = Int((ql0 >> 4) | (((qh >> 4) & 3) << 4)) - 32
+          let q4 = Int((ql32 >> 4) | (((qh >> 6) & 3) << 4)) - 32
+
+          let sc0 = Float(Int8(bitPattern: bytes[scBase + isIdx]))
+          let sc2 = Float(Int8(bitPattern: bytes[scBase + isIdx + 2]))
+          let sc4 = Float(Int8(bitPattern: bytes[scBase + isIdx + 4]))
+          let sc6 = Float(Int8(bitPattern: bytes[scBase + isIdx + 6]))
+
+          out[yBase + l] = d * sc0 * Float(q1)
+          out[yBase + l + 32] = d * sc2 * Float(q2)
+          out[yBase + l + 64] = d * sc4 * Float(q3)
+          out[yBase + l + 96] = d * sc6 * Float(q4)
+        }
+        yBase += 128
+        qlBase += 64
+        qhBase += 32
+        scBase += 8
+      }
+    }
+  }
+
+  private static func dequantizeIQ4NL(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: inout [Float]
+  ) {
+    let blockCount = count / 32
+    for b in 0..<blockCount {
+      let base = b * 18
+      let d = Float16Bits(bitPattern: readUInt16LE(bytes, at: base)).floatValue
+      let outBase = b * 32
+      for j in 0..<16 {
+        let packed = bytes[base + 2 + j]
+        out[outBase + j] = d * Float(iq4nlValues[Int(packed & 0x0F)])
+        out[outBase + j + 16] = d * Float(iq4nlValues[Int(packed >> 4)])
+      }
+    }
+  }
+
+  private static func dequantizeAffineQ4(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    groupSize: Int,
+    into out: inout [Float]
+  ) {
+    let blockBytes = (groupSize / 2) + 4
+    let blockCount = count / groupSize
+    let packedBytes = groupSize / 2
+    for b in 0..<blockCount {
+      let base = b * blockBytes
+      let scale = Float16Bits(bitPattern: readUInt16LE(bytes, at: base)).floatValue
+      let bias = Float16Bits(bitPattern: readUInt16LE(bytes, at: base + 2)).floatValue
+      let outBase = b * groupSize
+      for j in 0..<packedBytes {
+        let packed = bytes[base + 4 + j]
+        out[outBase + j * 2] = scale * Float(packed & 0x0F) + bias
+        out[outBase + j * 2 + 1] = scale * Float(packed >> 4) + bias
+      }
+    }
+  }
+
+  private static func getScaleMinK4(
+    index j: Int,
+    bytes: UnsafeRawBufferPointer,
+    scalesBase: Int
+  ) -> (UInt8, UInt8) {
+    if j < 4 {
+      return (bytes[scalesBase + j] & 63, bytes[scalesBase + j + 4] & 63)
+    }
+    let sc = (bytes[scalesBase + j + 4] & 0x0F) | ((bytes[scalesBase + j - 4] >> 6) << 4)
+    let m = (bytes[scalesBase + j + 4] >> 4) | ((bytes[scalesBase + j] >> 6) << 4)
+    return (sc, m)
+  }
+
+  private static func readUInt16LE(_ buffer: UnsafeRawBufferPointer, at offset: Int) -> UInt16 {
+    UInt16(buffer[offset]) | (UInt16(buffer[offset + 1]) << 8)
+  }
+
+  private static func readUInt32LE(_ buffer: UnsafeRawBufferPointer, at offset: Int) -> UInt32 {
+    UInt32(buffer[offset])
+      | (UInt32(buffer[offset + 1]) << 8)
+      | (UInt32(buffer[offset + 2]) << 16)
+      | (UInt32(buffer[offset + 3]) << 24)
+  }
+}
