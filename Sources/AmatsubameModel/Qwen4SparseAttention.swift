@@ -83,19 +83,21 @@ public struct Qwen4SparseAttention: Sendable {
     config: Qwen4Config,
     layerIndex: Int,
     from store: any WeightStore,
-    onto backend: any ComputeBackend
+    onto backend: any ComputeBackend,
+    prefix customPrefix: String? = nil,
+    ropeThetaOverride: Double? = nil
   ) throws {
     self.hiddenSize = config.hiddenSize
     self.numHeads = config.numAttentionHeads
     self.numKVHeads = config.numKeyValueHeads
     self.headDim = config.headDim
     self.rotaryDim = config.rotaryDim
-    self.ropeTheta = config.ropeParameters.ropeTheta
+    self.ropeTheta = ropeThetaOverride ?? config.ropeParameters.ropeTheta
     self.rmsNormEps = Float(config.rmsNormEps)
     self.indexerBudget = config.indexerBudget
     self.indexerCompressRatio = config.indexerCompressRatio
 
-    let prefix = "model.language_model.layers.\(layerIndex).self_attn"
+    let prefix = customPrefix ?? "model.language_model.layers.\(layerIndex).self_attn"
     self.qProj = try WeightLoader.loadMatrix(
       named: "\(prefix).q_proj.weight",
       outFeatures: numHeads * headDim * 2,

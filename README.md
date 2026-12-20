@@ -104,6 +104,7 @@ swift format lint --strict --recursive Sources Tests
 swift run amatsubame inspect Tests/AmatsubameModelTests/Fixtures/tiny-qwen4
 swift run amatsubame run Tests/AmatsubameModelTests/Fixtures/tiny-qwen4 --tokens "1,17,42,7,128,2,19,88" --max-tokens 4
 swift run amatsubame run Tests/AmatsubameModelTests/Fixtures/tiny-qwen4 --backend vulkan --tokens "1,17,42,7,128,2,19,88" --max-tokens 4
+swift run amatsubame run Tests/AmatsubameModelTests/Fixtures/tiny-qwen4 --backend vulkan --tokens "1,17,42,7,128,2,19,88" --max-tokens 4 --speculative --draft-tokens 3
 swift run amatsubame bench Tests/AmatsubameModelTests/Fixtures/tiny-qwen4 --backend vulkan --offload-slabs 4 --prompt-tokens 8 --decode-tokens 8
 swift run amatsubame serve Tests/AmatsubameModelTests/Fixtures/tiny-qwen4 --backend vulkan --port 8080
 
@@ -118,7 +119,7 @@ swift run amatsubame inspect /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gg
 - [docs/architecture.md](docs/architecture.md): アーキテクチャ設計、`Qwen4-35B-A3B` 実仕様、`ComputeBackend`・`VulkanBackend`・3 階層オフロード設計
 - [docs/roadmap.md](docs/roadmap.md): PR 分割ロードマップ（PR #1〜#25+）と推奨モデル区分
 - [AGENTS.md](AGENTS.md): 開発ルール（Git / PR / CI / テスト / モデル使い分け方針）
-- `docs/learn/`: PR と同期した技術解説シリーズ（`00-engine-overview.md` 〜 `20-openai-api-and-sse.md`）
+- `docs/learn/`: PR と同期した技術解説シリーズ（`00-engine-overview.md` 〜 `21-mtp-speculative-decoding.md`）
 
 ## ライセンス
 

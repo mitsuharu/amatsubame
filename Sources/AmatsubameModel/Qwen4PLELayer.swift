@@ -224,6 +224,23 @@ public struct Qwen4PLELayer: Sendable {
     state: inout PLEState?,
     backend: any ComputeBackend
   ) throws -> TensorView {
+    var unusedCheckpoints: [PLEState]? = nil
+    return try forward(
+      hiddenStates: hiddenStates,
+      inputIds: inputIds,
+      state: &state,
+      stepCheckpoints: &unusedCheckpoints,
+      backend: backend
+    )
+  }
+
+  public func forward(
+    hiddenStates: TensorView,
+    inputIds: [Int],
+    state: inout PLEState?,
+    stepCheckpoints: inout [PLEState]?,
+    backend: any ComputeBackend
+  ) throws -> TensorView {
     let seqLen = inputIds.count
     guard hiddenStates.shape.dimensions == [seqLen, hcWidth] else {
       throw ModelError.invalidInputShape(
@@ -234,6 +251,8 @@ public struct Qwen4PLELayer: Sendable {
     }
 
     var localState = state ?? makeInitialState()
+    let initialPreviousTokens = localState.previousTokens
+    let initialConvHistory = localState.convHistory
     var lookupState: PLEState? = localState
     let embedValues = try lookupNGramEmbeddings(inputIds: inputIds, state: &lookupState)
     if let updated = lookupState {
@@ -333,33 +352,76 @@ public struct Qwen4PLELayer: Sendable {
             val = convInput[srcT * hcWidth + c]
           } else {
             let histIdx = histLen + srcT
-            val = histIdx >= 0 ? localState.convHistory[hBase + histIdx] : 0
+            val = histIdx >= 0 ? initialConvHistory[hBase + histIdx] : 0
           }
           acc += val * conv1dWeight[wBase + k]
         }
         output[t * hcWidth + c] += acc / (1.0 + expf(-acc))
       }
+    }
 
-      if histLen > 0 {
-        if seqLen >= histLen {
-          for i in 0..<histLen {
-            localState.convHistory[hBase + i] = convInput[(seqLen - histLen + i) * hcWidth + c]
-          }
-        } else {
-          let shift = seqLen
-          for i in 0..<(histLen - shift) {
-            localState.convHistory[hBase + i] = localState.convHistory[hBase + i + shift]
-          }
-          for i in 0..<shift {
-            localState.convHistory[hBase + (histLen - shift) + i] = convInput[i * hcWidth + c]
-          }
+    localState.convHistory = Self.computeUpdatedConvHistory(
+      initial: initialConvHistory,
+      convInput: convInput,
+      hcWidth: hcWidth,
+      histLen: histLen,
+      tokenCount: seqLen
+    )
+
+    if stepCheckpoints != nil {
+      let ctxLen = localState.contextLength
+      var checkpoints: [PLEState] = []
+      checkpoints.reserveCapacity(seqLen)
+      for t in 0..<seqLen {
+        let count = t + 1
+        var snap = localState
+        if ctxLen > 0 {
+          snap.previousTokens = Array(
+            (initialPreviousTokens + inputIds.prefix(count)).suffix(ctxLen))
         }
+        snap.convHistory = Self.computeUpdatedConvHistory(
+          initial: initialConvHistory,
+          convInput: convInput,
+          hcWidth: hcWidth,
+          histLen: histLen,
+          tokenCount: count
+        )
+        checkpoints.append(snap)
       }
+      stepCheckpoints = checkpoints
     }
 
     if state != nil {
       state = localState
     }
     return try backend.uploadFloat32(output, shape: hiddenStates.shape)
+  }
+
+  private static func computeUpdatedConvHistory(
+    initial: [Float],
+    convInput: [Float],
+    hcWidth: Int,
+    histLen: Int,
+    tokenCount: Int
+  ) -> [Float] {
+    guard histLen > 0 else { return initial }
+    var updated = initial
+    for c in 0..<hcWidth {
+      let hBase = c * histLen
+      if tokenCount >= histLen {
+        for i in 0..<histLen {
+          updated[hBase + i] = convInput[(tokenCount - histLen + i) * hcWidth + c]
+        }
+      } else {
+        let shift = tokenCount
+        for i in 0..<(histLen - shift) {
+          updated[hBase + i] = initial[hBase + i + shift]
+        }
+        for i in 0..<shift {
+          updated[hBase + (histLen - shift) + i] = convInput[i * hcWidth + c]
+        }
+      }
+    }
+    return updated
   }
 }

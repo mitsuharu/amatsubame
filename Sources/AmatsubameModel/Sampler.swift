@@ -89,15 +89,66 @@ public enum TokenSampler {
 
     // Temperature == 0 または topK == 1 は決定論的 Greedy（argmax）。
     if parameters.temperature == 0 || parameters.topK == 1 {
-      var bestIdx = 0
-      var bestVal = logits[0]
-      for i in 1..<logits.count where logits[i] > bestVal {
-        bestVal = logits[i]
-        bestIdx = i
-      }
-      return bestIdx
+      return argmax(logits)
     }
 
+    let candidates = filteredCandidates(logits: logits, parameters: parameters)
+    let totalProb = candidates.reduce(Float(0)) { $0 + $1.prob }
+    let draw = generator.nextUnitFloat() * totalProb
+    var running: Float = 0
+    for item in candidates {
+      running += item.prob
+      if draw < running {
+        return item.id
+      }
+    }
+    return candidates[candidates.count - 1].id
+  }
+
+  public static func argmax(_ logits: [Float]) -> Int {
+    var bestIdx = 0
+    var bestVal = logits[0]
+    for i in 1..<logits.count where logits[i] > bestVal {
+      bestVal = logits[i]
+      bestIdx = i
+    }
+    return bestIdx
+  }
+
+  // 投機的デコードの棄却サンプリング（Leviathan et al.）向けに、
+  // temperature / top-K / min-P / top-P フィルタ適用後の正規化確率分布を返す。
+  public static func filteredDistribution(
+    logits: [Float],
+    parameters: SamplingParameters
+  ) throws -> [Float] {
+    guard !logits.isEmpty else {
+      throw ModelError.invalidSamplingParameter("logits must not be empty.")
+    }
+    try parameters.validate()
+
+    var dist = [Float](repeating: 0, count: logits.count)
+    if parameters.temperature == 0 || parameters.topK == 1 {
+      dist[argmax(logits)] = 1.0
+      return dist
+    }
+
+    let candidates = filteredCandidates(logits: logits, parameters: parameters)
+    let totalProb = candidates.reduce(Float(0)) { $0 + $1.prob }
+    guard totalProb > 0 else {
+      dist[argmax(logits)] = 1.0
+      return dist
+    }
+    let invTotal = 1.0 / totalProb
+    for item in candidates {
+      dist[item.id] = item.prob * invTotal
+    }
+    return dist
+  }
+
+  private static func filteredCandidates(
+    logits: [Float],
+    parameters: SamplingParameters
+  ) -> [(id: Int, prob: Float)] {
     let invTemp: Float = 1.0 / parameters.temperature
     var maxScaled = -Float.infinity
     for v in logits {
@@ -151,15 +202,6 @@ public enum TokenSampler {
       }
     }
 
-    let totalProb = candidates.reduce(Float(0)) { $0 + $1.prob }
-    let draw = generator.nextUnitFloat() * totalProb
-    var running: Float = 0
-    for item in candidates {
-      running += item.prob
-      if draw < running {
-        return item.id
-      }
-    }
-    return candidates[candidates.count - 1].id
+    return candidates
   }
 }
