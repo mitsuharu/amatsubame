@@ -1,0 +1,32 @@
+#version 450
+
+// Qwen4 SparseAttention の q_proj 出力 [seqLen, numHeads, 2 * headDim] を
+// GPU 上で Q [seqLen, numHeads, headDim] と Gate [seqLen, numHeads, headDim] へ分割する。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QGateBuf {
+  float qGateData[];
+};
+layout(set = 0, binding = 1) writeonly buffer QBuf {
+  float qData[];
+};
+layout(set = 0, binding = 2) writeonly buffer GateBuf {
+  float gateData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint totalElements; // seqLen * numHeads * headDim
+  uint headDim;
+} pc;
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= pc.totalElements) {
+    return;
+  }
+  uint headIdx = idx / pc.headDim;
+  uint d = idx - headIdx * pc.headDim;
+  uint srcBase = headIdx * (pc.headDim * 2u);
+  qData[idx] = qGateData[srcBase + d];
+  gateData[idx] = qGateData[srcBase + pc.headDim + d];
+}

@@ -755,18 +755,10 @@ public struct Qwen4SparseMoE: Sendable {
     }
 
     // 2B. Prefill バッチ経路（seqLen > 1）:
-    //     同一エキスパートを選んだトークン群をまとめて 1 回のスラブ取得 + バッチ GEMM で処理する。
-    let inputValues = try backend.downloadFloat32(hiddenStates)
-    let sharedValues = try backend.downloadFloat32(sOut)
-    var routedOutput = [Float](repeating: 0, count: seqLen * hiddenSize)
-
-    for t in 0..<seqLen {
-      let gateScale = sharedGateValues[t]
-      let base = t * hiddenSize
-      for d in 0..<hiddenSize {
-        routedOutput[base + d] = sharedValues[base + d] * gateScale
-      }
-    }
+    //     同一エキスパートを選んだトークン群を GPU 上で gather -> バッチ GEMM -> scatterAdd し、
+    //     エキスパートごとのホストダウンロード（数千回のフラッシュ）を完全にゼロにする。
+    let accumView = try backend.allocateTensor(shape: hiddenStates.shape)
+    try backend.scaleRows(src: sOut, rowWeights: sharedGateValues, dst: accumView)
 
     var assignmentsByExpert: [Int: [(token: Int, weight: Float)]] = [:]
     assignmentsByExpert.reserveCapacity(min(numExperts, seqLen * numExpertsPerTok))
@@ -785,22 +777,19 @@ public struct Qwen4SparseMoE: Sendable {
       }
     }
 
+    var lazyHostInput: [Float]?
+    var cpuFallbackAccum: [Float]?
+
     for (e, assignments) in assignmentsByExpert.sorted(by: { $0.key < $1.key }) {
       let batchCount = assignments.count
-      var gatheredIn = [Float](repeating: 0, count: batchCount * hiddenSize)
-      for (localIdx, assignment) in assignments.enumerated() {
-        let srcBase = assignment.token * hiddenSize
-        let dstBase = localIdx * hiddenSize
-        for d in 0..<hiddenSize {
-          gatheredIn[dstBase + d] = inputValues[srcBase + d]
-        }
-      }
+      let tokenIndices = assignments.map { UInt32($0.token) }
+      let tokenWeights = assignments.map { $0.weight }
 
       let batchInShape = try TensorShape([batchCount, hiddenSize])
       let batchInterShape = try TensorShape([batchCount, moeIntermediateSize])
       let batchGateUpShape = try TensorShape([batchCount, 2 * moeIntermediateSize])
 
-      let batchInView = try backend.uploadFloat32(gatheredIn, shape: batchInShape)
+      let batchInView = try backend.allocateTensor(shape: batchInShape)
       defer { backend.release(batchInView.buffer) }
       let batchGateUpOut = try backend.allocateTensor(shape: batchGateUpShape)
       defer { backend.release(batchGateUpOut.buffer) }
@@ -813,10 +802,9 @@ public struct Qwen4SparseMoE: Sendable {
       let batchOutView = try backend.allocateTensor(shape: batchInShape)
       defer { backend.release(batchOutView.buffer) }
 
-      let batchOutValues: [Float]
       if let offloadedSource {
         let key = ExpertKey(layerIndex: layerIndex, expertIndex: e)
-        batchOutValues = try offloadedSource.context.offloadManager.withExpertSegmented(
+        try offloadedSource.context.offloadManager.withExpertSegmented(
           key: key,
           byteLength: offloadedSource.slabByteLength,
           provideSegments: { uploadSegment in
@@ -829,6 +817,7 @@ public struct Qwen4SparseMoE: Sendable {
           body: { acquired in
             switch acquired {
             case .vramSlab(_, _, let slabBuffer, let slabOffset, _, _):
+              try backend.gatherRows(src: hiddenStates, rowIndices: tokenIndices, dst: batchInView)
               try executeExpertOnDevice(
                 tokenInView: batchInView,
                 slabBuffer: slabBuffer,
@@ -841,27 +830,38 @@ public struct Qwen4SparseMoE: Sendable {
                 expertOutView: batchOutView,
                 backend: backend
               )
-              return try backend.downloadFloat32(batchOutView)
+              try backend.scatterAddWeightedRows(
+                src: batchOutView,
+                rowIndices: tokenIndices,
+                weights: tokenWeights,
+                dst: accumView
+              )
 
             case .cpuFallback:
-              var cpuBatchOut = [Float](repeating: 0, count: batchCount * hiddenSize)
-              for localIdx in 0..<batchCount {
-                let rowStart = localIdx * hiddenSize
-                let row = Array(gatheredIn[rowStart..<(rowStart + hiddenSize)])
+              if lazyHostInput == nil {
+                lazyHostInput = try backend.downloadFloat32(hiddenStates)
+              }
+              if cpuFallbackAccum == nil {
+                cpuFallbackAccum = [Float](repeating: 0, count: seqLen * hiddenSize)
+              }
+              for assignment in assignments {
+                let rowStart = assignment.token * hiddenSize
+                let row = Array(lazyHostInput![rowStart..<(rowStart + hiddenSize)])
                 let outRow = try runExpertOnCPUFallback(
                   expertIndex: e,
                   tokenRow: row,
                   source: offloadedSource
                 )
+                let w = assignment.weight
                 for d in 0..<hiddenSize {
-                  cpuBatchOut[rowStart + d] = outRow[d]
+                  cpuFallbackAccum![rowStart + d] += outRow[d] * w
                 }
               }
-              return cpuBatchOut
             }
           }
         )
       } else if !expertGateUpViews.isEmpty {
+        try backend.gatherRows(src: hiddenStates, rowIndices: tokenIndices, dst: batchInView)
         try runFusedExpertOnDevice(
           tokenInView: batchInView,
           gateUpView: expertGateUpViews[e],
@@ -871,8 +871,14 @@ public struct Qwen4SparseMoE: Sendable {
           expertOutView: batchOutView,
           backend: backend
         )
-        batchOutValues = try backend.downloadFloat32(batchOutView)
+        try backend.scatterAddWeightedRows(
+          src: batchOutView,
+          rowIndices: tokenIndices,
+          weights: tokenWeights,
+          dst: accumView
+        )
       } else {
+        try backend.gatherRows(src: hiddenStates, rowIndices: tokenIndices, dst: batchInView)
         try runSplitExpertOnDevice(
           tokenInView: batchInView,
           gateView: expertGateViews[e],
@@ -884,20 +890,21 @@ public struct Qwen4SparseMoE: Sendable {
           expertOutView: batchOutView,
           backend: backend
         )
-        batchOutValues = try backend.downloadFloat32(batchOutView)
-      }
-
-      for (localIdx, assignment) in assignments.enumerated() {
-        let srcBase = localIdx * hiddenSize
-        let dstBase = assignment.token * hiddenSize
-        let w = assignment.weight
-        for d in 0..<hiddenSize {
-          routedOutput[dstBase + d] += batchOutValues[srcBase + d] * w
-        }
+        try backend.scatterAddWeightedRows(
+          src: batchOutView,
+          rowIndices: tokenIndices,
+          weights: tokenWeights,
+          dst: accumView
+        )
       }
     }
 
-    return try backend.uploadFloat32(routedOutput, shape: hiddenStates.shape)
+    if let cpuFallbackAccum {
+      let cpuView = try backend.uploadFloat32(cpuFallbackAccum, shape: hiddenStates.shape)
+      defer { backend.release(cpuView.buffer) }
+      try backend.elementwiseAdd(lhs: accumView, rhs: cpuView, output: accumView)
+    }
+    return accumView
   }
 
   // ホットエキスパートを VRAM スラブへ事前ロードする（hybridCPUFallback 運用向け）。

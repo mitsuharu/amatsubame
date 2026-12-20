@@ -1,0 +1,43 @@
+#version 450
+
+// Prefill MoE のエキスパート別トークン gather / 重み付き scatter-add / 行別スカラー乗算カーネル。
+// op = 0: gather      -> dst[i, d] = src[indices[i], d]
+// op = 1: scatterAdd  -> dst[indices[i], d] += src[i, d] * weights[i]（indices は一意保証）
+// op = 2: scaleRows   -> dst[i, d] = src[i, d] * weights[i]
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer SrcBuf {
+  float srcData[];
+};
+layout(set = 0, binding = 1) readonly buffer IdxBuf {
+  uint idxData[];
+};
+layout(set = 0, binding = 2) readonly buffer WeightBuf {
+  float weightData[];
+};
+layout(set = 0, binding = 3) buffer DstBuf {
+  float dstData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint numRows;
+  uint rowWidth;
+  uint op;
+} pc;
+
+void main() {
+  uint d = gl_GlobalInvocationID.x;
+  uint i = gl_WorkGroupID.y;
+  if (d >= pc.rowWidth || i >= pc.numRows) {
+    return;
+  }
+  if (pc.op == 0u) {
+    uint srcRow = idxData[i];
+    dstData[i * pc.rowWidth + d] = srcData[srcRow * pc.rowWidth + d];
+  } else if (pc.op == 1u) {
+    uint dstRow = idxData[i];
+    dstData[dstRow * pc.rowWidth + d] += srcData[i * pc.rowWidth + d] * weightData[i];
+  } else {
+    dstData[i * pc.rowWidth + d] = srcData[i * pc.rowWidth + d] * weightData[i];
+  }
+}

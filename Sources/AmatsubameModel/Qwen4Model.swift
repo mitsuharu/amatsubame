@@ -1,6 +1,7 @@
 import AmatsubameBackend
 import AmatsubameCore
 import AmatsubameWeights
+import Foundation
 
 public enum Qwen4AttentionBlock: Sendable {
   case linear(Qwen4GatedDeltaNet)
@@ -286,12 +287,17 @@ public struct Qwen4Model: Sendable {
       backend.capabilities.vramBytes > 0
       ? DeltaNetDeviceStateBox(backend: backend)
       : nil
+    let deviceKVBox: AttentionDeviceKVBox? =
+      backend.capabilities.vramBytes > 0
+      ? AttentionDeviceKVBox(backend: backend)
+      : nil
 
     return Qwen4Cache(
       kvCaches: kvCaches,
       deltaNetStates: deltaStates,
       pleStates: pleStates,
-      deltaNetDeviceStates: deviceStateBox
+      deltaNetDeviceStates: deviceStateBox,
+      attentionDeviceKV: deviceKVBox
     )
   }
 
@@ -330,6 +336,14 @@ public struct Qwen4Model: Sendable {
       ? Array(repeating: Qwen4StepStateSnapshot(), count: seqLen)
       : []
 
+    let profile = ProcessInfo.processInfo.environment["AMATSUBAME_PROFILE"] == "1"
+    var tPLE = 0.0
+    var tHC = 0.0
+    var tGDN = 0.0
+    var tAttn = 0.0
+    var tMoE = 0.0
+    let t0 = profile ? ProcessInfo.processInfo.systemUptime : 0.0
+
     // 1. Token Embedding + Hyper-Connections 4 ストリーム展開
     let embeds = try backend.allocateTensor(
       shape: try TensorShape([seqLen, config.hiddenSize])
@@ -347,6 +361,7 @@ public struct Qwen4Model: Sendable {
     // 2. N 層デコーダループ
     for layer in layers {
       if let ple = layer.ple {
+        let s = profile ? ProcessInfo.processInfo.systemUptime : 0.0
         var pleState = cache?.pleStates[layer.layerIndex]
         var pleCheckpoints: [PLEState]? = captureStepSnapshots ? [] : nil
         let pleOut = try ple.forward(
@@ -370,19 +385,23 @@ public struct Qwen4Model: Sendable {
         try backend.elementwiseAdd(lhs: hiddenStates, rhs: pleOut, output: nextHidden)
         backend.release(hiddenStates.buffer)
         hiddenStates = nextHidden
+        if profile { tPLE += (ProcessInfo.processInfo.systemUptime - s) * 1000.0 }
       }
 
       // Attention サブブロック
+      let sHC1 = profile ? ProcessInfo.processInfo.systemUptime : 0.0
       let attnMix = try layer.attnHyperConnection.mix(
         hyperInput: hiddenStates,
         backend: backend
       )
+      if profile { tHC += (ProcessInfo.processInfo.systemUptime - sHC1) * 1000.0 }
       defer {
         backend.release(attnMix.mixedInput.buffer)
         if let w = attnMix.injectionWeights { backend.release(w.buffer) }
       }
 
       let attnOut: TensorView
+      let sAttn = profile ? ProcessInfo.processInfo.systemUptime : 0.0
       switch layer.attention {
       case .linear(let deltaNet):
         var deltaState = cache?.deltaNetStates[layer.layerIndex]
@@ -402,22 +421,26 @@ public struct Qwen4Model: Sendable {
             snapshots[t].deltaNetStates[layer.layerIndex] = deltaCheckpoints[t]
           }
         }
+        if profile { tGDN += (ProcessInfo.processInfo.systemUptime - sAttn) * 1000.0 }
       case .full(let sparseAttn):
         var kvCache = cache?.kvCaches[layer.layerIndex]
         attnOut = try sparseAttn.forward(
           hiddenStates: attnMix.mixedInput,
           cache: &kvCache,
+          deviceKVBox: cache?.attentionDeviceKV,
           backend: backend
         )
         if let updated = kvCache {
           cache?.kvCaches[layer.layerIndex] = updated
         }
+        if profile { tAttn += (ProcessInfo.processInfo.systemUptime - sAttn) * 1000.0 }
       }
       defer { backend.release(attnOut.buffer) }
 
       guard let attnInject = attnMix.injectionWeights else {
         throw ModelError.invalidCacheState("Missing attn injection weights.")
       }
+      let sHC2 = profile ? ProcessInfo.processInfo.systemUptime : 0.0
       let afterAttn = try layer.attnHyperConnection.combine(
         hyperInput: hiddenStates,
         blockOutput: attnOut,
@@ -432,20 +455,24 @@ public struct Qwen4Model: Sendable {
         hyperInput: hiddenStates,
         backend: backend
       )
+      if profile { tHC += (ProcessInfo.processInfo.systemUptime - sHC2) * 1000.0 }
       defer {
         backend.release(mlpMix.mixedInput.buffer)
         if let w = mlpMix.injectionWeights { backend.release(w.buffer) }
       }
 
+      let sMoE = profile ? ProcessInfo.processInfo.systemUptime : 0.0
       let mlpOut = try layer.mlp.forward(
         hiddenStates: mlpMix.mixedInput,
         backend: backend
       )
+      if profile { tMoE += (ProcessInfo.processInfo.systemUptime - sMoE) * 1000.0 }
       defer { backend.release(mlpOut.buffer) }
 
       guard let mlpInject = mlpMix.injectionWeights else {
         throw ModelError.invalidCacheState("Missing mlp injection weights.")
       }
+      let sHC3 = profile ? ProcessInfo.processInfo.systemUptime : 0.0
       let afterMLP = try layer.mlpHyperConnection.combine(
         hyperInput: hiddenStates,
         blockOutput: mlpOut,
@@ -454,6 +481,7 @@ public struct Qwen4Model: Sendable {
       )
       backend.release(hiddenStates.buffer)
       hiddenStates = afterMLP
+      if profile { tHC += (ProcessInfo.processInfo.systemUptime - sHC3) * 1000.0 }
     }
 
     cache?.recordProcessed(tokens: seqLen)
@@ -478,6 +506,7 @@ public struct Qwen4Model: Sendable {
       logitRows = seqLen
     }
 
+    let sLM = profile ? ProcessInfo.processInfo.systemUptime : 0.0
     let finalMix = try finalMixer.mix(hyperInput: finalInput, backend: backend)
     defer { backend.release(finalMix.mixedInput.buffer) }
 
@@ -488,6 +517,19 @@ public struct Qwen4Model: Sendable {
     try backend.linear(input: finalMix.mixedInput, weight: lmHead, output: logitsView)
 
     let logits = try backend.downloadFloat32(logitsView)
+    if profile {
+      let tLM = (ProcessInfo.processInfo.systemUptime - sLM) * 1000.0
+      let total = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
+      let msg =
+        "[profile seq=\(seqLen)] total=\(String(format: "%.1f", total))ms "
+        + "ple=\(String(format: "%.1f", tPLE)) "
+        + "hc=\(String(format: "%.1f", tHC)) "
+        + "gdn=\(String(format: "%.1f", tGDN)) "
+        + "attn=\(String(format: "%.1f", tAttn)) "
+        + "moe=\(String(format: "%.1f", tMoE)) "
+        + "lm=\(String(format: "%.1f", tLM))\n"
+      FileHandle.standardError.write(Data(msg.utf8))
+    }
     return Qwen4ForwardOutput(
       logits: logits,
       finalHyperHidden: capturedHyper,

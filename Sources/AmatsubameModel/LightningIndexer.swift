@@ -29,6 +29,7 @@ public struct Qwen4LightningIndexer: Sendable {
   public let normWeightOffset: Float
 
   public let indexQKProj: MatrixWeightView
+  public let indexKProj: MatrixWeightView
   public let qLayerNorm: TensorView
   public let kLayerNorm: TensorView
 
@@ -61,6 +62,15 @@ public struct Qwen4LightningIndexer: Sendable {
       from: store,
       onto: backend
     )
+    let qRows = numHeads * headDim
+    let rowBytes = try self.indexQKProj.quantFormat.byteCount(forElementCount: hiddenSize)
+    self.indexKProj = try MatrixWeightView(
+      buffer: self.indexQKProj.buffer,
+      outFeatures: numKVHeads * headDim,
+      inFeatures: hiddenSize,
+      quantFormat: self.indexQKProj.quantFormat,
+      byteOffset: self.indexQKProj.byteOffset + qRows * rowBytes
+    )
     self.qLayerNorm = try WeightLoader.loadTensor(
       named: "\(idxPrefix).q_layernorm.weight",
       expectedShape: [headDim],
@@ -73,6 +83,32 @@ public struct Qwen4LightningIndexer: Sendable {
       from: store,
       onto: backend
     )
+  }
+
+  // 密アテンション範囲（totalKVLen <= budget）向け:
+  // Q 射影とホスト往復を完全に省略し、K 行スライスのみを GPU 上で射影・正規化して返す。
+  public func projectKOnlyOnDevice(
+    hiddenStates: TensorView,
+    backend: any ComputeBackend
+  ) throws -> TensorView {
+    let seqLen = hiddenStates.shape.dimensions[0]
+    let kStride = numKVHeads * headDim
+    let kRawView = try backend.allocateTensor(shape: try TensorShape([seqLen, kStride]))
+    defer { backend.release(kRawView.buffer) }
+    try backend.linear(input: hiddenStates, weight: indexKProj, output: kRawView)
+
+    let k3DShape = try TensorShape([seqLen, numKVHeads, headDim])
+    let k3D = try TensorView(buffer: kRawView.buffer, shape: k3DShape, dtype: .float32)
+    let kNormedView = try backend.allocateTensor(shape: k3DShape)
+    try backend.rmsNorm(
+      input: k3D,
+      weight: kLayerNorm,
+      eps: rmsNormEps,
+      weightOffset: normWeightOffset,
+      groupSize: nil,
+      output: kNormedView
+    )
+    return kNormedView
   }
 
   // hiddenStates: [seqLen, hiddenSize]
