@@ -1,4 +1,7 @@
+import AmatsubameCPU
 import AmatsubameCore
+import AmatsubameModel
+import AmatsubameTokenizer
 import AmatsubameWeights
 import Foundation
 
@@ -31,6 +34,13 @@ struct AmatsubameCLI {
         FileHandle.standardError.write(Data("error: \(error)\n".utf8))
         exit(1)
       }
+    case "run":
+      do {
+        try runGenerate(arguments: Array(args.dropFirst()))
+      } catch {
+        FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+        exit(1)
+      }
     default:
       FileHandle.standardError.write(Data("error: unknown command '\(args[0])'\n".utf8))
       printUsage()
@@ -44,6 +54,7 @@ struct AmatsubameCLI {
       \(AmatsubameInfo.name) \(AmatsubameInfo.version) (target: \(AmatsubameInfo.targetModel))
       Usage:
         amatsubame inspect <model-dir-or-safetensors> [--tensors]
+        amatsubame run <model-dir> (--tokens "1,2,3" | --prompt "text") [--max-tokens N] [--temp T]
         amatsubame --version
         amatsubame --help
       """
@@ -83,6 +94,119 @@ struct AmatsubameCLI {
 
     let store = try SafetensorsWeightStore(url: url)
     printWeightSummary(store, listTensors: listTensors)
+  }
+
+  private static func runGenerate(arguments: [String]) throws {
+    var modelPath: String?
+    var tokensArg: String?
+    var promptArg: String?
+    var maxTokens = 16
+    var temperature: Float = 0.0
+    var topK = 20
+    var topP: Float = 0.95
+    var minP: Float = 0.0
+    var seed: UInt64 = 42
+
+    var idx = 0
+    while idx < arguments.count {
+      let arg = arguments[idx]
+      switch arg {
+      case "--tokens":
+        idx += 1
+        if idx < arguments.count { tokensArg = arguments[idx] }
+      case "--prompt", "-p":
+        idx += 1
+        if idx < arguments.count { promptArg = arguments[idx] }
+      case "--max-tokens":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]) { maxTokens = v }
+      case "--temp":
+        idx += 1
+        if idx < arguments.count, let v = Float(arguments[idx]) { temperature = v }
+      case "--top-k":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]) { topK = v }
+      case "--top-p":
+        idx += 1
+        if idx < arguments.count, let v = Float(arguments[idx]) { topP = v }
+      case "--min-p":
+        idx += 1
+        if idx < arguments.count, let v = Float(arguments[idx]) { minP = v }
+      case "--seed":
+        idx += 1
+        if idx < arguments.count, let v = UInt64(arguments[idx]) { seed = v }
+      default:
+        if modelPath == nil {
+          modelPath = arg
+        }
+      }
+      idx += 1
+    }
+
+    guard let path = modelPath else {
+      throw WeightsError.noWeightsFound(path: "<missing model directory>")
+    }
+
+    let dirURL = URL(fileURLWithPath: path)
+    let configData = try Data(contentsOf: dirURL.appendingPathComponent("config.json"))
+    let config = try Qwen4Config.decode(from: configData)
+    let store = try SafetensorsWeightStore(url: dirURL)
+    let backend = CPUBackend()
+    let model = try Qwen4Model(config: config, from: store, backend: backend)
+
+    let params = SamplingParameters(
+      temperature: temperature,
+      topK: topK,
+      topP: topP,
+      minP: minP,
+      seed: seed
+    )
+    var stopIds: Set<Int> = []
+    if let eos = config.eosTokenId {
+      stopIds.insert(eos)
+    }
+
+    if let rawTokens = tokensArg {
+      let promptTokens = rawTokens
+        .split(separator: ",")
+        .compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+      let generated = try model.generate(
+        promptTokens: promptTokens,
+        maxNewTokens: maxTokens,
+        parameters: params,
+        stopTokenIds: stopIds
+      )
+      print("generated_tokens: \(generated)")
+      return
+    }
+
+    guard let prompt = promptArg else {
+      throw ModelError.invalidSamplingParameter("Specify --tokens or --prompt.")
+    }
+
+    let tokenizer = try loadTokenizer(from: dirURL)
+    let promptTokens = tokenizer.encode(prompt, allowSpecial: false)
+    let generated = try model.generate(
+      promptTokens: promptTokens,
+      maxNewTokens: maxTokens,
+      parameters: params,
+      stopTokenIds: stopIds
+    )
+    print(tokenizer.decode(generated, skipSpecialTokens: true))
+  }
+
+  private static func loadTokenizer(from dirURL: URL) throws -> BPETokenizer {
+    let tiktokenURL = dirURL.appendingPathComponent("tiktoken.model")
+    if FileManager.default.fileExists(atPath: tiktokenURL.path) {
+      return try BPETokenizer.loadTiktoken(contentsOf: tiktokenURL)
+    }
+    let jsonURL = dirURL.appendingPathComponent("tokenizer.json")
+    if FileManager.default.fileExists(atPath: jsonURL.path) {
+      return try BPETokenizer.loadHuggingFaceJSON(data: try Data(contentsOf: jsonURL))
+    }
+    throw TokenizerError.invalidTokenizerJSON(
+      "Neither tiktoken.model nor tokenizer.json found in '\(dirURL.path)'."
+    )
   }
 
   private static func printConfigSummary(_ config: Qwen4Config) {
