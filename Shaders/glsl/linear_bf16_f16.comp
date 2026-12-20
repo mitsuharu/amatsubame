@@ -1,0 +1,71 @@
+#version 450
+
+// BF16 / FP16 線形変換 Y = X * W^T（レジスタ内オンザフライ展開）。
+// VK_KHR_16bit_storage を使わず 32-bit storage buffer からパック読み出しすることで
+// 全 Vulkan 1.2 GPU および Lavapipe で同一バイナリが動作する。
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint outFeatures;
+  uint inFeatures;
+  uint xOffset;
+  uint wByteOffset;
+  uint yOffset;
+  uint outColStride;
+  uint dtypeMode; // 1 = BF16, 2 = F16
+} pc;
+
+shared float sdata[64];
+
+float loadHalfWeight(uint byteIdx) {
+  uint word = wU32[byteIdx >> 2u];
+  uint shift = (byteIdx & 2u) * 8u;
+  uint bits16 = (word >> shift) & 0xFFFFu;
+  if (pc.dtypeMode == 1u) {
+    return uintBitsToFloat(bits16 << 16u);
+  }
+  return unpackHalf2x16(bits16).x;
+}
+
+void main() {
+  uint outCol = gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride;
+  uint row = gl_WorkGroupID.z;
+  if (outCol >= pc.outFeatures || row >= pc.rows) {
+    return;
+  }
+
+  uint tid = gl_LocalInvocationID.x;
+  uint xBase = pc.xOffset + row * pc.inFeatures;
+  uint wRowByteBase = pc.wByteOffset + outCol * pc.inFeatures * 2u;
+
+  float acc = 0.0;
+  for (uint k = tid; k < pc.inFeatures; k += 64u) {
+    float w = loadHalfWeight(wRowByteBase + k * 2u);
+    acc += xData[xBase + k] * w;
+  }
+
+  sdata[tid] = acc;
+  barrier();
+
+  for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      sdata[tid] += sdata[tid + stride];
+    }
+    barrier();
+  }
+
+  if (tid == 0u) {
+    yData[pc.yOffset + row * pc.outFeatures + outCol] = sdata[0];
+  }
+}

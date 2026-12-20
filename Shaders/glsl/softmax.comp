@@ -1,0 +1,71 @@
+#version 450
+
+// 数値安定 Softmax（最大値減算 -> exp 和 -> 正規化）。1 Workgroup = 1 行。
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint numRows;
+  uint rowWidth;
+  uint xOffset;
+  uint yOffset;
+} pc;
+
+shared float sdata[64];
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= pc.numRows) {
+    return;
+  }
+
+  uint base = row * pc.rowWidth;
+  uint tid = gl_LocalInvocationID.x;
+
+  float localMax = -3.402823466e+38;
+  for (uint i = tid; i < pc.rowWidth; i += 64u) {
+    float v = xData[pc.xOffset + base + i];
+    if (v > localMax) {
+      localMax = v;
+    }
+  }
+  sdata[tid] = localMax;
+  barrier();
+
+  for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      if (sdata[tid + stride] > sdata[tid]) {
+        sdata[tid] = sdata[tid + stride];
+      }
+    }
+    barrier();
+  }
+  float maxVal = sdata[0];
+  // 全スレッドが sdata[0] を読み終える前に sdata[tid] を上書きしないよう同期する。
+  barrier();
+
+  float localSum = 0.0;
+  for (uint i = tid; i < pc.rowWidth; i += 64u) {
+    localSum += exp(xData[pc.xOffset + base + i] - maxVal);
+  }
+  sdata[tid] = localSum;
+  barrier();
+
+  for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      sdata[tid] += sdata[tid + stride];
+    }
+    barrier();
+  }
+  float invSum = 1.0 / sdata[0];
+
+  for (uint i = tid; i < pc.rowWidth; i += 64u) {
+    yData[pc.yOffset + base + i] = exp(xData[pc.xOffset + base + i] - maxVal) * invSum;
+  }
+}

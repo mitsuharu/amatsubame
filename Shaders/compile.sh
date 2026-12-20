@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# GLSL Compute Shader（Shaders/glsl/*.comp）を SPIR-V 1.5 (Vulkan 1.2) へコンパイルし、
+# spirv-val で全シェーダーを厳密検証して Sources/AmatsubameVulkan/Shaders/*.spv へ出力する。
+# --check を指定した場合は既存 .spv との完全一致（未再ビルド漏れがないこと）を検証する。
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+GLSL_DIR="${ROOT_DIR}/Shaders/glsl"
+OUT_DIR="${ROOT_DIR}/Sources/AmatsubameVulkan/Shaders"
+
+CHECK_MODE=0
+if [[ "${1:-}" == "--check" ]]; then
+  CHECK_MODE=1
+fi
+
+command -v glslc >/dev/null 2>&1 || { echo "Error: glslc not found." >&2; exit 1; }
+command -v spirv-val >/dev/null 2>&1 || { echo "Error: spirv-val not found." >&2; exit 1; }
+
+mkdir -p "${OUT_DIR}"
+
+TMP_DIR=""
+if [[ "${CHECK_MODE}" -eq 1 ]]; then
+  TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "${TMP_DIR}"' EXIT
+fi
+
+count=0
+for src in "${GLSL_DIR}"/*.comp; do
+  [[ -e "${src}" ]] || continue
+  base="$(basename "${src}" .comp)"
+  if [[ "${CHECK_MODE}" -eq 1 ]]; then
+    target="${TMP_DIR}/${base}.spv"
+  else
+    target="${OUT_DIR}/${base}.spv"
+  fi
+
+  glslc --target-env=vulkan1.2 -O "${src}" -o "${target}"
+  spirv-val --target-env vulkan1.2 "${target}"
+
+  if [[ "${CHECK_MODE}" -eq 1 ]]; then
+    committed="${OUT_DIR}/${base}.spv"
+    if [[ ! -f "${committed}" ]] || ! cmp -s "${target}" "${committed}"; then
+      echo "Error: SPIR-V out of date for ${base}.comp. Run Shaders/compile.sh." >&2
+      exit 1
+    fi
+  fi
+  count=$((count + 1))
+done
+
+echo "Compiled and validated ${count} SPIR-V compute shaders (target-env=vulkan1.2)."
