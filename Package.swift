@@ -81,6 +81,14 @@ let package = Package(
       ]
     ),
     .testTarget(
+      name: "AmatsubameBackendTests",
+      dependencies: [
+        "AmatsubameCore",
+        "AmatsubameBackend",
+        "AmatsubameCPU",
+      ]
+    ),
+    .testTarget(
       name: "AmatsubameCPUTests",
       dependencies: [
         "AmatsubameCore",
