@@ -62,6 +62,7 @@ public enum LightningIndexerSelector {
 
 // Qwen4 の full_attention 層（GQA + Partial RoPE + Per-Head Sigmoid Gate + Indexer）。
 public struct Qwen4SparseAttention: Sendable {
+  public let layerIndex: Int
   public let hiddenSize: Int
   public let numHeads: Int
   public let numKVHeads: Int
@@ -89,6 +90,7 @@ public struct Qwen4SparseAttention: Sendable {
     prefix customPrefix: String? = nil,
     ropeThetaOverride: Double? = nil
   ) throws {
+    self.layerIndex = layerIndex
     self.hiddenSize = config.hiddenSize
     self.numHeads = config.numAttentionHeads
     self.numKVHeads = config.numKeyValueHeads
@@ -156,6 +158,7 @@ public struct Qwen4SparseAttention: Sendable {
   public func forward(
     hiddenStates: TensorView,
     cache: inout LayerKVCache?,
+    deviceKVBox: AttentionDeviceKVBox? = nil,
     backend: any ComputeBackend
   ) throws -> TensorView {
     guard hiddenStates.shape.rank == 2, hiddenStates.shape.dimensions[1] == hiddenSize else {
@@ -166,7 +169,12 @@ public struct Qwen4SparseAttention: Sendable {
       )
     }
     let seqLen = hiddenStates.shape.dimensions[0]
-    let pastLen = cache?.seqLen ?? 0
+    let devPastLen = deviceKVBox?.seqLen(for: layerIndex)
+    let pastLen = devPastLen ?? (cache?.seqLen ?? 0)
+    let projectedTotalKVLen = pastLen + seqLen
+    let useDeviceDenseKV =
+      (cache != nil) && (deviceKVBox != nil) && (cache!.seqLen == 0)
+      && (projectedTotalKVLen <= indexerBudget)
 
     // 1. Q+Gate, K, V 線形射影
     let qGateView = try backend.allocateTensor(
@@ -187,25 +195,21 @@ public struct Qwen4SparseAttention: Sendable {
     defer { backend.release(vRawView.buffer) }
     try backend.linear(input: hiddenStates, weight: vProj, output: vRawView)
 
-    // 2. q_proj 出力 [seqLen, numHeads, 2 * headDim] をヘッド単位で Q と Gate へ分割する
-    let qGateValues = try backend.downloadFloat32(qGateView)
-    var qValues = [Float](repeating: 0, count: seqLen * numHeads * headDim)
-    var gateValues = [Float](repeating: 0, count: seqLen * numHeads * headDim)
-    for t in 0..<seqLen {
-      for h in 0..<numHeads {
-        let srcBase = (t * numHeads + h) * (headDim * 2)
-        let dstBase = (t * numHeads + h) * headDim
-        for d in 0..<headDim {
-          qValues[dstBase + d] = qGateValues[srcBase + d]
-          gateValues[dstBase + d] = qGateValues[srcBase + headDim + d]
-        }
-      }
-    }
-
+    // 2. q_proj 出力 [seqLen, numHeads, 2 * headDim] を GPU 上で Q と Gate へ分割（ホスト往復ゼロ）
     let qShape = try TensorShape([seqLen, numHeads, headDim])
     let kShape = try TensorShape([seqLen, numKVHeads, headDim])
-    let qUnnormed = try backend.uploadFloat32(qValues, shape: qShape)
+    let flatShape = try TensorShape([seqLen, numHeads * headDim])
+
+    let qUnnormed = try backend.allocateTensor(shape: qShape)
     defer { backend.release(qUnnormed.buffer) }
+    let gateRawView = try backend.allocateTensor(shape: flatShape)
+    defer { backend.release(gateRawView.buffer) }
+    try backend.splitQGate(
+      qGate: qGateView,
+      headDim: headDim,
+      qOut: qUnnormed,
+      gateOut: gateRawView
+    )
     let kUnnormed = try TensorView(buffer: kRawView.buffer, shape: kShape, dtype: .float32)
 
     // 3. QK RMSNorm（1.0 + weight）
@@ -253,30 +257,68 @@ public struct Qwen4SparseAttention: Sendable {
       output: kRotated
     )
 
-    // 5. Lightning Indexer のキー圧縮キャッシュ更新（重み搭載時のみ）
-    var indexerQueryNormed: [Float]? = nil
-    if let indexer, cache != nil {
-      if cache!.indexerKeyCache == nil {
-        cache!.indexerKeyCache = IndexerKeyCache(
-          numKVHeads: indexer.numKVHeads,
-          headDim: indexer.headDim,
-          compressRatio: indexer.compressRatio
-        )
-      }
-      var keyCache = cache!.indexerKeyCache!
-      indexerQueryNormed = try indexer.projectAndUpdateCache(
-        hiddenStates: hiddenStates,
-        keyCache: &keyCache,
-        backend: backend
-      )
-      cache!.indexerKeyCache = keyCache
-    }
-
-    // 6. ページ化 KV キャッシュ更新と因果 GQA Attention（長文時は Lightning Indexer スパース gather）
     let scale: Float = 1.0 / sqrtf(Float(headDim))
     let attn3DView: TensorView
 
-    if cache != nil {
+    if useDeviceDenseKV, let deviceKVBox {
+      // GPU 常駐密アテンション高速経路（ホスト往復・GPU フラッシュ完全ゼロ）
+      let appended = try deviceKVBox.appendKV(
+        layerIndex: layerIndex,
+        kStep: kRotated,
+        vStep: vRawView,
+        numKVHeads: numKVHeads,
+        headDim: headDim
+      )
+      if let indexer {
+        let idxK = try indexer.projectKOnlyOnDevice(hiddenStates: hiddenStates, backend: backend)
+        defer { backend.release(idxK.buffer) }
+        try deviceKVBox.appendIndexerK(
+          layerIndex: layerIndex,
+          kNormed: idxK,
+          rowDim: indexer.numKVHeads * indexer.headDim
+        )
+      }
+      cache!.sparseStats.denseQueries += seqLen
+      for t in 0..<seqLen {
+        let c = pastLen + t + 1
+        cache!.sparseStats.totalCandidateKVTokens += c
+        cache!.sparseStats.totalSelectedKVTokens += c
+      }
+      let outView = try backend.allocateTensor(shape: qShape)
+      try backend.causalGQAAttention(
+        q: qRotated,
+        k: appended.kView,
+        v: appended.vView,
+        pastLen: pastLen,
+        scale: scale,
+        output: outView
+      )
+      attn3DView = outView
+    } else if cache != nil {
+      if let deviceKVBox, deviceKVBox.hasLayer(layerIndex) {
+        try deviceKVBox.migrateLayerToHost(layerIndex: layerIndex, into: &cache!)
+      }
+
+      // 5. Lightning Indexer のキー圧縮キャッシュ更新（重み搭載時のみ）
+      var indexerQueryNormed: [Float]? = nil
+      if let indexer {
+        if cache!.indexerKeyCache == nil {
+          cache!.indexerKeyCache = IndexerKeyCache(
+            numKVHeads: indexer.numKVHeads,
+            headDim: indexer.headDim,
+            compressRatio: indexer.compressRatio
+          )
+        }
+        var keyCache = cache!.indexerKeyCache!
+        indexerQueryNormed = try indexer.projectAndUpdateCache(
+          hiddenStates: hiddenStates,
+          keyCache: &keyCache,
+          backend: backend
+        )
+        cache!.indexerKeyCache = keyCache
+      }
+
+      // 6. ページ化 KV キャッシュ更新と因果 GQA Attention（長文時は Lightning Indexer スパース gather）
       let kStep = try backend.downloadFloat32(kRotated)
       let vStep = try backend.downloadFloat32(vRawView)
       try cache!.append(keys: kStep, values: vStep, tokenCount: seqLen)
@@ -423,17 +465,13 @@ public struct Qwen4SparseAttention: Sendable {
     }
     defer { backend.release(attn3DView.buffer) }
 
-    // 7. Sigmoid 出力ゲート乗算 -> o_proj
-    let flatShape = try TensorShape([seqLen, numHeads * headDim])
+    // 7. Sigmoid 出力ゲート乗算 -> o_proj（gateRawView は GPU 上に常駐済み）
     let attnView = try TensorView(
       buffer: attn3DView.buffer,
       shape: flatShape,
       dtype: .float32,
       byteOffset: attn3DView.byteOffset
     )
-
-    let gateRawView = try backend.uploadFloat32(gateValues, shape: flatShape)
-    defer { backend.release(gateRawView.buffer) }
 
     let gateSigView = try backend.allocateTensor(shape: flatShape)
     defer { backend.release(gateSigView.buffer) }

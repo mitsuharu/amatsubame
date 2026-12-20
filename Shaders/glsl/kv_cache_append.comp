@@ -1,0 +1,35 @@
+#version 450
+
+// GPU 常駐 KV キャッシュ（および Indexer Key キャッシュ）へ新トークン行を追記コピーするカーネル。
+// countV == 0 のときは K 側（1 バッファ）のみコピーする。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer KSrcBuf {
+  float kSrc[];
+};
+layout(set = 0, binding = 1) readonly buffer VSrcBuf {
+  float vSrc[];
+};
+layout(set = 0, binding = 2) writeonly buffer KDstBuf {
+  float kDst[];
+};
+layout(set = 0, binding = 3) writeonly buffer VDstBuf {
+  float vDst[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint count;
+  uint dstOffset;
+  uint copyBoth; // 1 = copy K and V, 0 = copy K only
+} pc;
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= pc.count) {
+    return;
+  }
+  kDst[pc.dstOffset + idx] = kSrc[idx];
+  if (pc.copyBoth != 0u) {
+    vDst[pc.dstOffset + idx] = vSrc[idx];
+  }
+}

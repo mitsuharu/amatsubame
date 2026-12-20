@@ -60,6 +60,35 @@ public protocol ComputeBackend: Sendable {
     updateHistory: Bool,
     output: TensorView
   ) throws
+  func splitQGate(
+    qGate: TensorView,
+    headDim: Int,
+    qOut: TensorView,
+    gateOut: TensorView
+  ) throws
+  func copyTensorSlice(
+    srcK: TensorView,
+    srcV: TensorView?,
+    dstK: DeviceBuffer,
+    dstV: DeviceBuffer?,
+    dstElementOffset: Int
+  ) throws
+  func gatherRows(
+    src: TensorView,
+    rowIndices: [UInt32],
+    dst: TensorView
+  ) throws
+  func scatterAddWeightedRows(
+    src: TensorView,
+    rowIndices: [UInt32],
+    weights: [Float],
+    dst: TensorView
+  ) throws
+  func scaleRows(
+    src: TensorView,
+    rowWeights: [Float],
+    dst: TensorView
+  ) throws
 
   func embeddingLookup(
     table: TensorView,
@@ -182,6 +211,99 @@ extension ComputeBackend {
     try out.withUnsafeBytes { raw in
       try upload(raw, to: output.buffer, offset: output.byteOffset)
     }
+  }
+
+  public func splitQGate(
+    qGate: TensorView,
+    headDim: Int,
+    qOut: TensorView,
+    gateOut: TensorView
+  ) throws {
+    let vals = try downloadFloat32(qGate)
+    let totalElems = qOut.shape.elementCount
+    let headCount = totalElems / headDim
+    var q = [Float](repeating: 0, count: totalElems)
+    var g = [Float](repeating: 0, count: totalElems)
+    for h in 0..<headCount {
+      let srcBase = h * (headDim * 2)
+      let dstBase = h * headDim
+      for d in 0..<headDim {
+        q[dstBase + d] = vals[srcBase + d]
+        g[dstBase + d] = vals[srcBase + headDim + d]
+      }
+    }
+    try q.withUnsafeBytes { try upload($0, to: qOut.buffer, offset: qOut.byteOffset) }
+    try g.withUnsafeBytes { try upload($0, to: gateOut.buffer, offset: gateOut.byteOffset) }
+  }
+
+  public func copyTensorSlice(
+    srcK: TensorView,
+    srcV: TensorView?,
+    dstK: DeviceBuffer,
+    dstV: DeviceBuffer?,
+    dstElementOffset: Int
+  ) throws {
+    let kVals = try downloadFloat32(srcK)
+    try kVals.withUnsafeBytes { try upload($0, to: dstK, offset: dstElementOffset * 4) }
+    if let srcV, let dstV {
+      let vVals = try downloadFloat32(srcV)
+      try vVals.withUnsafeBytes { try upload($0, to: dstV, offset: dstElementOffset * 4) }
+    }
+  }
+
+  public func gatherRows(
+    src: TensorView,
+    rowIndices: [UInt32],
+    dst: TensorView
+  ) throws {
+    let rowWidth = src.shape.dimensions[src.shape.rank - 1]
+    let srcVals = try downloadFloat32(src)
+    var dstVals = [Float](repeating: 0, count: rowIndices.count * rowWidth)
+    for (i, rowIdx) in rowIndices.enumerated() {
+      let sBase = Int(rowIdx) * rowWidth
+      let dBase = i * rowWidth
+      for d in 0..<rowWidth {
+        dstVals[dBase + d] = srcVals[sBase + d]
+      }
+    }
+    try dstVals.withUnsafeBytes { try upload($0, to: dst.buffer, offset: dst.byteOffset) }
+  }
+
+  public func scatterAddWeightedRows(
+    src: TensorView,
+    rowIndices: [UInt32],
+    weights: [Float],
+    dst: TensorView
+  ) throws {
+    let rowWidth = src.shape.dimensions[src.shape.rank - 1]
+    let srcVals = try downloadFloat32(src)
+    var dstVals = try downloadFloat32(dst)
+    for (i, rowIdx) in rowIndices.enumerated() {
+      let sBase = i * rowWidth
+      let dBase = Int(rowIdx) * rowWidth
+      let w = weights[i]
+      for d in 0..<rowWidth {
+        dstVals[dBase + d] += srcVals[sBase + d] * w
+      }
+    }
+    try dstVals.withUnsafeBytes { try upload($0, to: dst.buffer, offset: dst.byteOffset) }
+  }
+
+  public func scaleRows(
+    src: TensorView,
+    rowWeights: [Float],
+    dst: TensorView
+  ) throws {
+    let rowWidth = src.shape.dimensions[src.shape.rank - 1]
+    let srcVals = try downloadFloat32(src)
+    var dstVals = [Float](repeating: 0, count: srcVals.count)
+    for (i, w) in rowWeights.enumerated() {
+      let base = i * rowWidth
+      for d in 0..<rowWidth {
+        dstVals[base + d] = srcVals[base + d] * w
+      }
+    }
+    try dstVals.withUnsafeBytes { try upload($0, to: dst.buffer, offset: dst.byteOffset) }
   }
 
   public func causalConv1DSiLU(

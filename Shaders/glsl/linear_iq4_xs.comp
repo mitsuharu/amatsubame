@@ -1,8 +1,8 @@
 #version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// GGML IQ4_XS（256 要素 = 136 バイト: FP16 d + u16 scales_h + u8[4] scales_l + u8[128] qs）GEMV/GEMM。
-// Qwen4-35B-A3B-UD-Q4_K_M の初期層 MoE エキスパート（ffn_gate_exps / ffn_up_exps）を直接 GPU 実行する。
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+// GGML IQ4_XS（256 要素 = 136 バイト）4 出力列 × 最大 4 入力行タイル化 + Subgroup リダクション GEMV/GEMM。
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InputBuf {
   float xData[];
@@ -29,7 +29,7 @@ const float IQ4NL_LUT[16] = float[16](
   1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0
 );
 
-shared float sdata[64];
+shared float sReduce[4][32];
 
 uint readU32LE(uint byteIdx) {
   uint wordIdx = byteIdx >> 2u;
@@ -42,69 +42,122 @@ uint readU32LE(uint byteIdx) {
   return (lo >> shift) | (hi << (32u - shift));
 }
 
-void main() {
-  uint outCol = gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride;
-  uint row = gl_WorkGroupID.z;
-  if (outCol >= pc.outFeatures || row >= pc.rows) {
-    return;
-  }
-
-  uint tid = gl_LocalInvocationID.x;
-  uint numBlocks = pc.inFeatures / 256u;
-  uint rowWeightBytes = numBlocks * 136u;
-  uint xBase = pc.xOffset + row * pc.inFeatures;
-  uint wRowBase = pc.wByteOffset + outCol * rowWeightBytes;
-
-  // 1 スーパーブロック（256 要素）を 8 サブブロック × 4 レーン = 32 レーンへ分割し、
-  // 32-bit パックロード（readU32LE）でヘッダ・スケール・4 バイト量子化値を一括取得する。
-  uint totalLanes = numBlocks * 32u;
-  float acc = 0.0;
-  for (uint lane = tid; lane < totalLanes; lane += 64u) {
-    uint b = lane >> 5u;
-    uint ib = (lane >> 2u) & 7u;
-    uint jBase = (lane & 3u) * 4u;
-
-    uint blockBase = wRowBase + b * 136u;
-    uint header = readU32LE(blockBase);
-    float d = unpackHalf2x16(header).x;
-    uint scalesH = header >> 16u;
-    uint scalesL = readU32LE(blockBase + 4u);
-    uint lowNibble = (scalesL >> (4u * ib)) & 0x0Fu;
-    uint highBits = ((scalesH >> (2u * ib)) & 0x03u) << 4u;
-    int ls = int(lowNibble | highBits);
-    float dl = d * float(ls - 32);
-
-    uint qWord = readU32LE(blockBase + 8u + ib * 16u + jBase);
-    uint xSubBase = xBase + b * 256u + ib * 32u + jBase;
-
-    uint p0 = qWord & 0xFFu;
-    uint p1 = (qWord >> 8u) & 0xFFu;
-    uint p2 = (qWord >> 16u) & 0xFFu;
-    uint p3 = qWord >> 24u;
-
-    float subAcc =
-      xData[xSubBase + 0u] * IQ4NL_LUT[p0 & 0x0Fu] +
-      xData[xSubBase + 16u] * IQ4NL_LUT[p0 >> 4u] +
-      xData[xSubBase + 1u] * IQ4NL_LUT[p1 & 0x0Fu] +
-      xData[xSubBase + 17u] * IQ4NL_LUT[p1 >> 4u] +
-      xData[xSubBase + 2u] * IQ4NL_LUT[p2 & 0x0Fu] +
-      xData[xSubBase + 18u] * IQ4NL_LUT[p2 >> 4u] +
-      xData[xSubBase + 3u] * IQ4NL_LUT[p3 & 0x0Fu] +
-      xData[xSubBase + 19u] * IQ4NL_LUT[p3 >> 4u];
-    acc += dl * subAcc;
-  }
-
-  sdata[tid] = acc;
-  barrier();
-
-  for (uint stride = 32u; stride > 0u; stride >>= 1u) {
-    if (tid < stride) {
-      sdata[tid] += sdata[tid + stride];
+void reduceAndStore(uint subRow, uint laneId, bool validCol, uint row, uint outCol, float val) {
+  if (gl_SubgroupSize == 32u) {
+    float sum = subgroupAdd(val);
+    if (validCol && laneId == 0u) {
+      yData[pc.yOffset + row * pc.outFeatures + outCol] = sum;
+    }
+  } else {
+    sReduce[subRow][laneId] = val;
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+      if (laneId < stride) {
+        sReduce[subRow][laneId] += sReduce[subRow][laneId + stride];
+      }
+      barrier();
+    }
+    if (validCol && laneId == 0u) {
+      yData[pc.yOffset + row * pc.outFeatures + outCol] = sReduce[subRow][0];
     }
     barrier();
   }
+}
 
-  if (tid == 0u) {
-    yData[pc.yOffset + row * pc.outFeatures + outCol] = sdata[0];
+void main() {
+  uint rowBase = gl_WorkGroupID.z * 4u;
+  if (rowBase >= pc.rows) {
+    return;
+  }
+  uint rCount = min(4u, pc.rows - rowBase);
+  uint laneId = gl_LocalInvocationID.x;
+  uint subRow = gl_LocalInvocationID.y;
+  uint outCol = (gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride) * 4u + subRow;
+  bool validCol = outCol < pc.outFeatures;
+
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+  float acc2 = 0.0;
+  float acc3 = 0.0;
+
+  if (validCol) {
+    uint numBlocks = pc.inFeatures / 256u;
+    uint rowWeightBytes = numBlocks * 136u;
+    uint wRowBase = pc.wByteOffset + outCol * rowWeightBytes;
+    uint ib = laneId >> 2u;
+    uint jBase = (laneId & 3u) * 4u;
+    uint xBase0 = pc.xOffset + rowBase * pc.inFeatures;
+
+    for (uint b = 0u; b < numBlocks; ++b) {
+      uint blockBase = wRowBase + b * 136u;
+      uint header = readU32LE(blockBase);
+      float d = unpackHalf2x16(header).x;
+      uint scalesH = header >> 16u;
+      uint scalesL = readU32LE(blockBase + 4u);
+      uint lowNibble = (scalesL >> (4u * ib)) & 0x0Fu;
+      uint highBits = ((scalesH >> (2u * ib)) & 0x03u) << 4u;
+      float dl = d * float(int(lowNibble | highBits) - 32);
+
+      uint qWord = readU32LE(blockBase + 8u + ib * 16u + jBase);
+      uint p0 = qWord & 0xFFu;
+      uint p1 = (qWord >> 8u) & 0xFFu;
+      uint p2 = (qWord >> 16u) & 0xFFu;
+      uint p3 = qWord >> 24u;
+
+      float w0 = IQ4NL_LUT[p0 & 0x0Fu];
+      float w4 = IQ4NL_LUT[p0 >> 4u];
+      float w1 = IQ4NL_LUT[p1 & 0x0Fu];
+      float w5 = IQ4NL_LUT[p1 >> 4u];
+      float w2 = IQ4NL_LUT[p2 & 0x0Fu];
+      float w6 = IQ4NL_LUT[p2 >> 4u];
+      float w3 = IQ4NL_LUT[p3 & 0x0Fu];
+      float w7 = IQ4NL_LUT[p3 >> 4u];
+
+      uint xSub0 = xBase0 + b * 256u + ib * 32u + jBase;
+      acc0 += dl * (
+        xData[xSub0 + 0u] * w0 + xData[xSub0 + 16u] * w4 +
+        xData[xSub0 + 1u] * w1 + xData[xSub0 + 17u] * w5 +
+        xData[xSub0 + 2u] * w2 + xData[xSub0 + 18u] * w6 +
+        xData[xSub0 + 3u] * w3 + xData[xSub0 + 19u] * w7
+      );
+      if (rCount > 1u) {
+        uint xSub1 = xSub0 + pc.inFeatures;
+        acc1 += dl * (
+          xData[xSub1 + 0u] * w0 + xData[xSub1 + 16u] * w4 +
+          xData[xSub1 + 1u] * w1 + xData[xSub1 + 17u] * w5 +
+          xData[xSub1 + 2u] * w2 + xData[xSub1 + 18u] * w6 +
+          xData[xSub1 + 3u] * w3 + xData[xSub1 + 19u] * w7
+        );
+      }
+      if (rCount > 2u) {
+        uint xSub2 = xSub0 + pc.inFeatures * 2u;
+        acc2 += dl * (
+          xData[xSub2 + 0u] * w0 + xData[xSub2 + 16u] * w4 +
+          xData[xSub2 + 1u] * w1 + xData[xSub2 + 17u] * w5 +
+          xData[xSub2 + 2u] * w2 + xData[xSub2 + 18u] * w6 +
+          xData[xSub2 + 3u] * w3 + xData[xSub2 + 19u] * w7
+        );
+      }
+      if (rCount > 3u) {
+        uint xSub3 = xSub0 + pc.inFeatures * 3u;
+        acc3 += dl * (
+          xData[xSub3 + 0u] * w0 + xData[xSub3 + 16u] * w4 +
+          xData[xSub3 + 1u] * w1 + xData[xSub3 + 17u] * w5 +
+          xData[xSub3 + 2u] * w2 + xData[xSub3 + 18u] * w6 +
+          xData[xSub3 + 3u] * w3 + xData[xSub3 + 19u] * w7
+        );
+      }
+    }
+  }
+
+  reduceAndStore(subRow, laneId, validCol, rowBase + 0u, outCol, acc0);
+  if (rCount > 1u) {
+    reduceAndStore(subRow, laneId, validCol, rowBase + 1u, outCol, acc1);
+  }
+  if (rCount > 2u) {
+    reduceAndStore(subRow, laneId, validCol, rowBase + 2u, outCol, acc2);
+  }
+  if (rCount > 3u) {
+    reduceAndStore(subRow, laneId, validCol, rowBase + 3u, outCol, acc3);
   }
 }

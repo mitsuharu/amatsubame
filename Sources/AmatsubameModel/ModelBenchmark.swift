@@ -127,7 +127,7 @@ public enum ModelBenchmark {
         kvPrecision: config.kvPrecision,
         kvPageSize: config.kvPageSize
       )
-      _ = try model.forward(inputIds: config.promptTokens, cache: &warmupCache)
+      _ = try model.forwardLastTokenLogits(inputIds: config.promptTokens, cache: &warmupCache)
     }
 
     var cache: Qwen4Cache? = model.makeCache(
@@ -138,12 +138,9 @@ public enum ModelBenchmark {
     var generated: [Int] = []
     generated.reserveCapacity(config.decodeTokens)
 
-    // 1. Prefill（TTFT）計測
+    // 1. Prefill（TTFT）計測（最終トークン位置のロジットのみ計算する）
     let prefillStart = ProcessInfo.processInfo.systemUptime
-    let prefillLogits = try model.forward(inputIds: config.promptTokens, cache: &cache)
-    let vocab = model.config.vocabSize
-    let lastStart = (config.promptTokens.count - 1) * vocab
-    let firstLogits = Array(prefillLogits[lastStart..<(lastStart + vocab)])
+    let firstLogits = try model.forwardLastTokenLogits(inputIds: config.promptTokens, cache: &cache)
     var currentToken = try TokenSampler.sample(
       logits: firstLogits,
       parameters: .greedy,
@@ -156,7 +153,7 @@ public enum ModelBenchmark {
     let remainingDecode = max(0, config.decodeTokens - 1)
     let decodeStart = ProcessInfo.processInfo.systemUptime
     for _ in 0..<remainingDecode {
-      let stepLogits = try model.forward(inputIds: [currentToken], cache: &cache)
+      let stepLogits = try model.forwardLastTokenLogits(inputIds: [currentToken], cache: &cache)
       currentToken = try TokenSampler.sample(
         logits: stepLogits,
         parameters: .greedy,

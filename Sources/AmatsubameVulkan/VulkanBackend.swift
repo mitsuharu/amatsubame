@@ -336,7 +336,45 @@ import Foundation
           groupCountZ: groupsZ
         )
 
-      case .baselineQ80, .baselineIQ4NL, .baselineIQ4XS, .baselineQ4K, .baselineQ5K, .baselineQ6K:
+      case .baselineQ80, .baselineIQ4XS, .baselineQ4K, .baselineQ5K, .baselineQ6K:
+        struct LinearQuantPC {
+          let rows: UInt32
+          let outFeatures: UInt32
+          let inFeatures: UInt32
+          let xOffset: UInt32
+          let wByteOffset: UInt32
+          let yOffset: UInt32
+          let outColStride: UInt32
+        }
+        // 4 出力列 × 最大 4 入力行を 1 ワークグループ（32×4 スレッド + Subgroup リダクション）で処理する。
+        let colGroups = (outFeatures + 3) / 4
+        let tiledColStride = min(colGroups, 32768)
+        let tiledGroupsX = UInt32(tiledColStride)
+        let tiledGroupsY = UInt32((colGroups + tiledColStride - 1) / tiledColStride)
+        let tiledGroupsZ = UInt32((rows + 3) / 4)
+        let pipe = try pipelines.pipeline(
+          named: selectedKernel.rawValue,
+          bindingCount: 3,
+          pushConstantSize: MemoryLayout<LinearQuantPC>.size
+        )
+        let pc = LinearQuantPC(
+          rows: UInt32(rows),
+          outFeatures: UInt32(outFeatures),
+          inFeatures: UInt32(inDim),
+          xOffset: UInt32(input.byteOffset / 4),
+          wByteOffset: UInt32(weight.byteOffset),
+          yOffset: UInt32(output.byteOffset / 4),
+          outColStride: UInt32(tiledColStride)
+        )
+        try pipe.dispatch(
+          buffers: [xAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+          pushConstants: pc,
+          groupCountX: tiledGroupsX,
+          groupCountY: tiledGroupsY,
+          groupCountZ: tiledGroupsZ
+        )
+
+      case .baselineIQ4NL:
         struct LinearQuantPC {
           let rows: UInt32
           let outFeatures: UInt32
@@ -521,7 +559,8 @@ import Foundation
       }
 
       let mode = try dtypeMode(table.dtype, operation: "embeddingLookup.table")
-      let idsBuf = try allocate(bytes: ids32.count * MemoryLayout<Int32>.stride, usage: .staging)
+      // .storage を使用してバッファプールと永続ステージングリングを経由し、バッチ途中フラッシュと vkAllocateMemory を防ぐ。
+      let idsBuf = try allocate(bytes: ids32.count * MemoryLayout<Int32>.stride, usage: .storage)
       defer { release(idsBuf) }
       try ids32.withUnsafeBytes { raw in
         try upload(raw, to: idsBuf, offset: 0)
@@ -591,7 +630,8 @@ import Foundation
       if seqLen == 0 || numHeads == 0 { return }
 
       let pos32 = positions.map { Int32($0) }
-      let posBuf = try allocate(bytes: pos32.count * MemoryLayout<Int32>.stride, usage: .staging)
+      // .storage を使用してバッファプールと永続ステージングリングを経由し、RoPE 毎の GPU 同期フラッシュをゼロにする。
+      let posBuf = try allocate(bytes: pos32.count * MemoryLayout<Int32>.stride, usage: .storage)
       defer { release(posBuf) }
       try pos32.withUnsafeBytes { raw in
         try upload(raw, to: posBuf, offset: 0)
@@ -945,6 +985,211 @@ import Foundation
         pushConstants: pc,
         groupCountX: UInt32((convDim + 255) / 256),
         writeBindingMask: updateHistory ? ((1 << 2) | (1 << 3)) : (1 << 3)
+      )
+    }
+
+    public func splitQGate(
+      qGate: TensorView,
+      headDim: Int,
+      qOut: TensorView,
+      gateOut: TensorView
+    ) throws {
+      try requireFloat32(qGate, operation: "splitQGate.qGate")
+      try requireFloat32(qOut, operation: "splitQGate.qOut")
+      try requireFloat32(gateOut, operation: "splitQGate.gateOut")
+      let totalElements = qOut.shape.elementCount
+      if totalElements == 0 { return }
+
+      let srcAlloc = try device.lookupAllocation(for: qGate.buffer)
+      let qAlloc = try device.lookupAllocation(for: qOut.buffer)
+      let gAlloc = try device.lookupAllocation(for: gateOut.buffer)
+
+      struct SplitPC {
+        let totalElements: UInt32
+        let headDim: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "split_q_gate",
+        bindingCount: 3,
+        pushConstantSize: MemoryLayout<SplitPC>.size
+      )
+      let pc = SplitPC(totalElements: UInt32(totalElements), headDim: UInt32(headDim))
+      try pipe.dispatch(
+        buffers: [srcAlloc.buffer, qAlloc.buffer, gAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32((totalElements + 255) / 256),
+        writeBindingMask: (1 << 1) | (1 << 2)
+      )
+    }
+
+    public func copyTensorSlice(
+      srcK: TensorView,
+      srcV: TensorView?,
+      dstK: DeviceBuffer,
+      dstV: DeviceBuffer?,
+      dstElementOffset: Int
+    ) throws {
+      try requireFloat32(srcK, operation: "copyTensorSlice.srcK")
+      let count = srcK.shape.elementCount
+      if count == 0 { return }
+
+      let kSrcAlloc = try device.lookupAllocation(for: srcK.buffer)
+      let kDstAlloc = try device.lookupAllocation(for: dstK)
+      let copyBoth: Bool = (srcV != nil && dstV != nil)
+      let vSrcBuf: VkBuffer
+      let vDstBuf: VkBuffer
+      if let srcV, let dstV {
+        try requireFloat32(srcV, operation: "copyTensorSlice.srcV")
+        vSrcBuf = try device.lookupAllocation(for: srcV.buffer).buffer
+        vDstBuf = try device.lookupAllocation(for: dstV).buffer
+      } else {
+        vSrcBuf = kSrcAlloc.buffer
+        vDstBuf = kDstAlloc.buffer
+      }
+
+      struct CopyPC {
+        let count: UInt32
+        let dstOffset: UInt32
+        let copyBoth: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "kv_cache_append",
+        bindingCount: 4,
+        pushConstantSize: MemoryLayout<CopyPC>.size
+      )
+      let pc = CopyPC(
+        count: UInt32(count),
+        dstOffset: UInt32(dstElementOffset),
+        copyBoth: copyBoth ? 1 : 0
+      )
+      try pipe.dispatch(
+        buffers: [kSrcAlloc.buffer, vSrcBuf, kDstAlloc.buffer, vDstBuf],
+        pushConstants: pc,
+        groupCountX: UInt32((count + 255) / 256),
+        writeBindingMask: copyBoth ? ((1 << 2) | (1 << 3)) : (1 << 2)
+      )
+    }
+
+    public func gatherRows(
+      src: TensorView,
+      rowIndices: [UInt32],
+      dst: TensorView
+    ) throws {
+      try requireFloat32(src, operation: "gatherRows.src")
+      try requireFloat32(dst, operation: "gatherRows.dst")
+      let numRows = rowIndices.count
+      let rowWidth = src.shape.dimensions[src.shape.rank - 1]
+      if numRows == 0 || rowWidth == 0 { return }
+
+      let idxBuf = try allocate(bytes: numRows * 4, usage: .storage)
+      defer { release(idxBuf) }
+      try rowIndices.withUnsafeBytes { try upload($0, to: idxBuf, offset: 0) }
+
+      let srcAlloc = try device.lookupAllocation(for: src.buffer)
+      let idxAlloc = try device.lookupAllocation(for: idxBuf)
+      let dstAlloc = try device.lookupAllocation(for: dst.buffer)
+
+      struct GatherScatterPC {
+        let numRows: UInt32
+        let rowWidth: UInt32
+        let op: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "gather_scatter_rows",
+        bindingCount: 4,
+        pushConstantSize: MemoryLayout<GatherScatterPC>.size
+      )
+      let pc = GatherScatterPC(numRows: UInt32(numRows), rowWidth: UInt32(rowWidth), op: 0)
+      try pipe.dispatch(
+        buffers: [srcAlloc.buffer, idxAlloc.buffer, srcAlloc.buffer, dstAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32((rowWidth + 255) / 256),
+        groupCountY: UInt32(numRows),
+        writeBindingMask: (1 << 3)
+      )
+    }
+
+    public func scatterAddWeightedRows(
+      src: TensorView,
+      rowIndices: [UInt32],
+      weights: [Float],
+      dst: TensorView
+    ) throws {
+      try requireFloat32(src, operation: "scatterAddWeightedRows.src")
+      try requireFloat32(dst, operation: "scatterAddWeightedRows.dst")
+      let numRows = rowIndices.count
+      let rowWidth = src.shape.dimensions[src.shape.rank - 1]
+      if numRows == 0 || rowWidth == 0 { return }
+
+      let idxBuf = try allocate(bytes: numRows * 4, usage: .storage)
+      defer { release(idxBuf) }
+      try rowIndices.withUnsafeBytes { try upload($0, to: idxBuf, offset: 0) }
+
+      let weightBuf = try allocate(bytes: numRows * 4, usage: .storage)
+      defer { release(weightBuf) }
+      try weights.withUnsafeBytes { try upload($0, to: weightBuf, offset: 0) }
+
+      let srcAlloc = try device.lookupAllocation(for: src.buffer)
+      let idxAlloc = try device.lookupAllocation(for: idxBuf)
+      let wAlloc = try device.lookupAllocation(for: weightBuf)
+      let dstAlloc = try device.lookupAllocation(for: dst.buffer)
+
+      struct GatherScatterPC {
+        let numRows: UInt32
+        let rowWidth: UInt32
+        let op: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "gather_scatter_rows",
+        bindingCount: 4,
+        pushConstantSize: MemoryLayout<GatherScatterPC>.size
+      )
+      let pc = GatherScatterPC(numRows: UInt32(numRows), rowWidth: UInt32(rowWidth), op: 1)
+      try pipe.dispatch(
+        buffers: [srcAlloc.buffer, idxAlloc.buffer, wAlloc.buffer, dstAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32((rowWidth + 255) / 256),
+        groupCountY: UInt32(numRows),
+        writeBindingMask: (1 << 3)
+      )
+    }
+
+    public func scaleRows(
+      src: TensorView,
+      rowWeights: [Float],
+      dst: TensorView
+    ) throws {
+      try requireFloat32(src, operation: "scaleRows.src")
+      try requireFloat32(dst, operation: "scaleRows.dst")
+      let numRows = rowWeights.count
+      let rowWidth = src.shape.dimensions[src.shape.rank - 1]
+      if numRows == 0 || rowWidth == 0 { return }
+
+      let weightBuf = try allocate(bytes: numRows * 4, usage: .storage)
+      defer { release(weightBuf) }
+      try rowWeights.withUnsafeBytes { try upload($0, to: weightBuf, offset: 0) }
+
+      let srcAlloc = try device.lookupAllocation(for: src.buffer)
+      let wAlloc = try device.lookupAllocation(for: weightBuf)
+      let dstAlloc = try device.lookupAllocation(for: dst.buffer)
+
+      struct GatherScatterPC {
+        let numRows: UInt32
+        let rowWidth: UInt32
+        let op: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "gather_scatter_rows",
+        bindingCount: 4,
+        pushConstantSize: MemoryLayout<GatherScatterPC>.size
+      )
+      let pc = GatherScatterPC(numRows: UInt32(numRows), rowWidth: UInt32(rowWidth), op: 2)
+      try pipe.dispatch(
+        buffers: [srcAlloc.buffer, srcAlloc.buffer, wAlloc.buffer, dstAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32((rowWidth + 255) / 256),
+        groupCountY: UInt32(numRows),
+        writeBindingMask: (1 << 3)
       )
     }
 

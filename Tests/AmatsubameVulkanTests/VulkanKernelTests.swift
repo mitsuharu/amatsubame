@@ -365,6 +365,67 @@ struct VulkanKernelTests {
     #expect(maxAbsDiff(try cpu.downloadFloat32(cpuY2), try gpu.downloadFloat32(gpuY2)) < 1e-5)
     #expect(maxAbsDiff(try cpu.downloadFloat32(cpuHist), try gpu.downloadFloat32(gpuHist)) < 1e-5)
 
+    // 1c. splitQGate・copyTensorSlice・gatherRows・scatterAddWeightedRows・scaleRows の parity 検証
+    let qGateShape = try TensorShape([2, 4, 16])
+    let qHalfShape = try TensorShape([2, 4, 8])
+    let qGateVals: [Float] = (0..<(2 * 4 * 16)).map { sin(Float($0) * 0.19) }
+    let cpuQG = try cpu.uploadFloat32(qGateVals, shape: qGateShape)
+    let gpuQG = try gpu.uploadFloat32(qGateVals, shape: qGateShape)
+    let cpuQOut = try cpu.allocateTensor(shape: qHalfShape)
+    let gpuQOut = try gpu.allocateTensor(shape: qHalfShape)
+    let cpuGOut = try cpu.allocateTensor(shape: qHalfShape)
+    let gpuGOut = try gpu.allocateTensor(shape: qHalfShape)
+    defer {
+      cpu.release(cpuQG.buffer)
+      gpu.release(gpuQG.buffer)
+      cpu.release(cpuQOut.buffer)
+      gpu.release(gpuQOut.buffer)
+      cpu.release(cpuGOut.buffer)
+      gpu.release(gpuGOut.buffer)
+    }
+    try cpu.splitQGate(qGate: cpuQG, headDim: 8, qOut: cpuQOut, gateOut: cpuGOut)
+    try gpu.splitQGate(qGate: gpuQG, headDim: 8, qOut: gpuQOut, gateOut: gpuGOut)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuQOut), try gpu.downloadFloat32(gpuQOut)) < 1e-5)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuGOut), try gpu.downloadFloat32(gpuGOut)) < 1e-5)
+
+    // gatherRows / scatterAddWeightedRows / scaleRows
+    let matShape = try TensorShape([4, 16])
+    let matVals: [Float] = (0..<(4 * 16)).map { Float($0) * 0.1 - 3.0 }
+    let indices: [UInt32] = [3, 1]
+    let weights: [Float] = [0.6, 0.4]
+    let rowWeights: [Float] = [0.25, 0.5, 0.75, 1.0]
+    let gatheredShape = try TensorShape([2, 16])
+
+    let cpuSrc = try cpu.uploadFloat32(matVals, shape: matShape)
+    let gpuSrc = try gpu.uploadFloat32(matVals, shape: matShape)
+    let cpuDst = try cpu.allocateTensor(shape: matShape)
+    let gpuDst = try gpu.allocateTensor(shape: matShape)
+    let cpuGathered = try cpu.allocateTensor(shape: gatheredShape)
+    let gpuGathered = try gpu.allocateTensor(shape: gatheredShape)
+    defer {
+      cpu.release(cpuSrc.buffer)
+      gpu.release(gpuSrc.buffer)
+      cpu.release(cpuDst.buffer)
+      gpu.release(gpuDst.buffer)
+      cpu.release(cpuGathered.buffer)
+      gpu.release(gpuGathered.buffer)
+    }
+    try cpu.scaleRows(src: cpuSrc, rowWeights: rowWeights, dst: cpuDst)
+    try gpu.scaleRows(src: gpuSrc, rowWeights: rowWeights, dst: gpuDst)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuDst), try gpu.downloadFloat32(gpuDst)) < 1e-5)
+
+    try cpu.gatherRows(src: cpuSrc, rowIndices: indices, dst: cpuGathered)
+    try gpu.gatherRows(src: gpuSrc, rowIndices: indices, dst: gpuGathered)
+    #expect(
+      maxAbsDiff(try cpu.downloadFloat32(cpuGathered), try gpu.downloadFloat32(gpuGathered)) < 1e-5
+    )
+
+    try cpu.scatterAddWeightedRows(
+      src: cpuGathered, rowIndices: indices, weights: weights, dst: cpuDst)
+    try gpu.scatterAddWeightedRows(
+      src: gpuGathered, rowIndices: indices, weights: weights, dst: gpuDst)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cpuDst), try gpu.downloadFloat32(gpuDst)) < 1e-5)
+
     try cpu.softmax(input: cpuA, output: cpuY)
     try gpu.softmax(input: gpuA, output: gpuY)
     #expect(maxAbsDiff(try cpu.downloadFloat32(cpuY), try gpu.downloadFloat32(gpuY)) < 1e-5)
