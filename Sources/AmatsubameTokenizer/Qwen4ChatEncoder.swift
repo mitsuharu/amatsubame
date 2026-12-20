@@ -410,7 +410,9 @@ public struct Qwen4ChatEncoder: Sendable {
 
     private static func quoteJSON(_ text: String) -> String {
       let encoder = JSONEncoder()
-      encoder.outputFormatting = [.withoutEscapingSlashes]
+      if #available(macOS 10.15, *) {
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+      }
       guard let data = try? encoder.encode(text),
         let str = String(data: data, encoding: .utf8)
       else {

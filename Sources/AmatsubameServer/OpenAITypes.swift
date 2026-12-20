@@ -59,7 +59,11 @@ public enum JSONValue: Sendable, Equatable, Codable {
 
   public func compactJSONString() -> String {
     let encoder = JSONEncoder()
-    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    if #available(macOS 10.15, *) {
+      encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    } else {
+      encoder.outputFormatting = [.sortedKeys]
+    }
     guard let data = try? encoder.encode(self), let text = String(data: data, encoding: .utf8)
     else {
       return "{}"
@@ -149,7 +153,11 @@ public struct OpenAITool: Sendable, Codable, Equatable {
   // Qwen4 公式 <tools> ブロック向けの単一行 JSON へ変換する。
   public func compactJSONString() -> String {
     let encoder = JSONEncoder()
-    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    if #available(macOS 10.15, *) {
+      encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    } else {
+      encoder.outputFormatting = [.sortedKeys]
+    }
     guard let data = try? encoder.encode(self), let text = String(data: data, encoding: .utf8)
     else {
       return "{\"type\":\"function\",\"function\":{\"name\":\"\(function.name)\"}}"
