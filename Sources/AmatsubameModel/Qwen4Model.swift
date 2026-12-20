@@ -82,7 +82,23 @@ public struct Qwen4DecoderLayer: Sendable {
   }
 }
 
-// Qwen4 テキスト推論デコーダ全体（Embed -> N 層 -> HyperConnectionMixer -> LM Head）。
+public struct Qwen4ForwardOutput: Sendable {
+  public let logits: [Float]
+  public let finalHyperHidden: [Float]?
+  public let stepSnapshots: [Qwen4StepStateSnapshot]
+
+  public init(
+    logits: [Float],
+    finalHyperHidden: [Float]? = nil,
+    stepSnapshots: [Qwen4StepStateSnapshot] = []
+  ) {
+    self.logits = logits
+    self.finalHyperHidden = finalHyperHidden
+    self.stepSnapshots = stepSnapshots
+  }
+}
+
+// Qwen4 テキスト推論デコーダ全体（Embed -> N 層 -> HyperConnectionMixer -> LM Head + 任意 MTP）。
 public struct Qwen4Model: Sendable {
   public let config: Qwen4Config
   public let backend: any ComputeBackend
@@ -90,6 +106,7 @@ public struct Qwen4Model: Sendable {
   public let layers: [Qwen4DecoderLayer]
   public let finalMixer: HyperConnection
   public let lmHead: MatrixWeightView
+  public let mtp: Qwen4MTPModule?
 
   public init(
     config: Qwen4Config,
@@ -138,6 +155,18 @@ public struct Qwen4Model: Sendable {
       from: store,
       onto: backend
     )
+
+    if let mtpConfig = config.mtp, Qwen4MTPModule.hasWeights(in: store) {
+      self.mtp = try Qwen4MTPModule(
+        config: config,
+        mtpConfig: mtpConfig,
+        from: store,
+        onto: backend,
+        moeOffloadContext: moeOffloadContext
+      )
+    } else {
+      self.mtp = nil
+    }
   }
 
   public func makeCache() -> Qwen4Cache {
@@ -172,6 +201,22 @@ public struct Qwen4Model: Sendable {
     inputIds: [Int],
     cache: inout Qwen4Cache?
   ) throws -> [Float] {
+    let detailed = try forwardDetailed(
+      inputIds: inputIds,
+      cache: &cache,
+      captureFinalHyperHidden: false,
+      captureStepSnapshots: false
+    )
+    return detailed.logits
+  }
+
+  // 投機的デコード向けに、最終 4 ストリーム隠れ状態と各トークン位置の再帰状態スナップショットを任意採取する forward。
+  public func forwardDetailed(
+    inputIds: [Int],
+    cache: inout Qwen4Cache?,
+    captureFinalHyperHidden: Bool,
+    captureStepSnapshots: Bool
+  ) throws -> Qwen4ForwardOutput {
     guard !inputIds.isEmpty else {
       throw ModelError.invalidInputShape(
         component: "Qwen4Model.forward",
@@ -180,6 +225,10 @@ public struct Qwen4Model: Sendable {
       )
     }
     let seqLen = inputIds.count
+    var snapshots: [Qwen4StepStateSnapshot] =
+      captureStepSnapshots
+      ? Array(repeating: Qwen4StepStateSnapshot(), count: seqLen)
+      : []
 
     // 1. Token Embedding + Hyper-Connections 4 ストリーム展開
     let embeds = try backend.allocateTensor(
@@ -199,15 +248,22 @@ public struct Qwen4Model: Sendable {
     for layer in layers {
       if let ple = layer.ple {
         var pleState = cache?.pleStates[layer.layerIndex]
+        var pleCheckpoints: [PLEState]? = captureStepSnapshots ? [] : nil
         let pleOut = try ple.forward(
           hiddenStates: hiddenStates,
           inputIds: inputIds,
           state: &pleState,
+          stepCheckpoints: &pleCheckpoints,
           backend: backend
         )
         defer { backend.release(pleOut.buffer) }
         if let updated = pleState {
           cache?.pleStates[layer.layerIndex] = updated
+        }
+        if let pleCheckpoints, pleCheckpoints.count == seqLen {
+          for t in 0..<seqLen {
+            snapshots[t].pleStates[layer.layerIndex] = pleCheckpoints[t]
+          }
         }
 
         let nextHidden = try backend.allocateTensor(shape: hiddenStates.shape)
@@ -230,13 +286,20 @@ public struct Qwen4Model: Sendable {
       switch layer.attention {
       case .linear(let deltaNet):
         var deltaState = cache?.deltaNetStates[layer.layerIndex]
+        var deltaCheckpoints: [GatedDeltaNetState]? = captureStepSnapshots ? [] : nil
         attnOut = try deltaNet.forward(
           hiddenStates: attnMix.mixedInput,
           state: &deltaState,
+          stepCheckpoints: &deltaCheckpoints,
           backend: backend
         )
         if let updated = deltaState {
           cache?.deltaNetStates[layer.layerIndex] = updated
+        }
+        if let deltaCheckpoints, deltaCheckpoints.count == seqLen {
+          for t in 0..<seqLen {
+            snapshots[t].deltaNetStates[layer.layerIndex] = deltaCheckpoints[t]
+          }
         }
       case .full(let sparseAttn):
         var kvCache = cache?.kvCaches[layer.layerIndex]
@@ -294,6 +357,9 @@ public struct Qwen4Model: Sendable {
 
     cache?.recordProcessed(tokens: seqLen)
 
+    let capturedHyper: [Float]? =
+      captureFinalHyperHidden ? try backend.downloadFloat32(hiddenStates) : nil
+
     // 3. 最終 Hyper-Connection 集約 -> LM Head
     let finalMix = try finalMixer.mix(hyperInput: hiddenStates, backend: backend)
     defer { backend.release(finalMix.mixedInput.buffer) }
@@ -304,7 +370,12 @@ public struct Qwen4Model: Sendable {
     defer { backend.release(logitsView.buffer) }
     try backend.linear(input: finalMix.mixedInput, weight: lmHead, output: logitsView)
 
-    return try backend.downloadFloat32(logitsView)
+    let logits = try backend.downloadFloat32(logitsView)
+    return Qwen4ForwardOutput(
+      logits: logits,
+      finalHyperHidden: capturedHyper,
+      stepSnapshots: snapshots
+    )
   }
 
   public func forwardLastTokenLogits(
@@ -352,5 +423,229 @@ public struct Qwen4Model: Sendable {
     }
 
     return generated
+  }
+
+  // MTP（または任意の SpeculativeDrafter）による投機的デコード。
+  // バッチ検証 + ハイブリッド状態（KV + GatedDeltaNet SSM + PLE）の正確な巻き戻しにより、
+  // Greedy 時は通常 generate() と完全に同一のトークン列とキャッシュ状態を保証する。
+  public func generateSpeculative(
+    promptTokens: [Int],
+    maxNewTokens: Int,
+    parameters: SamplingParameters = .greedy,
+    speculativeConfig: SpeculativeConfig = SpeculativeConfig(),
+    drafter customDrafter: (any SpeculativeDrafter)? = nil,
+    stopTokenIds: Set<Int> = [],
+    finalCache: inout Qwen4Cache?,
+    onToken: ((Int) -> Void)? = nil
+  ) throws -> (tokens: [Int], metrics: SpeculativeMetrics) {
+    guard maxNewTokens > 0 else {
+      return (
+        [],
+        SpeculativeMetrics(
+          totalGeneratedTokens: 0,
+          verifySteps: 0,
+          draftedTokens: 0,
+          acceptedTokens: 0,
+          drafterName: customDrafter?.name ?? (mtp != nil ? "Qwen4MTP" : "NGramPromptFallback")
+        )
+      )
+    }
+    try parameters.validate()
+    try speculativeConfig.validate()
+
+    var drafter: any SpeculativeDrafter
+    if let customDrafter {
+      drafter = customDrafter
+    } else if let mtp {
+      drafter = Qwen4MTPDrafter(mtp: mtp)
+    } else {
+      drafter = NGramPromptDrafter()
+    }
+    drafter.reset()
+
+    var cache: Qwen4Cache? = makeCache()
+    var generator = SeededGenerator(seed: parameters.seed)
+    var draftGenerator = SeededGenerator(seed: parameters.seed ^ 0xA5A5_5A5A_1234_5678)
+    var generated: [Int] = []
+    generated.reserveCapacity(maxNewTokens)
+    var historyTokens = promptTokens
+
+    let hcWidth = config.hyperConnectionWidth
+    let vocabSize = config.vocabSize
+
+    // 1. Prefill フェーズ（最終 4 ストリーム隠れ状態も取得して MTP をウォームアップする）
+    let prefillOut = try forwardDetailed(
+      inputIds: promptTokens,
+      cache: &cache,
+      captureFinalHyperHidden: true,
+      captureStepSnapshots: false
+    )
+    guard let promptHidden = prefillOut.finalHyperHidden else {
+      throw ModelError.invalidCacheState("Missing finalHyperHidden from prefill.")
+    }
+    try drafter.warmUp(
+      promptTokens: promptTokens,
+      promptHyperHidden: promptHidden,
+      model: self
+    )
+
+    let lastPromptStart = (promptTokens.count - 1) * vocabSize
+    let firstLogits = Array(prefillOut.logits[lastPromptStart..<(lastPromptStart + vocabSize)])
+    var currentToken = try TokenSampler.sample(
+      logits: firstLogits,
+      parameters: parameters,
+      generator: &generator
+    )
+    generated.append(currentToken)
+    historyTokens.append(currentToken)
+    onToken?(currentToken)
+
+    var verifySteps = 1
+    var totalDrafted = 0
+    var totalAccepted = 0
+
+    if stopTokenIds.contains(currentToken) || generated.count >= maxNewTokens {
+      finalCache = cache
+      return (
+        generated,
+        SpeculativeMetrics(
+          totalGeneratedTokens: generated.count,
+          verifySteps: verifySteps,
+          draftedTokens: totalDrafted,
+          acceptedTokens: totalAccepted,
+          drafterName: drafter.name
+        )
+      )
+    }
+
+    let lastHiddenStart = (promptTokens.count - 1) * hcWidth
+    var currentHyperHidden = Array(promptHidden[lastHiddenStart..<(lastHiddenStart + hcWidth)])
+
+    // 2. 投機的デコードループ（Draft K トークン -> Target 一括検証 K+1 トークン -> 状態巻き戻し）
+    while generated.count < maxNewTokens {
+      let remaining = maxNewTokens - generated.count
+      let draftCount = min(speculativeConfig.draftTokens, max(0, remaining - 1))
+
+      let draftSteps: [DraftStep]
+      if draftCount > 0 {
+        draftSteps = try drafter.propose(
+          currentToken: currentToken,
+          currentHyperHidden: currentHyperHidden,
+          historyTokens: historyTokens,
+          count: draftCount,
+          parameters: parameters,
+          generator: &draftGenerator,
+          model: self
+        )
+      } else {
+        draftSteps = []
+      }
+
+      let k = draftSteps.count
+      var verifyBatch: [Int] = []
+      verifyBatch.reserveCapacity(k + 1)
+      verifyBatch.append(currentToken)
+      for step in draftSteps {
+        verifyBatch.append(step.tokenId)
+      }
+
+      let baseProcessed = cache?.processedTokens ?? 0
+      let verifyOut = try forwardDetailed(
+        inputIds: verifyBatch,
+        cache: &cache,
+        captureFinalHyperHidden: true,
+        captureStepSnapshots: k > 0
+      )
+      guard let batchHyper = verifyOut.finalHyperHidden else {
+        throw ModelError.invalidCacheState("Missing finalHyperHidden from verification batch.")
+      }
+
+      let verdict = try SpeculativeVerifier.verify(
+        draftSteps: draftSteps,
+        targetLogits: verifyOut.logits,
+        vocabSize: vocabSize,
+        parameters: parameters,
+        generator: &generator
+      )
+
+      verifySteps += 1
+      totalDrafted += k
+      totalAccepted += verdict.acceptedDraftCount
+
+      // 棄却が発生した場合は、受理済み末尾（baseProcessed + accepted + 1）へハイブリッド状態を正確に巻き戻す
+      let acceptedOffset = verdict.acceptedDraftCount
+      if k > 0 && acceptedOffset < k {
+        try cache?.rollback(
+          to: baseProcessed + acceptedOffset + 1,
+          snapshot: verifyOut.stepSnapshots[acceptedOffset]
+        )
+      }
+
+      // 全ドラフト受理時は最後のドラフト位置の隠れ状態・トークンを渡して MTP キャッシュ位置を整合させる
+      let bonusHidden: [Float]? =
+        (acceptedOffset == k && k > 0)
+        ? Array(batchHyper[((k - 1) * hcWidth)..<(k * hcWidth)])
+        : nil
+      let bonusToken: Int? = (acceptedOffset == k && k > 0) ? draftSteps[k - 1].tokenId : nil
+      try drafter.commitAccepted(
+        acceptedCount: acceptedOffset,
+        draftedCount: k,
+        finalAcceptedHidden: bonusHidden,
+        finalAcceptedToken: bonusToken,
+        model: self
+      )
+
+      var hitStop = false
+      for tok in verdict.emittedTokens {
+        generated.append(tok)
+        historyTokens.append(tok)
+        onToken?(tok)
+        if stopTokenIds.contains(tok) || generated.count >= maxNewTokens {
+          hitStop = true
+          break
+        }
+      }
+      if hitStop {
+        break
+      }
+
+      currentToken = verdict.emittedTokens[verdict.emittedTokens.count - 1]
+      let nextHiddenStart = acceptedOffset * hcWidth
+      currentHyperHidden = Array(batchHyper[nextHiddenStart..<(nextHiddenStart + hcWidth)])
+    }
+
+    finalCache = cache
+    return (
+      generated,
+      SpeculativeMetrics(
+        totalGeneratedTokens: generated.count,
+        verifySteps: verifySteps,
+        draftedTokens: totalDrafted,
+        acceptedTokens: totalAccepted,
+        drafterName: drafter.name
+      )
+    )
+  }
+
+  public func generateSpeculative(
+    promptTokens: [Int],
+    maxNewTokens: Int,
+    parameters: SamplingParameters = .greedy,
+    speculativeConfig: SpeculativeConfig = SpeculativeConfig(),
+    drafter customDrafter: (any SpeculativeDrafter)? = nil,
+    stopTokenIds: Set<Int> = [],
+    onToken: ((Int) -> Void)? = nil
+  ) throws -> (tokens: [Int], metrics: SpeculativeMetrics) {
+    var unusedCache: Qwen4Cache? = nil
+    return try generateSpeculative(
+      promptTokens: promptTokens,
+      maxNewTokens: maxNewTokens,
+      parameters: parameters,
+      speculativeConfig: speculativeConfig,
+      drafter: customDrafter,
+      stopTokenIds: stopTokenIds,
+      finalCache: &unusedCache,
+      onToken: onToken
+    )
   }
 }

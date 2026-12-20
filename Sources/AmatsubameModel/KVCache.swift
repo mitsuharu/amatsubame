@@ -34,6 +34,20 @@ public struct LayerKVCache: Sendable {
     self.seqLen += tokenCount
   }
 
+  public mutating func truncate(to newSeqLen: Int) throws {
+    guard newSeqLen >= 0 && newSeqLen <= seqLen else {
+      throw ModelError.invalidCacheState(
+        "Cannot truncate LayerKVCache of length \(seqLen) to \(newSeqLen)."
+      )
+    }
+    let keepCount = newSeqLen * numKVHeads * headDim
+    if keepCount < keys.count {
+      keys.removeSubrange(keepCount..<keys.count)
+      values.removeSubrange(keepCount..<values.count)
+    }
+    seqLen = newSeqLen
+  }
+
   public mutating func reset() {
     keys.removeAll(keepingCapacity: true)
     values.removeAll(keepingCapacity: true)

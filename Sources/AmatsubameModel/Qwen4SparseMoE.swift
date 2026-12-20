@@ -90,7 +90,8 @@ public struct Qwen4SparseMoE: Sendable {
     from store: any WeightStore,
     onto backend: any ComputeBackend,
     normTopKProb: Bool = true,
-    offloadContext: MoEOffloadContext? = nil
+    offloadContext: MoEOffloadContext? = nil,
+    prefix customPrefix: String? = nil
   ) throws {
     self.layerIndex = layerIndex
     self.hiddenSize = config.hiddenSize
@@ -100,7 +101,7 @@ public struct Qwen4SparseMoE: Sendable {
     self.sharedIntermediateSize = config.sharedExpertIntermediateSize
     self.normTopKProb = normTopKProb
 
-    let prefix = "model.language_model.layers.\(layerIndex).mlp"
+    let prefix = customPrefix ?? "model.language_model.layers.\(layerIndex).mlp"
     self.routerGate = try WeightLoader.loadMatrix(
       named: "\(prefix).gate.weight",
       outFeatures: numExperts,
