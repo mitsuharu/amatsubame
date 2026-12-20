@@ -7,15 +7,21 @@ public struct BenchmarkConfig: Sendable, Equatable {
   public let promptTokens: [Int]
   public let decodeTokens: Int
   public let warmupRuns: Int
+  public let kvPrecision: KVStoragePrecision
+  public let kvPageSize: Int
 
   public init(
     promptTokens: [Int],
     decodeTokens: Int = 16,
-    warmupRuns: Int = 1
+    warmupRuns: Int = 1,
+    kvPrecision: KVStoragePrecision = .float32,
+    kvPageSize: Int = 16
   ) {
     self.promptTokens = promptTokens
     self.decodeTokens = max(1, decodeTokens)
     self.warmupRuns = max(0, warmupRuns)
+    self.kvPrecision = kvPrecision
+    self.kvPageSize = max(1, kvPageSize)
   }
 }
 
@@ -52,6 +58,8 @@ public struct BenchmarkReport: Sendable, Codable, Equatable {
   public let decodeTokensPerSec: Double
   public let msPerDecodeToken: Double
   public let hostRSSBytes: UInt64?
+  public let kvPrecision: String
+  public let kvCacheBytes: UInt64
   public let offload: BenchmarkOffloadSummary?
   public let generatedTokens: [Int]
 
@@ -74,6 +82,7 @@ public struct BenchmarkReport: Sendable, Codable, Equatable {
     if let rss = hostRSSBytes {
       lines.append("  host_rss: \(formatMiB(rss)) MiB")
     }
+    lines.append("  kv_cache: precision=\(kvPrecision), active=\(formatMiB(kvCacheBytes)) MiB")
     if let offload {
       let pct = formatFixed2(offload.hitRate * 100.0)
       let xferMiB = formatMiB(offload.bytesTransferredToVRAM)
@@ -114,11 +123,17 @@ public enum ModelBenchmark {
 
     // ウォームアップ（SPIR-V パイプライン生成・キャッシュ初期化を本計測から分離）
     for _ in 0..<config.warmupRuns {
-      var warmupCache: Qwen4Cache? = model.makeCache()
+      var warmupCache: Qwen4Cache? = model.makeCache(
+        kvPrecision: config.kvPrecision,
+        kvPageSize: config.kvPageSize
+      )
       _ = try model.forward(inputIds: config.promptTokens, cache: &warmupCache)
     }
 
-    var cache: Qwen4Cache? = model.makeCache()
+    var cache: Qwen4Cache? = model.makeCache(
+      kvPrecision: config.kvPrecision,
+      kvPageSize: config.kvPageSize
+    )
     var rng = SeededGenerator(seed: 42)
     var generated: [Int] = []
     generated.reserveCapacity(config.decodeTokens)
@@ -179,6 +194,8 @@ public enum ModelBenchmark {
       decodeTokensPerSec: decodeTPS,
       msPerDecodeToken: msPerTok,
       hostRSSBytes: readHostRSSBytes(),
+      kvPrecision: config.kvPrecision.rawValue,
+      kvCacheBytes: UInt64(cache?.totalKVCacheBytes ?? 0),
       offload: offloadManager.map { BenchmarkOffloadSummary(from: $0.stats()) },
       generatedTokens: generated
     )

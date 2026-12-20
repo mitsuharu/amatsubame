@@ -169,17 +169,25 @@ public struct Qwen4Model: Sendable {
     }
   }
 
-  public func makeCache() -> Qwen4Cache {
+  public func makeCache(
+    kvPrecision: KVStoragePrecision = .float32,
+    kvPageSize: Int = 16
+  ) -> Qwen4Cache {
     var kvCaches: [Int: LayerKVCache] = [:]
     var deltaStates: [Int: GatedDeltaNetState] = [:]
     var pleStates: [Int: PLEState] = [:]
 
     for layer in layers {
       switch layer.attention {
-      case .full:
+      case .full(let sparseAttn):
         kvCaches[layer.layerIndex] = LayerKVCache(
           numKVHeads: config.numKeyValueHeads,
-          headDim: config.headDim
+          headDim: config.headDim,
+          pageSize: kvPageSize,
+          precision: kvPrecision,
+          indexerKVHeads: sparseAttn.indexer?.numKVHeads,
+          indexerHeadDim: sparseAttn.indexer?.headDim,
+          indexerCompressRatio: sparseAttn.indexer?.compressRatio
         )
       case .linear(let deltaNet):
         deltaStates[layer.layerIndex] = deltaNet.makeInitialState()
@@ -393,12 +401,14 @@ public struct Qwen4Model: Sendable {
     maxNewTokens: Int,
     parameters: SamplingParameters = .greedy,
     stopTokenIds: Set<Int> = [],
+    kvPrecision: KVStoragePrecision = .float32,
+    kvPageSize: Int = 16,
     onToken: ((Int) -> Void)? = nil
   ) throws -> [Int] {
     guard maxNewTokens > 0 else { return [] }
     try parameters.validate()
 
-    var cache: Qwen4Cache? = makeCache()
+    var cache: Qwen4Cache? = makeCache(kvPrecision: kvPrecision, kvPageSize: kvPageSize)
     var generator = SeededGenerator(seed: parameters.seed)
     var generated: [Int] = []
     generated.reserveCapacity(maxNewTokens)
@@ -435,6 +445,8 @@ public struct Qwen4Model: Sendable {
     speculativeConfig: SpeculativeConfig = SpeculativeConfig(),
     drafter customDrafter: (any SpeculativeDrafter)? = nil,
     stopTokenIds: Set<Int> = [],
+    kvPrecision: KVStoragePrecision = .float32,
+    kvPageSize: Int = 16,
     finalCache: inout Qwen4Cache?,
     onToken: ((Int) -> Void)? = nil
   ) throws -> (tokens: [Int], metrics: SpeculativeMetrics) {
@@ -463,7 +475,7 @@ public struct Qwen4Model: Sendable {
     }
     drafter.reset()
 
-    var cache: Qwen4Cache? = makeCache()
+    var cache: Qwen4Cache? = makeCache(kvPrecision: kvPrecision, kvPageSize: kvPageSize)
     var generator = SeededGenerator(seed: parameters.seed)
     var draftGenerator = SeededGenerator(seed: parameters.seed ^ 0xA5A5_5A5A_1234_5678)
     var generated: [Int] = []
@@ -634,6 +646,8 @@ public struct Qwen4Model: Sendable {
     speculativeConfig: SpeculativeConfig = SpeculativeConfig(),
     drafter customDrafter: (any SpeculativeDrafter)? = nil,
     stopTokenIds: Set<Int> = [],
+    kvPrecision: KVStoragePrecision = .float32,
+    kvPageSize: Int = 16,
     onToken: ((Int) -> Void)? = nil
   ) throws -> (tokens: [Int], metrics: SpeculativeMetrics) {
     var unusedCache: Qwen4Cache? = nil
@@ -644,6 +658,8 @@ public struct Qwen4Model: Sendable {
       speculativeConfig: speculativeConfig,
       drafter: customDrafter,
       stopTokenIds: stopTokenIds,
+      kvPrecision: kvPrecision,
+      kvPageSize: kvPageSize,
       finalCache: &unusedCache,
       onToken: onToken
     )

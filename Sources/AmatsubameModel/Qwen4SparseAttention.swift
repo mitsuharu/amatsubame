@@ -78,6 +78,7 @@ public struct Qwen4SparseAttention: Sendable {
   public let oProj: MatrixWeightView
   public let qNorm: TensorView
   public let kNorm: TensorView
+  public let indexer: Qwen4LightningIndexer?
 
   public init(
     config: Qwen4Config,
@@ -138,6 +139,16 @@ public struct Qwen4SparseAttention: Sendable {
       from: store,
       onto: backend
     )
+    if Qwen4LightningIndexer.hasWeights(prefix: prefix, in: store) {
+      self.indexer = try Qwen4LightningIndexer(
+        config: config,
+        prefix: prefix,
+        from: store,
+        onto: backend
+      )
+    } else {
+      self.indexer = nil
+    }
   }
 
   public func forward(
@@ -240,42 +251,175 @@ public struct Qwen4SparseAttention: Sendable {
       output: kRotated
     )
 
-    // 5. KV キャッシュ更新と因果 GQA Scaled Dot-Product Attention（Vulkan では Flash-style GPU 実行）
-    let allKeysView: TensorView
-    let allValuesView: TensorView
-    let releaseKVViews: Bool
+    // 5. Lightning Indexer のキー圧縮キャッシュ更新（重み搭載時のみ）
+    var indexerQueryNormed: [Float]? = nil
+    if let indexer, cache != nil {
+      if cache!.indexerKeyCache == nil {
+        cache!.indexerKeyCache = IndexerKeyCache(
+          numKVHeads: indexer.numKVHeads,
+          headDim: indexer.headDim,
+          compressRatio: indexer.compressRatio
+        )
+      }
+      var keyCache = cache!.indexerKeyCache!
+      indexerQueryNormed = try indexer.projectAndUpdateCache(
+        hiddenStates: hiddenStates,
+        keyCache: &keyCache,
+        backend: backend
+      )
+      cache!.indexerKeyCache = keyCache
+    }
+
+    // 6. ページ化 KV キャッシュ更新と因果 GQA Attention（長文時は Lightning Indexer スパース gather）
+    let scale: Float = 1.0 / sqrtf(Float(headDim))
+    let attn3DView: TensorView
+
     if cache != nil {
       let kStep = try backend.downloadFloat32(kRotated)
       let vStep = try backend.downloadFloat32(vRawView)
       try cache!.append(keys: kStep, values: vStep, tokenCount: seqLen)
       let totalKVLen = cache!.seqLen
-      let kvCacheShape = try TensorShape([totalKVLen, numKVHeads, headDim])
-      allKeysView = try backend.uploadFloat32(cache!.keys, shape: kvCacheShape)
-      allValuesView = try backend.uploadFloat32(cache!.values, shape: kvCacheShape)
-      releaseKVViews = true
-    } else {
-      allKeysView = kRotated
-      allValuesView = vRawView
-      releaseKVViews = false
-    }
-    defer {
-      if releaseKVViews {
-        backend.release(allKeysView.buffer)
-        backend.release(allValuesView.buffer)
-      }
-    }
 
-    let scale: Float = 1.0 / sqrtf(Float(headDim))
-    let attn3DView = try backend.allocateTensor(shape: qShape)
+      if let indexer,
+        let idxQNormed = indexerQueryNormed,
+        let idxKeyCache = cache!.indexerKeyCache,
+        totalKVLen > indexerBudget
+      {
+        // 長コンテキスト・スパース経路: 上位グループのみを PagedKVCache から直接デクォンタイズ取得する。
+        if seqLen == 1 {
+          let groupScores = indexer.scoreCausalGroups(
+            queryNormedAll: idxQNormed,
+            queryIndex: 0,
+            queryPosition: pastLen,
+            keyCache: idxKeyCache
+          )
+          let selected = LightningIndexerSelector.selectCausalTokenIndices(
+            groupScores: groupScores,
+            queryPosition: pastLen,
+            totalKVLen: totalKVLen,
+            budget: indexerBudget,
+            compressRatio: indexerCompressRatio
+          )
+          cache!.sparseStats.sparseQueries += 1
+          cache!.sparseStats.totalCandidateKVTokens += (pastLen + 1)
+          cache!.sparseStats.totalSelectedKVTokens += selected.count
+
+          let (sparseK, sparseV) = cache!.gather(indices: selected)
+          let sparseShape = try TensorShape([selected.count, numKVHeads, headDim])
+          let sparseKView = try backend.uploadFloat32(sparseK, shape: sparseShape)
+          defer { backend.release(sparseKView.buffer) }
+          let sparseVView = try backend.uploadFloat32(sparseV, shape: sparseShape)
+          defer { backend.release(sparseVView.buffer) }
+
+          let outView = try backend.allocateTensor(shape: qShape)
+          try backend.causalGQAAttention(
+            q: qRotated,
+            k: sparseKView,
+            v: sparseVView,
+            pastLen: selected.count - 1,
+            scale: scale,
+            output: outView
+          )
+          attn3DView = outView
+        } else {
+          let qRotValues = try backend.downloadFloat32(qRotated)
+          let qStepElements = numHeads * headDim
+          let singleQShape = try TensorShape([1, numHeads, headDim])
+          var combinedAttn = [Float](repeating: 0, count: seqLen * qStepElements)
+
+          for t in 0..<seqLen {
+            let absPos = pastLen + t
+            let validTokens = absPos + 1
+            let selected: [Int]
+            if validTokens <= indexerBudget {
+              selected = Array(0..<validTokens)
+              cache!.sparseStats.denseQueries += 1
+            } else {
+              let groupScores = indexer.scoreCausalGroups(
+                queryNormedAll: idxQNormed,
+                queryIndex: t,
+                queryPosition: absPos,
+                keyCache: idxKeyCache
+              )
+              selected = LightningIndexerSelector.selectCausalTokenIndices(
+                groupScores: groupScores,
+                queryPosition: absPos,
+                totalKVLen: totalKVLen,
+                budget: indexerBudget,
+                compressRatio: indexerCompressRatio
+              )
+              cache!.sparseStats.sparseQueries += 1
+            }
+            cache!.sparseStats.totalCandidateKVTokens += validTokens
+            cache!.sparseStats.totalSelectedKVTokens += selected.count
+
+            let (sparseK, sparseV) = cache!.gather(indices: selected)
+            let sparseShape = try TensorShape([selected.count, numKVHeads, headDim])
+            let qSlice = Array(qRotValues[(t * qStepElements)..<((t + 1) * qStepElements)])
+
+            let qStepView = try backend.uploadFloat32(qSlice, shape: singleQShape)
+            defer { backend.release(qStepView.buffer) }
+            let kStepView = try backend.uploadFloat32(sparseK, shape: sparseShape)
+            defer { backend.release(kStepView.buffer) }
+            let vStepView = try backend.uploadFloat32(sparseV, shape: sparseShape)
+            defer { backend.release(vStepView.buffer) }
+            let stepOutView = try backend.allocateTensor(shape: singleQShape)
+            defer { backend.release(stepOutView.buffer) }
+
+            try backend.causalGQAAttention(
+              q: qStepView,
+              k: kStepView,
+              v: vStepView,
+              pastLen: selected.count - 1,
+              scale: scale,
+              output: stepOutView
+            )
+            let stepOut = try backend.downloadFloat32(stepOutView)
+            let dstBase = t * qStepElements
+            for i in 0..<qStepElements {
+              combinedAttn[dstBase + i] = stepOut[i]
+            }
+          }
+          attn3DView = try backend.uploadFloat32(combinedAttn, shape: qShape)
+        }
+      } else {
+        // 密アテンション経路（コンテキスト長 <= indexerBudget または Indexer 非搭載）
+        cache!.sparseStats.denseQueries += seqLen
+        for t in 0..<seqLen {
+          let c = pastLen + t + 1
+          cache!.sparseStats.totalCandidateKVTokens += c
+          cache!.sparseStats.totalSelectedKVTokens += c
+        }
+        let kvCacheShape = try TensorShape([totalKVLen, numKVHeads, headDim])
+        let allKeysView = try backend.uploadFloat32(cache!.keys, shape: kvCacheShape)
+        defer { backend.release(allKeysView.buffer) }
+        let allValuesView = try backend.uploadFloat32(cache!.values, shape: kvCacheShape)
+        defer { backend.release(allValuesView.buffer) }
+
+        let outView = try backend.allocateTensor(shape: qShape)
+        try backend.causalGQAAttention(
+          q: qRotated,
+          k: allKeysView,
+          v: allValuesView,
+          pastLen: pastLen,
+          scale: scale,
+          output: outView
+        )
+        attn3DView = outView
+      }
+    } else {
+      let outView = try backend.allocateTensor(shape: qShape)
+      try backend.causalGQAAttention(
+        q: qRotated,
+        k: kRotated,
+        v: vRawView,
+        pastLen: pastLen,
+        scale: scale,
+        output: outView
+      )
+      attn3DView = outView
+    }
     defer { backend.release(attn3DView.buffer) }
-    try backend.causalGQAAttention(
-      q: qRotated,
-      k: allKeysView,
-      v: allValuesView,
-      pastLen: pastLen,
-      scale: scale,
-      output: attn3DView
-    )
 
     // 7. Sigmoid 出力ゲート乗算 -> o_proj
     let flatShape = try TensorShape([seqLen, numHeads * headDim])
