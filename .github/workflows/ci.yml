@@ -25,11 +25,27 @@ jobs:
       - name: Show Swift version
         run: swift --version
 
+      # PR #15 以降で CVulkan / AmatsubameVulkan とソフトウェア Vulkan（Lavapipe）テストを
+      # 実機 GPU なしの CI 上で毎回検証するため、Vulkan 開発ヘッダと Lavapipe ICD を導入する。
+      - name: Install Vulkan & Lavapipe dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libvulkan-dev mesa-vulkan-drivers vulkan-tools \
+            vulkan-validationlayers glslc spirv-tools
+
       - name: Build
         run: swift build
 
       - name: Run Tier 1 tests
         run: swift test
+
+      - name: Run Tier 3 Vulkan tests (Lavapipe)
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
+          AMATSUBAME_RUN_VULKAN_TESTS: "1"
+          AMATSUBAME_VULKAN_VALIDATION: "1"
+        run: swift test --filter VulkanTests
 
       - name: Check CLI smoke run
         run: swift run amatsubame --version
