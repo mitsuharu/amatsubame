@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# GLSL Compute Shader（Shaders/glsl/*.comp）を SPIR-V 1.5 (Vulkan 1.2) へコンパイルし、
+# GLSL Compute Shader（Shaders/glsl/*.comp）を SPIR-V へコンパイルし、
 # spirv-val で全シェーダーを厳密検証して Sources/AmatsubameVulkan/Shaders/*.spv へ出力する。
+# Baseline カーネルは vulkan1.2、Cooperative Matrix カーネル（*_coopmat.comp）は vulkan1.3 を対象とする。
 # --check を指定した場合は既存 .spv との完全一致（未再ビルド漏れがないこと）を検証する。
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,8 +37,13 @@ for src in "${GLSL_DIR}"/*.comp; do
     target="${OUT_DIR}/${base}.spv"
   fi
 
-  glslc --target-env=vulkan1.2 -O "${src}" -o "${target}"
-  spirv-val --target-env vulkan1.2 "${target}"
+  target_env="vulkan1.2"
+  if [[ "${base}" == *_coopmat ]]; then
+    target_env="vulkan1.3"
+  fi
+
+  glslc --target-env="${target_env}" -O "${src}" -o "${target}"
+  spirv-val --target-env "${target_env}" "${target}"
 
   if [[ "${CHECK_MODE}" -eq 1 ]]; then
     committed="${OUT_DIR}/${base}.spv"
@@ -49,4 +55,4 @@ for src in "${GLSL_DIR}"/*.comp; do
   count=$((count + 1))
 done
 
-echo "Compiled and validated ${count} SPIR-V compute shaders (target-env=vulkan1.2)."
+echo "Compiled and validated ${count} SPIR-V compute shaders (baseline=vulkan1.2, coopmat=vulkan1.3)."

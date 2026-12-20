@@ -18,6 +18,7 @@ import Foundation
   public final class VulkanBackend: ComputeBackend, @unchecked Sendable {
     public let device: VulkanDevice
     public let stagingRing: VulkanStagingRing?
+    public let dispatcher: VulkanKernelDispatcher
     public var capabilities: DeviceCapabilities { device.capabilities }
 
     private let pipelines: VulkanPipelineCache
@@ -29,6 +30,10 @@ import Foundation
     ) {
       self.device = device
       self.pipelines = VulkanPipelineCache(device: device)
+      self.dispatcher = VulkanKernelDispatcher(
+        capabilities: device.capabilities,
+        cooperativeMatrixTile16Enabled: device.cooperativeMatrixF16F32Tile16Enabled
+      )
       self.stagingRing = try? VulkanStagingRing(
         device: device,
         slotCount: stagingSlotCount,
@@ -219,14 +224,22 @@ import Foundation
       let wAlloc = try device.lookupAllocation(for: weight.buffer)
       let yAlloc = try device.lookupAllocation(for: output.buffer)
 
+      let selectedKernel = try dispatcher.selectLinearKernel(
+        rows: rows,
+        outFeatures: outFeatures,
+        inFeatures: inDim,
+        format: weight.quantFormat,
+        byteOffset: weight.byteOffset
+      )
+
       // 巨大語彙（lm_head 248,320 等）でも maxComputeWorkGroupCount.x (65535 下限) を超えない 2D 展開。
       let outColStride = min(outFeatures, 32768)
       let groupsX = UInt32(outColStride)
       let groupsY = UInt32((outFeatures + outColStride - 1) / outColStride)
       let groupsZ = UInt32(rows)
 
-      switch weight.quantFormat {
-      case .none(.float32):
+      switch selectedKernel {
+      case .baselineF32:
         struct LinearPC {
           let rows: UInt32
           let outFeatures: UInt32
@@ -237,7 +250,7 @@ import Foundation
           let outColStride: UInt32
         }
         let pipe = try pipelines.pipeline(
-          named: "linear_f32",
+          named: selectedKernel.rawValue,
           bindingCount: 3,
           pushConstantSize: MemoryLayout<LinearPC>.size
         )
@@ -258,7 +271,37 @@ import Foundation
           groupCountZ: groupsZ
         )
 
-      case .none(.bfloat16), .none(.float16):
+      case .cooperativeMatrixF16:
+        struct CoopMatPC {
+          let rows: UInt32
+          let outFeatures: UInt32
+          let inFeatures: UInt32
+          let xOffset: UInt32
+          let wHalfOffset: UInt32
+          let yOffset: UInt32
+        }
+        let pipe = try pipelines.pipeline(
+          named: selectedKernel.rawValue,
+          bindingCount: 3,
+          pushConstantSize: MemoryLayout<CoopMatPC>.size
+        )
+        let pc = CoopMatPC(
+          rows: UInt32(rows),
+          outFeatures: UInt32(outFeatures),
+          inFeatures: UInt32(inDim),
+          xOffset: UInt32(input.byteOffset / 4),
+          wHalfOffset: UInt32(weight.byteOffset / 2),
+          yOffset: UInt32(output.byteOffset / 4)
+        )
+        try pipe.dispatch(
+          buffers: [xAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+          pushConstants: pc,
+          groupCountX: UInt32(outFeatures / 16),
+          groupCountY: UInt32(rows / 16),
+          groupCountZ: 1
+        )
+
+      case .baselineHalf:
         struct LinearHalfPC {
           let rows: UInt32
           let outFeatures: UInt32
@@ -271,7 +314,7 @@ import Foundation
         }
         let mode: UInt32 = (weight.quantFormat == .none(.bfloat16)) ? 1 : 2
         let pipe = try pipelines.pipeline(
-          named: "linear_bf16_f16",
+          named: selectedKernel.rawValue,
           bindingCount: 3,
           pushConstantSize: MemoryLayout<LinearHalfPC>.size
         )
@@ -293,7 +336,7 @@ import Foundation
           groupCountZ: groupsZ
         )
 
-      case .ggmlQ80, .ggmlIQ4NL, .ggmlQ4K:
+      case .baselineQ80, .baselineIQ4NL, .baselineQ4K:
         struct LinearQuantPC {
           let rows: UInt32
           let outFeatures: UInt32
@@ -303,16 +346,8 @@ import Foundation
           let yOffset: UInt32
           let outColStride: UInt32
         }
-        let shaderName: String
-        switch weight.quantFormat {
-        case .ggmlQ80: shaderName = "linear_q8_0"
-        case .ggmlIQ4NL: shaderName = "linear_iq4_nl"
-        case .ggmlQ4K: shaderName = "linear_q4_k"
-        default:
-          throw BackendError.unsupportedQuantFormat(operation: "linear", format: weight.quantFormat)
-        }
         let pipe = try pipelines.pipeline(
-          named: shaderName,
+          named: selectedKernel.rawValue,
           bindingCount: 3,
           pushConstantSize: MemoryLayout<LinearQuantPC>.size
         )
@@ -333,9 +368,62 @@ import Foundation
           groupCountZ: groupsZ
         )
 
-      default:
+      case .fp8Block128:
+        struct LinearFP8PC {
+          let rows: UInt32
+          let outFeatures: UInt32
+          let inFeatures: UInt32
+          let xOffset: UInt32
+          let wByteOffset: UInt32
+          let scaleOffset: UInt32
+          let yOffset: UInt32
+          let outColStride: UInt32
+          let scaleBlockRows: UInt32
+          let scaleBlockCols: UInt32
+          let scaleCols: UInt32
+          let hasScale: UInt32
+        }
+        let scaleCols = (inDim + weight.scaleBlockCols - 1) / weight.scaleBlockCols
+        let hasScale: UInt32 = weight.scaleBuffer != nil ? 1 : 0
+        let scaleVkBuf: VkBuffer
+        if let scaleBuf = weight.scaleBuffer {
+          scaleVkBuf = try device.lookupAllocation(for: scaleBuf).buffer
+        } else {
+          // スケール未使用時は xAlloc をダミーバインドして descriptor 整合性を保つ。
+          scaleVkBuf = xAlloc.buffer
+        }
+        let pipe = try pipelines.pipeline(
+          named: selectedKernel.rawValue,
+          bindingCount: 4,
+          pushConstantSize: MemoryLayout<LinearFP8PC>.size
+        )
+        let pc = LinearFP8PC(
+          rows: UInt32(rows),
+          outFeatures: UInt32(outFeatures),
+          inFeatures: UInt32(inDim),
+          xOffset: UInt32(input.byteOffset / 4),
+          wByteOffset: UInt32(weight.byteOffset),
+          scaleOffset: UInt32(weight.scaleByteOffset / 4),
+          yOffset: UInt32(output.byteOffset / 4),
+          outColStride: UInt32(outColStride),
+          scaleBlockRows: UInt32(weight.scaleBlockRows),
+          scaleBlockCols: UInt32(weight.scaleBlockCols),
+          scaleCols: UInt32(scaleCols),
+          hasScale: hasScale
+        )
+        try pipe.dispatch(
+          buffers: [xAlloc.buffer, wAlloc.buffer, scaleVkBuf, yAlloc.buffer],
+          pushConstants: pc,
+          groupCountX: groupsX,
+          groupCountY: groupsY,
+          groupCountZ: groupsZ
+        )
+
+      case .nativeFP4Reserved:
         throw BackendError.unsupportedQuantFormat(operation: "linear", format: weight.quantFormat)
       }
+
+      dispatcher.recordDispatch(selectedKernel)
     }
 
     public func silu(input: TensorView, output: TensorView) throws {
@@ -896,6 +984,7 @@ import Foundation
   public final class VulkanBackend: ComputeBackend, @unchecked Sendable {
     public let device: VulkanDevice
     public let stagingRing: VulkanStagingRing? = nil
+    public let dispatcher: VulkanKernelDispatcher
     public var capabilities: DeviceCapabilities { device.capabilities }
 
     public init(
@@ -904,6 +993,10 @@ import Foundation
       stagingSlotBytes: Int = 4 * 1024 * 1024
     ) {
       self.device = device
+      self.dispatcher = VulkanKernelDispatcher(
+        capabilities: device.capabilities,
+        cooperativeMatrixTile16Enabled: false
+      )
     }
 
     public convenience init(

@@ -65,6 +65,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     public let capabilities: DeviceCapabilities
     public let deviceInfo: VulkanPhysicalDeviceInfo
     public let validationEnabled: Bool
+    public let cooperativeMatrixF16F32Tile16Enabled: Bool
 
     internal let instance: VkInstance
     internal let physicalDevice: VkPhysicalDevice
@@ -138,12 +139,19 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       let hasDedicatedTransfer =
         dedicatedTransfer != nil && effectiveTransferFamily != computeFamily
 
+      let supportsCoopMatTile16 = Self.supportsCooperativeMatrix16x16x16F16F32(
+        instance: createdInstance,
+        physicalDevice: selected.physicalDevice,
+        info: selected.info
+      )
+
       let createdDevice: VkDevice
       do {
         createdDevice = try Self.createLogicalDevice(
           physicalDevice: selected.physicalDevice,
           computeQueueFamilyIndex: computeFamily,
-          transferQueueFamilyIndex: hasDedicatedTransfer ? effectiveTransferFamily : nil
+          transferQueueFamilyIndex: hasDedicatedTransfer ? effectiveTransferFamily : nil,
+          enableCooperativeMatrix: supportsCoopMatTile16
         )
       } catch {
         vkDestroyInstance(createdInstance, nil)
@@ -225,6 +233,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       self.deviceInfo = selected.info
       self.capabilities = selected.info.capabilities
       self.validationEnabled = shouldEnableValidation
+      self.cooperativeMatrixF16F32Tile16Enabled = supportsCoopMatTile16
     }
 
     deinit {
@@ -688,8 +697,13 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
             appInfo.applicationVersion = amatsubame_vk_make_api_version(0, 0, 1, 0)
             appInfo.pEngineName = engPtr.baseAddress
             appInfo.engineVersion = amatsubame_vk_make_api_version(0, 0, 1, 0)
-            // Compute + Subgroup + 16bit storage の標準ベースラインとして Vulkan 1.2 を要求する。
-            appInfo.apiVersion = amatsubame_vk_make_api_version(0, 1, 2, 0)
+            // Cooperative Matrix（SPIR-V 1.6 / Vulkan 1.3）と Baseline（Vulkan 1.2）の両方を
+            // 同一インスタンスで扱えるよう、ランタイムが 1.3 以上なら Vulkan 1.3 を要求する。
+            var supportedInstanceVersion: UInt32 = amatsubame_vk_make_api_version(0, 1, 2, 0)
+            _ = vkEnumerateInstanceVersion(&supportedInstanceVersion)
+            let v13 = amatsubame_vk_make_api_version(0, 1, 3, 0)
+            let v12 = amatsubame_vk_make_api_version(0, 1, 2, 0)
+            appInfo.apiVersion = supportedInstanceVersion >= v13 ? v13 : v12
 
             let layerPtrArray: [UnsafePointer<CChar>?] =
               enableValidation ? [layerPtr.baseAddress] : []
@@ -903,37 +917,122 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       }
     }
 
+    private static func supportsCooperativeMatrix16x16x16F16F32(
+      instance: VkInstance,
+      physicalDevice: VkPhysicalDevice,
+      info: VulkanPhysicalDeviceInfo
+    ) -> Bool {
+      guard info.capabilities.supportsCooperativeMatrix,
+        info.capabilities.supportsFloat16,
+        info.capabilities.subgroupSize == 32
+      else {
+        return false
+      }
+      let apiParts = info.apiVersion.split(separator: ".").compactMap { Int($0) }
+      guard apiParts.count >= 2, apiParts[0] > 1 || (apiParts[0] == 1 && apiParts[1] >= 3) else {
+        return false
+      }
+
+      let procName = "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"
+      guard let rawFn = procName.withCString({ vkGetInstanceProcAddr(instance, $0) }) else {
+        return false
+      }
+      let queryFn = unsafeBitCast(
+        rawFn,
+        to: PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR.self
+      )
+      var count: UInt32 = 0
+      guard queryFn(physicalDevice, &count, nil) == VK_SUCCESS, count > 0 else {
+        return false
+      }
+      var props = Array(repeating: VkCooperativeMatrixPropertiesKHR(), count: Int(count))
+      for i in 0..<props.count {
+        props[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR
+      }
+      guard queryFn(physicalDevice, &count, &props) == VK_SUCCESS else {
+        return false
+      }
+      for p in props {
+        if p.MSize == 16 && p.NSize == 16 && p.KSize == 16
+          && p.AType == VK_COMPONENT_TYPE_FLOAT16_KHR
+          && p.BType == VK_COMPONENT_TYPE_FLOAT16_KHR
+          && p.CType == VK_COMPONENT_TYPE_FLOAT32_KHR
+          && p.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR
+          && p.scope == VK_SCOPE_SUBGROUP_KHR
+        {
+          return true
+        }
+      }
+      return false
+    }
+
     private static func createLogicalDevice(
       physicalDevice: VkPhysicalDevice,
       computeQueueFamilyIndex: UInt32,
-      transferQueueFamilyIndex: UInt32?
+      transferQueueFamilyIndex: UInt32?,
+      enableCooperativeMatrix: Bool
     ) throws -> VkDevice {
       var queuePriority: Float = 1.0
+      let coopExtName = Array("VK_KHR_cooperative_matrix".utf8CString)
       var rawDevice: VkDevice?
       let result: VkResult = withUnsafePointer(to: &queuePriority) { prioPtr in
-        var queueInfos: [VkDeviceQueueCreateInfo] = []
-        var computeInfo = VkDeviceQueueCreateInfo()
-        computeInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
-        computeInfo.queueFamilyIndex = computeQueueFamilyIndex
-        computeInfo.queueCount = 1
-        computeInfo.pQueuePriorities = prioPtr
-        queueInfos.append(computeInfo)
+        coopExtName.withUnsafeBufferPointer { extNamePtr in
+          var queueInfos: [VkDeviceQueueCreateInfo] = []
+          var computeInfo = VkDeviceQueueCreateInfo()
+          computeInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
+          computeInfo.queueFamilyIndex = computeQueueFamilyIndex
+          computeInfo.queueCount = 1
+          computeInfo.pQueuePriorities = prioPtr
+          queueInfos.append(computeInfo)
 
-        if let transferIdx = transferQueueFamilyIndex, transferIdx != computeQueueFamilyIndex {
-          var transferInfo = VkDeviceQueueCreateInfo()
-          transferInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
-          transferInfo.queueFamilyIndex = transferIdx
-          transferInfo.queueCount = 1
-          transferInfo.pQueuePriorities = prioPtr
-          queueInfos.append(transferInfo)
-        }
+          if let transferIdx = transferQueueFamilyIndex, transferIdx != computeQueueFamilyIndex {
+            var transferInfo = VkDeviceQueueCreateInfo()
+            transferInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
+            transferInfo.queueFamilyIndex = transferIdx
+            transferInfo.queueCount = 1
+            transferInfo.pQueuePriorities = prioPtr
+            queueInfos.append(transferInfo)
+          }
 
-        return queueInfos.withUnsafeBufferPointer { qBuf in
-          var deviceCreateInfo = VkDeviceCreateInfo()
-          deviceCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
-          deviceCreateInfo.queueCreateInfoCount = UInt32(qBuf.count)
-          deviceCreateInfo.pQueueCreateInfos = qBuf.baseAddress
-          return vkCreateDevice(physicalDevice, &deviceCreateInfo, nil, &rawDevice)
+          let enabledExtensions: [UnsafePointer<CChar>?] =
+            enableCooperativeMatrix ? [extNamePtr.baseAddress] : []
+
+          var coopFeatures = VkPhysicalDeviceCooperativeMatrixFeaturesKHR()
+          coopFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR
+          coopFeatures.cooperativeMatrix = VkBool32(VK_TRUE)
+
+          var vk12Features = VkPhysicalDeviceVulkan12Features()
+          vk12Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
+          vk12Features.shaderFloat16 = VkBool32(VK_TRUE)
+          vk12Features.vulkanMemoryModel = VkBool32(VK_TRUE)
+          vk12Features.vulkanMemoryModelDeviceScope = VkBool32(VK_TRUE)
+
+          var vk11Features = VkPhysicalDeviceVulkan11Features()
+          vk11Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES
+          vk11Features.storageBuffer16BitAccess = VkBool32(VK_TRUE)
+
+          return queueInfos.withUnsafeBufferPointer { qBuf in
+            enabledExtensions.withUnsafeBufferPointer { extBuf in
+              withUnsafeMutablePointer(to: &coopFeatures) { coopPtr in
+                vk12Features.pNext = UnsafeMutableRawPointer(coopPtr)
+                return withUnsafeMutablePointer(to: &vk12Features) { vk12Ptr in
+                  vk11Features.pNext = UnsafeMutableRawPointer(vk12Ptr)
+                  return withUnsafeMutablePointer(to: &vk11Features) { vk11Ptr in
+                    var deviceCreateInfo = VkDeviceCreateInfo()
+                    deviceCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
+                    deviceCreateInfo.queueCreateInfoCount = UInt32(qBuf.count)
+                    deviceCreateInfo.pQueueCreateInfos = qBuf.baseAddress
+                    deviceCreateInfo.enabledExtensionCount = UInt32(extBuf.count)
+                    deviceCreateInfo.ppEnabledExtensionNames = extBuf.baseAddress
+                    if enableCooperativeMatrix {
+                      deviceCreateInfo.pNext = UnsafeRawPointer(vk11Ptr)
+                    }
+                    return vkCreateDevice(physicalDevice, &deviceCreateInfo, nil, &rawDevice)
+                  }
+                }
+              }
+            }
+          }
         }
       }
 
@@ -961,6 +1060,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     public let capabilities: DeviceCapabilities
     public let deviceInfo: VulkanPhysicalDeviceInfo
     public let validationEnabled: Bool
+    public let cooperativeMatrixF16F32Tile16Enabled = false
 
     public init(
       preference: VulkanDevicePreference = .automatic,
