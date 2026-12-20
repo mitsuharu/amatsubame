@@ -190,6 +190,38 @@ public struct OpenAIRouter: Sendable {
     }
 
     switch path {
+    case "/", "/index.html":
+      guard request.method == "GET" else {
+        _ = writeChunk(
+          errorResponse(statusCode: 405, statusText: "Method Not Allowed", message: "Use GET.")
+            .serialize()
+        )
+        return
+      }
+      var headers = corsHeaders()
+      headers.append(("Content-Type", "text/html; charset=utf-8"))
+      headers.append(("Cache-Control", "no-cache"))
+      let resp = HTTPResponse(
+        statusCode: 200,
+        statusText: "OK",
+        headers: headers,
+        body: WebUI.indexHTMLData
+      )
+      _ = writeChunk(resp.serialize())
+
+    case "/api/metrics":
+      guard request.method == "GET" else {
+        _ = writeChunk(
+          errorResponse(statusCode: 405, statusText: "Method Not Allowed", message: "Use GET.")
+            .serialize()
+        )
+        return
+      }
+      let snapshot = engine.metricsSnapshot()
+      _ = writeChunk(
+        jsonResponse(statusCode: 200, statusText: "OK", payload: snapshot).serialize()
+      )
+
     case "/health":
       guard request.method == "GET" else {
         _ = writeChunk(
