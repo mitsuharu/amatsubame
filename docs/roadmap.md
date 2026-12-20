@@ -80,4 +80,18 @@
 | **PR #22** | MTP（Multi-Token Prediction）投機的デコード | `mtp.*` 層による 2〜3 トークン先読み＆一括検証（約 1.3〜1.6x 高速化狙い） | **Neon** |
 | **PR #23** | 長コンテキスト最適化（Lightning Indexer 本格スパース化 + ページ化 KV） | 32K〜128K+ での KV メモリ圧縮と Sparse Attention 最適化 | **Neon** |
 | **PR #24** | 最小限の Web GUI（チャット・メトリクス表示） | `amatsubame serve` から配信する軽量チャット UI（トークン速度・Expert ヒット率可視化） | 標準/軽量 |
-| **PR #25+** | 将来拡張: `MetalBackend`（macOS）/ ネイティブ FP4（RTX 5000 Blackwell）/ Vision Encoder | プラットフォーム・世代拡張 | **Neon** |
+| **PR #25** | 実モデル `Qwen4-35B-A3B-UD-Q4_K_M` GGUF 完全 E2E 対応 | `IQ4_XS`（CPU/Vulkan）、GGUF 結合テンソル行スライス、量子化 `embed_tokens` ホスト gather、分割 GGUF ディレクトリ自動検出、GGUF 埋め込み BPE トークナイザ | **Neon** |
+
+---
+
+## Phase 6: ベンチマーク比較・DeepSeek ハーネス統合・インストーラー＆デスクトップアプリ化
+
+> 既存 CLI（`inspect` / `run` / `bench` / `serve`）および他 PC から OpenAI 互換プロトコルで接続できるローカルサーバー機能（`--host 0.0.0.0` 等）はそのまま維持する。
+
+| PR | タイトル / 目的 | 主な成果物 | 推奨モデル |
+| --- | --- | --- | --- |
+| **PR #26** | **Strata / llama.cpp パフォーマンス比較 & 最適化** | 同一モデル・同一ハードウェア条件（RTX 4070 + 64 GB RAM）での TTFT / Decode tok/s / VRAM / RAM 比較ベンチマークとボトルネック最適化（GPU 常駐化・コマンドバッチ化等） | **Neon** |
+| **PR #27** | **DeepSeek ハーネス採用（Strata 参照）** | Strata が採用している DeepSeek 系ハーネス仕様の調査・取り込み（エージェント／ツール実行・推論制御ハーネス統合） | **Neon** |
+| **PR #28** | **アプリ起動時モデル管理 UI & パラメータ設定** | 起動後すぐにモデル検索・ダウンロード（Hugging Face）・読み込み・量子化/KV/オフロード/サンプリング設定・LAN 共有設定（`0.0.0.0` OpenAI API）ができる GUI（スクリーンショット添付必須） | **Neon**（UI 細部は標準） |
+| **PR #29** | **インストーラー配布（Linux / Windows）** | ワンクリック／ワンコマンドで導入できるパッケージャ・インストーラー（`.deb` / AppImage / Windows インストーラー）とデスクトップアプリランチャー | 標準/軽量 |
+| **PR #30+** | 将来拡張: `MetalBackend`（macOS）/ ネイティブ FP4（RTX 5000 Blackwell）/ Vision Encoder | プラットフォーム・世代拡張 | **Neon** |

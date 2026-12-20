@@ -59,6 +59,12 @@ curl -4 -fsSL "https://download.swift.org/swiftly/linux/swiftly-$(uname -m).tar.
 source "${SWIFTLY_HOME_DIR:-$HOME/.local/share/swiftly}/env.sh"
 swiftly install 6.4.4 --use --assume-yes
 rm -rf /tmp/swiftly-install
+
+# Ubuntu デスクトップの通常ターミナル（非ログイン bash）でも swift が見つかるよう ~/.bashrc に追記
+if ! grep -q "swiftly/env.sh" ~/.bashrc; then
+  echo 'if [ -f "$HOME/.local/share/swiftly/env.sh" ]; then . "$HOME/.local/share/swiftly/env.sh"; fi' >> ~/.bashrc
+fi
+source ~/.bashrc
 ```
 
 #### (3) Python 検証環境（Tier 2 PyTorch Golden Parity 用・任意）
