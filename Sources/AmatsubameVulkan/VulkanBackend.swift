@@ -17,21 +17,37 @@ import Foundation
   // Lavapipe（CI）および RTX 4070 実機の両方で CPUBackend と数値一致するベースライン経路を提供する。
   public final class VulkanBackend: ComputeBackend, @unchecked Sendable {
     public let device: VulkanDevice
+    public let stagingRing: VulkanStagingRing?
     public var capabilities: DeviceCapabilities { device.capabilities }
 
     private let pipelines: VulkanPipelineCache
 
-    public init(device: VulkanDevice) {
+    public init(
+      device: VulkanDevice,
+      stagingSlotCount: Int = 4,
+      stagingSlotBytes: Int = 4 * 1024 * 1024
+    ) {
       self.device = device
       self.pipelines = VulkanPipelineCache(device: device)
+      self.stagingRing = try? VulkanStagingRing(
+        device: device,
+        slotCount: stagingSlotCount,
+        slotBytes: stagingSlotBytes
+      )
     }
 
     public convenience init(
       preference: VulkanDevicePreference = .automatic,
-      enableValidation: Bool? = nil
+      enableValidation: Bool? = nil,
+      stagingSlotCount: Int = 4,
+      stagingSlotBytes: Int = 4 * 1024 * 1024
     ) throws {
       let dev = try VulkanDevice(preference: preference, enableValidation: enableValidation)
-      self.init(device: dev)
+      self.init(
+        device: dev,
+        stagingSlotCount: stagingSlotCount,
+        stagingSlotBytes: stagingSlotBytes
+      )
     }
 
     // MARK: - メモリ管理・転送
@@ -49,7 +65,33 @@ import Foundation
       to buffer: DeviceBuffer,
       offset: Int
     ) throws {
+      // DEVICE_LOCAL バッファへの小〜中サイズ転送（MoE スラブ等）は
+      // 永続マップ済み Staging Ring + Transfer Queue 経由で高速 DMA 転送する。
+      if let ring = stagingRing,
+        !data.isEmpty,
+        data.count <= ring.slotBytes,
+        let alloc = try? device.lookupAllocation(for: buffer),
+        !alloc.isHostVisible
+      {
+        try ring.uploadSync(data, to: buffer, dstOffset: offset)
+        return
+      }
       try device.upload(data, to: buffer, offset: offset)
+    }
+
+    public func enqueueAsyncUpload(
+      _ data: UnsafeRawBufferPointer,
+      to buffer: DeviceBuffer,
+      offset: Int = 0
+    ) throws -> VulkanTransferTicket {
+      guard let ring = stagingRing else {
+        throw VulkanError.invalidDispatch(reason: "VulkanStagingRing is not initialized.")
+      }
+      return try ring.enqueueUpload(data, to: buffer, dstOffset: offset)
+    }
+
+    public func waitTransfer(_ ticket: VulkanTransferTicket) throws {
+      try stagingRing?.wait(ticket)
     }
 
     public func download(
@@ -853,18 +895,29 @@ import Foundation
   // macOS や Vulkan SDK 未導入環境用のフォールバックスタブ。
   public final class VulkanBackend: ComputeBackend, @unchecked Sendable {
     public let device: VulkanDevice
+    public let stagingRing: VulkanStagingRing? = nil
     public var capabilities: DeviceCapabilities { device.capabilities }
 
-    public init(device: VulkanDevice) {
+    public init(
+      device: VulkanDevice,
+      stagingSlotCount: Int = 4,
+      stagingSlotBytes: Int = 4 * 1024 * 1024
+    ) {
       self.device = device
     }
 
     public convenience init(
       preference: VulkanDevicePreference = .automatic,
-      enableValidation: Bool? = nil
+      enableValidation: Bool? = nil,
+      stagingSlotCount: Int = 4,
+      stagingSlotBytes: Int = 4 * 1024 * 1024
     ) throws {
       let dev = try VulkanDevice(preference: preference, enableValidation: enableValidation)
-      self.init(device: dev)
+      self.init(
+        device: dev,
+        stagingSlotCount: stagingSlotCount,
+        stagingSlotBytes: stagingSlotBytes
+      )
     }
 
     public func allocate(bytes: Int, usage: BufferUsage) throws -> DeviceBuffer {

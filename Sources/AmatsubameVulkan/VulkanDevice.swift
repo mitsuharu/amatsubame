@@ -70,9 +70,15 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     internal let physicalDevice: VkPhysicalDevice
     internal let device: VkDevice
     internal let computeQueue: VkQueue
+    internal let transferQueue: VkQueue
+    internal let hasDedicatedTransferQueue: Bool
+    internal let computeQueueFamilyIndex: UInt32
+    internal let transferQueueFamilyIndex: UInt32
     internal let commandPool: VkCommandPool
+    internal let transferCommandPool: VkCommandPool
     internal let submitFence: VkFence
 
+    internal let transferQueueLock: NSLock
     private let queueLock = NSLock()
     private let bufferLock = NSLock()
     private var nextBufferId: UInt64 = 1
@@ -125,12 +131,19 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         throw VulkanError.noSuitableDevice
       }
 
-      // 3. 論理デバイス・Compute キュー・コマンドプール・フェンスの作成
+      // 3. 論理デバイス・Compute / 専用 Transfer キュー・コマンドプール・フェンスの作成
+      let computeFamily = selected.info.computeQueueFamilyIndex
+      let dedicatedTransfer = selected.info.transferQueueFamilyIndex
+      let effectiveTransferFamily = dedicatedTransfer ?? computeFamily
+      let hasDedicatedTransfer =
+        dedicatedTransfer != nil && effectiveTransferFamily != computeFamily
+
       let createdDevice: VkDevice
       do {
         createdDevice = try Self.createLogicalDevice(
           physicalDevice: selected.physicalDevice,
-          computeQueueFamilyIndex: selected.info.computeQueueFamilyIndex
+          computeQueueFamilyIndex: computeFamily,
+          transferQueueFamilyIndex: hasDedicatedTransfer ? effectiveTransferFamily : nil
         )
       } catch {
         vkDestroyInstance(createdInstance, nil)
@@ -138,11 +151,20 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       }
 
       var rawQueue: VkQueue?
-      vkGetDeviceQueue(createdDevice, selected.info.computeQueueFamilyIndex, 0, &rawQueue)
+      vkGetDeviceQueue(createdDevice, computeFamily, 0, &rawQueue)
       guard let queue = rawQueue else {
         vkDestroyDevice(createdDevice, nil)
         vkDestroyInstance(createdInstance, nil)
         throw VulkanError.noComputeQueue
+      }
+
+      let resolvedTransferQueue: VkQueue
+      if hasDedicatedTransfer {
+        var rawTransferQueue: VkQueue?
+        vkGetDeviceQueue(createdDevice, effectiveTransferFamily, 0, &rawTransferQueue)
+        resolvedTransferQueue = rawTransferQueue ?? queue
+      } else {
+        resolvedTransferQueue = queue
       }
 
       var poolInfo = VkCommandPoolCreateInfo()
@@ -150,7 +172,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       poolInfo.flags = VkCommandPoolCreateFlags(
         VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT.rawValue
       )
-      poolInfo.queueFamilyIndex = selected.info.computeQueueFamilyIndex
+      poolInfo.queueFamilyIndex = computeFamily
 
       var rawPool: VkCommandPool?
       let poolResult = vkCreateCommandPool(createdDevice, &poolInfo, nil, &rawPool)
@@ -160,11 +182,28 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         throw VulkanError.vkCallFailed(function: "vkCreateCommandPool", code: poolResult.rawValue)
       }
 
+      var transferPoolInfo = VkCommandPoolCreateInfo()
+      transferPoolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO
+      transferPoolInfo.flags = VkCommandPoolCreateFlags(
+        VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT.rawValue
+      )
+      transferPoolInfo.queueFamilyIndex = effectiveTransferFamily
+
+      var rawTransferPool: VkCommandPool?
+      let tPoolResult = vkCreateCommandPool(createdDevice, &transferPoolInfo, nil, &rawTransferPool)
+      guard tPoolResult == VK_SUCCESS, let tPool = rawTransferPool else {
+        vkDestroyCommandPool(createdDevice, pool, nil)
+        vkDestroyDevice(createdDevice, nil)
+        vkDestroyInstance(createdInstance, nil)
+        throw VulkanError.vkCallFailed(function: "vkCreateCommandPool", code: tPoolResult.rawValue)
+      }
+
       var fenceInfo = VkFenceCreateInfo()
       fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO
       var rawFence: VkFence?
       let fenceResult = vkCreateFence(createdDevice, &fenceInfo, nil, &rawFence)
       guard fenceResult == VK_SUCCESS, let fence = rawFence else {
+        vkDestroyCommandPool(createdDevice, tPool, nil)
         vkDestroyCommandPool(createdDevice, pool, nil)
         vkDestroyDevice(createdDevice, nil)
         vkDestroyInstance(createdInstance, nil)
@@ -175,7 +214,13 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       self.physicalDevice = selected.physicalDevice
       self.device = createdDevice
       self.computeQueue = queue
+      self.transferQueue = resolvedTransferQueue
+      self.hasDedicatedTransferQueue = hasDedicatedTransfer
+      self.transferQueueLock = hasDedicatedTransfer ? NSLock() : queueLock
+      self.computeQueueFamilyIndex = computeFamily
+      self.transferQueueFamilyIndex = effectiveTransferFamily
       self.commandPool = pool
+      self.transferCommandPool = tPool
       self.submitFence = fence
       self.deviceInfo = selected.info
       self.capabilities = selected.info.capabilities
@@ -196,6 +241,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       }
 
       vkDestroyFence(device, submitFence, nil)
+      vkDestroyCommandPool(device, transferCommandPool, nil)
       vkDestroyCommandPool(device, commandPool, nil)
       vkDestroyDevice(device, nil)
       vkDestroyInstance(instance, nil)
@@ -443,20 +489,32 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
     // MARK: - プライベート低レベル操作
 
-    private func createRawBuffer(
+    internal func createRawBuffer(
       byteCount: Int,
       vkUsage: VkBufferUsageFlags,
       preferredMemoryProps: UInt32,
       fallbackMemoryProps: UInt32
     ) throws -> (buffer: VkBuffer, memory: VkDeviceMemory, isHostVisible: Bool) {
-      var bufferInfo = VkBufferCreateInfo()
-      bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO
-      bufferInfo.size = VkDeviceSize(byteCount)
-      bufferInfo.usage = vkUsage
-      bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE
+      let familyIndices: [UInt32] =
+        hasDedicatedTransferQueue ? [computeQueueFamilyIndex, transferQueueFamilyIndex] : []
 
       var rawBuffer: VkBuffer?
-      let bufRes = vkCreateBuffer(device, &bufferInfo, nil, &rawBuffer)
+      let bufRes: VkResult = familyIndices.withUnsafeBufferPointer { idxBuf in
+        var bufferInfo = VkBufferCreateInfo()
+        bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO
+        bufferInfo.size = VkDeviceSize(byteCount)
+        bufferInfo.usage = vkUsage
+        if hasDedicatedTransferQueue {
+          // Compute キューと専用 Transfer キューの両方から所有権移行バリアなしで
+          // 安全に DMA コピーできるよう CONCURRENT 共有モードで作成する。
+          bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT
+          bufferInfo.queueFamilyIndexCount = UInt32(idxBuf.count)
+          bufferInfo.pQueueFamilyIndices = idxBuf.baseAddress
+        } else {
+          bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE
+        }
+        return vkCreateBuffer(device, &bufferInfo, nil, &rawBuffer)
+      }
       guard bufRes == VK_SUCCESS, let vkBuffer = rawBuffer else {
         throw VulkanError.vkCallFailed(function: "vkCreateBuffer", code: bufRes.rawValue)
       }
@@ -847,22 +905,34 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
     private static func createLogicalDevice(
       physicalDevice: VkPhysicalDevice,
-      computeQueueFamilyIndex: UInt32
+      computeQueueFamilyIndex: UInt32,
+      transferQueueFamilyIndex: UInt32?
     ) throws -> VkDevice {
       var queuePriority: Float = 1.0
       var rawDevice: VkDevice?
       let result: VkResult = withUnsafePointer(to: &queuePriority) { prioPtr in
-        var queueCreateInfo = VkDeviceQueueCreateInfo()
-        queueCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
-        queueCreateInfo.queueFamilyIndex = computeQueueFamilyIndex
-        queueCreateInfo.queueCount = 1
-        queueCreateInfo.pQueuePriorities = prioPtr
+        var queueInfos: [VkDeviceQueueCreateInfo] = []
+        var computeInfo = VkDeviceQueueCreateInfo()
+        computeInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
+        computeInfo.queueFamilyIndex = computeQueueFamilyIndex
+        computeInfo.queueCount = 1
+        computeInfo.pQueuePriorities = prioPtr
+        queueInfos.append(computeInfo)
 
-        return withUnsafePointer(to: &queueCreateInfo) { qPtr in
+        if let transferIdx = transferQueueFamilyIndex, transferIdx != computeQueueFamilyIndex {
+          var transferInfo = VkDeviceQueueCreateInfo()
+          transferInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
+          transferInfo.queueFamilyIndex = transferIdx
+          transferInfo.queueCount = 1
+          transferInfo.pQueuePriorities = prioPtr
+          queueInfos.append(transferInfo)
+        }
+
+        return queueInfos.withUnsafeBufferPointer { qBuf in
           var deviceCreateInfo = VkDeviceCreateInfo()
           deviceCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
-          deviceCreateInfo.queueCreateInfoCount = 1
-          deviceCreateInfo.pQueueCreateInfos = qPtr
+          deviceCreateInfo.queueCreateInfoCount = UInt32(qBuf.count)
+          deviceCreateInfo.pQueueCreateInfos = qBuf.baseAddress
           return vkCreateDevice(physicalDevice, &deviceCreateInfo, nil, &rawDevice)
         }
       }
