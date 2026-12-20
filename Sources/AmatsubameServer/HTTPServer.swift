@@ -49,7 +49,7 @@ private enum PlatformSocket {
     ensureInitialized()
     #if os(Linux)
       return Glibc.socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
-    #elseif os(Darwin)
+    #elseif canImport(Darwin)
       return Darwin.socket(AF_INET, SOCK_STREAM, 0)
     #elseif os(Windows)
       return WinSDK.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP.rawValue)
@@ -70,7 +70,7 @@ private enum PlatformSocket {
   }
 
   static func setNoSigPipe(_ sock: Handle) {
-    #if os(Darwin)
+    #if canImport(Darwin)
       var yes: Int32 = 1
       _ = setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
     #endif
@@ -92,7 +92,7 @@ private enum PlatformSocket {
 
   static func makeAddress(ipv4NetworkOrder: UInt32, port: UInt16) -> sockaddr_in {
     var addr = sockaddr_in()
-    #if os(Darwin)
+    #if canImport(Darwin)
       addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
       addr.sin_family = sa_family_t(AF_INET)
       addr.sin_port = port.bigEndian
