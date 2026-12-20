@@ -44,7 +44,10 @@ var targets: [Target] = [
   ),
   .target(
     name: "AmatsubameVulkan",
-    dependencies: vulkanTargetDependencies
+    dependencies: vulkanTargetDependencies,
+    resources: [
+      .copy("Shaders")
+    ]
   ),
   .target(
     name: "AmatsubameModel",
@@ -114,6 +117,7 @@ var targets: [Target] = [
     dependencies: [
       "AmatsubameCore",
       "AmatsubameBackend",
+      "AmatsubameCPU",
       "AmatsubameVulkan",
     ]
   ),
