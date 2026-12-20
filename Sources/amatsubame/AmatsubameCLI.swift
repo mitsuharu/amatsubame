@@ -71,7 +71,7 @@ struct AmatsubameCLI {
       \(AmatsubameInfo.name) \(AmatsubameInfo.version) (target: \(AmatsubameInfo.targetModel))
       Usage:
         amatsubame inspect <model-dir-or-gguf> [--ple <engram.gguf>] [--tensors]
-        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--backend cpu|vulkan|auto] [--offload-slabs N] [--max-tokens N] [--temp T]
+        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--backend cpu|vulkan|auto] [--offload-slabs N] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T]
         amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--json]
         amatsubame serve <model-dir-or-gguf> [--host 127.0.0.1] [--port 8080] [--backend cpu|vulkan|auto] [--offload-slabs N]
         amatsubame --version
@@ -146,6 +146,8 @@ struct AmatsubameCLI {
     var topP: Float = 0.95
     var minP: Float = 0.0
     var seed: UInt64 = 42
+    var useSpeculative = false
+    var draftTokens = 3
 
     var idx = 0
     while idx < arguments.count {
@@ -190,6 +192,11 @@ struct AmatsubameCLI {
       case "--seed":
         idx += 1
         if idx < arguments.count, let v = UInt64(arguments[idx]) { seed = v }
+      case "--speculative":
+        useSpeculative = true
+      case "--draft-tokens":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]) { draftTokens = v }
       default:
         if modelPath == nil {
           modelPath = arg
@@ -229,13 +236,30 @@ struct AmatsubameCLI {
     if let rawTokens = tokensArg {
       let parts = rawTokens.split(separator: ",")
       let promptTokens = parts.compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
-      let generated = try model.generate(
-        promptTokens: promptTokens,
-        maxNewTokens: maxTokens,
-        parameters: params,
-        stopTokenIds: stopIds
-      )
-      print("generated_tokens: \(generated)")
+      if useSpeculative {
+        let result = try model.generateSpeculative(
+          promptTokens: promptTokens,
+          maxNewTokens: maxTokens,
+          parameters: params,
+          speculativeConfig: SpeculativeConfig(draftTokens: draftTokens),
+          stopTokenIds: stopIds
+        )
+        print("generated_tokens: \(result.tokens)")
+        print(
+          "speculative: drafter=\(result.metrics.drafterName) "
+            + "accepted=\(result.metrics.acceptedTokens)/\(result.metrics.draftedTokens) "
+            + "(\(String(format: "%.1f", result.metrics.acceptanceRate * 100))%) "
+            + "tok/step=\(String(format: "%.2f", result.metrics.tokensPerVerifyStep))"
+        )
+      } else {
+        let generated = try model.generate(
+          promptTokens: promptTokens,
+          maxNewTokens: maxTokens,
+          parameters: params,
+          stopTokenIds: stopIds
+        )
+        print("generated_tokens: \(generated)")
+      }
       return
     }
 
@@ -245,13 +269,24 @@ struct AmatsubameCLI {
 
     let tokenizer = try loadTokenizer(from: dirURL)
     let promptTokens = tokenizer.encode(prompt, allowSpecial: false)
-    let generated = try model.generate(
-      promptTokens: promptTokens,
-      maxNewTokens: maxTokens,
-      parameters: params,
-      stopTokenIds: stopIds
-    )
-    print(tokenizer.decode(generated, skipSpecialTokens: true))
+    if useSpeculative {
+      let result = try model.generateSpeculative(
+        promptTokens: promptTokens,
+        maxNewTokens: maxTokens,
+        parameters: params,
+        speculativeConfig: SpeculativeConfig(draftTokens: draftTokens),
+        stopTokenIds: stopIds
+      )
+      print(tokenizer.decode(result.tokens, skipSpecialTokens: true))
+    } else {
+      let generated = try model.generate(
+        promptTokens: promptTokens,
+        maxNewTokens: maxTokens,
+        parameters: params,
+        stopTokenIds: stopIds
+      )
+      print(tokenizer.decode(generated, skipSpecialTokens: true))
+    }
   }
 
   private static func runBench(arguments: [String]) throws {
