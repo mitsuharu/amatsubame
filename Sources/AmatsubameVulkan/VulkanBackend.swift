@@ -343,33 +343,123 @@ import Foundation
           let yOffset: UInt32
           let outColStride: UInt32
         }
-        // 4 出力列 × 最大 4 入力行を 1 ワークグループ（32×4 スレッド + Subgroup リダクション）で処理する。
-        let colGroups = (outFeatures + 3) / 4
-        let tiledColStride = min(colGroups, 32768)
-        let tiledGroupsX = UInt32(tiledColStride)
-        let tiledGroupsY = UInt32((colGroups + tiledColStride - 1) / tiledColStride)
-        let tiledGroupsZ = UInt32((rows + 3) / 4)
-        let pipe = try pipelines.pipeline(
-          named: selectedKernel.rawValue,
-          bindingCount: 3,
-          pushConstantSize: MemoryLayout<LinearQuantPC>.size
-        )
-        let pc = LinearQuantPC(
-          rows: UInt32(rows),
-          outFeatures: UInt32(outFeatures),
-          inFeatures: UInt32(inDim),
-          xOffset: UInt32(input.byteOffset / 4),
-          wByteOffset: UInt32(weight.byteOffset),
-          yOffset: UInt32(output.byteOffset / 4),
-          outColStride: UInt32(tiledColStride)
-        )
-        try pipe.dispatch(
-          buffers: [xAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
-          pushConstants: pc,
-          groupCountX: tiledGroupsX,
-          groupCountY: tiledGroupsY,
-          groupCountZ: tiledGroupsZ
-        )
+        // Q8_0 かつ Prefill/Verify（rows >= 2）かつハードウェア dp4a 対応時:
+        // 複数行タイル化が ALU 律速になる領域で入力を Q8_0 量子化して dotPacked4x8EXT（IDP4A.S8.S8）で実行する。
+        // Decode（rows == 1）は帯域律速のため量子化ディスパッチ・バリア追加を避け FP32 活性のペア展開経路を使う。
+        let useQ80Dp4a =
+          selectedKernel == .baselineQ80
+          && rows >= 2
+          && device.integerDotProduct4x8Enabled
+          && outFeatures >= 64
+          && inDim >= 256
+          && (inDim % 64 == 0)
+          && (weight.byteOffset % 4 == 0)
+
+        if useQ80Dp4a {
+          let numBlocks = inDim / 32
+          let qBytes = rows * numBlocks * 36
+          let qBuf = try device.allocateBuffer(bytes: qBytes, usage: .storage)
+          defer { device.releaseBuffer(qBuf) }
+          let qAlloc = try device.lookupAllocation(for: qBuf)
+
+          struct QuantQ80PC {
+            let rows: UInt32
+            let inFeatures: UInt32
+            let xOffset: UInt32
+          }
+          let qPipe = try pipelines.pipeline(
+            named: "quantize_q8_0",
+            bindingCount: 2,
+            pushConstantSize: MemoryLayout<QuantQ80PC>.size
+          )
+          try qPipe.dispatch(
+            buffers: [xAlloc.buffer, qAlloc.buffer],
+            pushConstants: QuantQ80PC(
+              rows: UInt32(rows),
+              inFeatures: UInt32(inDim),
+              xOffset: UInt32(input.byteOffset / 4)
+            ),
+            groupCountX: UInt32(numBlocks),
+            groupCountY: UInt32(rows)
+          )
+
+          let colGroups = (outFeatures + 3) / 4
+          let tiledColStride = min(colGroups, 32768)
+          let tiledGroupsX = UInt32(tiledColStride)
+          let tiledGroupsY = UInt32((colGroups + tiledColStride - 1) / tiledColStride)
+          let tiledGroupsZ = UInt32((rows + 3) / 4)
+          let pipe = try pipelines.pipeline(
+            named: "linear_q8_0_dp4a",
+            bindingCount: 3,
+            pushConstantSize: MemoryLayout<LinearQuantPC>.size
+          )
+          let pc = LinearQuantPC(
+            rows: UInt32(rows),
+            outFeatures: UInt32(outFeatures),
+            inFeatures: UInt32(inDim),
+            xOffset: 0,
+            wByteOffset: UInt32(weight.byteOffset),
+            yOffset: UInt32(output.byteOffset / 4),
+            outColStride: UInt32(tiledColStride)
+          )
+          try pipe.dispatch(
+            buffers: [qAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+            pushConstants: pc,
+            groupCountX: tiledGroupsX,
+            groupCountY: tiledGroupsY,
+            groupCountZ: tiledGroupsZ
+          )
+        } else if selectedKernel == .baselineQ80, rows == 1, outFeatures <= 512 {
+          let pipe = try pipelines.pipeline(
+            named: "linear_q8_0_vec1",
+            bindingCount: 3,
+            pushConstantSize: MemoryLayout<LinearQuantPC>.size
+          )
+          let pc = LinearQuantPC(
+            rows: 1,
+            outFeatures: UInt32(outFeatures),
+            inFeatures: UInt32(inDim),
+            xOffset: UInt32(input.byteOffset / 4),
+            wByteOffset: UInt32(weight.byteOffset),
+            yOffset: UInt32(output.byteOffset / 4),
+            outColStride: UInt32(outColStride)
+          )
+          try pipe.dispatch(
+            buffers: [xAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+            pushConstants: pc,
+            groupCountX: groupsX,
+            groupCountY: groupsY,
+            groupCountZ: 1
+          )
+        } else {
+          // 4 出力列 × 最大 4 入力行を 1 ワークグループ（32×4 スレッド + Subgroup リダクション）で処理する。
+          let colGroups = (outFeatures + 3) / 4
+          let tiledColStride = min(colGroups, 32768)
+          let tiledGroupsX = UInt32(tiledColStride)
+          let tiledGroupsY = UInt32((colGroups + tiledColStride - 1) / tiledColStride)
+          let tiledGroupsZ = UInt32((rows + 3) / 4)
+          let pipe = try pipelines.pipeline(
+            named: selectedKernel.rawValue,
+            bindingCount: 3,
+            pushConstantSize: MemoryLayout<LinearQuantPC>.size
+          )
+          let pc = LinearQuantPC(
+            rows: UInt32(rows),
+            outFeatures: UInt32(outFeatures),
+            inFeatures: UInt32(inDim),
+            xOffset: UInt32(input.byteOffset / 4),
+            wByteOffset: UInt32(weight.byteOffset),
+            yOffset: UInt32(output.byteOffset / 4),
+            outColStride: UInt32(tiledColStride)
+          )
+          try pipe.dispatch(
+            buffers: [xAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+            pushConstants: pc,
+            groupCountX: tiledGroupsX,
+            groupCountY: tiledGroupsY,
+            groupCountZ: tiledGroupsZ
+          )
+        }
 
       case .baselineIQ4NL:
         struct LinearQuantPC {
@@ -673,6 +763,85 @@ import Foundation
 
     // MARK: - Qwen4 固有複合カーネル（SPIR-V 実行）
 
+    public func moeReduceWeighted(
+      accum: TensorView,
+      expertOutputs: [TensorView],
+      weights: [Float]
+    ) throws {
+      guard !expertOutputs.isEmpty else { return }
+      guard expertOutputs.count == weights.count else {
+        throw BackendError.shapeMismatch(
+          operation: "moeReduceWeighted",
+          expected: "\(expertOutputs.count) weights",
+          actual: "\(weights.count) weights"
+        )
+      }
+      // 8 個を超える場合は 8 個単位のチャンクで融合実行する。
+      var offset = 0
+      while offset < expertOutputs.count {
+        let end = min(offset + 8, expertOutputs.count)
+        let chunkOutputs = Array(expertOutputs[offset..<end])
+        let chunkWeights = Array(weights[offset..<end])
+        let count = chunkOutputs.count
+        let hiddenSize = accum.shape.elementCount
+        if hiddenSize == 0 { return }
+
+        let accAlloc = try device.lookupAllocation(for: accum.buffer)
+        var bufs: [VkBuffer] = [accAlloc.buffer]
+        bufs.reserveCapacity(9)
+        let fallbackBuf = try device.lookupAllocation(for: chunkOutputs[0].buffer).buffer
+        for i in 0..<8 {
+          if i < count {
+            bufs.append(try device.lookupAllocation(for: chunkOutputs[i].buffer).buffer)
+          } else {
+            bufs.append(fallbackBuf)
+          }
+        }
+
+        struct MoEReducePC {
+          let count: UInt32
+          let hiddenSize: UInt32
+          let accumOffset: UInt32
+          let pad: UInt32
+          let w0: Float
+          let w1: Float
+          let w2: Float
+          let w3: Float
+          let w4: Float
+          let w5: Float
+          let w6: Float
+          let w7: Float
+        }
+        let pipe = try pipelines.pipeline(
+          named: "moe_reduce_weighted",
+          bindingCount: 9,
+          pushConstantSize: MemoryLayout<MoEReducePC>.size
+        )
+        let pc = MoEReducePC(
+          count: UInt32(count),
+          hiddenSize: UInt32(hiddenSize),
+          accumOffset: UInt32(accum.byteOffset / 4),
+          pad: 0,
+          w0: count > 0 ? chunkWeights[0] : 0,
+          w1: count > 1 ? chunkWeights[1] : 0,
+          w2: count > 2 ? chunkWeights[2] : 0,
+          w3: count > 3 ? chunkWeights[3] : 0,
+          w4: count > 4 ? chunkWeights[4] : 0,
+          w5: count > 5 ? chunkWeights[5] : 0,
+          w6: count > 6 ? chunkWeights[6] : 0,
+          w7: count > 7 ? chunkWeights[7] : 0
+        )
+        // binding 0（accum）のみ書き込み対象として writeBindingMask = 1 を指定する。
+        try pipe.dispatch(
+          buffers: bufs,
+          pushConstants: pc,
+          groupCountX: UInt32((hiddenSize + 255) / 256),
+          writeBindingMask: 1
+        )
+        offset = end
+      }
+    }
+
     public func scaledSilu(input: TensorView, scale: Float, output: TensorView) throws {
       try dispatchUnary(
         input: input, output: output, op: 3, scale: scale, postScale: 1.0, name: "scaledSilu")
@@ -943,6 +1112,8 @@ import Foundation
         let headVDim: UInt32
         let qScale: Float
         let tiledKeyHeads: UInt32
+        let rawAOffset: UInt32
+        let rawBOffset: UInt32
       }
       let pipe = try pipelines.pipeline(
         named: "gated_deltanet_step",
@@ -956,7 +1127,9 @@ import Foundation
         headKDim: UInt32(headKDim),
         headVDim: UInt32(headVDim),
         qScale: 1.0 / sqrtf(Float(headKDim)),
-        tiledKeyHeads: tiledKeyHeads ? 1 : 0
+        tiledKeyHeads: tiledKeyHeads ? 1 : 0,
+        rawAOffset: UInt32(rawA.byteOffset / 4),
+        rawBOffset: UInt32(rawB.byteOffset / 4)
       )
       try pipe.dispatch(
         buffers: [

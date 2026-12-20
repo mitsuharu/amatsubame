@@ -2,6 +2,8 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
 // GGML IQ4_XS（256 要素 = 136 バイト）4 出力列 × 最大 4 入力行タイル化 + Subgroup リダクション GEMV/GEMM。
+// 共有メモリ LUT（sIQ4NL）・Decode rCount==1 特化経路・4 バイト整列ダイレクト読み出しにより
+// NVIDIA ローカルメモリ退避と分岐を排除する。
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InputBuf {
@@ -24,11 +26,7 @@ layout(push_constant) uniform PushConstants {
   uint outColStride;
 } pc;
 
-const float IQ4NL_LUT[16] = float[16](
-  -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
-  1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0
-);
-
+shared float sIQ4NL[16];
 shared float sReduce[4][32];
 
 uint readU32LE(uint byteIdx) {
@@ -69,9 +67,18 @@ void main() {
   if (rowBase >= pc.rows) {
     return;
   }
-  uint rCount = min(4u, pc.rows - rowBase);
   uint laneId = gl_LocalInvocationID.x;
   uint subRow = gl_LocalInvocationID.y;
+  if (subRow == 0u && laneId < 16u) {
+    const float initLut[16] = float[16](
+      -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+      1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0
+    );
+    sIQ4NL[laneId] = initLut[laneId];
+  }
+  barrier();
+
+  uint rCount = min(4u, pc.rows - rowBase);
   uint outCol = (gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride) * 4u + subRow;
   bool validCol = outCol < pc.outFeatures;
 
@@ -81,71 +88,80 @@ void main() {
   float acc3 = 0.0;
 
   if (validCol) {
-    uint numBlocks = pc.inFeatures / 256u;
+    uint numBlocks = pc.inFeatures >> 8u;
     uint rowWeightBytes = numBlocks * 136u;
     uint wRowBase = pc.wByteOffset + outCol * rowWeightBytes;
     uint ib = laneId >> 2u;
-    uint jBase = (laneId & 3u) * 4u;
+    uint jBase = (laneId & 3u) << 2u;
     uint xBase0 = pc.xOffset + rowBase * pc.inFeatures;
+    bool aligned4 = (wRowBase & 3u) == 0u;
 
-    for (uint b = 0u; b < numBlocks; ++b) {
-      uint blockBase = wRowBase + b * 136u;
-      uint header = readU32LE(blockBase);
-      float d = unpackHalf2x16(header).x;
-      uint scalesH = header >> 16u;
-      uint scalesL = readU32LE(blockBase + 4u);
-      uint lowNibble = (scalesL >> (4u * ib)) & 0x0Fu;
-      uint highBits = ((scalesH >> (2u * ib)) & 0x03u) << 4u;
-      float dl = d * float(int(lowNibble | highBits) - 32);
+    if (rCount == 1u && aligned4) {
+      uint wRowWord = wRowBase >> 2u;
+      uint qWordOff = 2u + (ib << 2u) + (laneId & 3u);
+      for (uint b = 0u; b < numBlocks; ++b) {
+        uint bWord = wRowWord + b * 34u;
+        uint header = wU32[bWord];
+        float d = unpackHalf2x16(header).x;
+        uint scalesH = header >> 16u;
+        uint scalesL = wU32[bWord + 1u];
+        uint lowNibble = (scalesL >> (4u * ib)) & 0x0Fu;
+        uint highBits = ((scalesH >> (2u * ib)) & 0x03u) << 4u;
+        float dl = d * float(int(lowNibble | highBits) - 32);
 
-      uint qWord = readU32LE(blockBase + 8u + ib * 16u + jBase);
-      uint p0 = qWord & 0xFFu;
-      uint p1 = (qWord >> 8u) & 0xFFu;
-      uint p2 = (qWord >> 16u) & 0xFFu;
-      uint p3 = qWord >> 24u;
+        uint qWord = wU32[bWord + qWordOff];
+        uint p0 = qWord & 0xFFu;
+        uint p1 = (qWord >> 8u) & 0xFFu;
+        uint p2 = (qWord >> 16u) & 0xFFu;
+        uint p3 = qWord >> 24u;
 
-      float w0 = IQ4NL_LUT[p0 & 0x0Fu];
-      float w4 = IQ4NL_LUT[p0 >> 4u];
-      float w1 = IQ4NL_LUT[p1 & 0x0Fu];
-      float w5 = IQ4NL_LUT[p1 >> 4u];
-      float w2 = IQ4NL_LUT[p2 & 0x0Fu];
-      float w6 = IQ4NL_LUT[p2 >> 4u];
-      float w3 = IQ4NL_LUT[p3 & 0x0Fu];
-      float w7 = IQ4NL_LUT[p3 >> 4u];
+        vec4 wLo = vec4(sIQ4NL[p0 & 0x0Fu], sIQ4NL[p1 & 0x0Fu], sIQ4NL[p2 & 0x0Fu], sIQ4NL[p3 & 0x0Fu]);
+        vec4 wHi = vec4(sIQ4NL[p0 >> 4u], sIQ4NL[p1 >> 4u], sIQ4NL[p2 >> 4u], sIQ4NL[p3 >> 4u]);
 
-      uint xSub0 = xBase0 + b * 256u + ib * 32u + jBase;
-      acc0 += dl * (
-        xData[xSub0 + 0u] * w0 + xData[xSub0 + 16u] * w4 +
-        xData[xSub0 + 1u] * w1 + xData[xSub0 + 17u] * w5 +
-        xData[xSub0 + 2u] * w2 + xData[xSub0 + 18u] * w6 +
-        xData[xSub0 + 3u] * w3 + xData[xSub0 + 19u] * w7
-      );
-      if (rCount > 1u) {
-        uint xSub1 = xSub0 + pc.inFeatures;
-        acc1 += dl * (
-          xData[xSub1 + 0u] * w0 + xData[xSub1 + 16u] * w4 +
-          xData[xSub1 + 1u] * w1 + xData[xSub1 + 17u] * w5 +
-          xData[xSub1 + 2u] * w2 + xData[xSub1 + 18u] * w6 +
-          xData[xSub1 + 3u] * w3 + xData[xSub1 + 19u] * w7
-        );
+        uint xSub0 = xBase0 + (b << 8u) + (ib << 5u) + jBase;
+        vec4 xLo = vec4(xData[xSub0], xData[xSub0 + 1u], xData[xSub0 + 2u], xData[xSub0 + 3u]);
+        vec4 xHi = vec4(xData[xSub0 + 16u], xData[xSub0 + 17u], xData[xSub0 + 18u], xData[xSub0 + 19u]);
+        acc0 += dl * (dot(xLo, wLo) + dot(xHi, wHi));
       }
-      if (rCount > 2u) {
-        uint xSub2 = xSub0 + pc.inFeatures * 2u;
-        acc2 += dl * (
-          xData[xSub2 + 0u] * w0 + xData[xSub2 + 16u] * w4 +
-          xData[xSub2 + 1u] * w1 + xData[xSub2 + 17u] * w5 +
-          xData[xSub2 + 2u] * w2 + xData[xSub2 + 18u] * w6 +
-          xData[xSub2 + 3u] * w3 + xData[xSub2 + 19u] * w7
-        );
-      }
-      if (rCount > 3u) {
-        uint xSub3 = xSub0 + pc.inFeatures * 3u;
-        acc3 += dl * (
-          xData[xSub3 + 0u] * w0 + xData[xSub3 + 16u] * w4 +
-          xData[xSub3 + 1u] * w1 + xData[xSub3 + 17u] * w5 +
-          xData[xSub3 + 2u] * w2 + xData[xSub3 + 18u] * w6 +
-          xData[xSub3 + 3u] * w3 + xData[xSub3 + 19u] * w7
-        );
+    } else {
+      for (uint b = 0u; b < numBlocks; ++b) {
+        uint blockBase = wRowBase + b * 136u;
+        uint header = aligned4 ? wU32[blockBase >> 2u] : readU32LE(blockBase);
+        float d = unpackHalf2x16(header).x;
+        uint scalesH = header >> 16u;
+        uint scalesL = aligned4 ? wU32[(blockBase >> 2u) + 1u] : readU32LE(blockBase + 4u);
+        uint lowNibble = (scalesL >> (4u * ib)) & 0x0Fu;
+        uint highBits = ((scalesH >> (2u * ib)) & 0x03u) << 4u;
+        float dl = d * float(int(lowNibble | highBits) - 32);
+
+        uint qOff = blockBase + 8u + (ib << 4u) + jBase;
+        uint qWord = aligned4 ? wU32[qOff >> 2u] : readU32LE(qOff);
+        uint p0 = qWord & 0xFFu;
+        uint p1 = (qWord >> 8u) & 0xFFu;
+        uint p2 = (qWord >> 16u) & 0xFFu;
+        uint p3 = qWord >> 24u;
+
+        vec4 wLo = vec4(sIQ4NL[p0 & 0x0Fu], sIQ4NL[p1 & 0x0Fu], sIQ4NL[p2 & 0x0Fu], sIQ4NL[p3 & 0x0Fu]) * dl;
+        vec4 wHi = vec4(sIQ4NL[p0 >> 4u], sIQ4NL[p1 >> 4u], sIQ4NL[p2 >> 4u], sIQ4NL[p3 >> 4u]) * dl;
+
+        uint xSub0 = xBase0 + (b << 8u) + (ib << 5u) + jBase;
+        acc0 += dot(vec4(xData[xSub0], xData[xSub0 + 1u], xData[xSub0 + 2u], xData[xSub0 + 3u]), wLo)
+              + dot(vec4(xData[xSub0 + 16u], xData[xSub0 + 17u], xData[xSub0 + 18u], xData[xSub0 + 19u]), wHi);
+        if (rCount > 1u) {
+          uint xSub1 = xSub0 + pc.inFeatures;
+          acc1 += dot(vec4(xData[xSub1], xData[xSub1 + 1u], xData[xSub1 + 2u], xData[xSub1 + 3u]), wLo)
+                + dot(vec4(xData[xSub1 + 16u], xData[xSub1 + 17u], xData[xSub1 + 18u], xData[xSub1 + 19u]), wHi);
+        }
+        if (rCount > 2u) {
+          uint xSub2 = xSub0 + pc.inFeatures * 2u;
+          acc2 += dot(vec4(xData[xSub2], xData[xSub2 + 1u], xData[xSub2 + 2u], xData[xSub2 + 3u]), wLo)
+                + dot(vec4(xData[xSub2 + 16u], xData[xSub2 + 17u], xData[xSub2 + 18u], xData[xSub2 + 19u]), wHi);
+        }
+        if (rCount > 3u) {
+          uint xSub3 = xSub0 + pc.inFeatures * 3u;
+          acc3 += dot(vec4(xData[xSub3], xData[xSub3 + 1u], xData[xSub3 + 2u], xData[xSub3 + 3u]), wLo)
+                + dot(vec4(xData[xSub3 + 16u], xData[xSub3 + 17u], xData[xSub3 + 18u], xData[xSub3 + 19u]), wHi);
+        }
       }
     }
   }

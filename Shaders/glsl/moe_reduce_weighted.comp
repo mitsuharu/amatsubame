@@ -1,0 +1,44 @@
+#version 450
+
+// MoE Wave 4 融合リダクション: 最大 8 個の GPU エキスパート出力を 1 ディスパッチで accumView へ重み付き加算する。
+// 従来の 8 連続 elementwiseAddScaled（層あたり 8 回のフル GPU バリア）を 1 パス・ゼロ追加バリアへ置き換える。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer AccumBuf {
+  float accumData[];
+};
+layout(set = 0, binding = 1) readonly buffer ExpertOut0 { float e0[]; };
+layout(set = 0, binding = 2) readonly buffer ExpertOut1 { float e1[]; };
+layout(set = 0, binding = 3) readonly buffer ExpertOut2 { float e2[]; };
+layout(set = 0, binding = 4) readonly buffer ExpertOut3 { float e3[]; };
+layout(set = 0, binding = 5) readonly buffer ExpertOut4 { float e4[]; };
+layout(set = 0, binding = 6) readonly buffer ExpertOut5 { float e5[]; };
+layout(set = 0, binding = 7) readonly buffer ExpertOut6 { float e6[]; };
+layout(set = 0, binding = 8) readonly buffer ExpertOut7 { float e7[]; };
+
+layout(push_constant) uniform PushConstants {
+  uint count;
+  uint hiddenSize;
+  uint accumOffset;
+  uint _pad;
+  vec4 weights0;
+  vec4 weights1;
+} pc;
+
+void main() {
+  uint d = gl_GlobalInvocationID.x;
+  if (d >= pc.hiddenSize) {
+    return;
+  }
+
+  float sum = accumData[pc.accumOffset + d];
+  if (pc.count > 0u) sum += e0[d] * pc.weights0.x;
+  if (pc.count > 1u) sum += e1[d] * pc.weights0.y;
+  if (pc.count > 2u) sum += e2[d] * pc.weights0.z;
+  if (pc.count > 3u) sum += e3[d] * pc.weights0.w;
+  if (pc.count > 4u) sum += e4[d] * pc.weights1.x;
+  if (pc.count > 5u) sum += e5[d] * pc.weights1.y;
+  if (pc.count > 6u) sum += e6[d] * pc.weights1.z;
+  if (pc.count > 7u) sum += e7[d] * pc.weights1.w;
+  accumData[pc.accumOffset + d] = sum;
+}

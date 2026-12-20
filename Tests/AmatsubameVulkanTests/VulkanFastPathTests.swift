@@ -426,4 +426,160 @@ struct VulkanFastPathTests {
       #expect(err < 1e-3, "Q8_0 parity rows=\(rows) in=\(inFeatures) err=\(err)")
     }
   }
+
+  @Test(
+    "Vulkan Round 5 kernels (Q8_0 dp4a Prefill, Q8_0 vec1 Decode, moeReduceWeighted, register-column GDN with byteOffset) match CPUBackend",
+    .enabled(if: isVulkanFastPathEnabled())
+  )
+  func testRound5Dp4aVec1MoEReduceAndGDNParity() throws {
+    let cpu = CPUBackend()
+    let gpu = try VulkanBackend(enableValidation: true)
+
+    // 1. Q8_0 vec1 (rows=1, out=260) & Q8_0 dp4a Prefill (rows=8, out=128, in=512)
+    for (rows, outFeatures, inFeatures, tolRel) in [
+      (1, 260, 512, Float(1e-3)),
+      (8, 128, 512, Float(0.015)),
+    ] {
+      let rowBytes = try QuantFormat.ggmlQ80.byteCount(forElementCount: inFeatures)
+      var wBytes = [UInt8](repeating: 0, count: outFeatures * rowBytes)
+      let scaleBits = Float16Bits(0.03125).bitPattern
+      for o in 0..<outFeatures {
+        for blk in 0..<(inFeatures / 32) {
+          let base = o * rowBytes + blk * 34
+          wBytes[base] = UInt8(scaleBits & 0xFF)
+          wBytes[base + 1] = UInt8(scaleBits >> 8)
+          for k in 0..<32 {
+            let signedVal = Int8(((o * 11 + blk * 17 + k * 7) % 120) - 60)
+            wBytes[base + 2 + k] = UInt8(bitPattern: signedVal)
+          }
+        }
+      }
+      let xVals: [Float] = (0..<(rows * inFeatures)).map {
+        sin(Float($0) * 0.037) * 0.7 + cos(Float($0) * 0.019) * 0.3
+      }
+      let xShape = try TensorShape([rows, inFeatures])
+      let yShape = try TensorShape([rows, outFeatures])
+
+      let cX = try cpu.uploadFloat32(xVals, shape: xShape)
+      let gX = try gpu.uploadFloat32(xVals, shape: xShape)
+      let cY = try cpu.allocateTensor(shape: yShape)
+      let gY = try gpu.allocateTensor(shape: yShape)
+      let cWBuf = try cpu.allocate(bytes: wBytes.count, usage: .weights)
+      let gWBuf = try gpu.allocate(bytes: wBytes.count, usage: .weights)
+      defer {
+        cpu.release(cX.buffer)
+        gpu.release(gX.buffer)
+        cpu.release(cY.buffer)
+        gpu.release(gY.buffer)
+        cpu.release(cWBuf)
+        gpu.release(gWBuf)
+      }
+      try wBytes.withUnsafeBytes { raw in
+        try cpu.upload(raw, to: cWBuf, offset: 0)
+        try gpu.upload(raw, to: gWBuf, offset: 0)
+      }
+      let cW = try MatrixWeightView(
+        buffer: cWBuf, outFeatures: outFeatures, inFeatures: inFeatures, quantFormat: .ggmlQ80)
+      let gW = try MatrixWeightView(
+        buffer: gWBuf, outFeatures: outFeatures, inFeatures: inFeatures, quantFormat: .ggmlQ80)
+      try cpu.linear(input: cX, weight: cW, output: cY)
+      try gpu.linear(input: gX, weight: gW, output: gY)
+      let cOut = try cpu.downloadFloat32(cY)
+      let gOut = try gpu.downloadFloat32(gY)
+      let maxErr = maxAbsDiff(cOut, gOut)
+      let maxMag = max(cOut.map { abs($0) }.max() ?? 1.0, 1.0)
+      #expect(
+        maxErr / maxMag < tolRel,
+        "Q8_0 rows=\(rows) out=\(outFeatures) relErr=\(maxErr / maxMag) maxErr=\(maxErr)"
+      )
+    }
+
+    if gpu.capabilities.deviceName.contains("RTX 4070") {
+      #expect(gpu.device.integerDotProduct4x8Enabled)
+    }
+
+    // 2. moeReduceWeighted（1..8 本の独立バッファを 1 パスで重み付き加算）
+    let hiddenSize = 512
+    let vecShape = try TensorShape([1, hiddenSize])
+    let baseVals: [Float] = (0..<hiddenSize).map { sin(Float($0) * 0.05) }
+    let weights: [Float] = [0.21, 0.17, 0.14, 0.12, 0.11, 0.09, 0.09, 0.07]
+    let cAcc = try cpu.uploadFloat32(baseVals, shape: vecShape)
+    let gAcc = try gpu.uploadFloat32(baseVals, shape: vecShape)
+    var cOuts: [TensorView] = []
+    var gOuts: [TensorView] = []
+    for e in 0..<8 {
+      let vals: [Float] = (0..<hiddenSize).map { cos(Float($0 * (e + 1)) * 0.03) }
+      cOuts.append(try cpu.uploadFloat32(vals, shape: vecShape))
+      gOuts.append(try gpu.uploadFloat32(vals, shape: vecShape))
+    }
+    defer {
+      cpu.release(cAcc.buffer)
+      gpu.release(gAcc.buffer)
+      for v in cOuts { cpu.release(v.buffer) }
+      for v in gOuts { gpu.release(v.buffer) }
+    }
+    try cpu.moeReduceWeighted(accum: cAcc, expertOutputs: cOuts, weights: weights)
+    try gpu.moeReduceWeighted(accum: gAcc, expertOutputs: gOuts, weights: weights)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cAcc), try gpu.downloadFloat32(gAcc)) < 1e-4)
+
+    // 3. レジスタ列 GatedDeltaNet + 非ゼロ byteOffset の rawA / rawB スライス（結合 ssm_beta_alpha 互換）
+    let seqLen = 6
+    let numKHeads = 2
+    let numVHeads = 4
+    let headKDim = 32
+    let headVDim = 32
+    let convDim = (numKHeads * 2 + numVHeads) * headKDim
+    let convVals: [Float] = (0..<(seqLen * convDim)).map { sin(Float($0) * 0.07) * 0.5 }
+    let baVals: [Float] = (0..<(seqLen * numVHeads * 2)).map { cos(Float($0) * 0.13) * 0.3 }
+    let aLogVals: [Float] = [-1.2, -0.8, -1.5, -0.6]
+    let dtVals: [Float] = [0.1, -0.2, 0.3, -0.1]
+    let initState: [Float] = (0..<(numVHeads * headKDim * headVDim)).map {
+      sin(Float($0) * 0.011) * 0.05
+    }
+
+    let convShape = try TensorShape([seqLen, convDim])
+    let baCombinedShape = try TensorShape([seqLen * numVHeads * 2])
+    let abSliceShape = try TensorShape([seqLen, numVHeads])
+    let headShape = try TensorShape([numVHeads])
+    let stateShape = try TensorShape([numVHeads, headKDim, headVDim])
+    let outShape = try TensorShape([seqLen * numVHeads, headVDim])
+
+    let cConv = try cpu.uploadFloat32(convVals, shape: convShape)
+    let gConv = try gpu.uploadFloat32(convVals, shape: convShape)
+    let cBA = try cpu.uploadFloat32(baVals, shape: baCombinedShape)
+    let gBA = try gpu.uploadFloat32(baVals, shape: baCombinedShape)
+    let cALog = try cpu.uploadFloat32(aLogVals, shape: headShape)
+    let gALog = try gpu.uploadFloat32(aLogVals, shape: headShape)
+    let cDt = try cpu.uploadFloat32(dtVals, shape: headShape)
+    let gDt = try gpu.uploadFloat32(dtVals, shape: headShape)
+    let cState = try cpu.uploadFloat32(initState, shape: stateShape)
+    let gState = try gpu.uploadFloat32(initState, shape: stateShape)
+    let cGDNOut = try cpu.allocateTensor(shape: outShape)
+    let gGDNOut = try gpu.allocateTensor(shape: outShape)
+    defer {
+      for v in [cConv, cBA, cALog, cDt, cState, cGDNOut] { cpu.release(v.buffer) }
+      for v in [gConv, gBA, gALog, gDt, gState, gGDNOut] { gpu.release(v.buffer) }
+    }
+
+    let cB = try TensorView(buffer: cBA.buffer, shape: abSliceShape, dtype: .float32, byteOffset: 0)
+    let cA = try TensorView(
+      buffer: cBA.buffer, shape: abSliceShape, dtype: .float32,
+      byteOffset: seqLen * numVHeads * 4)
+    let gB = try TensorView(buffer: gBA.buffer, shape: abSliceShape, dtype: .float32, byteOffset: 0)
+    let gA = try TensorView(
+      buffer: gBA.buffer, shape: abSliceShape, dtype: .float32,
+      byteOffset: seqLen * numVHeads * 4)
+
+    try cpu.gatedDeltaNetRecurrence(
+      convOut: cConv, rawA: cA, rawB: cB, aLog: cALog, dtBias: cDt,
+      numKHeads: numKHeads, numVHeads: numVHeads, headKDim: headKDim, headVDim: headVDim,
+      tiledKeyHeads: true, state: cState, output: cGDNOut)
+    try gpu.gatedDeltaNetRecurrence(
+      convOut: gConv, rawA: gA, rawB: gB, aLog: gALog, dtBias: gDt,
+      numKHeads: numKHeads, numVHeads: numVHeads, headKDim: headKDim, headVDim: headVDim,
+      tiledKeyHeads: true, state: gState, output: gGDNOut)
+
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cGDNOut), try gpu.downloadFloat32(gGDNOut)) < 1e-4)
+    #expect(maxAbsDiff(try cpu.downloadFloat32(cState), try gpu.downloadFloat32(gState)) < 1e-4)
+  }
 }

@@ -162,6 +162,13 @@ public protocol ComputeBackend: Sendable {
     output: TensorView
   ) throws
 
+  // MoE Wave 4 融合リダクション: 最大 8 個のエキスパート出力を 1 パスで accum へ重み付き加算する。
+  func moeReduceWeighted(
+    accum: TensorView,
+    expertOutputs: [TensorView],
+    weights: [Float]
+  ) throws
+
   func causalGQAAttention(
     q: TensorView,
     k: TensorView,
@@ -582,6 +589,16 @@ extension ComputeBackend {
     }
     try out.withUnsafeBytes { raw in
       try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
+
+  public func moeReduceWeighted(
+    accum: TensorView,
+    expertOutputs: [TensorView],
+    weights: [Float]
+  ) throws {
+    for (outView, w) in zip(expertOutputs, weights) {
+      try elementwiseAddScaled(lhs: accum, rhs: outView, scale: w, output: accum)
     }
   }
 
