@@ -19,7 +19,8 @@ public struct Qwen4DecoderLayer: Sendable {
     config: Qwen4Config,
     layerIndex: Int,
     from store: any WeightStore,
-    onto backend: any ComputeBackend
+    onto backend: any ComputeBackend,
+    moeOffloadContext: MoEOffloadContext? = nil
   ) throws {
     self.layerIndex = layerIndex
     let prefix = "model.language_model.layers.\(layerIndex)"
@@ -75,7 +76,8 @@ public struct Qwen4DecoderLayer: Sendable {
       config: config,
       layerIndex: layerIndex,
       from: store,
-      onto: backend
+      onto: backend,
+      offloadContext: moeOffloadContext
     )
   }
 }
@@ -92,7 +94,8 @@ public struct Qwen4Model: Sendable {
   public init(
     config: Qwen4Config,
     from store: any WeightStore,
-    backend: any ComputeBackend
+    backend: any ComputeBackend,
+    moeOffloadContext: MoEOffloadContext? = nil
   ) throws {
     try config.validate()
     self.config = config
@@ -113,7 +116,8 @@ public struct Qwen4Model: Sendable {
           config: config,
           layerIndex: layerIndex,
           from: store,
-          onto: backend
+          onto: backend,
+          moeOffloadContext: moeOffloadContext
         )
       )
     }
