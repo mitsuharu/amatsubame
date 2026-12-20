@@ -34,6 +34,10 @@ jobs:
             libvulkan-dev mesa-vulkan-drivers vulkan-tools \
             vulkan-validationlayers glslc spirv-tools
 
+      # GLSL ソースとコミット済み SPIR-V バイナリの一致および spirv-val 検証を毎 PR で保証する。
+      - name: Verify SPIR-V shaders
+        run: ./Shaders/compile.sh --check
+
       - name: Build
         run: swift build
 
