@@ -12,11 +12,13 @@ Swift 6.x で一から設計・開発する、クロスプラットフォーム�
 ![amatsubame Studio チャット画面](docs/images/studio-chat.png)
 
 <details>
-<summary>モデル管理・Hugging Face ダウンロード画面 / エンジン・API・dsh 設定画面を見る</summary>
+<summary>モニター画面 / モデル管理・ダウンロード画面 / エンジン・ハーネス設定画面を見る</summary>
+
+![amatsubame Studio パフォーマンスモニター画面](docs/images/studio-monitor.png)
 
 ![amatsubame Studio モデル管理・DL 画面](docs/images/studio-models.png)
 
-![amatsubame Studio エンジン・API / dsh 設定画面](docs/images/studio-settings.png)
+![amatsubame Studio マルチハーネス設定画面](docs/images/studio-harness.png)
 
 </details>
 
@@ -196,7 +198,7 @@ swift run amatsubame bench /mnt/data/llm-models/Qwen4-35B-A3B-UD-Q4_K_M --backen
 - [docs/architecture.md](docs/architecture.md): アーキテクチャ設計、`Qwen4-35B-A3B` 実仕様、`ComputeBackend`・`VulkanBackend`・3 階層オフロード設計
 - [docs/roadmap.md](docs/roadmap.md): PR 分割ロードマップ（PR #1〜#33 + 将来の高速化アイデア集）
 - [AGENTS.md](AGENTS.md): 開発ルール（Git / PR / CI / テスト / モデル使い分け方針）
-- `docs/learn/`: PR と同期した技術解説シリーズ（`00-engine-overview.md` 〜 `31-studio-webui-and-model-manager.md`）
+- `docs/learn/`: PR と同期した技術解説シリーズ（`00-engine-overview.md` 〜 `32-realtime-performance-monitor.md`）
 
 ## ライセンス
 
