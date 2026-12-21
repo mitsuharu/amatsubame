@@ -286,7 +286,9 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
       try process.run()
       let data = outPipe.fileHandleForReading.readDataToEndOfFile()
       process.waitUntilExit()
-      guard process.terminationStatus == 0, let text = String(data: data, encoding: .utf8) else { return [] }
+      guard process.terminationStatus == 0, let text = String(data: data, encoding: .utf8) else {
+        return []
+      }
       return parseNvidiaDevices(text)
     } catch {
       return []

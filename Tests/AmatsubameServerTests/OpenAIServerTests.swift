@@ -1,10 +1,11 @@
 import AmatsubameCPU
 import AmatsubameCore
 import AmatsubameModel
-@testable import AmatsubameServer
 import AmatsubameWeights
 import Foundation
 import Testing
+
+@testable import AmatsubameServer
 
 private final class MockChatEngine: ChatInferenceBackend, @unchecked Sendable {
   let modelId: String
@@ -950,7 +951,8 @@ struct OpenAIServerTests {
 
   @Test("同名 GPU の番号と欠損値をモニター履歴まで保持する")
   func multiGPUMonitor() throws {
-    let devices = SystemTelemetryCollector.parseNvidiaDevices("""
+    let devices = SystemTelemetryCollector.parseNvidiaDevices(
+      """
       0, RTX, 0, 0, 16311, 26, 4, 180
       broken
       2, RTX, 61, 14590, 16311, 41, 62.5, 180
