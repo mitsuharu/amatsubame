@@ -31,23 +31,62 @@ private final class MockChatEngine: ChatInferenceBackend, @unchecked Sendable {
     onEvent: (GenerationEvent) throws -> Bool
   ) throws -> GenerationSummary {
     var parser = ReasoningContentParser(startsInsideThink: startsInsideThink)
+    let activeTools = (request.toolChoice == .string("none")) ? [] : (request.tools ?? [])
+    var toolParser = ToolCallStreamParser(tools: activeTools)
     var reasoning = ""
     var content = ""
+    var toolCalls: [OpenAIToolCall] = []
     var count = 0
     var cancelled = false
+
+    func forwardContent(_ text: String) throws -> Bool {
+      if !activeTools.isEmpty {
+        for tc in toolParser.push(text) {
+          if let c = tc.content {
+            content += c
+            count += 1
+            if !(try onEvent(GenerationEvent(contentDelta: c))) { return false }
+          }
+          if let call = tc.toolCall {
+            let idx = toolCalls.count
+            toolCalls.append(call)
+            count += 1
+            let delta = OpenAIToolCallDelta(
+              index: idx,
+              id: call.id,
+              type: call.type,
+              function: OpenAIFunctionCallDelta(
+                name: call.function.name,
+                arguments: call.function.arguments
+              )
+            )
+            if !(try onEvent(GenerationEvent(toolCallDelta: delta))) { return false }
+          }
+        }
+        return true
+      } else {
+        content += text
+        count += 1
+        return try onEvent(GenerationEvent(contentDelta: text))
+      }
+    }
 
     for piece in emittedPieces {
       let chunks = parser.push(piece)
       for chunk in chunks {
-        if let r = chunk.reasoning { reasoning += r }
-        if let c = chunk.content { content += c }
-        count += 1
-        let keepGoing = try onEvent(
-          GenerationEvent(reasoningDelta: chunk.reasoning, contentDelta: chunk.content)
-        )
-        if !keepGoing {
-          cancelled = true
-          break
+        if let r = chunk.reasoning {
+          reasoning += r
+          count += 1
+          if !(try onEvent(GenerationEvent(reasoningDelta: r))) {
+            cancelled = true
+            break
+          }
+        }
+        if let c = chunk.content {
+          if !(try forwardContent(c)) {
+            cancelled = true
+            break
+          }
         }
       }
       if cancelled { break }
@@ -55,12 +94,38 @@ private final class MockChatEngine: ChatInferenceBackend, @unchecked Sendable {
 
     if !cancelled {
       for chunk in parser.flush() {
-        if let r = chunk.reasoning { reasoning += r }
-        if let c = chunk.content { content += c }
-        count += 1
-        _ = try onEvent(
-          GenerationEvent(reasoningDelta: chunk.reasoning, contentDelta: chunk.content)
-        )
+        if let r = chunk.reasoning {
+          reasoning += r
+          count += 1
+          _ = try onEvent(GenerationEvent(reasoningDelta: r))
+        }
+        if let c = chunk.content {
+          _ = try forwardContent(c)
+        }
+      }
+      if !activeTools.isEmpty {
+        for tc in toolParser.flush() {
+          if let c = tc.content {
+            content += c
+            count += 1
+            _ = try onEvent(GenerationEvent(contentDelta: c))
+          }
+          if let call = tc.toolCall {
+            let idx = toolCalls.count
+            toolCalls.append(call)
+            count += 1
+            let delta = OpenAIToolCallDelta(
+              index: idx,
+              id: call.id,
+              type: call.type,
+              function: OpenAIFunctionCallDelta(
+                name: call.function.name,
+                arguments: call.function.arguments
+              )
+            )
+            _ = try onEvent(GenerationEvent(toolCallDelta: delta))
+          }
+        }
       }
     }
 
@@ -68,12 +133,22 @@ private final class MockChatEngine: ChatInferenceBackend, @unchecked Sendable {
     eventsEmittedBeforeStop = count
     lock.unlock()
 
+    let finishReason: String
+    if cancelled {
+      finishReason = "cancelled"
+    } else if !toolCalls.isEmpty {
+      finishReason = "tool_calls"
+    } else {
+      finishReason = "stop"
+    }
+
     return GenerationSummary(
       promptTokens: 12,
       completionTokens: count,
-      finishReason: cancelled ? "cancelled" : "stop",
+      finishReason: finishReason,
       fullReasoning: reasoning.isEmpty ? nil : reasoning,
-      fullContent: content
+      fullContent: content,
+      toolCalls: toolCalls
     )
   }
 }
@@ -404,5 +479,199 @@ struct OpenAIServerTests {
     #expect(after.lastKVCacheBytes > 0)
     #expect(after.lastDecodeTokensPerSec >= 0)
     #expect(after.sparse != nil)
+  }
+
+  // MARK: - DeepSeek Harness (`dsh`) & OpenAI Tool Calling
+
+  @Test("ToolCallStreamParser parses both Qwen4 XML and JSON tool calls across char boundaries")
+  func testToolCallStreamParserXMLAndJSON() throws {
+    let weatherTool = OpenAITool(
+      function: OpenAIFunctionDefinition(
+        name: "run_shell",
+        description: "Run command",
+        parameters: .object([
+          "type": .string("object"),
+          "properties": .object([
+            "cmd": .object(["type": .string("string")]),
+            "timeout": .object(["type": .string("integer")]),
+            "dry_run": .object(["type": .string("boolean")]),
+          ]),
+        ])
+      )
+    )
+
+    let xmlStream = """
+      Checking files.<tool_call>
+      <function=run_shell>
+      <parameter=cmd>
+      0123
+      </parameter>
+      <parameter=timeout>
+      30
+      </parameter>
+      <parameter=dry_run>
+      false
+      </parameter>
+      </function>
+      </tool_call>
+      """
+
+    var parser = ToolCallStreamParser(tools: [weatherTool])
+    var content = ""
+    var calls: [OpenAIToolCall] = []
+    for ch in xmlStream {
+      for chunk in parser.push(String(ch)) {
+        if let c = chunk.content { content += c }
+        if let tc = chunk.toolCall { calls.append(tc) }
+      }
+    }
+    for chunk in parser.flush() {
+      if let c = chunk.content { content += c }
+      if let tc = chunk.toolCall { calls.append(tc) }
+    }
+
+    #expect(content == "Checking files.")
+    #expect(calls.count == 1)
+    #expect(calls[0].function.name == "run_shell")
+    // schema で string 指定の "0123" は文字列のまま、timeout は整数 30、dry_run は false に変換される
+    #expect(calls[0].function.arguments == #"{"cmd":"0123","dry_run":false,"timeout":30}"#)
+
+    // Hermes / JSON 形式フォールバックも検証
+    let jsonStream =
+      #"<tool_call>{"name":"read_file","arguments":{"path":"/etc/hosts","lines":10}}</tool_call>"#
+    let (jsonContent, jsonCalls) = ToolCallStreamParser.parseAll(jsonStream)
+    #expect(jsonContent.isEmpty)
+    #expect(jsonCalls.count == 1)
+    #expect(jsonCalls[0].function.name == "read_file")
+    #expect(jsonCalls[0].function.arguments == #"{"lines":10,"path":"/etc/hosts"}"#)
+  }
+
+  @Test("OpenAIChatMessage decodes null content, content-parts array, tool_calls, and reasoning")
+  func testDeepSeekHarnessMessageDecodingAndRouterToolCalls() throws {
+    let rawRequestJSON = """
+      {
+        "model": "Qwen4-35B-A3B",
+        "max_completion_tokens": 128,
+        "stream": false,
+        "messages": [
+          {"role": "developer", "content": [{"type": "text", "text": "You are an agent."}]},
+          {"role": "user", "content": "List files"},
+          {
+            "role": "assistant",
+            "content": null,
+            "reasoning_content": "Let me inspect the directory.",
+            "tool_calls": [
+              {"id": "call_abc", "type": "function", "function": {"name": "list_dir", "arguments": "{\\"path\\":\\".\\"}"}}
+            ]
+          },
+          {"role": "tool", "tool_call_id": "call_abc", "content": "README.md\\nPackage.swift"}
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "list_dir",
+              "description": "List directory entries",
+              "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }
+          }
+        ],
+        "tool_choice": "auto"
+      }
+      """
+
+    let decoded = try JSONDecoder().decode(
+      ChatCompletionRequest.self, from: Data(rawRequestJSON.utf8))
+    #expect(decoded.resolvedMaxTokens == 128)
+    #expect(decoded.messages.count == 4)
+    #expect(decoded.messages[0].content == "You are an agent.")
+    #expect(decoded.messages[2].content == "")
+    #expect(decoded.messages[2].reasoningContent == "Let me inspect the directory.")
+    #expect(decoded.messages[2].toolCalls?.first?.id == "call_abc")
+    #expect(decoded.messages[3].toolCallId == "call_abc")
+    #expect(decoded.tools?.first?.function.name == "list_dir")
+
+    // ルーター経由でツール呼び出しを含む非ストリーム & SSE ストリーム応答を検証
+    let toolPieces = [
+      "<think>Need list_dir.</think>",
+      "<tool_call>\n<function=list_dir>\n<parameter=path>\nSources\n</parameter>\n</function>\n</tool_call>",
+    ]
+    let engine = MockChatEngine(emittedPieces: toolPieces)
+    let router = OpenAIRouter(engine: engine)
+
+    // 1. 非ストリーム応答: finish_reason == "tool_calls" & message.tool_calls あり
+    var nsRaw = Data()
+    router.handle(
+      request: HTTPRequest(
+        method: "POST",
+        path: "/v1/chat/completions",
+        headers: ["authorization": "Bearer local"],
+        body: Data(rawRequestJSON.utf8)
+      )
+    ) { chunk in
+      nsRaw.append(chunk)
+      return true
+    }
+    let (nsHead, nsBody) = try #require(splitHTTPResponse(nsRaw))
+    #expect(nsHead.contains("200 OK"))
+    let nsResp = try JSONDecoder().decode(ChatCompletionResponse.self, from: nsBody)
+    #expect(nsResp.choices.first?.finishReason == "tool_calls")
+    #expect(nsResp.choices.first?.message.reasoningContent == "Need list_dir.")
+    #expect(nsResp.choices.first?.message.toolCalls?.first?.function.name == "list_dir")
+    #expect(
+      nsResp.choices.first?.message.toolCalls?.first?.function.arguments == #"{"path":"Sources"}"#)
+
+    // 2. SSE ストリーム応答: delta.tool_calls と finish_reason == "tool_calls" が流れること
+    let sseReqJSON = rawRequestJSON.replacingOccurrences(
+      of: #""stream": false"#, with: #""stream": true"#)
+    var sseFrames: [String] = []
+    router.handle(
+      request: HTTPRequest(
+        method: "POST",
+        path: "/v1/chat/completions",
+        headers: ["authorization": "Bearer local"],
+        body: Data(sseReqJSON.utf8)
+      )
+    ) { chunk in
+      sseFrames.append(String(decoding: chunk, as: UTF8.self))
+      return true
+    }
+    var sawToolDelta = false
+    var sawToolFinish = false
+    for frame in sseFrames.dropFirst() where frame.hasPrefix("data: ") && !frame.contains("[DONE]")
+    {
+      let jsonStr = String(frame.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+      let chunk = try JSONDecoder().decode(ChatCompletionChunk.self, from: Data(jsonStr.utf8))
+      if let td = chunk.choices.first?.delta.toolCalls?.first {
+        sawToolDelta = true
+        #expect(td.function?.name == "list_dir")
+        #expect(td.function?.arguments == #"{"path":"Sources"}"#)
+      }
+      if chunk.choices.first?.finishReason == "tool_calls" {
+        sawToolFinish = true
+      }
+    }
+    #expect(sawToolDelta)
+    #expect(sawToolFinish)
+
+    // 3. GET /api/harness/dsh-config が Host ヘッダに応じた YAML を返すこと
+    var dshRaw = Data()
+    router.handle(
+      request: HTTPRequest(
+        method: "GET",
+        path: "/api/harness/dsh-config",
+        headers: ["host": "192.168.1.42:8080"]
+      )
+    ) { chunk in
+      dshRaw.append(chunk)
+      return true
+    }
+    let (dshHead, dshBody) = try #require(splitHTTPResponse(dshRaw))
+    #expect(dshHead.contains("200 OK"))
+    let dshCfg = try JSONDecoder().decode(DeepSeekHarnessConfig.self, from: dshBody)
+    #expect(dshCfg.baseURL == "http://192.168.1.42:8080/v1")
+    #expect(dshCfg.yaml.contains("api: openai-completions"))
+    #expect(dshCfg.yaml.contains("baseURL: \"http://192.168.1.42:8080/v1\""))
+    #expect(dshCfg.yaml.contains("id: \"Qwen4-35B-A3B\""))
   }
 }

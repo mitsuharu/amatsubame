@@ -178,6 +178,60 @@ struct TokenizerTests {
     #expect(emptyThink.content == "Direct answer.")
   }
 
+  @Test("Qwen4ChatEncoder がツール定義・tool_calls 履歴・reasoning_content・tool_call_id 整列を公式仕様通りに出力する")
+  func qwen4ChatEncoderToolCallingAndMultiTurnReplay() throws {
+    let encoder = Qwen4ChatEncoder()
+    let weatherSchema =
+      #"{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}}"#
+    let tools = [ChatToolDefinition(name: "get_weather", schemaJSON: weatherSchema)]
+
+    let messages: [ChatMessage] = [
+      ChatMessage(role: .developer, content: "Be concise."),
+      ChatMessage(role: .user, content: "Tokyo and Osaka weather?"),
+      ChatMessage(
+        role: .assistant,
+        content: "",
+        reasoningContent: "Need two weather calls.",
+        toolCalls: [
+          ChatToolCall(
+            id: "call_1",
+            name: "get_weather",
+            argumentsJSON: #"{"city":"Tokyo","days":2}"#
+          ),
+          ChatToolCall(
+            id: "call_2",
+            name: "get_weather",
+            argumentsJSON: #"{"city":"Osaka","days":1}"#
+          ),
+        ]
+      ),
+      // 意図的に逆順で tool 応答を渡し、tool_call_id の順序へ自動整列されることを検証する。
+      ChatMessage(role: .tool, content: #"{"temp":24}"#, toolCallId: "call_2"),
+      ChatMessage(role: .tool, content: #"{"temp":21}"#, toolCallId: "call_1"),
+    ]
+
+    let rendered = try encoder.renderString(
+      messages: messages,
+      tools: tools,
+      addGenerationPrompt: true,
+      reasoningEffort: .low
+    )
+
+    #expect(rendered.contains("<|im_start|>system\nBe concise.\n\nReasoning effort is set to low."))
+    #expect(rendered.contains("<tools>\n\(weatherSchema)\n</tools>"))
+    #expect(rendered.contains("<think>Need two weather calls.</think>"))
+    #expect(
+      rendered.contains(
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>"
+      )
+    )
+
+    // call_1 (temp:21) が call_2 (temp:24) より前に整列されていること
+    let idx1 = try #require(rendered.range(of: #"{"temp":21}"#)?.lowerBound)
+    let idx2 = try #require(rendered.range(of: #"{"temp":24}"#)?.lowerBound)
+    #expect(idx1 < idx2)
+  }
+
   @Test("不正な tiktoken 行や重複ランクはエラーを返す")
   func invalidVocabThrows() {
     #expect(throws: TokenizerError.self) {

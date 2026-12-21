@@ -222,6 +222,22 @@ public struct OpenAIRouter: Sendable {
         jsonResponse(statusCode: 200, statusText: "OK", payload: snapshot).serialize()
       )
 
+    case "/api/harness/dsh-config":
+      guard request.method == "GET" else {
+        _ = writeChunk(
+          errorResponse(statusCode: 405, statusText: "Method Not Allowed", message: "Use GET.")
+            .serialize()
+        )
+        return
+      }
+      let (reqHost, reqPort) = parseHostHeader(request.headers["host"])
+      let cfg = DeepSeekHarnessConfig.generate(
+        host: reqHost,
+        port: reqPort,
+        modelId: engine.modelId
+      )
+      _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: cfg).serialize())
+
     case "/health":
       guard request.method == "GET" else {
         _ = writeChunk(
@@ -321,7 +337,8 @@ public struct OpenAIRouter: Sendable {
         let summary = try engine.streamChatCompletion(request: chatReq) { event in
           let delta = ChatCompletionDelta(
             content: event.contentDelta,
-            reasoningContent: event.reasoningDelta
+            reasoningContent: event.reasoningDelta,
+            toolCalls: event.toolCallDelta.map { [$0] }
           )
           let chunk = ChatCompletionChunk(
             id: completionId,
@@ -372,7 +389,8 @@ public struct OpenAIRouter: Sendable {
             message: OpenAIChatMessage(
               role: "assistant",
               content: summary.fullContent,
-              reasoningContent: summary.fullReasoning
+              reasoningContent: summary.fullReasoning,
+              toolCalls: summary.toolCalls.isEmpty ? nil : summary.toolCalls
             ),
             finishReason: summary.finishReason
           )
@@ -392,6 +410,18 @@ public struct OpenAIRouter: Sendable {
         ).serialize()
       )
     }
+  }
+
+  private func parseHostHeader(_ header: String?) -> (host: String, port: UInt16) {
+    guard let header, !header.isEmpty else {
+      return ("127.0.0.1", 8080)
+    }
+    let parts = header.split(separator: ":", maxSplits: 1)
+    let h = String(parts[0])
+    if parts.count == 2, let p = UInt16(parts[1]) {
+      return (h.isEmpty ? "127.0.0.1" : h, p)
+    }
+    return (h.isEmpty ? "127.0.0.1" : h, 8080)
   }
 
   private func corsHeaders() -> [(String, String)] {
