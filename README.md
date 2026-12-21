@@ -113,7 +113,7 @@ amatsubame harness-config aider     # Aider 起動コマンド
 amatsubame harness-config cline     # Cline / Roo Code 設定値
 ```
 
-GPU 別の同期・転送計測（`AMATSUBAME_PROFILE=1`）と `bench` の数値比較は [GPU プロファイル](docs/learn/34-gpu-profile.md) を参照してください。
+GPU 別の同期・転送計測（`AMATSUBAME_PROFILE=1`）と `bench` の数値比較は [GPU プロファイル](docs/learn/34-gpu-profile.md) を参照してください。Vulkan の常駐層では1トークンの MoE を GPU 内で処理します。[対応条件と実測](docs/learn/36-indirect-moe.md) も参照してください。
 
 ## アプリのアップデート（GitHub 最新版への更新）
 

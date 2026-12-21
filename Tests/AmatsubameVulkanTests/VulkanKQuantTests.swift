@@ -22,6 +22,73 @@ private func maxAbsDiff(_ lhs: [Float], _ rhs: [Float]) -> Float {
 
 @Suite("Vulkan Q5_K, Q6_K & IQ4_XS Quant Linear Parity Tests (UD-Q4_K_M / XL)")
 struct VulkanKQuantTests {
+  #if canImport(CVulkan)
+    @Test("GPU Top-K を全形式の間接 GEMV と合算で共有する", .enabled(if: isKQuantVulkanEnabled()))
+    func indirectExpertParity() throws {
+      let gpu = try VulkanBackend(enableValidation: true)
+      let logits = try gpu.uploadFloat32([0, 1], shape: TensorShape([1, 2]))
+      defer { gpu.release(logits.buffer) }
+      let packed = try gpu.allocate(bytes: 16, usage: .storage)
+      defer { gpu.release(packed) }
+      try gpu.moeRouterTopKDevice(
+        logits: logits, topK: 2, normalizeWeights: true, outPacked: packed)
+      let x = try gpu.uploadFloat32(
+        [Float](repeating: 1.0 / 65536, count: 256), shape: TensorShape([1, 256]))
+      defer { gpu.release(x.buffer) }
+      let perSlot = try gpu.uploadFloat32(
+        [Float](repeating: 1.0 / 65536, count: 256) + [Float](repeating: -1.0 / 65536, count: 256),
+        shape: TensorShape([2, 256]))
+      defer { gpu.release(perSlot.buffer) }
+      let y = try gpu.allocateTensor(shape: TensorShape([2, 5]))
+      defer { gpu.release(y.buffer) }
+      let reference = try gpu.allocateTensor(shape: TensorShape([1, 5]))
+      defer { gpu.release(reference.buffer) }
+      for format: QuantFormat in [
+        .none(.float32), .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80, .ggmlIQ4NL, .ggmlIQ4XS,
+      ] {
+        let size = try TensorShape([5, 256]).byteCount(quantFormat: format)
+        let bytes = [UInt8](repeating: 0x3d, count: size) + [UInt8](repeating: 0x3e, count: size)
+        let w = try gpu.allocate(bytes: 2 * size, usage: .weights)
+        defer { gpu.release(w) }
+        try bytes.withUnsafeBytes { try gpu.upload($0, to: w, offset: 0) }
+        let views = try [0, size].map {
+          try MatrixWeightView(
+            buffer: w, outFeatures: 5, inFeatures: 256, quantFormat: format, byteOffset: $0)
+        }
+        #expect(ExpertMatrix([views[0], views[0]]) == nil)
+        let matrix = try #require(ExpertMatrix(views))
+        let before = gpu.readProfileCounters()
+        try gpu.linearIndirectExperts(
+          input: x, perSlotInput: false, matrix: matrix, topkPacked: packed, topK: 2, output: y)
+        let accum = try gpu.uploadFloat32(
+          [Float](repeating: 1, count: 5), shape: TensorShape([1, 5]))
+        defer { gpu.release(accum.buffer) }
+        try gpu.moeReduceWeightedDevice(accum: accum, expertOutputs: y, topkPacked: packed, topK: 2)
+        #expect(gpu.readProfileCounters().hostDownloadBytes == before.hostDownloadBytes)
+        var expected: [Float] = []
+        for view in views.reversed() {
+          try gpu.linear(input: x, weight: view, output: reference)
+          expected += try gpu.downloadFloat32(reference)
+        }
+        let actual = try gpu.downloadFloat32(y)
+        for (a, b) in zip(actual, expected) { #expect(abs(a - b) < 1e-4) }
+        let result = try gpu.downloadFloat32(accum)
+        for i in 0..<5 {
+          let target = 1 + expected[i] * 0.7310586 + expected[i + 5] * 0.2689414
+          #expect(abs(result[i] - target) < 1e-4)
+        }
+        try gpu.linearIndirectExperts(
+          input: perSlot, perSlotInput: true, matrix: matrix, topkPacked: packed, topK: 2, output: y
+        )
+        let down = try gpu.downloadFloat32(y)
+        for i in 0..<10 {
+          let target = i < 5 ? expected[i] : -expected[i]
+          #expect(abs(down[i] - target) < 1e-4)
+        }
+      }
+    }
+  #endif
+
   @Test(
     "Vulkan Q5_K, Q6_K and IQ4_XS Linear kernels match CPUBackend with non-zero byte offsets",
     .enabled(if: isKQuantVulkanEnabled())

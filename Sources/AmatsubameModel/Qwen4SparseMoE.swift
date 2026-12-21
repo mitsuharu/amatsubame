@@ -99,6 +99,7 @@ public struct Qwen4SparseMoE: Sendable {
   public let expertGateViews: [MatrixWeightView]
   public let expertUpViews: [MatrixWeightView]
   public let expertDownViews: [MatrixWeightView]
+  private let indirect: (gate: ExpertMatrix, up: ExpertMatrix, down: ExpertMatrix)?
   private let offloadedSource: OffloadedExpertSource?
 
   public let sharedGateProj: MatrixWeightView
@@ -293,6 +294,16 @@ public struct Qwen4SparseMoE: Sendable {
       self.offloadedSource = nil
     }
 
+    // 連続性と 32 bit オフセットはロード時だけ確認する。
+    if backend.supportsGPUIndirectMoE,
+      let gate = ExpertMatrix(expertGateViews) ?? ExpertMatrix(expertGateUpViews, half: 0),
+      let up = ExpertMatrix(expertUpViews) ?? ExpertMatrix(expertGateUpViews, half: 1),
+      let down = ExpertMatrix(expertDownViews)
+    {
+      indirect = (gate, up, down)
+    } else {
+      indirect = nil
+    }
     self.sharedGateProj = try WeightLoader.loadMatrix(
       named: "\(prefix).shared_expert.gate_proj.weight",
       outFeatures: sharedIntermediateSize,
@@ -373,6 +384,41 @@ public struct Qwen4SparseMoE: Sendable {
     // GPU 上で Softmax + Top-K + 重み正規化を完結し、ハイブリッド CPU フォールバック有効時は
     // hiddenStates（8 KB/トークン）も同じ 1 回の GPU フラッシュで同時取得して追加フラッシュをゼロにする。
     let kCount = min(numExpertsPerTok, numExperts)
+    if seqLen == 1, (1...16).contains(kCount), let indirect,
+      let gpu = backend as? any IndirectMoEBackend
+    {
+      do {
+        let packed = try gpu.allocate(bytes: 8 * kCount, usage: .storage)
+        defer { gpu.release(packed) }
+        try gpu.moeRouterTopKDevice(
+          logits: routerLogits, topK: kCount, normalizeWeights: normTopKProb, outPacked: packed)
+        let shape = try TensorShape([kCount, moeIntermediateSize])
+        let gate = try gpu.allocateTensor(shape: shape)
+        defer { gpu.release(gate.buffer) }
+        let up = try gpu.allocateTensor(shape: shape)
+        defer { gpu.release(up.buffer) }
+        let act = try gpu.allocateTensor(shape: shape)
+        defer { gpu.release(act.buffer) }
+        let out = try gpu.allocateTensor(shape: TensorShape([kCount, hiddenSize]))
+        defer { gpu.release(out.buffer) }
+        try gpu.linearIndirectExperts(
+          input: hiddenStates, perSlotInput: false, matrix: indirect.gate, topkPacked: packed,
+          topK: kCount, output: gate)
+        try gpu.linearIndirectExperts(
+          input: hiddenStates, perSlotInput: false, matrix: indirect.up, topkPacked: packed,
+          topK: kCount, output: up)
+        try gpu.siluMul(gate: gate, up: up, output: act)
+        try gpu.linearIndirectExperts(
+          input: act, perSlotInput: true, matrix: indirect.down, topkPacked: packed, topK: kCount,
+          output: out)
+        try gpu.moeReduceWeightedDevice(
+          accum: accumView, expertOutputs: out, topkPacked: packed, topK: kCount)
+        return accumView
+      } catch {
+        backend.release(accumView.buffer)
+        throw error
+      }
+    }
     let prefetchHiddenForCPU: Bool
     if let offloadedSource {
       let strat = offloadedSource.context.offloadManager.policy.missStrategy

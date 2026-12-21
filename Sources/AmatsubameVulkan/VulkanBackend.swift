@@ -24,7 +24,7 @@ import Foundation
     public let dispatcher: VulkanKernelDispatcher
     public var capabilities: DeviceCapabilities { device.capabilities }
 
-    private let pipelines: VulkanPipelineCache
+    let pipelines: VulkanPipelineCache
 
     public init(
       device: VulkanDevice,
@@ -1485,34 +1485,8 @@ import Foundation
       let outBuf = try allocate(bytes: packedCount * MemoryLayout<UInt32>.stride, usage: .storage)
       defer { release(outBuf) }
 
-      let lAlloc = try device.lookupAllocation(for: logits.buffer)
-      let oAlloc = try device.lookupAllocation(for: outBuf)
-
-      struct MoETopKPC {
-        let seqLen: UInt32
-        let numExperts: UInt32
-        let topK: UInt32
-        let normalizeWeights: UInt32
-        let logitsOffset: UInt32
-      }
-      let pipe = try pipelines.pipeline(
-        named: "moe_topk",
-        bindingCount: 2,
-        pushConstantSize: MemoryLayout<MoETopKPC>.size
-      )
-      let pc = MoETopKPC(
-        seqLen: UInt32(seqLen),
-        numExperts: UInt32(numExperts),
-        topK: UInt32(k),
-        normalizeWeights: normalizeWeights ? 1 : 0,
-        logitsOffset: UInt32(logits.byteOffset / 4)
-      )
-      try pipe.dispatch(
-        buffers: [lAlloc.buffer, oAlloc.buffer],
-        pushConstants: pc,
-        groupCountX: UInt32(seqLen),
-        writeBindingMask: (1 << 1)
-      )
+      try moeRouterTopKDevice(
+        logits: logits, topK: k, normalizeWeights: normalizeWeights, outPacked: outBuf)
 
       var packed = [UInt32](repeating: 0, count: packedCount)
       try packed.withUnsafeMutableBytes { dst in
@@ -1549,34 +1523,8 @@ import Foundation
       let outBuf = try allocate(bytes: packedCount * MemoryLayout<UInt32>.stride, usage: .storage)
       defer { release(outBuf) }
 
-      let lAlloc = try device.lookupAllocation(for: logits.buffer)
-      let oAlloc = try device.lookupAllocation(for: outBuf)
-
-      struct MoETopKPC {
-        let seqLen: UInt32
-        let numExperts: UInt32
-        let topK: UInt32
-        let normalizeWeights: UInt32
-        let logitsOffset: UInt32
-      }
-      let pipe = try pipelines.pipeline(
-        named: "moe_topk",
-        bindingCount: 2,
-        pushConstantSize: MemoryLayout<MoETopKPC>.size
-      )
-      let pc = MoETopKPC(
-        seqLen: UInt32(seqLen),
-        numExperts: UInt32(numExperts),
-        topK: UInt32(k),
-        normalizeWeights: normalizeWeights ? 1 : 0,
-        logitsOffset: UInt32(logits.byteOffset / 4)
-      )
-      try pipe.dispatch(
-        buffers: [lAlloc.buffer, oAlloc.buffer],
-        pushConstants: pc,
-        groupCountX: UInt32(seqLen),
-        writeBindingMask: (1 << 1)
-      )
+      try moeRouterTopKDevice(
+        logits: logits, topK: k, normalizeWeights: normalizeWeights, outPacked: outBuf)
 
       var packed = [UInt32](repeating: 0, count: packedCount)
       var hidden = [Float](repeating: 0, count: hiddenStates.shape.elementCount)

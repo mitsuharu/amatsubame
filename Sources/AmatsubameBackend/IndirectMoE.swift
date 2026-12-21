@@ -1,0 +1,55 @@
+import AmatsubameCore
+
+// 全 Expert の先頭行列とバイト間隔。融合 gate/up は同じストライドの別ビューになる。
+public struct ExpertMatrix: Sendable {
+  public let first: MatrixWeightView
+  public let stride: Int
+  public let count: Int
+
+  public init?(_ views: [MatrixWeightView], half: Int? = nil) {
+    guard let base = views.first, base.byteLength > 0,
+      base.byteOffset >= 0, base.byteOffset <= Int(UInt32.max),
+      views.count <= (Int(UInt32.max) - base.byteOffset) / base.byteLength
+    else { return nil }
+    switch base.quantFormat {
+    case .none(.float32): guard base.byteOffset.isMultiple(of: 4) else { return nil }
+    case .ggmlQ80, .ggmlIQ4NL, .ggmlIQ4XS, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K: break
+    default: return nil
+    }
+    for (i, v) in views.enumerated() {
+      guard v.buffer == base.buffer, v.quantFormat == base.quantFormat,
+        v.inFeatures == base.inFeatures, v.outFeatures == base.outFeatures,
+        v.byteOffset == base.byteOffset + i * base.byteLength
+      else { return nil }
+    }
+    if let half {
+      guard (0...1).contains(half), base.outFeatures.isMultiple(of: 2),
+        let slice = try? MatrixWeightView(
+          buffer: base.buffer, outFeatures: base.outFeatures / 2,
+          inFeatures: base.inFeatures, quantFormat: base.quantFormat,
+          byteOffset: base.byteOffset + half * (base.byteLength / 2)),
+        slice.byteLength * 2 == base.byteLength
+      else { return nil }
+      first = slice
+    } else {
+      first = base
+    }
+    stride = base.byteLength
+    count = views.count
+  }
+}
+
+// ルーティング結果は同じデバイス、同じ Expert 数で生成したものを渡す。
+public protocol IndirectMoEBackend: ComputeBackend {
+  func moeRouterTopKDevice(
+    logits: TensorView, topK: Int, normalizeWeights: Bool, outPacked: DeviceBuffer) throws
+  func linearIndirectExperts(
+    input: TensorView, perSlotInput: Bool, matrix: ExpertMatrix, topkPacked: DeviceBuffer,
+    topK: Int, output: TensorView) throws
+  func moeReduceWeightedDevice(
+    accum: TensorView, expertOutputs: TensorView, topkPacked: DeviceBuffer, topK: Int) throws
+}
+
+extension ComputeBackend {
+  public var supportsGPUIndirectMoE: Bool { self is any IndirectMoEBackend }
+}
