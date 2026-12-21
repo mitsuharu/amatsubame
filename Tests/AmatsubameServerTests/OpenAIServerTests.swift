@@ -1,7 +1,7 @@
 import AmatsubameCPU
 import AmatsubameCore
 import AmatsubameModel
-import AmatsubameServer
+@testable import AmatsubameServer
 import AmatsubameWeights
 import Foundation
 import Testing
@@ -946,6 +946,40 @@ struct OpenAIServerTests {
     #expect(oc.snippet.contains("@ai-sdk/openai-compatible"))
     #expect(oc.snippet.contains("reasoning_content"))
     #expect(oc.snippet.contains("http://192.168.10.5:8080/v1"))
+  }
+
+  @Test("同名 GPU の番号と欠損値をモニター履歴まで保持する")
+  func multiGPUMonitor() throws {
+    let devices = SystemTelemetryCollector.parseNvidiaDevices("""
+      0, RTX, 0, 0, 16311, 26, 4, 180
+      broken
+      2, RTX, 61, 14590, 16311, 41, 62.5, 180
+      3, RTX, N/A, -1, inf, , NaN, [Not Supported]
+      """)
+    #expect(devices.map(\.index) == [0, 2, 3])
+    #expect(devices[1].utilizationPercent == 61)
+    let used: UInt64 = 14590 * 1024 * 1024
+    #expect(devices[1].vramUsedBytes == used)
+    #expect(devices[1].powerWatts == 62.5)
+    #expect(devices[1].temperatureC == 41)
+    #expect(devices[2] == GPUHardwareMetrics(name: "RTX", index: 3))
+    #expect(SystemTelemetryCollector.parseNvidiaDevices("").isEmpty)
+    let snapshot = MonitorHistoryRecorder().record(
+      metrics: ServerMetricsSnapshot(model: "test", backend: "RTX"),
+      hardware: SystemHardwareSnapshot(gpus: devices))
+    let data = try JSONEncoder().encode(snapshot)
+    let decoded = try JSONDecoder().decode(MonitorDashboardSnapshot.self, from: data)
+    #expect(decoded.hardware.gpu == devices.first)
+    #expect(decoded.history.first?.gpus == devices)
+  }
+
+  @Test("CPU フォールバックの毎秒回数は初回、リセット、時間差ゼロを除外する")
+  func fallbackRate() {
+    #expect(MonitorHistoryRecorder.fallbackRate(previous: 5, current: 11, elapsed: 2) == 3)
+    #expect(MonitorHistoryRecorder.fallbackRate(previous: 5, current: 5, elapsed: 1) == 0)
+    #expect(MonitorHistoryRecorder.fallbackRate(previous: nil, current: 11, elapsed: 1) == nil)
+    #expect(MonitorHistoryRecorder.fallbackRate(previous: 5, current: 0, elapsed: 1) == nil)
+    #expect(MonitorHistoryRecorder.fallbackRate(previous: 5, current: 6, elapsed: 0) == nil)
   }
 
   @Test("SystemTelemetryCollector parsers and /api/monitor dashboard endpoint work accurately")

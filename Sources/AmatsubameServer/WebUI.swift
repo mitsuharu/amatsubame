@@ -544,6 +544,22 @@ public enum WebUI {
           gap: 12px;
           flex-wrap: wrap;
         }
+        #monDevices {
+          display: grid;
+          grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr));
+          gap: 12px;
+        }
+        .gpu-heading { font-size: 13px; font-weight: 600; }
+        .gpu-heading strong { color: var(--accent); margin-right: 10px; }
+        .gpu-readings {
+          display: flex;
+          justify-content: space-between;
+          color: var(--muted);
+          font-size: 12px;
+          margin: 6px 0;
+        }
+        .gpu-readings b { display: block; color: var(--text); font: bold 18px var(--mono); }
+        #monGpuSelect { width: auto; padding: 4px 8px; font-size: 12px; }
         .kpi-grid {
           display: grid;
           grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -961,7 +977,7 @@ public enum WebUI {
               </div>
             </div>
 
-            <!-- 6 Hero KPI Cards -->
+            <div id="monDevices" aria-label="GPU 別の現在値"></div>
             <div class="kpi-grid">
               <div class="kpi-card">
                 <div class="kpi-head"><span>生成速度 (Decode)</span><span id="monDecodeState">LIVE</span></div>
@@ -974,10 +990,9 @@ public enum WebUI {
                 <div class="kpi-sub" id="monPrefillSub">TTFT: 0.0 ms · 0 prompt tok</div>
               </div>
               <div class="kpi-card">
-                <div class="kpi-head"><span>GPU / VRAM</span><span id="monGpuTemp">-- °C</span></div>
-                <div class="kpi-main" id="monGpuUtil">-- %</div>
-                <div class="progress-track"><div class="progress-fill" id="monVramBar" style="width:0%"></div></div>
-                <div class="kpi-sub" id="monGpuSub">GPU 未検出 / CPU モード</div>
+                <div class="kpi-head"><span>CPU フォールバック</span><span>MoE Expert</span></div>
+                <div class="kpi-main" id="monFallbackRate">--</div>
+                <div class="kpi-sub" id="monFallbackTotal">--</div>
               </div>
               <div class="kpi-card">
                 <div class="kpi-head"><span>CPU / システム RAM</span><span id="monCpuCores">-- cores</span></div>
@@ -1013,10 +1028,11 @@ public enum WebUI {
 
               <div class="chart-card">
                 <div class="chart-header">
-                  <span class="chart-title">GPU 使用率・消費電力・温度推移</span>
+                  <label class="chart-title">GPU 推移　<select id="monGpuSelect" aria-label="グラフに表示する GPU"></select></label>
                   <div class="chart-legend">
                     <span><span class="legend-dot" style="background:#38bdf8;"></span>GPU %: <strong id="legGpuUtil">--</strong></span>
-                    <span><span class="legend-dot" style="background:#fbbf24;"></span>Power W: <strong id="legGpuPower">--</strong></span>
+                    <span><span class="legend-dot" style="background:#fbbf24;"></span>VRAM: <strong id="legGpuVram">--</strong></span>
+                    <span><span class="legend-dot" style="background:#a78bfa;"></span>電力比: <strong id="legGpuPower">--</strong></span>
                   </div>
                 </div>
                 <svg id="chartGPU" class="chart-svg" viewBox="0 0 480 165" preserveAspectRatio="none"></svg>
@@ -2404,6 +2420,16 @@ public enum WebUI {
           svg.innerHTML = parts.join("");
         }
 
+        const formatReading = (value, unit, digits = 0) =>
+          Number.isFinite(value) ? value.toFixed(digits) + unit : "--";
+        const vramPercent = g => g?.vram_total_bytes > 0 && g.vram_used_bytes != null
+          ? 100 * g.vram_used_bytes / g.vram_total_bytes : null;
+        const powerPercent = g => g?.power_limit_watts > 0 && g.power_watts != null
+          ? 100 * g.power_watts / g.power_limit_watts : null;
+        el("monGpuSelect").addEventListener("change", () => {
+          if (lastMonitorData) renderMonitorDashboard(lastMonitorData);
+        });
+
         function renderMonitorDashboard(data) {
           const m = data.metrics || {};
           const hw = data.hardware || {};
@@ -2441,28 +2467,42 @@ public enum WebUI {
           el("monPrefillSub").textContent =
             `TTFT: ${(m.last_ttft_ms || 0).toFixed(1)} ms · 累計 ${m.total_prompt_tokens || 0} prompt tok`;
 
-          const gpu = hw.gpu;
-          if (gpu) {
-            const utilStr = gpu.utilization_percent != null ? gpu.utilization_percent.toFixed(0) + " %" : "-- %";
-            el("monGpuUtil").textContent = utilStr;
-            el("monGpuTemp").textContent = gpu.temperature_c != null ? `${gpu.temperature_c.toFixed(0)} °C` : "-- °C";
-            const vUsed = gpu.vram_used_bytes || 0;
-            const vTot = gpu.vram_total_bytes || m.vram_bytes || 1;
-            const vPct = Math.min(100, (vUsed / vTot) * 100);
-            el("monVramBar").style.width = vPct.toFixed(1) + "%";
-            const pwr = gpu.power_watts != null
-              ? `${gpu.power_watts.toFixed(1)}W${gpu.power_limit_watts ? "/" + gpu.power_limit_watts.toFixed(0) + "W" : ""}`
-              : "-- W";
-            el("monGpuSub").textContent =
-              `${gpu.name} · VRAM ${fmtSize(vUsed)} / ${fmtSize(vTot)} (${vPct.toFixed(0)}%) · ${pwr}`;
-          } else {
-            el("monGpuUtil").textContent = "CPU";
-            el("monGpuTemp").textContent = "--";
-            el("monVramBar").style.width = "0%";
-            el("monGpuSub").textContent = m.vram_bytes
-              ? `${m.backend} · VRAM ${fmtSize(m.vram_bytes)}`
-              : "NVIDIA GPU 未検出 / CPU バックエンド";
+          const devices = hw.gpus || (hw.gpu ? [{ index: 0, ...hw.gpu }] : []);
+          const selector = el("monGpuSelect");
+          const ids = devices.map(g => String(g.index));
+          if (selector.dataset.ids !== ids.join(",")) {
+            const previous = selector.value;
+            selector.replaceChildren(...ids.map(id => new Option("GPU " + id, id)));
+            selector.dataset.ids = ids.join(",");
+            if (ids.includes(previous)) selector.value = previous;
+            else if (devices.length) {
+              selector.value = String(devices.reduce((a, b) =>
+                (b.vram_used_bytes ?? 0) > (a.vram_used_bytes ?? 0) ? b : a).index);
+            }
           }
+          selector.disabled = devices.length < 2;
+          const gpu = devices.find(g => String(g.index) === selector.value);
+          el("monDevices").innerHTML = devices.map(g => {
+            const pct = vramPercent(g);
+            const used = g.vram_used_bytes == null ? "--" : fmtSize(g.vram_used_bytes);
+            const total = g.vram_total_bytes == null ? "--" : fmtSize(g.vram_total_bytes);
+            return `<section class="kpi-card">
+              <div class="gpu-heading"><strong>GPU ${g.index}</strong> ${escapeHTML(g.name)}</div>
+              <div class="gpu-readings">
+                <div>使用率<b>${formatReading(g.utilization_percent, " %")}</b></div>
+                <div>消費電力<b>${formatReading(g.power_watts, " W", 1)}</b></div>
+                <div>温度<b>${formatReading(g.temperature_c, " °C")}</b></div>
+              </div>
+              <div class="kpi-head"><span>VRAM　${used} / ${total}</span><span>${formatReading(pct, "%")}</span></div>
+              <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, pct ?? 0)}%"></div></div>
+            </section>`;
+          }).join("") || '<div class="kpi-sub">nvidia-smi から GPU 情報を取得できません。</div>';
+
+          const count = m.offload?.cpu_fallbacks;
+          const rate = count == null ? null : hist.at(-1)?.cpu_fallbacks_per_sec;
+          el("monFallbackRate").textContent = formatReading(rate, " 回/秒", 1);
+          el("monFallbackRate").classList.toggle("warn", rate > 0);
+          el("monFallbackTotal").textContent = count == null ? "オフロード統計なし" : `累計 ${count.toLocaleString()} 回`;
 
           el("monCpuCores").textContent = `${hw.cpu_core_count || 0} threads`;
           el("monCpuUtil").textContent = hw.cpu_usage_percent != null
@@ -2482,7 +2522,7 @@ public enum WebUI {
             el("monCacheHit").textContent = hitPct.toFixed(1) + " %";
             el("monCacheBar").style.width = Math.min(100, hitPct).toFixed(1) + "%";
             el("monCacheSub").textContent =
-              `hit ${m.offload.cache_hits} / miss ${m.offload.cache_misses} / CPU ${m.offload.cpu_fallbacks}`;
+              `hit ${m.offload.cache_hits} / miss ${m.offload.cache_misses}`;
           } else {
             el("monSlabsCount").textContent = m.model ? "Resident" : "Standby";
             el("monCacheHit").textContent = m.model ? "100 %" : "-- %";
@@ -2500,8 +2540,9 @@ public enum WebUI {
           // 3. Legend & SVG Time-Series Charts
           el("legDecode").textContent = liveDecode.toFixed(2);
           el("legPrefill").textContent = prefillTPS.toFixed(1);
-          el("legGpuUtil").textContent = gpu && gpu.utilization_percent != null ? gpu.utilization_percent.toFixed(0) + "%" : "--";
-          el("legGpuPower").textContent = gpu && gpu.power_watts != null ? gpu.power_watts.toFixed(1) + "W" : "--";
+          el("legGpuUtil").textContent = formatReading(gpu?.utilization_percent, "%");
+          el("legGpuVram").textContent = formatReading(vramPercent(gpu), "%");
+          el("legGpuPower").textContent = formatReading(powerPercent(gpu), "%");
           el("legCpuUtil").textContent = hw.cpu_usage_percent != null ? hw.cpu_usage_percent.toFixed(1) + "%" : "--";
           el("legCacheHit").textContent = m.offload ? ((m.offload.hit_rate || 0) * 100).toFixed(1) + "%" : "--";
           el("legDma").textContent = dmaMBs.toFixed(1);
@@ -2512,10 +2553,11 @@ public enum WebUI {
             { color: "#38bdf8", fill: "rgba(56, 189, 248, 0.18)", get: (p) => p.decode_tps },
           ]);
 
-          const powerScale = gpu && gpu.power_limit_watts > 0 ? (100.0 / gpu.power_limit_watts) : 0.5;
-          renderSVGChart("chartGPU", hist, [
-            { color: "#38bdf8", fill: "rgba(56, 189, 248, 0.16)", get: (p) => p.gpu_util },
-            { color: "#fbbf24", fill: null, get: (p) => p.gpu_power, scale: powerScale },
+          const samples = hist.map(p => ({ t: p.t, ...p.gpus?.find(g => g.index === gpu?.index) }));
+          renderSVGChart("chartGPU", samples, [
+            { color: "#38bdf8", fill: "rgba(56, 189, 248, 0.16)", get: g => g.utilization_percent },
+            { color: "#fbbf24", fill: null, get: vramPercent },
+            { color: "#a78bfa", fill: null, get: powerPercent },
           ], 100);
 
           renderSVGChart("chartHybrid", hist, [
@@ -2747,7 +2789,8 @@ public enum WebUI {
           try {
             const res = await fetch("/api/monitor/clear", { method: "POST" });
             if (res.ok) {
-              renderMonitorDashboard(await res.json());
+              lastMonitorData = await res.json();
+              renderMonitorDashboard(lastMonitorData);
               showToast("モニターのグラフ履歴をクリアしました");
             }
           } catch (_) {}
@@ -2765,6 +2808,7 @@ public enum WebUI {
             refreshDshConfig(),
           ]);
           resetMonitorPolling();
+          if (location.hash === "#monitor") switchTab("monitor");
           setInterval(() => {
             refreshStatusAndMetrics();
             if (el("tab-models").classList.contains("active")) {
