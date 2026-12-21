@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# amatsubame ワンコマンドインストーラー（Linux / macOS）
+# - リリースビルドして ~/.local/bin/amatsubame と SPIR-V シェーダーバンドルを配置する
+# - Linux デスクトップ環境ではアプリランチャー（.desktop + SVG アイコン）を登録する
+# - 既存 CLI（inspect / run / bench / serve / dsh-config）と Studio Web アプリ（app）の両方を即座に利用可能にする
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+INSTALL_BIN_DIR="${AMATSUBAME_INSTALL_DIR:-$HOME/.local/bin}"
+MODELS_DIR=""
+EXPOSE_LAN=0
+SKIP_BUILD=0
+UNINSTALL=0
+UPDATE_PATH=0
+PORT=8080
+
+usage() {
+  cat <<'EOF'
+Usage: Scripts/install.sh [options]
+
+Options:
+  --prefix <dir>      実行ファイルとシェーダーバンドルの配置先 (既定: ~/.local/bin)
+  --models-dir <dir>  デスクトップランチャー起動時にスキャンするモデルディレクトリ
+  --port <port>       デスクトップランチャーの待ち受けポート (既定: 8080)
+  --lan               デスクトップランチャーで --host 0.0.0.0（他 PC から OpenAI API 共有）を有効化
+  --update-path       ~/.bashrc に ~/.local/bin の PATH 設定を追記
+  --skip-build        既にビルド済みの release バイナリをそのまま配置
+  --uninstall         インストール済みのバイナリ・バンドル・デスクトップランチャーを削除
+  -h, --help          このヘルプを表示
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --prefix)
+      INSTALL_BIN_DIR="$2"
+      shift 2
+      ;;
+    --models-dir)
+      MODELS_DIR="$2"
+      shift 2
+      ;;
+    --port)
+      PORT="$2"
+      shift 2
+      ;;
+    --lan)
+      EXPOSE_LAN=1
+      shift
+      ;;
+    --update-path)
+      UPDATE_PATH=1
+      shift
+      ;;
+    --skip-build)
+      SKIP_BUILD=1
+      shift
+      ;;
+    --uninstall)
+      UNINSTALL=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown option '$1'" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+DESKTOP_FILE="${DESKTOP_DIR}/amatsubame-studio.desktop"
+ICON_FILE="${ICON_DIR}/amatsubame.svg"
+
+if [[ "${UNINSTALL}" -eq 1 ]]; then
+  echo "amatsubame をアンインストールしています..."
+  rm -f "${INSTALL_BIN_DIR}/amatsubame"
+  rm -rf "${INSTALL_BIN_DIR}/amatsubame_AmatsubameVulkan.bundle"
+  rm -rf "${INSTALL_BIN_DIR}/amatsubame_AmatsubameVulkan.resources"
+  rm -f "${DESKTOP_FILE}" "${ICON_FILE}"
+  echo "完了しました（~/.amatsubame 配下の設定・モデルファイルは保持されています）。"
+  exit 0
+fi
+
+# swiftly がユーザー領域にある場合は自動的に PATH へ読み込む
+if ! command -v swift >/dev/null 2>&1; then
+  if [[ -f "${SWIFTLY_HOME_DIR:-$HOME/.local/share/swiftly}/env.sh" ]]; then
+    # shellcheck disable=SC1090
+    source "${SWIFTLY_HOME_DIR:-$HOME/.local/share/swiftly}/env.sh"
+  elif [[ -d "$HOME/.local/share/swiftly/bin" ]]; then
+    export PATH="$HOME/.local/share/swiftly/bin:$PATH"
+  fi
+fi
+
+if ! command -v swift >/dev/null 2>&1; then
+  echo "error: 'swift' コマンドが見つかりません。docs/setup.md の手順で Swift 6.4 を導入してください。" >&2
+  exit 1
+fi
+
+cd "${REPO_ROOT}"
+
+if [[ "${SKIP_BUILD}" -eq 0 ]]; then
+  echo "[1/3] amatsubame をリリースビルドしています (swift build -c release)..."
+  swift build -c release
+fi
+
+BIN_PATH="$(swift build -c release --show-bin-path)"
+BUILT_BIN="${BIN_PATH}/amatsubame"
+if [[ ! -x "${BUILT_BIN}" ]]; then
+  echo "error: リリースバイナリが見つかりません: ${BUILT_BIN}" >&2
+  exit 1
+fi
+
+echo "[2/3] バイナリと Vulkan シェーダーバンドルを ${INSTALL_BIN_DIR} へ配置しています..."
+mkdir -p "${INSTALL_BIN_DIR}"
+install -m 755 "${BUILT_BIN}" "${INSTALL_BIN_DIR}/amatsubame"
+
+# SwiftPM バージョン差（.bundle / .resources）の両方に対応する。
+for bundle_name in "amatsubame_AmatsubameVulkan.bundle" "amatsubame_AmatsubameVulkan.resources"; do
+  if [[ -d "${BIN_PATH}/${bundle_name}" ]]; then
+    rm -rf "${INSTALL_BIN_DIR}/${bundle_name}"
+    cp -R "${BIN_PATH}/${bundle_name}" "${INSTALL_BIN_DIR}/${bundle_name}"
+  fi
+done
+
+if [[ "$(uname -s)" == "Linux" ]]; then
+  echo "[3/3] Linux デスクトップランチャー (amatsubame Studio) を登録しています..."
+  mkdir -p "${DESKTOP_DIR}" "${ICON_DIR}"
+
+  cat > "${ICON_FILE}" <<'EOF'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1220"/>
+      <stop offset="100%" stop-color="#172554"/>
+    </linearGradient>
+    <linearGradient id="wing" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#bg)"/>
+  <path d="M22 78 C44 36, 76 26, 108 32 C84 48, 72 62, 62 84 C54 72, 40 72, 22 78 Z" fill="url(#wing)"/>
+  <path d="M56 76 C70 72, 86 78, 104 94 C82 92, 68 92, 52 96 Z" fill="#38bdf8" opacity="0.85"/>
+  <circle cx="88" cy="44" r="4" fill="#0b1220"/>
+</svg>
+EOF
+
+  HOST_ARG="127.0.0.1"
+  if [[ "${EXPOSE_LAN}" -eq 1 ]]; then
+    HOST_ARG="0.0.0.0"
+  fi
+  EXEC_CMD="${INSTALL_BIN_DIR}/amatsubame app --host ${HOST_ARG} --port ${PORT}"
+  if [[ -n "${MODELS_DIR}" ]]; then
+    EXEC_CMD="${EXEC_CMD} --models-dir ${MODELS_DIR}"
+  fi
+
+  cat > "${DESKTOP_FILE}" <<EOF
+[Desktop Entry]
+Type=Application
+Name=amatsubame Studio
+Comment=Local Qwen4 LLM Inference Studio & OpenAI-compatible Server
+Exec=${EXEC_CMD}
+Icon=amatsubame
+Terminal=true
+Categories=Development;Utility;Science;
+StartupNotify=false
+EOF
+  chmod 644 "${DESKTOP_FILE}"
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "${DESKTOP_DIR}" >/dev/null 2>&1 || true
+  fi
+else
+  echo "[3/3] インストール完了"
+fi
+
+if [[ "${UPDATE_PATH}" -eq 1 ]] && [[ -f "$HOME/.bashrc" ]]; then
+  if ! grep -q "${INSTALL_BIN_DIR}" "$HOME/.bashrc"; then
+    echo "export PATH=\"${INSTALL_BIN_DIR}:\$PATH\"" >> "$HOME/.bashrc"
+    echo "~/.bashrc に PATH を追記しました。"
+  fi
+fi
+
+echo ""
+echo "amatsubame のインストールが完了しました！"
+echo "  バイナリ: ${INSTALL_BIN_DIR}/amatsubame"
+if [[ "$(uname -s)" == "Linux" ]]; then
+  echo "  ランチャー: ${DESKTOP_FILE}"
+fi
+if [[ ":${PATH}:" != *":${INSTALL_BIN_DIR}:"* ]]; then
+  echo ""
+  echo "※ PATH に ${INSTALL_BIN_DIR} を追加してください:"
+  echo "  export PATH=\"${INSTALL_BIN_DIR}:\$PATH\""
+fi
+echo ""
+echo "使い方:"
+echo "  amatsubame app                             # Studio UI をブラウザで起動（モデル管理・DL・チャット）"
+echo "  amatsubame serve --host 0.0.0.0            # 他 PC からも使える OpenAI 互換サーバーとして起動"
+echo "  amatsubame dsh-config                      # DeepSeek ハーネス (dsh) 設定 YAML を出力"

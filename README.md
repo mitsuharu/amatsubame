@@ -1,23 +1,79 @@
 # amatsubame
 
-Swift 6.x で一から設計・開発する、クロスプラットフォーム対応のローカル LLM 推論エンジンです。
-最初のターゲットモデルは **`Qwen4-35B-A3B`**（テキスト推論優先）とし、**64 GB RAM + 12 GB VRAM（RTX 4070）** クラスのコンシューマ環境で快適に動かすための階層オフロードと Vulkan Compute バックエンドを独自設計します。
+Swift 6.x で一から設計・開発する、クロスプラットフォーム対応のローカル LLM 推論エンジン 兼 Studio アプリです。
+最初のターゲットモデルは **`Qwen4-35B-A3B`**（テキスト推論優先）とし、**64 GB RAM + 12 GB VRAM（RTX 4070）** クラスのコンシューマ環境で高速に動かすための階層オフロード・AVX2 SIMD ハイブリッド MoE・Vulkan Compute バックエンド（`dp4a` / Subgroup / 結合射影融合）を独自実装しています。
 
-あわせて、LLM 推論エンジンの内部構造（量子化、Hybrid Attention、Hyper-Connections、MoE、Engram/PLE オフロード、GPU カーネル、OpenAI 互換ストリーミング API）を実装しながら学べる教材（`docs/learn/`）として整備します。
+あわせて、LLM 推論エンジンの内部構造（量子化、Hybrid Attention、Hyper-Connections、MoE、Engram/PLE オフロード、GPU カーネル、OpenAI 互換ストリーミング API・ツール呼び出し）を実装しながら学べる教材（`docs/learn/`）として整備しています。
+
+## amatsubame Studio（ブラウザアプリ UI）
+
+モデルパスを指定せずに起動でき、ブラウザ上で **モデルの検索・ダウンロード（Hugging Face）・動的読み込み／アンロード・推論パラメータ設定・リアルタイムチャット・DeepSeek ハーネス（`dsh`）設定コピー** まで完結します。既存の CLI と他 PC から接続できる OpenAI 互換ローカルサーバー機能もそのまま維持しています。
+
+![amatsubame Studio チャット画面](docs/images/studio-chat.png)
+
+<details>
+<summary>モデル管理・Hugging Face ダウンロード画面 / エンジン・API・dsh 設定画面を見る</summary>
+
+![amatsubame Studio モデル管理・DL 画面](docs/images/studio-models.png)
+
+![amatsubame Studio エンジン・API / dsh 設定画面](docs/images/studio-settings.png)
+
+</details>
 
 ## 主な特徴
 
 - **Swift 6.x クロスプラットフォーム**: Linux（Ubuntu 26.04 LTS）・Windows を主対象、macOS 任意対応（将来 `MetalBackend` を差し替え可能）。
-- **抽象化された演算バックエンド（`ComputeBackend`）**:
-  - 参照実装の `CPUBackend`（F32 / BF16 / FP16 / GGML `Q8_0`・`Q4_K`・`Q5_K`・`Q6_K`・`IQ4_NL` 対応）
-  - 主軸の `VulkanBackend`（起動時 Capability 判定で、標準 Compute Shader → `VK_KHR_cooperative_matrix` / FP8 → 将来の FP4 経路へ自動切替）
+- **高速 Vulkan + AVX2 ハイブリッド推論エンジン**:
+  - `VulkanBackend`: GPU 常駐 KV/SSM・ハードウェア `dp4a` 量子化行列積・4-warp 高占有率 GEMV・GGUF 結合射影ゼロコピー共有・VRAM アリーナ自動スラブ配置・GPU/CPU 非同期オーバーラップ。
+  - RTX 4070（12 GB VRAM）+ Ryzen 7 5700X（64 GB RAM）での `Qwen4-35B-A3B-UD-Q4_K_M` 実測: **`pp64 = 152.79 tok/s`**、**`tg16 = 37.1〜38.5 tok/s`**（単発ピーク `45.0 tok/s`）。
 - **Qwen4 固有構造へのネイティブ対応**:
-  - 4 ストリーム Hyper-Connections（`hc_count=4`）
-  - Hybrid Attention 40 層（GatedDeltaNet 線形アテンション 30 層 + Qwen Sparse Attention 10 層）
-  - 256 エキスパート MoE（Top-8 + Sigmoid ゲート付き Shared Expert）
-  - Layer 1 の Engram / PLE（約 20.5B）のゼロ VRAM（RAM / mmap）オフロード
-  - Safetensors（Tiny Qwen4 / 公式モデル）＋ Qwen4 限定 GGUF v3 ローダー（`unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_XL` 対応）
-- **CLI ファースト + OpenAI 互換サーバー**: `inspect` / `run` / `serve` / `bench` を順次実装。
+  - 4 ストリーム Hyper-Connections（`hc_count=4`）、Hybrid Attention 40 層（GatedDeltaNet 30 層 + Qwen Sparse Attention 10 層）、256 エキスパート MoE（Top-8 + Shared Expert）、Engram / PLE ゼロ VRAM オフロード、MTP 投機的デコード、GGUF v3（`Q8_0` / `Q4_K` / `Q5_K` / `Q6_K` / `IQ4_NL` / `IQ4_XS`）＆ Safetensors 対応。
+- **DeepSeek ハーネス（`dsh`）完全互換 OpenAI API サーバー**:
+  - `/v1/models`、`/v1/chat/completions`（SSE ストリーミング・`reasoning_content`・OpenAI `tools` / `tool_calls` / `role: "tool"` / `tool_call_id` 順序整列・マルチターン履歴再生）、`GET /api/harness/dsh-config`、`amatsubame dsh-config`。
+- **Studio Web アプリ & ワンコマンド導入**:
+  - `amatsubame app` で待機起動＋ブラウザ自動起動。`Scripts/install.sh`（Linux/macOS）および `Scripts/install.ps1`（Windows）で CLI とデスクトップランチャーを一括導入可能。
+
+## かんたん導入（ワンコマンドインストール）
+
+Swift 6.4 と Vulkan 開発パッケージ（下記「開発環境の構築」参照）を用意したうえで、リポジトリ直下で実行します。
+
+### Linux / macOS
+
+```sh
+./Scripts/install.sh --update-path
+# 既存のモデルフォルダを最初から登録したい場合:
+./Scripts/install.sh --models-dir /mnt/data/llm-models --update-path
+# 他 PC からも接続できる LAN 共有モードでランチャー登録したい場合:
+./Scripts/install.sh --models-dir /mnt/data/llm-models --lan --update-path
+```
+
+インストール後は、Ubuntu のアプリケーションメニューから **「amatsubame Studio」** を起動するか、ターミナルから次を実行します。
+
+```sh
+amatsubame app                                  # Studio UI をブラウザで開く（モデル未指定で OK）
+amatsubame serve --host 0.0.0.0 --port 8080     # 他 PC からも接続可能な LAN OpenAI API サーバー起動
+amatsubame dsh-config --host 127.0.0.1 --port 8080  # DeepSeek ハーネス (~/.dsh/settings.yaml) 設定を出力
+```
+
+### Windows (PowerShell)
+
+```powershell
+.\Scripts\install.ps1
+# モデルディレクトリ指定・LAN 公開を有効にする場合:
+.\Scripts\install.ps1 -ModelsDir "D:\llm-models" -Lan
+```
+
+スタートメニューに **「amatsubame Studio」** ショートカットが作成され、新しいターミナルから `amatsubame` コマンドが利用可能になります。
+
+## DeepSeek ハーネス（`dsh`）との連携
+
+1. `amatsubame app` または `amatsubame serve --host 0.0.0.0` を起動し、Studio UI（または起動引数）で `Qwen4-35B-A3B-UD-Q4_K_M` を読み込みます。
+2. Studio UI の **「エンジン・API / dsh」** タブから YAML をコピーするか、`amatsubame dsh-config` を実行して `~/.dsh/settings.yaml` に追記します。
+3. 環境変数を設定して `dsh` を起動します（ローカルサーバーのため任意のキー値で動作します）。
+
+```sh
+export AMATSUBAME_API_KEY=local
+```
 
 ## 開発環境の構築（導入ガイド）
 
@@ -93,7 +149,7 @@ glslc --version
 2. **Swift 6.4.x for Windows** を公式インストーラまたは `winget install Swift.Toolchain` で導入。
 3. **LunarG Vulkan SDK** を導入し、`VULKAN_SDK` と `glslc.exe` が PATH に通っていることを確認。
 
-## クイックスタート（ビルド・テスト・実行）
+## CLI クイックスタート（ビルド・テスト・実行）
 
 ```sh
 # ビルド（デバッグ / リリース）
@@ -106,27 +162,25 @@ swift test
 # フォーマット検証
 swift format lint --strict --recursive Sources Tests
 
-# Tiny Qwen4 フィクスチャの検査・推論・ベンチマーク・OpenAI 互換 API サーバー（CPU / Vulkan）
-swift run amatsubame inspect Tests/AmatsubameModelTests/Fixtures/tiny-qwen4
-swift run amatsubame run Tests/AmatsubameModelTests/Fixtures/tiny-qwen4 --tokens "1,17,42,7,128,2,19,88" --max-tokens 4
-swift run amatsubame run Tests/AmatsubameModelTests/Fixtures/tiny-qwen4 --backend vulkan --tokens "1,17,42,7,128,2,19,88" --max-tokens 4
-swift run amatsubame run Tests/AmatsubameModelTests/Fixtures/tiny-qwen4 --backend vulkan --tokens "1,17,42,7,128,2,19,88" --max-tokens 4 --speculative --draft-tokens 3
-swift run amatsubame bench Tests/AmatsubameModelTests/Fixtures/tiny-qwen4 --backend vulkan --offload-slabs 4 --kv-precision q8 --prompt-tokens 8 --decode-tokens 8
-swift run amatsubame serve Tests/AmatsubameModelTests/Fixtures/tiny-qwen4 --backend vulkan --kv-precision q8 --port 8080
-# ブラウザで http://127.0.0.1:8080/ を開くとチャット & メトリクス Web GUI が利用できます
+# Studio アプリ待機起動（モデル管理・Hugging Face ダウンロード・チャット）
+swift run amatsubame app --models-dir /mnt/data/llm-models
 
-# 実 GGUF モデル（--ple Engram 併用）の検査例
-swift run amatsubame inspect /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
-  --ple /path/to/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file
+# モデル指定で OpenAI 互換 API サーバー起動（LAN 公開例）
+swift run amatsubame serve /mnt/data/llm-models/Qwen4-35B-A3B-UD-Q4_K_M --host 0.0.0.0 --port 8080
+
+# CLI 単発推論・ベンチマーク・モデル検査
+swift run amatsubame inspect /mnt/data/llm-models/Qwen4-35B-A3B-UD-Q4_K_M
+swift run amatsubame run /mnt/data/llm-models/Qwen4-35B-A3B-UD-Q4_K_M --backend auto --prompt "こんにちは！" --max-tokens 128
+swift run amatsubame bench /mnt/data/llm-models/Qwen4-35B-A3B-UD-Q4_K_M --backend auto --prompt-tokens 64 --decode-tokens 16
 ```
 
 ## ドキュメント・学習教材
 
 - [docs/setup.md](docs/setup.md): 開発環境構築・必要パッケージ一覧とトラブルシューティング
 - [docs/architecture.md](docs/architecture.md): アーキテクチャ設計、`Qwen4-35B-A3B` 実仕様、`ComputeBackend`・`VulkanBackend`・3 階層オフロード設計
-- [docs/roadmap.md](docs/roadmap.md): PR 分割ロードマップ（PR #1〜#25+）と推奨モデル区分
+- [docs/roadmap.md](docs/roadmap.md): PR 分割ロードマップ（PR #1〜#33 + 将来の高速化アイデア集）
 - [AGENTS.md](AGENTS.md): 開発ルール（Git / PR / CI / テスト / モデル使い分け方針）
-- `docs/learn/`: PR と同期した技術解説シリーズ（`00-engine-overview.md` 〜 `23-minimal-web-gui-and-telemetry.md`）
+- `docs/learn/`: PR と同期した技術解説シリーズ（`00-engine-overview.md` 〜 `31-studio-webui-and-model-manager.md`）
 
 ## ライセンス
 

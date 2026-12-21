@@ -97,8 +97,8 @@
 | PR | 状態 | タイトル / 目的 | 主な成果物 | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
 | **PR #31** | 完了 | **DeepSeek ハーネス（`dsh`）完全互換 & ツール呼び出し対応** | OpenAI `tools` / `tool_choice` / `tool_calls`（ストリーミング・非ストリーミング両対応）、`role: "tool"` / `tool_call_id` 順序整列、`content: null`・配列コンテンツ・`reasoning_content` 履歴再生、Qwen4 `<tool_call>` ストリームパーサ、`amatsubame dsh-config` と `GET /api/harness/dsh-config` | `30-deepseek-harness-and-tool-calling.md` | **Neon** |
-| **PR #32** | 進行中 | **Studio Web アプリ UI・モデルダウンロード＆動的読み込み・設定管理** | モデル未指定での待機起動（`amatsubame serve` / `amatsubame app --open`）、ローカルモデル一覧・Hugging Face GGUF 検索＆進捗付きダウンロード・動的 Load/Unload/切替、エンジン/サンプリング設定永続化（`~/.amatsubame/config.json`）、LAN OpenAI API & `dsh` YAML ワンクリックコピー（スクリーンショット添付必須） | `31-studio-webui-and-model-manager.md` | **Neon**（UI 細部は標準） |
-| **PR #33** | 予定 | **ワンコマンドインストーラー & デスクトップランチャー（Linux / Windows）** | `Scripts/install.sh` / `Scripts/install.ps1`、Linux `.desktop` アプリランチャー（`amatsubame app --open`）、`PATH` 自動設定、README / `docs/setup.md` 更新 | — | 標準/軽量 |
+| **PR #32** | 完了 | **Studio Web アプリ UI・モデルダウンロード＆動的読み込み・設定管理** | モデル未指定での待機起動（`amatsubame serve` / `amatsubame app --open`）、ローカルモデル一覧・Hugging Face GGUF 検索＆進捗付きダウンロード・動的 Load/Unload/切替、エンジン/サンプリング設定永続化（`~/.amatsubame/config.json`）、LAN OpenAI API & `dsh` YAML ワンクリックコピー（スクリーンショット添付必須） | `31-studio-webui-and-model-manager.md` | **Neon**（UI 細部は標準） |
+| **PR #33** | 完了 | **ワンコマンドインストーラー & デスクトップランチャー（Linux / Windows）** | `Scripts/install.sh` / `Scripts/install.ps1`、Linux `.desktop` アプリランチャー（`amatsubame app --open`）、`PATH` 自動設定、README / `docs/setup.md` 更新 | — | 標準/軽量 |
 
 ---
 
