@@ -195,6 +195,8 @@ public struct ServerMetricsSnapshot: Sendable, Codable, Equatable {
 // MARK: - リアルタイムモニター時系列ポイント & スナップショット
 
 public struct MonitorSamplePoint: Sendable, Codable, Equatable {
+  public let gpus: [GPUHardwareMetrics]
+  public let cpuFallbacksPerSecond: Double?
   public let timestampEpochSec: Int
   public let phase: String
   public let decodeTokensPerSec: Double
@@ -215,6 +217,8 @@ public struct MonitorSamplePoint: Sendable, Codable, Equatable {
     case decodeTokensPerSec = "decode_tps"
     case prefillTokensPerSec = "prefill_tps"
     case gpuUtilPercent = "gpu_util"
+    case gpus
+    case cpuFallbacksPerSecond = "cpu_fallbacks_per_sec"
     case gpuTempC = "gpu_temp"
     case gpuPowerWatts = "gpu_power"
     case vramUsedMiB = "vram_used_mib"
@@ -238,8 +242,12 @@ public struct MonitorSamplePoint: Sendable, Codable, Equatable {
     ramUsedGiB: Double?,
     rssGiB: Double?,
     cacheHitRatePercent: Double?,
-    dmaMBPerSec: Double
+    dmaMBPerSec: Double,
+    gpus: [GPUHardwareMetrics] = [],
+    cpuFallbacksPerSecond: Double? = nil
   ) {
+    self.gpus = gpus
+    self.cpuFallbacksPerSecond = cpuFallbacksPerSecond
     self.timestampEpochSec = timestampEpochSec
     self.phase = phase
     self.decodeTokensPerSec = decodeTokensPerSec
@@ -290,6 +298,13 @@ public final class MonitorHistoryRecorder: @unchecked Sendable {
   private var lastUptime: TimeInterval = 0
   private var lastDMABytes: UInt64 = 0
   private var lastDMAMBPerSec: Double = 0
+  private var lastFallbacks: UInt64?
+  private var lastModel: String?
+
+  static func fallbackRate(previous: UInt64?, current: UInt64?, elapsed: Double) -> Double? {
+    guard let previous, let current, current >= previous, elapsed > 0 else { return nil }
+    return Double(current - previous) / elapsed
+  }
 
   public init(maxPoints: Int = 120) {
     self.maxPoints = max(10, maxPoints)
@@ -298,6 +313,7 @@ public final class MonitorHistoryRecorder: @unchecked Sendable {
   public func clear() {
     lock.lock()
     points.removeAll(keepingCapacity: true)
+    lastFallbacks = nil
     lastDMAMBPerSec = 0
     lock.unlock()
   }
@@ -329,6 +345,11 @@ public final class MonitorHistoryRecorder: @unchecked Sendable {
 
     let shouldAppend = points.isEmpty || dt >= 0.75
     if shouldAppend {
+      let count = metrics.offload?.cpuFallbacks
+      let rate = Self.fallbackRate(
+        previous: lastModel == metrics.model ? lastFallbacks : nil, current: count, elapsed: dt)
+      lastFallbacks = count
+      lastModel = metrics.model
       lastUptime = now
       let activeDecodeTPS =
         metrics.isGenerating
@@ -347,7 +368,9 @@ public final class MonitorHistoryRecorder: @unchecked Sendable {
         ramUsedGiB: hardware.ramUsedBytes.map { Double($0) / (1024.0 * 1024.0 * 1024.0) },
         rssGiB: hardware.processRSSBytes.map { Double($0) / (1024.0 * 1024.0 * 1024.0) },
         cacheHitRatePercent: metrics.offload.map { $0.hitRate * 100.0 },
-        dmaMBPerSec: dmaMBs
+        dmaMBPerSec: dmaMBs,
+        gpus: hardware.gpus,
+        cpuFallbacksPerSecond: rate
       )
       points.append(point)
       if points.count > maxPoints {

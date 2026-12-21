@@ -3,6 +3,7 @@ import Foundation
 
 // リアルタイムパフォーマンスモニター向けの GPU / CPU / RAM ハードウェアメトリクス。
 public struct GPUHardwareMetrics: Sendable, Codable, Equatable {
+  public let index: Int?
   public let name: String
   public let utilizationPercent: Double?
   public let vramUsedBytes: UInt64?
@@ -12,7 +13,7 @@ public struct GPUHardwareMetrics: Sendable, Codable, Equatable {
   public let powerLimitWatts: Double?
 
   enum CodingKeys: String, CodingKey {
-    case name
+    case name, index
     case utilizationPercent = "utilization_percent"
     case vramUsedBytes = "vram_used_bytes"
     case vramTotalBytes = "vram_total_bytes"
@@ -23,6 +24,7 @@ public struct GPUHardwareMetrics: Sendable, Codable, Equatable {
 
   public init(
     name: String,
+    index: Int? = nil,
     utilizationPercent: Double? = nil,
     vramUsedBytes: UInt64? = nil,
     vramTotalBytes: UInt64? = nil,
@@ -31,6 +33,7 @@ public struct GPUHardwareMetrics: Sendable, Codable, Equatable {
     powerLimitWatts: Double? = nil
   ) {
     self.name = name
+    self.index = index
     self.utilizationPercent = utilizationPercent
     self.vramUsedBytes = vramUsedBytes
     self.vramTotalBytes = vramTotalBytes
@@ -47,6 +50,7 @@ public struct SystemHardwareSnapshot: Sendable, Codable, Equatable {
   public let ramTotalBytes: UInt64
   public let processRSSBytes: UInt64?
   public let gpu: GPUHardwareMetrics?
+  public let gpus: [GPUHardwareMetrics]
 
   enum CodingKeys: String, CodingKey {
     case cpuUsagePercent = "cpu_usage_percent"
@@ -54,7 +58,7 @@ public struct SystemHardwareSnapshot: Sendable, Codable, Equatable {
     case ramUsedBytes = "ram_used_bytes"
     case ramTotalBytes = "ram_total_bytes"
     case processRSSBytes = "process_rss_bytes"
-    case gpu
+    case gpu, gpus
   }
 
   public init(
@@ -63,14 +67,16 @@ public struct SystemHardwareSnapshot: Sendable, Codable, Equatable {
     ramUsedBytes: UInt64? = nil,
     ramTotalBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
     processRSSBytes: UInt64? = nil,
-    gpu: GPUHardwareMetrics? = nil
+    gpu: GPUHardwareMetrics? = nil,
+    gpus: [GPUHardwareMetrics] = []
   ) {
     self.cpuUsagePercent = cpuUsagePercent
     self.cpuCoreCount = cpuCoreCount
     self.ramUsedBytes = ramUsedBytes
     self.ramTotalBytes = ramTotalBytes
     self.processRSSBytes = processRSSBytes
-    self.gpu = gpu
+    self.gpus = gpus.isEmpty ? [gpu].compactMap { $0 } : gpus
+    self.gpu = self.gpus.first
   }
 }
 
@@ -122,12 +128,7 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
       }
     #endif
 
-    let gpu: GPUHardwareMetrics?
-    if let smiPath {
-      gpu = Self.queryNvidiaSmi(executablePath: smiPath)
-    } else {
-      gpu = nil
-    }
+    let gpus = smiPath.map { Self.queryNvidiaSmi(executablePath: $0) } ?? []
 
     let snapshot = SystemHardwareSnapshot(
       cpuUsagePercent: cpuPercent,
@@ -135,7 +136,7 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
       ramUsedBytes: ramUsed,
       ramTotalBytes: ramTotal,
       processRSSBytes: ModelBenchmark.readHostRSSBytes(),
-      gpu: gpu
+      gpus: gpus
     )
 
     lock.lock()
@@ -149,23 +150,37 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
   // MARK: - テスト可能な純粋パーサ群
 
   public static func parseNvidiaSmiCSV(_ output: String) -> GPUHardwareMetrics? {
-    guard
-      let firstLine = output.split(whereSeparator: \.isNewline)
-        .map({ $0.trimmingCharacters(in: .whitespaces) })
-        .first(where: { !$0.isEmpty })
-    else {
-      return nil
+    parseNvidiaDevices(output).first
+  }
+
+  public static func parseNvidiaDevices(_ output: String) -> [GPUHardwareMetrics] {
+    output.split(whereSeparator: \.isNewline).enumerated().compactMap { offset, line in
+      parseDevice(line, offset: offset)
     }
-    let cols = firstLine.split(separator: ",").map {
+  }
+
+  private static func parseDevice(_ line: Substring, offset: Int) -> GPUHardwareMetrics? {
+    var cols = line.split(separator: ",", omittingEmptySubsequences: false).map {
       $0.trimmingCharacters(in: .whitespaces)
     }
-    guard cols.count >= 4 else { return nil }
+    // 旧形式は番号なしの 7 列。デバイス名が同じでも番号で区別する。
+    let index: Int
+    if cols.count == 8 {
+      guard let id = Int(cols.removeFirst()), id >= 0 else { return nil }
+      index = id
+    } else if cols.count == 7, Int(cols[0]) == nil {
+      index = offset
+    } else {
+      return nil
+    }
+    guard !cols[0].isEmpty else { return nil }
 
     func parseDouble(_ idx: Int) -> Double? {
       guard idx < cols.count else { return nil }
       let v = cols[idx]
       if v.isEmpty || v.uppercased() == "N/A" || v.contains("Not Supported") { return nil }
-      return Double(v)
+      guard let value = Double(v), value.isFinite, value >= 0 else { return nil }
+      return value
     }
 
     let name = cols[0]
@@ -178,9 +193,10 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
 
     return GPUHardwareMetrics(
       name: name,
+      index: index,
       utilizationPercent: util,
-      vramUsedBytes: memUsedMiB.map { UInt64($0 * 1024.0 * 1024.0) },
-      vramTotalBytes: memTotalMiB.map { UInt64($0 * 1024.0 * 1024.0) },
+      vramUsedBytes: memUsedMiB.flatMap { UInt64(exactly: $0 * 1024.0 * 1024.0) },
+      vramTotalBytes: memTotalMiB.flatMap { UInt64(exactly: $0 * 1024.0 * 1024.0) },
       temperatureC: temp,
       powerWatts: power,
       powerLimitWatts: powerLimit
@@ -256,25 +272,26 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
     return nil
   }
 
-  private static func queryNvidiaSmi(executablePath: String) -> GPUHardwareMetrics? {
+  private static func queryNvidiaSmi(executablePath: String) -> [GPUHardwareMetrics] {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executablePath)
     process.arguments = [
-      "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit",
+      "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit",
       "--format=csv,noheader,nounits",
     ]
     let outPipe = Pipe()
     process.standardOutput = outPipe
-    process.standardError = Pipe()
+    process.standardError = FileHandle.nullDevice
     do {
       try process.run()
-      process.waitUntilExit()
-      guard process.terminationStatus == 0 else { return nil }
       let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-      guard let text = String(data: data, encoding: .utf8) else { return nil }
-      return parseNvidiaSmiCSV(text)
+      process.waitUntilExit()
+      guard process.terminationStatus == 0, let text = String(data: data, encoding: .utf8) else {
+        return []
+      }
+      return parseNvidiaDevices(text)
     } catch {
-      return nil
+      return []
     }
   }
 }

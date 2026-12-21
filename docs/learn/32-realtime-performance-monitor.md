@@ -26,7 +26,9 @@ PR #35 では `Qwen4ChatEngine` の生成ループ内で次の状態を 1 トー
 GPU や CPU の監視自体が推論の足を引っ張らないよう、次の工夫を入れています。
 
 1. **0.8 秒 TTL キャッシュ**: 複数のブラウザタブから同時ポーリングされても、`/proc/stat`・`/proc/meminfo`・`nvidia-smi` の呼び出しは最大 1 回/秒程度に抑えます。
-2. **軽量 1 ラインクエリ**: NVIDIA GPU 環境では `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits` を使い、数 ms で使用率・VRAM・温度・消費電力を取得します。`nvidia-smi` が無い環境（CPU 専用機 / macOS / CI）では初回チェック後に即座にスキップします。
+2. **GPU の一括取得**では `nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits` の全行を読みます。同名のカードを区別するため、`/api/monitor` の `hardware.gpus` と `history[].gpus` は GPU 番号で対応付けます。従来の `hardware.gpu` は先頭のカードです。取得できない項目は欠損として扱います。
+
+   CPU フォールバックの発生頻度は累計回数の差を単調時計の経過秒数で割ります。GPU 別ではなくモデル単位の統計です。初回、履歴クリア、モデル変更、カウンター減少時には差分を出しません。
 3. **PCIe DMA 瞬時帯域の算出**: `MonitorHistoryRecorder` が `OffloadStats.bytesTransferredToVRAM` の前回サンプルとの差分を時間差 `dt` で割り、`MB/s` の転送スパイク（ウォームアップ期のホットエキスパート読み込みなど）を時系列グラフ化します。
 
 ---

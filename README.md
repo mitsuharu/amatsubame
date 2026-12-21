@@ -15,10 +15,14 @@ Swift 6.x で一から設計・開発する、クロスプラットフォーム�
 
 ![amatsubame Studio チャット画面](docs/images/studio-chat.png)
 
+**モニター**（`http://127.0.0.1:8080/#monitor`）では、`nvidia-smi` の GPU 番号ごとに使用率、VRAM 使用量と容量、消費電力、温度を表示します。数値は他のアプリも含む GPU 全体の値です。グラフは初回に VRAM 使用量が最大の GPU を選び、番号を切り替えると使用率・VRAM 使用率・電力上限に対する割合を確認できます。グラフの選択は推論先を変更しません。
+
+**CPU フォールバック**は、MoE Expert の処理を CPU に振り分けた累計回数と直近のサンプル間の毎秒回数です。最初の計測や統計が取得できない項目は `--` と表示します。推論速度と合わせて確認してください。
+
 <details>
 <summary>モニター画面 / モデル管理・ダウンロード画面 / エンジン・ハーネス設定画面を見る</summary>
 
-![amatsubame Studio パフォーマンスモニター画面](docs/images/studio-monitor.png)
+![amatsubame Studio パフォーマンスモニター画面](docs/images/studio-multi-gpu.png)
 
 ![amatsubame Studio モデル管理・DL 画面](docs/images/studio-models.png)
 
