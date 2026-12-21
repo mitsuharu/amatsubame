@@ -188,9 +188,8 @@ elif ! command -v swift >/dev/null 2>&1; then
   exit 1
 fi
 
-REVISION=""
+REVISION="$(git rev-parse HEAD 2>/dev/null || true)"
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
-  REVISION="$(git rev-parse HEAD 2>/dev/null || true)"
   echo "[1/3] amatsubame をリリースビルドしています (swift build -c release)..."
   swift build -c release
 fi
@@ -258,7 +257,9 @@ else
   echo "[3/3] インストール完了"
 fi
 
-printf '%s\n' "${REVISION}" > "${INSTALL_BIN_DIR}/amatsubame.commit"
+if [[ "${REVISION}" =~ ^[0-9a-f]{40}$ ]]; then
+  printf '%s\n' "${REVISION}" > "${INSTALL_BIN_DIR}/amatsubame.commit"
+fi
 
 # 今後の `amatsubame update` 用にインストール情報を保存する
 mkdir -p "${META_DIR}"

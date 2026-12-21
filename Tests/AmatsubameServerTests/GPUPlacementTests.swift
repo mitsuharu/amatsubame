@@ -50,4 +50,20 @@ struct GPUPlacementTests {
     #expect(plan(1, []) == nil)
     #expect(plan(1, ["other"]) == nil)
   }
+
+  @Test("CLI の --gpus 指定を正規化・検証できる")
+  func parseSelectionFlag() throws {
+    #expect(try GPUPlacement.parseSelectionFlag("all") == nil)
+    #expect(try GPUPlacement.parseSelectionFlag("AUTO") == nil)
+    #expect(
+      try GPUPlacement.parseSelectionFlag("GPU-AAA, bbb, gpu-aaa")
+        == ["aaa", "bbb"]
+    )
+    #expect(throws: (any Error).self) {
+      _ = try GPUPlacement.parseSelectionFlag("   ")
+    }
+    #expect(throws: (any Error).self) {
+      _ = try GPUPlacement.parseSelectionFlag(" , GPU- ")
+    }
+  }
 }

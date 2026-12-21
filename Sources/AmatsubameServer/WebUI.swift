@@ -2837,7 +2837,7 @@ public enum WebUI {
 
         async function triggerSelfUpdate() {
           if (!canSelfUpdate || !availableCommit || updatePollTimer) return;
-          if (!confirm("Windows ではビルド後にサーバーが再起動し、実行中の推論が中断されます。更新しますか？")) return;
+          if (!confirm("アップデートを開始します。Windows ではビルド完了後にサーバーが自動再起動し実行中の推論が中断されます。Linux / macOS では完了後にサーバーを再起動すると新版が反映されます。続行しますか？")) return;
           availableCommit = null;
           el("checkUpdateBtn").disabled = true;
           el("runUpdateBtn").disabled = true;

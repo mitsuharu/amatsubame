@@ -75,7 +75,7 @@ try {
   }
 
   $Revision = ''
-  if (-not $SkipBuild -and (Test-Path (Join-Path $RepoRoot '.git'))) {
+  if (Test-Path (Join-Path $RepoRoot '.git')) {
     . "$PSScriptRoot\windows-update.ps1"
     $Revision = Invoke-UpdateGit rev-parse HEAD
   }
@@ -111,7 +111,9 @@ try {
     }
   }
 
-  Set-Content -LiteralPath (Join-Path $InstallDir 'amatsubame.commit') -Value $Revision -Encoding Ascii
+  if ($Revision -match '^[0-9a-f]{40}$') {
+    Set-Content -LiteralPath (Join-Path $InstallDir 'amatsubame.commit') -Value $Revision -Encoding Ascii
+  }
   if ($StageOnly) { return }
 
   # ユーザー環境変数 PATH へ追加（未登録の場合のみ）

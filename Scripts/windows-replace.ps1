@@ -1,4 +1,15 @@
-﻿function Invoke-ServerReplacement($Directory, $Stage, [scriptblock]$Launch) {
+﻿function Format-RelaunchArguments([string]$LaunchArgs) {
+  $trimmed = $LaunchArgs.Trim()
+  if (-not $trimmed) { return $trimmed }
+  # 自己更新後の再起動でブラウザタブが重複オープンしないよう、末尾に --no-open を付与する。
+  if ($trimmed -match '(?:^|\s)--no-open$' -or
+      ($trimmed -match '(?:^|\s)--no-open(?:\s|$)' -and $trimmed -notmatch '(?:^|\s)--open(?:\s|$)')) {
+    return $trimmed
+  }
+  return "$trimmed --no-open"
+}
+
+function Invoke-ServerReplacement($Directory, $Stage, [scriptblock]$Launch) {
   $backup = Join-Path $Stage 'backup'
   $placed = @()
   $saved = @()
