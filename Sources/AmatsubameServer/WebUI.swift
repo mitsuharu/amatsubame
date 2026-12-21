@@ -776,6 +776,40 @@ public enum WebUI {
           margin-top: 6px;
         }
         .checkbox-line input { width: auto; }
+        #gpuChoices { display: grid; gap: 7px; }
+        #gpuChoices label {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          padding: 10px 12px;
+          border: 1px solid var(--border);
+          border-radius: 8px;
+          cursor: pointer;
+          color: var(--text);
+        }
+        #gpuChoices label:has(:checked) { border-color: var(--accent); }
+        #gpuChoices input {
+          appearance: none;
+          width: 34px;
+          height: 20px;
+          flex: none;
+          padding: 2px;
+          border: none;
+          border-radius: 12px;
+          background: var(--muted);
+          cursor: pointer;
+        }
+        #gpuChoices input::before {
+          content: "";
+          display: block;
+          width: 16px;
+          height: 16px;
+          border-radius: 50%;
+          background: white;
+        }
+        #gpuChoices input:checked { background: var(--accent); }
+        #gpuChoices input:checked::before { transform: translateX(14px); }
+        #gpuChoices small { margin-left: auto; color: var(--muted); }
         .about-hero {
           display: flex;
           align-items: center;
@@ -1205,6 +1239,13 @@ public enum WebUI {
                         <option value="hybrid">hybrid（CPU フォールバック）</option>
                         <option value="dma">dma（全 VRAM 転送）</option>
                       </select>
+                    </div>
+                  </div>
+                  <div id="gpuSettings" hidden>
+                    <div class="field">
+                      <strong>推論に使用できる GPU</strong>
+                      <div id="gpuChoices"></div>
+                      <span class="kpi-sub">既定は全台オン。1 台で収まる場合はそのまま使用し、足りないときは MoE 層を分けます。変更は次のモデル読み込みから有効です。</span>
                     </div>
                   </div>
                   <div class="field-row">
@@ -1971,6 +2012,29 @@ public enum WebUI {
 
         // MARK: - Settings & DeepSeek Harness
 
+        function renderGPUChoices() {
+          const devices = (lastMonitorData?.hardware?.gpus || []).filter(g => g.uuid);
+          const saved = currentSettings?.engine?.gpu_uuids;
+          const host = el("gpuChoices");
+          host.replaceChildren();
+          el("gpuSettings").hidden = !devices.length || el("engBackend").value === "cpu";
+          for (const gpu of devices) {
+            const row = document.createElement("label");
+            const toggle = document.createElement("input");
+            toggle.type = "checkbox";
+            toggle.setAttribute("role", "switch");
+            toggle.value = gpu.uuid;
+            toggle.checked = !saved || saved.includes(gpu.uuid);
+            const size = document.createElement("small");
+            size.textContent = gpu.vram_total_bytes ? fmtSize(gpu.vram_total_bytes) : "--";
+            row.append(toggle, `GPU ${gpu.index}　${gpu.name}`, size);
+            host.append(row);
+          }
+        }
+        el("engBackend").addEventListener("change", () => {
+          el("gpuSettings").hidden = !el("gpuChoices").children.length || el("engBackend").value === "cpu";
+        });
+
         async function refreshSettings() {
           try {
             const res = await fetch("/api/settings", { cache: "no-store" });
@@ -1984,6 +2048,7 @@ public enum WebUI {
 
             if (s.engine) {
               el("engBackend").value = s.engine.backend || "auto";
+              renderGPUChoices();
               el("engMissStrategy").value = s.engine.miss_strategy || "hybrid-warmup";
               el("engOffloadSlabs").value = s.engine.offload_slabs != null ? String(s.engine.offload_slabs) : "";
               el("engKvPrecision").value = s.engine.kv_precision || "f32";
@@ -2012,11 +2077,16 @@ public enum WebUI {
             .filter((line) => line.length > 0);
           const slabsRaw = el("engOffloadSlabs").value.trim();
           const slabs = slabsRaw ? parseInt(slabsRaw, 10) : null;
+          const toggles = Array.from(el("gpuChoices").querySelectorAll("input"));
+          const enabled = toggles.filter(t => t.checked).map(t => t.value);
+          const selection = !toggles.length || el("engBackend").value === "cpu"
+            ? currentSettings?.engine?.gpu_uuids : enabled.length === toggles.length ? null : enabled;
           return {
             models_dirs: dirs.length ? dirs : (currentSettings ? currentSettings.models_dirs : []),
             download_dir: el("downloadDirInput").value.trim() || (dirs[0] || ""),
             engine: {
               backend: el("engBackend").value,
+              gpu_uuids: selection,
               offload_slabs: Number.isFinite(slabs) && slabs > 0 ? slabs : null,
               miss_strategy: el("engMissStrategy").value,
               kv_precision: el("engKvPrecision").value,
@@ -2039,6 +2109,10 @@ public enum WebUI {
 
         async function saveSettings(showFeedback) {
           const payload = collectSettingsFromForm();
+          if (payload.engine.backend !== "cpu" && payload.engine.gpu_uuids?.length === 0) {
+            showBanner("error", "GPU を 1 台以上選択するか、計算バックエンドを CPU に変更してください。");
+            return null;
+          }
           const res = await fetch("/api/settings", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -2809,6 +2883,8 @@ public enum WebUI {
           ]);
           resetMonitorPolling();
           if (location.hash === "#monitor") switchTab("monitor");
+          if (location.hash === "#settings") switchTab("settings");
+          renderGPUChoices();
           setInterval(() => {
             refreshStatusAndMetrics();
             if (el("tab-models").classList.contains("active")) {

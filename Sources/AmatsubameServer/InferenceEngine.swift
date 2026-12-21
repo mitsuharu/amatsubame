@@ -100,13 +100,14 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
   public init(
     modelId: String,
     model: Qwen4Model,
+    deviceSummary: String? = nil,
     tokenizer: BPETokenizer? = nil,
     offloadManager: OffloadManager? = nil,
     kvPrecision: KVStoragePrecision = .float32,
     kvPageSize: Int = 16
   ) {
     self.modelId = modelId
-    self.backendDescription = model.backend.capabilities.deviceName
+    self.backendDescription = deviceSummary ?? model.backend.capabilities.deviceName
     self.model = model
     self.tokenizer = tokenizer
     self.offloadManager = offloadManager
