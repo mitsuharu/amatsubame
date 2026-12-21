@@ -69,6 +69,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # 実機の更新状態や待ち時間に依存しないよう、winget と再試行を模擬する。
+      - name: Test Windows installer
+        shell: powershell
+        run: .\Scripts\test-windows-dependencies.ps1
+
       - name: Install Swift 6.4.3
         uses: compnerd/gha-setup-swift@9ff1ee4c44888c5817fc14d1b257ac8cabb4935f # v0.5.1
         with:
