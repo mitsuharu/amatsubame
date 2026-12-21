@@ -11,17 +11,25 @@ public enum WebUI {
       <meta charset="utf-8" />
       <meta name="viewport" content="width=device-width, initial-scale=1" />
       <title>amatsubame Studio — Local Qwen4 Inference</title>
+      <link rel="icon" type="image/png" href="/icon.png" />
       <style>
         :root {
           --bg: #0b0f17;
+          --metrics-bg: #0e141f;
           --surface: #121824;
           --surface-2: #192233;
           --surface-3: #222e44;
           --border: #2a364d;
+          --btn-hover-border: #3b4c6b;
           --text: #e8eef7;
           --muted: #8fa1bc;
+          --code-text: #dbe7f5;
+          --tool-bg: #0d1522;
+          --grid-line: #1f2a3d;
+          --grid-text: #6f829e;
           --accent: #38bdf8;
           --accent-strong: #0ea5e9;
+          --accent-contrast: #051320;
           --accent-soft: rgba(56, 189, 248, 0.14);
           --ok: #34d399;
           --ok-soft: rgba(52, 211, 153, 0.14);
@@ -33,6 +41,31 @@ public enum WebUI {
           --radius-sm: 8px;
           --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
           --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans JP", sans-serif;
+        }
+        :root[data-theme="light"] {
+          --bg: #f3f7fb;
+          --metrics-bg: #e9f0f7;
+          --surface: #ffffff;
+          --surface-2: #edf2f8;
+          --surface-3: #e1e9f3;
+          --border: #cfdbe8;
+          --btn-hover-border: #94a9c4;
+          --text: #0f172a;
+          --muted: #4b5e77;
+          --code-text: #0f172a;
+          --tool-bg: #eff6ff;
+          --grid-line: #dbe4f0;
+          --grid-text: #64748b;
+          --accent: #0284c7;
+          --accent-strong: #0369a1;
+          --accent-contrast: #ffffff;
+          --accent-soft: rgba(2, 132, 199, 0.12);
+          --ok: #059669;
+          --ok-soft: rgba(5, 150, 105, 0.12);
+          --warn: #b45309;
+          --warn-soft: rgba(217, 119, 6, 0.14);
+          --danger: #dc2626;
+          --danger-soft: rgba(220, 38, 38, 0.11);
         }
         * { box-sizing: border-box; }
         body {
@@ -70,6 +103,13 @@ public enum WebUI {
           font-weight: 700;
           font-size: 16px;
           letter-spacing: 0.02em;
+        }
+        .brand-icon {
+          width: 26px;
+          height: 26px;
+          border-radius: 6px;
+          display: block;
+          flex-shrink: 0;
         }
         .brand-tag {
           font-size: 11px;
@@ -119,7 +159,7 @@ public enum WebUI {
         button.tab-btn.active,
         button.tab-btn.active:hover:not(:disabled) {
           background: var(--accent);
-          color: #051320;
+          color: var(--accent-contrast);
         }
 
         .status-strip {
@@ -175,7 +215,7 @@ public enum WebUI {
           grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
           gap: 10px;
           padding: 10px 18px;
-          background: #0e141f;
+          background: var(--metrics-bg);
           border-bottom: 1px solid var(--border);
         }
         .metric-card {
@@ -353,7 +393,7 @@ public enum WebUI {
           margin-top: 8px;
           padding: 8px 10px;
           border-radius: 7px;
-          background: #0d1522;
+          background: var(--tool-bg);
           border: 1px solid rgba(56, 189, 248, 0.35);
           font-family: var(--mono);
           font-size: 12px;
@@ -492,7 +532,7 @@ public enum WebUI {
         button.harness-tab.active,
         button.harness-tab.active:hover:not(:disabled) {
           background: var(--accent);
-          color: #051320;
+          color: var(--accent-contrast);
           border-color: transparent;
         }
 
@@ -666,7 +706,7 @@ public enum WebUI {
           padding: 12px 14px;
           font-family: var(--mono);
           font-size: 12px;
-          color: #dbe7f5;
+          color: var(--code-text);
           overflow-x: auto;
           line-height: 1.55;
         }
@@ -685,15 +725,16 @@ public enum WebUI {
         }
         button:hover:not(:disabled) {
           background: var(--surface-3);
-          border-color: #3b4c6b;
+          border-color: var(--btn-hover-border);
         }
         button.primary {
           background: var(--accent);
-          color: #051320;
+          color: var(--accent-contrast);
           border-color: transparent;
         }
         button.primary:hover:not(:disabled) {
-          background: #58c9fa;
+          background: var(--accent-strong);
+          color: var(--accent-contrast);
         }
         button.ok {
           background: var(--ok-soft);
@@ -742,6 +783,7 @@ public enum WebUI {
       <header>
         <div class="header-left">
           <div class="brand">
+            <img src="/icon.png" alt="amatsubame" class="brand-icon" />
             <span id="statusDot" class="dot"></span>
             <span>amatsubame</span>
             <span class="brand-tag">Studio</span>
@@ -757,6 +799,7 @@ public enum WebUI {
           <span class="pill" id="pillStatus">状態: <strong id="badgeStatus">確認中</strong></span>
           <span class="pill">model: <strong id="badgeModel">未読み込み</strong></span>
           <span class="pill">backend: <strong id="badgeBackend">-</strong></span>
+          <button id="themeToggleBtn" class="sm" type="button" title="ライト / ダークテーマ切替">☀ ライト</button>
           <button id="quickUnloadBtn" class="sm danger" type="button" style="display:none;">アンロード</button>
         </div>
       </header>
@@ -2161,6 +2204,10 @@ public enum WebUI {
             maxVal = observed > 0 ? observed * 1.18 : 10;
           }
 
+          const cssVars = getComputedStyle(document.documentElement);
+          const gridLineColor = cssVars.getPropertyValue("--grid-line").trim() || "#1f2a3d";
+          const gridTextColor = cssVars.getPropertyValue("--grid-text").trim() || "#6f829e";
+
           let parts = [];
           // 横グリッド線（4分割）
           for (let i = 0; i <= 4; i++) {
@@ -2168,13 +2215,13 @@ public enum WebUI {
             const y = padT + plotH * (1 - frac);
             const label = (maxVal * frac);
             const labelTxt = label >= 100 ? label.toFixed(0) : label.toFixed(1);
-            parts.push(`<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#1f2a3d" stroke-width="1"/>`);
-            parts.push(`<text x="${padL - 5}" y="${(y + 3).toFixed(1)}" text-anchor="end" fill="#6f829e" font-size="10" font-family="ui-monospace,monospace">${labelTxt}</text>`);
+            parts.push(`<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="${gridLineColor}" stroke-width="1"/>`);
+            parts.push(`<text x="${padL - 5}" y="${(y + 3).toFixed(1)}" text-anchor="end" fill="${gridTextColor}" font-size="10" font-family="ui-monospace,monospace">${labelTxt}</text>`);
           }
 
           const n = history.length;
           if (n === 0) {
-            parts.push(`<text x="${W / 2}" y="${H / 2}" text-anchor="middle" fill="#6f829e" font-size="12">サンプリング中...</text>`);
+            parts.push(`<text x="${W / 2}" y="${H / 2}" text-anchor="middle" fill="${gridTextColor}" font-size="12">サンプリング中...</text>`);
             svg.innerHTML = parts.join("");
             return;
           }
@@ -2213,8 +2260,8 @@ public enum WebUI {
           // 下端タイムレンジ表示
           if (n >= 2) {
             const spanSec = Math.max(1, history[n - 1].t - history[0].t);
-            parts.push(`<text x="${padL}" y="${H - 4}" fill="#6f829e" font-size="10" font-family="ui-monospace,monospace">-${spanSec}s</text>`);
-            parts.push(`<text x="${W - padR}" y="${H - 4}" text-anchor="end" fill="#6f829e" font-size="10" font-family="ui-monospace,monospace">now</text>`);
+            parts.push(`<text x="${padL}" y="${H - 4}" fill="${gridTextColor}" font-size="10" font-family="ui-monospace,monospace">-${spanSec}s</text>`);
+            parts.push(`<text x="${W - padR}" y="${H - 4}" text-anchor="end" fill="${gridTextColor}" font-size="10" font-family="ui-monospace,monospace">now</text>`);
           }
 
           svg.innerHTML = parts.join("");
@@ -2370,11 +2417,45 @@ public enum WebUI {
           renderMetrics(m);
         }
 
+        // MARK: - Theme Toggle (Light / Dark)
+
+        let lastMonitorData = null;
+        function applyTheme(theme) {
+          const resolved = theme === "light" ? "light" : "dark";
+          document.documentElement.setAttribute("data-theme", resolved);
+          const btn = el("themeToggleBtn");
+          if (btn) {
+            btn.textContent = resolved === "light" ? "☾ ダーク" : "☀ ライト";
+          }
+          try { localStorage.setItem("amatsubame-theme", resolved); } catch (_) {}
+          if (lastMonitorData) {
+            renderMonitorDashboard(lastMonitorData);
+          }
+        }
+
+        el("themeToggleBtn").addEventListener("click", () => {
+          const curr = document.documentElement.getAttribute("data-theme") || "dark";
+          applyTheme(curr === "light" ? "dark" : "light");
+        });
+
+        (function initTheme() {
+          let saved = null;
+          try { saved = localStorage.getItem("amatsubame-theme"); } catch (_) {}
+          if (saved === "light" || saved === "dark") {
+            applyTheme(saved);
+          } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+            applyTheme("light");
+          } else {
+            applyTheme("dark");
+          }
+        })();
+
         async function refreshMonitor() {
           try {
             const res = await fetch("/api/monitor", { cache: "no-store" });
             if (!res.ok) return;
-            renderMonitorDashboard(await res.json());
+            lastMonitorData = await res.json();
+            renderMonitorDashboard(lastMonitorData);
           } catch (_) {}
         }
 

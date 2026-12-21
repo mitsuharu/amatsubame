@@ -99,23 +99,30 @@
 | **PR #31** | 完了 | **DeepSeek ハーネス（`dsh`）完全互換 & ツール呼び出し対応** | OpenAI `tools` / `tool_choice` / `tool_calls`（ストリーミング・非ストリーミング両対応）、`role: "tool"` / `tool_call_id` 順序整列、`content: null`・配列コンテンツ・`reasoning_content` 履歴再生、Qwen4 `<tool_call>` ストリームパーサ、`amatsubame dsh-config` と `GET /api/harness/dsh-config` | `30-deepseek-harness-and-tool-calling.md` | **Neon** |
 | **PR #32** | 完了 | **Studio Web アプリ UI・モデルダウンロード＆動的読み込み・設定管理** | モデル未指定での待機起動（`amatsubame serve` / `amatsubame app --open`）、ローカルモデル一覧・Hugging Face GGUF 検索＆進捗付きダウンロード・動的 Load/Unload/切替、エンジン/サンプリング設定永続化（`~/.amatsubame/config.json`）、LAN OpenAI API & `dsh` YAML ワンクリックコピー（スクリーンショット添付必須） | `31-studio-webui-and-model-manager.md` | **Neon**（UI 細部は標準） |
 | **PR #33** | 完了 | **ワンコマンドインストーラー & デスクトップランチャー（Linux / Windows）** | `Scripts/install.sh` / `Scripts/install.ps1`、Linux `.desktop` アプリランチャー（`amatsubame app --open`）、`PATH` 自動設定、README / `docs/setup.md` 更新 | — | 標準/軽量 |
+| **PR #34** | 完了 | **マルチハーネス設定・`amatsubame update`・GGUF 互換自動判定** | `dsh` / OpenCode / Continue / Aider / Cline 設定生成（API・CLI・UI）、`amatsubame update`（GitHub 同期再ビルド）、GGUF `general.architecture` 判定バッジ | — | 標準/軽量 |
+| **PR #35** | 完了 | **Studio リアルタイムパフォーマンスモニター** | `SystemTelemetryCollector`（`nvidia-smi` + `/proc/stat`・`/proc/meminfo`）、推論中ライブ速度・フェーズ計測、`GET /api/monitor`、3×2 KPI + 2×2 インライン SVG 時系列グラフ・リクエスト履歴 | `32-realtime-performance-monitor.md` | **Neon** |
+| **PR #36** | 完了 | **アプリアイコン導入 & ライト／ダークテーマ対応** | `Assets/Icons/`（PNG / Windows `.ico`）、`GET /icon.png` / `/favicon.ico`、Studio ライト／ダークテーマ切替（`localStorage` 永続化・SVG グラフ連動）、Linux/Windows インストーラーアイコン適用 | — | 標準/軽量 |
 
 ---
 
-## 将来の高速化・拡張バックログ（Phase 7+ アイデア集）
+## Phase 7+: 今後の改修プラン・優先度付きアイデア集
 
-さらなる高速化や機能拡張に向けた技術アイデアをここに蓄積します。
+次の開発サイクルで効果が高い順に整理した改修候補です。
 
-### 推論高速化アイデア
-1. **GPU KV キャッシュの FP16 / Q8_0 圧縮カーネル化**: 現在は GPU 上 KV が FP32 保持だが、`f16` / `q8` 圧縮シェーダーを GPU パスへ実装することで長コンテキスト時の Attention 帯域と VRAM 消費を最大 2〜4× 削減。
-2. **マルチトークン融合 MoE & Cooperative Matrix 量子化 GEMM**: Prefill（`M >= 16`）や MTP 検証（`M = 4`）で複数トークンを同一エキスパート重み読み込みで共有処理するバッチ MoE カーネル（+ `VK_KHR_cooperative_matrix` 量子化デコード融合）により Prefill / 投機検証をさらに高速化。
-3. **プレフィックス KV / SSM キャッシュ再利用（Prompt Caching）**: エージェント／DeepSeek ハーネス運用では毎ターン長いシステムプロンプト＋ツール定義＋会話履歴の先頭が一致する。共通プレフィックスの KV ページと GatedDeltaNet 再帰状態をスナップショット保持すれば、2 ターン目以降の TTFT を劇的に短縮可能。
-4. **CPU 側 MoE 実行のマルチトークンバッチ化 & `IQ4_XS` / `Q4_K` のさらなる AVX2 / AVX-512 最適化**: ミスしたコールドエキスパートを複数トークン分まとめて 1 回の重み読み出しで処理し、DDR4 メモリ帯域効率を引き上げる。
-5. **非同期 2 段階先読みプリフェッチ（MTP ドラフト・ルーター予測活用）**: 次トークンで選ばれやすいホットエキスパートを MTP やルーターロジットから先読みし、GPU 演算中に PCIe DMA で先行配置。
-6. **実モデル MTP（Multi-Token Prediction）の GPU パス完全統合 & 並列検証**: 現在主に標準デコードで使われる推論ループに、GPU 上ゼロコピーの MTP ドラフト＋検証ステップを統合し、生成速度のさらなる上積み（目標 50〜60+ tok/s）を狙う。
+### 優先度 A（体験・実用インパクト大）
+1. **プレフィックス KV / SSM キャッシュ再利用（Prompt Caching）**: OpenCode / `dsh` 等のエージェント運用では毎ターン長いシステムプロンプト＋ツール定義＋会話履歴の先頭が一致するため、共通プレフィックスの KV ページと GatedDeltaNet 再帰状態をスナップショット再利用すれば 2 ターン目以降の TTFT を数分の 1 へ短縮可能。
+2. **Windows 実機での Vulkan ビルド・動作確認 & プリビルドバイナリ配布（GitHub Releases）**: GitHub Actions で Linux / Windows リリースバイナリを自動生成し、Swift 未導入環境でも 1 コマンドで導入・`amatsubame update` できるようにする。
+3. **OpenAI Responses API（`POST /v1/responses`）対応**: OpenAI Codex CLI 等の次世代ハーネスからも直接接続可能にする。
+4. **会話セッション保存 & エクスポート（Studio UI）**: ブラウザ側または `~/.amatsubame/sessions/` への履歴保存・Markdown エクスポート・再生成ボタン。
 
-### プラットフォーム・機能拡張アイデア
-- **`MetalBackend`（macOS / Apple Silicon 対応）**: `ComputeBackend` プロトコルの差し替えで Unified Memory 環境に最適化。
-- **ネイティブ FP4 経路（NVIDIA RTX 5000 Blackwell 等）**: `Capability` 判定で自動切替する次世代量子化カーネル。
-- **マルチモーダル（Vision Encoder）対応**: テキスト推論・アプリ体験の成熟後、`image_url` コンテンツパートと Vision Tower を段階追加。
-- **Strata との同一条件パフォーマンス継続比較**: 新バージョン・新量子化形式での定期ベンチマーク計測。
+### 優先度 B（さらなる推論高速化）
+5. **GPU KV キャッシュの FP16 / Q8_0 圧縮カーネル化**: GPU 上 KV を `f16` / `q8` 圧縮シェーダーで保持し、長コンテキスト時の Attention 帯域と VRAM 消費を 2〜4× 削減。
+6. **実モデル MTP（Multi-Token Prediction）の GPU パス完全統合 & 並列検証**: GPU ゼロコピーの MTP ドラフト＋一括検証を `Qwen4ChatEngine` へ統合し、生成速度のさらなる上積み（目標 50〜60+ tok/s）を狙う。
+7. **マルチトークン融合 MoE & Cooperative Matrix 量子化 GEMM**: Prefill（`M >= 16`）や MTP 検証で複数トークンを同一エキスパート重み読み出しで共有処理し、Prefill / 検証をさらに高速化。
+8. **CPU 側 MoE 実行のマルチトークンバッチ化 & 非同期 2 段階先読みプリフェッチ**: コールドエキスパートの DDR4 帯域効率引き上げと、ルーター予測による先行 DMA 配置。
+
+### 優先度 C（対応モデル・プラットフォーム拡大）
+9. **他モデルアーキテクチャ対応（例: `deepseek41` / DeepSeek v4.1 Flash、Qwen3 等）**: `AmatsubameModel` にモデルグラフ抽象化を導入し、`ModelManager` で自動切替できるように拡張。
+10. **`MetalBackend`（macOS / Apple Silicon 対応）**: `ComputeBackend` プロトコル差し替えで Unified Memory 環境に最適化。
+11. **ネイティブ FP4 経路（RTX 5000 Blackwell 等）**: `Capability` 判定による次世代量子化カーネル自動切替。
+12. **マルチモーダル（Vision Encoder） & ネイティブデスクトップウィンドウ化**: 画像入力対応や、軽量 WebView ラッパーによる独立アプリウィンドウ起動。

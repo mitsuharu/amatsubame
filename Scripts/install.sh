@@ -118,16 +118,21 @@ if [[ "${UPDATE_MODE}" -eq 1 ]] && [[ -f "${META_FILE}" ]] && command -v python3
 fi
 
 DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+ICON_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+ICON_DIR_SVG="${ICON_ROOT}/scalable/apps"
+ICON_DIR_256="${ICON_ROOT}/256x256/apps"
+ICON_DIR_512="${ICON_ROOT}/512x512/apps"
 DESKTOP_FILE="${DESKTOP_DIR}/amatsubame-studio.desktop"
-ICON_FILE="${ICON_DIR}/amatsubame.svg"
+ICON_FILE_SVG="${ICON_DIR_SVG}/amatsubame.svg"
+ICON_FILE_256="${ICON_DIR_256}/amatsubame.png"
+ICON_FILE_512="${ICON_DIR_512}/amatsubame.png"
 
 if [[ "${UNINSTALL}" -eq 1 ]]; then
   echo "amatsubame をアンインストールしています..."
   rm -f "${INSTALL_BIN_DIR}/amatsubame"
   rm -rf "${INSTALL_BIN_DIR}/amatsubame_AmatsubameVulkan.bundle"
   rm -rf "${INSTALL_BIN_DIR}/amatsubame_AmatsubameVulkan.resources"
-  rm -f "${DESKTOP_FILE}" "${ICON_FILE}"
+  rm -f "${DESKTOP_FILE}" "${ICON_FILE_SVG}" "${ICON_FILE_256}" "${ICON_FILE_512}"
   rm -f "${META_FILE}"
   echo "完了しました（~/.amatsubame 配下の設定・モデルファイルは保持されています）。"
   exit 0
@@ -199,26 +204,19 @@ done
 
 if [[ "$(uname -s)" == "Linux" ]]; then
   echo "[3/3] Linux デスクトップランチャー (amatsubame Studio) を登録しています..."
-  mkdir -p "${DESKTOP_DIR}" "${ICON_DIR}"
+  mkdir -p "${DESKTOP_DIR}" "${ICON_DIR_256}" "${ICON_DIR_512}"
 
-  cat > "${ICON_FILE}" <<'EOF'
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0b1220"/>
-      <stop offset="100%" stop-color="#172554"/>
-    </linearGradient>
-    <linearGradient id="wing" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#38bdf8"/>
-      <stop offset="100%" stop-color="#34d399"/>
-    </linearGradient>
-  </defs>
-  <rect width="128" height="128" rx="28" fill="url(#bg)"/>
-  <path d="M22 78 C44 36, 76 26, 108 32 C84 48, 72 62, 62 84 C54 72, 40 72, 22 78 Z" fill="url(#wing)"/>
-  <path d="M56 76 C70 72, 86 78, 104 94 C82 92, 68 92, 52 96 Z" fill="#38bdf8" opacity="0.85"/>
-  <circle cx="88" cy="44" r="4" fill="#0b1220"/>
-</svg>
-EOF
+  # リポジトリ同梱のアプリアイコン PNG を配置し、旧プレースホルダ SVG があれば削除する
+  rm -f "${ICON_FILE_SVG}"
+  if [[ -f "${REPO_ROOT}/Assets/Icons/amatsubame-256.png" ]]; then
+    install -m 644 "${REPO_ROOT}/Assets/Icons/amatsubame-256.png" "${ICON_FILE_256}"
+  fi
+  if [[ -f "${REPO_ROOT}/Assets/Icons/amatsubame-512.png" ]]; then
+    install -m 644 "${REPO_ROOT}/Assets/Icons/amatsubame-512.png" "${ICON_FILE_512}"
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t "${ICON_ROOT}" >/dev/null 2>&1 || true
+  fi
 
   HOST_ARG="127.0.0.1"
   if [[ "${EXPOSE_LAN}" -eq 1 ]]; then
