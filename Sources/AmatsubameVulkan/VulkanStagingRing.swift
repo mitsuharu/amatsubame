@@ -79,8 +79,8 @@ public struct VulkanStagingStats: Sendable, Equatable {
 
       let vkDev = device.device
       let hostProps =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
-        | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue
+        UInt32(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue)
+        | UInt32(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue)
       let usage = VkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT.rawValue)
 
       var createdSlots: [RingSlot] = []

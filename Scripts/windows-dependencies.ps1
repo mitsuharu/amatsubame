@@ -1,8 +1,28 @@
-﻿function Test-WindowsBuildTools {
+﻿function Get-MSVCInstallation {
   $vswhere = Join-Path "${env:ProgramFiles(x86)}" "Microsoft Visual Studio\Installer\vswhere.exe"
-  if (-not (Test-Path $vswhere)) { return $false }
-  $vs = & $vswhere -products '*' -version '[17.0,)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-  if (-not $vs) { return $false }
+  if (Test-Path $vswhere) {
+    & $vswhere -latest -products '*' -version '[17.0,)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+  }
+}
+
+function Initialize-WindowsBuildEnvironment {
+  $vs = Get-MSVCInstallation
+  if ($vs) {
+    Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+    Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64 -no_logo'
+  }
+}
+
+function Get-ReleaseBuildOptions {
+  '-c', 'release'
+  if ($env:VULKAN_SDK) {
+    # Swift Build では MSVC の INCLUDE と LIB だけでは SDK を解決できない。
+    '-Xcc', "-I$env:VULKAN_SDK\Include", '-Xlinker', "/LIBPATH:$env:VULKAN_SDK\Lib"
+  }
+}
+
+function Test-WindowsBuildTools {
+  if (-not (Get-MSVCInstallation)) { return $false }
 
   # Windows SDK は Visual Studio と別に導入したものも使用できる。
   $kits = Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' KitsRoot10 -ErrorAction SilentlyContinue

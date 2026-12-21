@@ -14,6 +14,26 @@ $ErrorActionPreference = 'Stop'
       'C:\Kits\Lib\10.0.26100.0\um\x64\kernel32.lib')
   }
   if (-not (Test-WindowsBuildTools)) { throw 'Windows SDK の絶対パスを検出できません' }
+  function Import-Module {
+    if ($args[0] -ne 'C:\BuildTools\Common7\Tools\Microsoft.VisualStudio.DevShell.dll') { throw 'DevShell のパスが不正です' }
+  }
+  function Enter-VsDevShell($VsInstallPath, [switch]$SkipAutomaticLocation, $DevCmdArguments) {
+    if ($VsInstallPath -ne 'C:\BuildTools' -or -not $SkipAutomaticLocation -or $DevCmdArguments -notmatch '-arch=x64') {
+      throw '開発環境の初期化オプションが不正です'
+    }
+    $script:initialized = $true
+  }
+  $oldSdk = $env:VULKAN_SDK
+  try {
+    $env:VULKAN_SDK = 'C:\Vulkan SDK'
+    Initialize-WindowsBuildEnvironment
+    if (-not $script:initialized) { throw '開発環境が未設定です' }
+    if (((Get-ReleaseBuildOptions) -join '|') -ne '-c|release|-Xcc|-IC:\Vulkan SDK\Include|-Xlinker|/LIBPATH:C:\Vulkan SDK\Lib') {
+      throw 'Vulkan SDK の検索パスが不正です'
+    }
+  } finally {
+    $env:VULKAN_SDK = $oldSdk
+  }
 }
 
 function Test-WindowsBuildTools { return $script:toolsReady }
