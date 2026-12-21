@@ -192,27 +192,32 @@ public struct OpenAIRouter: Sendable {
   public let sessionManager: ModelSessionManager?
   public let monitorRecorder: MonitorHistoryRecorder
   public let telemetryCollector: SystemTelemetryCollector
+  public let updateManager: AppUpdateManager
 
   public init(
     engine: any ChatInferenceBackend,
     monitorRecorder: MonitorHistoryRecorder = MonitorHistoryRecorder(),
-    telemetryCollector: SystemTelemetryCollector = .shared
+    telemetryCollector: SystemTelemetryCollector = .shared,
+    updateManager: AppUpdateManager = .shared
   ) {
     self.engine = engine
     self.sessionManager = engine as? ModelSessionManager
     self.monitorRecorder = monitorRecorder
     self.telemetryCollector = telemetryCollector
+    self.updateManager = updateManager
   }
 
   public init(
     sessionManager: ModelSessionManager,
     monitorRecorder: MonitorHistoryRecorder = MonitorHistoryRecorder(),
-    telemetryCollector: SystemTelemetryCollector = .shared
+    telemetryCollector: SystemTelemetryCollector = .shared,
+    updateManager: AppUpdateManager = .shared
   ) {
     self.engine = sessionManager
     self.sessionManager = sessionManager
     self.monitorRecorder = monitorRecorder
     self.telemetryCollector = telemetryCollector
+    self.updateManager = updateManager
   }
 
   // ストリームの場合は writeChunk へ逐次書き出し、非ストリームは一括 HTTPResponse を書き出す。
@@ -599,6 +604,55 @@ public struct OpenAIRouter: Sendable {
             statusText: "Bad Request",
             message: "Invalid cancel request: \(error)"
           ).serialize()
+        )
+      }
+
+    case "/api/about":
+      guard request.method == "GET" else {
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
+        return
+      }
+      let cfgPath =
+        sessionManager?.settingsStore.configURL.path ?? AppSettings.defaultConfigURL().path
+      let info = updateManager.aboutInfo(configPath: cfgPath)
+      _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: info).serialize())
+
+    case "/api/update/check":
+      guard request.method == "GET" else {
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
+        return
+      }
+      let result = updateManager.checkForUpdate()
+      _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: result).serialize())
+
+    case "/api/update/status":
+      guard request.method == "GET" else {
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
+        return
+      }
+      let state = updateManager.currentJobState()
+      _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: state).serialize())
+
+    case "/api/update/run":
+      guard request.method == "POST" else {
+        _ = writeChunk(methodNotAllowed("Use POST.").serialize())
+        return
+      }
+      let syncMode = request.queryParameters["sync"] == "1"
+      switch updateManager.startUpdate(asyncExecution: !syncMode) {
+      case .started(let state):
+        let code = syncMode ? 200 : 202
+        let text = syncMode ? "OK" : "Accepted"
+        _ = writeChunk(
+          jsonResponse(statusCode: code, statusText: text, payload: state).serialize()
+        )
+      case .alreadyRunning(let state):
+        _ = writeChunk(
+          jsonResponse(statusCode: 409, statusText: "Conflict", payload: state).serialize()
+        )
+      case .unavailable(let reason):
+        _ = writeChunk(
+          errorResponse(statusCode: 400, statusText: "Bad Request", message: reason).serialize()
         )
       }
 

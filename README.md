@@ -9,11 +9,7 @@ Swift 6.x で一から設計・開発する、クロスプラットフォーム�
 
 あわせて、LLM 推論エンジンの内部構造（量子化、Hybrid Attention、Hyper-Connections、MoE、Engram/PLE オフロード、GPU カーネル、OpenAI 互換ストリーミング API・ツール呼び出し）を実装しながら学べる教材（`docs/learn/`）として整備しています。
 
-#<p align="center">
-  <img src="Assets/Icons/amatsubame-256.png" alt="amatsubame icon" width="112" />
-</p>
-
-# amatsubame Studio（ブラウザアプリ UI）
+## amatsubame Studio（ブラウザアプリ UI）
 
 モデルパスを指定せずに起動でき、ブラウザ上で **モデルの検索・ダウンロード（Hugging Face）・動的読み込み／アンロード・推論パラメータ設定・リアルタイムチャット・リアルタイムモニター・マルチハーネス設定コピー・ライト／ダークテーマ切替** まで完結します。既存の CLI と他 PC から接続できる OpenAI 互換ローカルサーバー機能もそのまま維持しています。
 

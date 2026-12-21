@@ -1022,5 +1022,64 @@ struct OpenAIServerTests {
     #expect(favBody == iconBody)
     #expect(WebUI.indexHTML.contains("data-theme=\"light\""))
     #expect(WebUI.indexHTML.contains("/icon.png"))
+    #expect(WebUI.indexHTML.contains("tab-about"))
+  }
+
+  private final class MockUpdateTransport: AppUpdateTransport, @unchecked Sendable {
+    func resolveInstallRepoRoot() -> String? { "/tmp/mock-amatsubame" }
+    func readCurrentCommit(repoRoot: String) -> String? { "abc1234" }
+    func checkForUpdate(repoRoot: String?) -> UpdateCheckResult {
+      UpdateCheckResult(
+        currentVersion: AmatsubameInfo.version,
+        currentCommit: "abc1234",
+        latestReleaseTag: "v0.2.0",
+        latestCommit: "def5678",
+        updateAvailable: true,
+        statusMessage: "新しいリリース v0.2.0 が利用可能です。"
+      )
+    }
+    func runUpdate(repoRoot: String) -> (exitCode: Int32, log: String) {
+      (0, "Updated successfully to def5678\n")
+    }
+  }
+
+  @Test("About info (v0.1.0), update check, and self-update endpoints work cleanly")
+  func testAboutAndUpdateEndpoints() throws {
+    #expect(AmatsubameInfo.version == "0.1.0")
+    #expect(DefaultAppUpdateTransport.compareSemVer("0.2.0", "0.1.0") > 0)
+    #expect(DefaultAppUpdateTransport.compareSemVer("0.1.0", "0.1.0") == 0)
+
+    let updater = AppUpdateManager(transport: MockUpdateTransport())
+    let router = OpenAIRouter(engine: MockChatEngine(), updateManager: updater)
+
+    func invoke(_ req: HTTPRequest) -> (String, Data) {
+      var collected = Data()
+      router.handle(request: req) { chunk in
+        collected.append(chunk)
+        return true
+      }
+      return splitHTTPResponse(collected) ?? ("", Data())
+    }
+
+    let (aboutHead, aboutBody) = invoke(HTTPRequest(method: "GET", path: "/api/about"))
+    #expect(aboutHead.contains("200 OK"))
+    let about = try JSONDecoder().decode(AppAboutInfo.self, from: aboutBody)
+    #expect(about.version == "0.1.0")
+    #expect(about.repositoryURL == "https://github.com/mitsuharu/amatsubame")
+    #expect(about.currentCommit == "abc1234")
+    #expect(about.canSelfUpdate == true)
+
+    let (chkHead, chkBody) = invoke(HTTPRequest(method: "GET", path: "/api/update/check"))
+    #expect(chkHead.contains("200 OK"))
+    let check = try JSONDecoder().decode(UpdateCheckResult.self, from: chkBody)
+    #expect(check.updateAvailable == true)
+    #expect(check.latestReleaseTag == "v0.2.0")
+
+    let (runHead, runBody) = invoke(HTTPRequest(method: "POST", path: "/api/update/run?sync=1"))
+    #expect(runHead.contains("200 OK"))
+    let job = try JSONDecoder().decode(UpdateJobState.self, from: runBody)
+    #expect(job.status == "succeeded")
+    #expect(job.exitCode == 0)
+    #expect(job.log.contains("Updated successfully"))
   }
 }
