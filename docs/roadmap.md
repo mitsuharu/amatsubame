@@ -134,6 +134,7 @@ Windows 実機検証および PR #39〜#49 のコードレビューで洗い出�
 2. **Windows / Linux プリビルドバイナリ配布（GitHub Releases）**: `v*` タグ push 時の GitHub Actions で Linux (`x86_64`) / Windows (`x86_64`) リリースバイナリを自動生成し、`stable` チャネル更新と 1 コマンド導入を Swift 不要化する。
 3. **OpenAI Responses API（`POST /v1/responses`）対応**: OpenAI Codex CLI 等の次世代ハーネスからも直接接続可能にする。
 4. **会話セッション保存 & エクスポート（Studio UI）**: ブラウザ側または `~/.amatsubame/sessions/` への履歴保存・Markdown エクスポート・再生成ボタン。
+5. **Studio「モデル管理・DL」タブの探索フォルダ設定導線改善（標準/軽量）**: 現状はモデル探索ディレクトリ（`models_dirs`）とダウンロード保存先（`download_dir`）の変更欄が「エンジン・API」タブ下部にあり気付きにくいため、「モデル管理・DL」タブ上でも現在スキャン中のフォルダ一覧を表示し、その場で編集または設定欄へワンクリック遷移できるようにする。あわせて `README.md` へのアンインストール手順（`--uninstall` / `-Uninstall`）明記や `amatsubame uninstall` 導線も整備する。
 
 ### 優先度 B（さらなる推論高速化）
 

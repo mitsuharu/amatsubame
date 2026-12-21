@@ -1,9 +1,16 @@
 name: CI
 
 # PR 検証専用のワークフローとする。push トリガーは付けず、不要な重複実行を避ける。
+# ロードマップ・設計書・README などドキュメントのみの PR で 3 OS ビルドを省略するため paths-ignore を使用する。
+# paths（許可リスト）ではなく paths-ignore（除外リスト）を選んだのは、将来新しいコード／スクリプトディレクトリを
+# 追加した際に CI の取りこぼしが起きないようにするため。
 on:
   pull_request:
     types: [opened, synchronize, reopened]
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
+      - "LICENSE"
 
 # 同じ PR で連続 push されたときは古い実行をキャンセルして CI を軽く保つ。
 concurrency:
