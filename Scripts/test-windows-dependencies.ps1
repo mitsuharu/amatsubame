@@ -62,22 +62,53 @@ $ErrorActionPreference = 'Stop'
     $failed = $calls.Count -eq $stopAt
     Set-Variable -Scope 1 -Name LASTEXITCODE -Value ([int]$failed)
     if (-not $failed -and $args[0] -eq 'rev-parse') { 'feature/test' }
+    if (-not $failed -and $args[0] -eq 'tag') { @('v0.1.0', 'v0.2.0', 'v0.3.0-rc.1') }
   }
-  $commands = @('status --porcelain', 'rev-parse --abbrev-ref HEAD', 'checkout main',
+  $nightlyCommands = @('status --porcelain', 'rev-parse --abbrev-ref HEAD', 'checkout main',
     'fetch origin main', 'pull --ff-only origin main')
-  for ($stopAt = 1; $stopAt -le $commands.Count + 1; $stopAt++) {
+  for ($stopAt = 1; $stopAt -le $nightlyCommands.Count + 1; $stopAt++) {
+    $calls = [Collections.Generic.List[string]]::new()
+    try {
+      & "$fixture\install.ps1" -Update -Channel nightly
+      throw 'Git の失敗が無視されました'
+    } catch {
+      if ($stopAt -gt $nightlyCommands.Count) {
+        if ($_.Exception.Message -ne 'build-init') { throw }
+      } elseif ($_.Exception.Message -notlike "git $($nightlyCommands[$stopAt - 1])*終了コード 1*") { throw }
+    }
+    if (($calls -join '|') -ne ($nightlyCommands[0..($stopAt - 1)] -join '|')) {
+      throw 'Nightly の Git 実行順序が不正です'
+    }
+  }
+
+  $stableCommands = @('status --porcelain', 'fetch --tags --force origin',
+    'tag -l v[0-9]*.[0-9]*.[0-9]*', 'checkout --detach refs/tags/v0.2.0')
+  for ($stopAt = 1; $stopAt -le $stableCommands.Count + 1; $stopAt++) {
     $calls = [Collections.Generic.List[string]]::new()
     try {
       & "$fixture\install.ps1" -Update
-      throw 'Git の失敗が無視されました'
+      throw 'Stable の Git 失敗が無視されました'
     } catch {
-      if ($stopAt -gt $commands.Count) {
+      if ($stopAt -gt $stableCommands.Count) {
         if ($_.Exception.Message -ne 'build-init') { throw }
-      } elseif ($_.Exception.Message -notlike "git $($commands[$stopAt - 1])*終了コード 1*") { throw }
+      } elseif ($_.Exception.Message -notlike "git $($stableCommands[$stopAt - 1])*終了コード 1*") { throw }
     }
-    if (($calls -join '|') -ne ($commands[0..($stopAt - 1)] -join '|')) {
-      throw 'Git の実行順序が不正です'
+    if (($calls -join '|') -ne ($stableCommands[0..($stopAt - 1)] -join '|')) {
+      throw 'Stable の Git 実行順序が不正です'
     }
+  }
+
+  $stopAt = 99
+  $calls = [Collections.Generic.List[string]]::new()
+  try {
+    & "$fixture\install.ps1" -Update -Channel stable -TargetRef v0.1.0
+    throw 'build-init に到達しませんでした'
+  } catch {
+    if ($_.Exception.Message -ne 'build-init') { throw }
+  }
+  $explicitStable = @('status --porcelain', 'fetch --tags --force origin', 'checkout --detach refs/tags/v0.1.0')
+  if (($calls -join '|') -ne ($explicitStable -join '|')) {
+    throw 'TargetRef 指定時の Stable Git 実行順序が不正です'
   }
   Remove-Item -LiteralPath "$fixture\install.ps1", "$fixture\windows-update.ps1", "$fixture\windows-dependencies.ps1"
   Remove-Item -LiteralPath $fixture.FullName
