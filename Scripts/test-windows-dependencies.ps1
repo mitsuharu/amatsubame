@@ -3,6 +3,53 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\windows-dependencies.ps1"
 
 & {
+  . "$PSScriptRoot\windows-update.ps1"
+  Assert-GitConfigEnvironment @{}
+  Assert-GitConfigEnvironment @{ GIT_CONFIG_COUNT = '0' }
+  $config = @{ GIT_CONFIG_COUNT = '1'; GIT_CONFIG_KEY_0 = 'credential.helper'; GIT_CONFIG_VALUE_0 = '' }
+  Assert-GitConfigEnvironment $config
+  foreach ($name in 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_COUNT') {
+    $invalid = $config.Clone()
+    if ($name -eq 'GIT_CONFIG_COUNT') { $invalid[$name] = '-1' } else { $invalid.Remove($name) }
+    try {
+      Assert-GitConfigEnvironment $invalid
+      throw '不完全な設定が受理されました'
+    } catch {
+      if ($_.Exception.Message -notlike "*$name*PowerShell*") { throw }
+    }
+  }
+
+  # 実機の依存導入を防ぎ、初期化が Git 更新より後であることも検証する。
+  $fixture = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid()))
+  Copy-Item "$PSScriptRoot\install.ps1", "$PSScriptRoot\windows-update.ps1" -Destination $fixture
+  Set-Content "$fixture\windows-dependencies.ps1" 'throw "build-init"'
+  function git {
+    $calls.Add($args -join ' ')
+    $failed = $calls.Count -eq $stopAt
+    Set-Variable -Scope 1 -Name LASTEXITCODE -Value ([int]$failed)
+    if (-not $failed -and $args[0] -eq 'rev-parse') { 'feature/test' }
+  }
+  $commands = @('status --porcelain', 'rev-parse --abbrev-ref HEAD', 'checkout main',
+    'fetch origin main', 'pull --ff-only origin main')
+  for ($stopAt = 1; $stopAt -le $commands.Count + 1; $stopAt++) {
+    $calls = [Collections.Generic.List[string]]::new()
+    try {
+      & "$fixture\install.ps1" -Update
+      throw 'Git の失敗が無視されました'
+    } catch {
+      if ($stopAt -gt $commands.Count) {
+        if ($_.Exception.Message -ne 'build-init') { throw }
+      } elseif ($_.Exception.Message -notlike "git $($commands[$stopAt - 1])*終了コード 1*") { throw }
+    }
+    if (($calls -join '|') -ne ($commands[0..($stopAt - 1)] -join '|')) {
+      throw 'Git の実行順序が不正です'
+    }
+  }
+  Remove-Item -LiteralPath "$fixture\install.ps1", "$fixture\windows-update.ps1", "$fixture\windows-dependencies.ps1"
+  Remove-Item -LiteralPath $fixture.FullName
+}
+
+& {
   function Join-Path { 'vswhere.exe' }
   function vswhere.exe { 'C:\BuildTools' }
   function Get-ItemPropertyValue { 'C:\Kits' }

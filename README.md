@@ -124,6 +124,8 @@ amatsubame update
 .\Scripts\install.ps1 -Update   # Windows PowerShell
 ```
 
+Windows では Visual Studio の開発環境を初期化する前に Git の更新を行います。設定画面で `GIT_CONFIG_VALUE_0` などの不足が表示された場合は、起動元から引き継いだ Git の設定が不完全です。サーバーを停止し、スタートメニューから新しく開いた PowerShell でリポジトリのルートに移動して `.\Scripts\install.ps1 -Update` を再実行してください。
+
 ## 開発環境の構築（導入ガイド）
 
 詳細なチェック表やトラブルシューティングは [docs/setup.md](docs/setup.md) も参照してください。

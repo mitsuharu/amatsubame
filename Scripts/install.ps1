@@ -50,25 +50,29 @@ if ($Uninstall) {
   exit 0
 }
 
-. "$PSScriptRoot\windows-dependencies.ps1"
-Initialize-BuildDependencies -SkipBuild:$SkipBuild -InstallDependencies:$InstallDependencies
-Initialize-WindowsBuildEnvironment
 Push-Location $RepoRoot
 try {
   if ($Update) {
     Write-Host "[0/3] GitHub (origin/main) から最新の変更を確認しています..."
-    $Dirty = git status --porcelain
+    . "$PSScriptRoot\windows-update.ps1"
+    Assert-GitConfigEnvironment ([Environment]::GetEnvironmentVariables())
+    $Dirty = Invoke-UpdateGit status --porcelain
     if ($Dirty) {
       throw "リポジトリ ($RepoRoot) に未コミットの変更があるため自動更新を中止しました。git stash 等で退避してから再実行してください。"
     }
-    $Branch = (git rev-parse --abbrev-ref HEAD).Trim()
+    $Branch = Invoke-UpdateGit rev-parse --abbrev-ref HEAD
+    if ([string]::IsNullOrWhiteSpace($Branch)) { throw '現在のブランチ名を取得できませんでした。' }
     if ($Branch -ne "main") {
-      git checkout main
+      Invoke-UpdateGit checkout main
     }
-    git fetch origin main
-    git pull --ff-only origin main
+    Invoke-UpdateGit fetch origin main
+    Invoke-UpdateGit pull --ff-only origin main
   }
 
+  # DevShell の初期化で空の Git 設定値が消えることがあるため、更新を先に済ませる。
+  . "$PSScriptRoot\windows-dependencies.ps1"
+  Initialize-BuildDependencies -SkipBuild:$SkipBuild -InstallDependencies:$InstallDependencies
+  Initialize-WindowsBuildEnvironment
   $buildOptions = @(Get-ReleaseBuildOptions)
   if (-not $SkipBuild) {
     Write-Host "[1/3] amatsubame をリリースビルドしています (swift build -c release)..."
