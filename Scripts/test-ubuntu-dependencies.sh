@@ -9,6 +9,9 @@ ready=1
 ld.gold() { :; }
 absent=''
 calls=''
+pending=0
+ubuntu_reboot_pending() { (( pending == 1 )); }
+sleep() { echo "予期しない待機 $*" >&2; exit 1; }
 swift() { [[ "$1" == --version && "$ready" == 1 ]]; }
 dpkg-query() {
   if [[ "$3" == "$absent" ]]; then return 1; fi
@@ -18,14 +21,18 @@ sudo() { "$@"; }
 apt-get() { calls+="apt-get $*;"; }
 swiftly() { calls+="swiftly $*;"; ready=1; }
 
+pending=1
 ensure_ubuntu_dependencies </dev/null
 [[ -z "$calls" ]]
 absent=glslc
+if ensure_ubuntu_dependencies <<< y; then exit 1; fi
+[[ -z "$calls" ]]
+pending=0
 if ensure_ubuntu_dependencies </dev/null; then exit 1; fi
 if ensure_ubuntu_dependencies <<< n; then exit 1; fi
 [[ -z "$calls" ]]
 ensure_ubuntu_dependencies <<< y
-[[ "$calls" == 'apt-get update;apt-get install -y --no-remove glslc;' ]]
+[[ "$calls" == 'apt-get update --error-on=any;apt-get install -y --no-remove glslc;' ]]
 
 calls=''
 INSTALL_DEPENDENCIES=1
@@ -50,6 +57,51 @@ set +e
 status=$?
 set -e
 [[ "$status" == 42 ]]
+
+(
+  SKIP_BUILD=0
+  ready=1
+  calls=''
+  waits=0
+  sleep() { [[ "$1" == 30 ]] || exit 1; (( waits += 1 )); }
+  apt-get() {
+    calls+="$1;"
+    if [[ "$1" == install && "$waits" -lt 3 ]]; then
+      echo 'E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 123 (apt)' >&2
+      return 100
+    fi
+  }
+  ensure_ubuntu_dependencies
+  [[ "$calls" == 'update;install;install;install;install;' && "$waits" == 3 ]]
+
+  calls=''
+  waits=0
+  apt-get() {
+    calls+="$1;"
+    echo 'E: Could not get lock /var/lib/apt/lists/lock - open (11: Resource temporarily unavailable)' >&2
+    return 100
+  }
+  status=0
+  ensure_ubuntu_dependencies || status=$?
+  [[ "$calls" == 'update;update;update;update;' && "$waits" == 3 && "$status" == 100 ]]
+
+  calls=''
+  sleep() { pending=1; }
+  if ensure_ubuntu_dependencies; then exit 1; fi
+  [[ "$calls" == 'update;' ]]
+  pending=0
+  apt-get() {
+    echo 'E: Could not get lock /var/lib/apt/lists/lock - open (13: Permission denied)' >&2
+    return 100
+  }
+  status=0
+  message="$(ensure_ubuntu_dependencies 2>&1)" || status=$?
+  [[ "$message" == *'実行権限'* && "$message" != *'再試行'* && "$status" == 100 ]]
+  apt-get() { echo 'Temporary failure resolving archive.ubuntu.com' >&2; return 100; }
+  status=0
+  message="$(ensure_ubuntu_dependencies 2>&1)" || status=$?
+  [[ "$message" == *'DNS'* && "$message" != *'再試行'* && "$status" == 100 ]]
+)
 
 (
   SWIFTLY_HOME_DIR="$(mktemp -d)"
