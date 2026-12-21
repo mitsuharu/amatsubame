@@ -1128,9 +1128,9 @@ struct OpenAIServerTests {
   }
 
   @Test(
-    "About info (v0.1.0), update channels (stable/nightly), and self-update endpoints work cleanly")
+    "About info (v0.1.1), update channels (stable/nightly), and self-update endpoints work cleanly")
   func testAboutAndUpdateEndpoints() throws {
-    #expect(AmatsubameInfo.version == "0.1.0")
+    #expect(AmatsubameInfo.version == "0.1.1")
     #expect(DefaultAppUpdateTransport.compareSemVer("0.2.0", "0.1.0") > 0)
     #expect(DefaultAppUpdateTransport.compareSemVer("0.1.0", "0.1.0") == 0)
     #expect(DefaultAppUpdateTransport.isValidReleaseTag("v0.1.0"))
@@ -1166,7 +1166,7 @@ struct OpenAIServerTests {
     let (aboutHead, aboutBody) = invoke(HTTPRequest(method: "GET", path: "/api/about"))
     #expect(aboutHead.contains("200 OK"))
     let about = try JSONDecoder().decode(AppAboutInfo.self, from: aboutBody)
-    #expect(about.version == "0.1.0")
+    #expect(about.version == "0.1.1")
     #expect(about.repositoryURL == "https://github.com/mitsuharu/amatsubame")
     #expect(about.currentCommit == "abc1234")
     #expect(about.canSelfUpdate == true)
