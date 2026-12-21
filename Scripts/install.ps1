@@ -52,6 +52,7 @@ if ($Uninstall) {
 
 . "$PSScriptRoot\windows-dependencies.ps1"
 Initialize-BuildDependencies -SkipBuild:$SkipBuild -InstallDependencies:$InstallDependencies
+Initialize-WindowsBuildEnvironment
 Push-Location $RepoRoot
 try {
   if ($Update) {
@@ -68,13 +69,16 @@ try {
     git pull --ff-only origin main
   }
 
+  $buildOptions = @(Get-ReleaseBuildOptions)
   if (-not $SkipBuild) {
     Write-Host "[1/3] amatsubame をリリースビルドしています (swift build -c release)..."
-    swift build -c release
+    swift build @buildOptions
     if ($LASTEXITCODE -ne 0) { throw "swift build failed." }
   }
 
-  $BinPath = (swift build -c release --show-bin-path).Trim()
+  $BinPath = swift build @buildOptions --show-bin-path
+  if ($LASTEXITCODE -ne 0 -or -not $BinPath) { throw 'ビルド先を取得できませんでした。' }
+  $BinPath = $BinPath.Trim()
   $BuiltExe = Join-Path $BinPath "amatsubame.exe"
   if (-not (Test-Path $BuiltExe)) {
     throw "リリースバイナリが見つかりません: $BuiltExe"

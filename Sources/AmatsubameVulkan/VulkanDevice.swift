@@ -450,14 +450,14 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       let fallbackProps: UInt32
       if wantStaging {
         preferredProps =
-          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
-          | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue
+          UInt32(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue)
+          | UInt32(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue)
         fallbackProps = preferredProps
       } else {
-        preferredProps = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT.rawValue
+        preferredProps = UInt32(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT.rawValue)
         fallbackProps =
-          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
-          | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue
+          UInt32(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue)
+          | UInt32(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue)
       }
 
       let rawAlloc = try createRawBuffer(
@@ -555,8 +555,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         uploadStagingCursor = 0
       }
       let hostProps =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
-        | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue
+        UInt32(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue)
+        | UInt32(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue)
       let raw = try createRawBuffer(
         byteCount: target,
         vkUsage: VkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT.rawValue),
@@ -596,12 +596,12 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         downloadStagingCapacity = 0
       }
       let preferredHostProps =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
-        | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue
-        | VK_MEMORY_PROPERTY_HOST_CACHED_BIT.rawValue
+        UInt32(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue)
+        | UInt32(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue)
+        | UInt32(VK_MEMORY_PROPERTY_HOST_CACHED_BIT.rawValue)
       let fallbackHostProps =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
-        | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue
+        UInt32(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue)
+        | UInt32(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue)
       let raw = try createRawBuffer(
         byteCount: target,
         vkUsage: VkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_DST_BIT.rawValue),
@@ -689,10 +689,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         let staging = try createRawBuffer(
           byteCount: data.count,
           vkUsage: VkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT.rawValue),
-          preferredMemoryProps: VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
-            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue,
-          fallbackMemoryProps: VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
-            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue
+          preferredMemoryProps: UInt32(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue)
+            | UInt32(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue),
+          fallbackMemoryProps: UInt32(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue)
+            | UInt32(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue)
         )
         defer {
           vkDestroyBuffer(device, staging.buffer, nil)
@@ -1179,8 +1179,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       }
 
       let hostVisibleMask =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue
-        | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue
+        UInt32(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue)
+        | UInt32(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue)
       let isHostVisible = (selectedMem.flags & hostVisibleMask) == hostVisibleMask
       return (vkBuffer, vkMemory, isHostVisible)
     }
@@ -1383,9 +1383,9 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       var computeFamily: UInt32?
       var dedicatedTransferFamily: UInt32?
       for (i, q) in qProps.enumerated() where q.queueCount > 0 {
-        let hasCompute = (q.queueFlags & VK_QUEUE_COMPUTE_BIT.rawValue) != 0
-        let hasTransfer = (q.queueFlags & VK_QUEUE_TRANSFER_BIT.rawValue) != 0
-        let hasGraphics = (q.queueFlags & VK_QUEUE_GRAPHICS_BIT.rawValue) != 0
+        let hasCompute = (q.queueFlags & UInt32(VK_QUEUE_COMPUTE_BIT.rawValue)) != 0
+        let hasTransfer = (q.queueFlags & UInt32(VK_QUEUE_TRANSFER_BIT.rawValue)) != 0
+        let hasGraphics = (q.queueFlags & UInt32(VK_QUEUE_GRAPHICS_BIT.rawValue)) != 0
         if hasCompute && computeFamily == nil {
           computeFamily = UInt32(i)
         }
@@ -1432,7 +1432,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         let heaps = raw.bindMemory(to: VkMemoryHeap.self)
         var total: UInt64 = 0
         for i in 0..<Int(memProps.memoryHeapCount) {
-          if (heaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT.rawValue) != 0 {
+          if (heaps[i].flags & UInt32(VK_MEMORY_HEAP_DEVICE_LOCAL_BIT.rawValue)) != 0 {
             total &+= UInt64(heaps[i].size)
           }
         }

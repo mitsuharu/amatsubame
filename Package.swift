@@ -10,9 +10,12 @@ import PackageDescription
 // macOS および Vulkan SDK 未導入の Windows 環境でも Tier 1 ビルド・テストを通せるようにする。
 #if os(Linux)
   let enableCVulkan = true
+  let vulkanPkgConfig: String? = "vulkan"
 #elseif os(Windows)
+  let vulkanPkgConfig: String? = nil
   let enableCVulkan = ProcessInfo.processInfo.environment["VULKAN_SDK"] != nil
 #else
+  let vulkanPkgConfig: String? = nil
   let enableCVulkan = false
 #endif
 
@@ -53,7 +56,11 @@ var targets: [Target] = [
     name: "AmatsubameVulkan",
     dependencies: vulkanTargetDependencies,
     exclude: enableCVulkan ? [] : ["Shaders"],
-    resources: enableCVulkan ? [.copy("Shaders")] : []
+    resources: enableCVulkan ? [.copy("Shaders")] : [],
+    linkerSettings: enableCVulkan ? [
+      .linkedLibrary("vulkan-1", .when(platforms: [.windows])),
+      .linkedLibrary("vulkan", .when(platforms: [.linux])),
+    ] : []
   ),
   .target(
     name: "AmatsubameModel",
@@ -160,7 +167,7 @@ if enableCVulkan {
   targets.insert(
     .systemLibrary(
       name: "CVulkan",
-      pkgConfig: "vulkan"
+      pkgConfig: vulkanPkgConfig
     ),
     at: 0
   )
