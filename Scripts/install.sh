@@ -17,6 +17,7 @@ INSTALL_BIN_DIR="${AMATSUBAME_INSTALL_DIR:-$HOME/.local/bin}"
 MODELS_DIR=""
 EXPOSE_LAN=0
 SKIP_BUILD=0
+INSTALL_DEPENDENCIES=0
 UNINSTALL=0
 UPDATE_MODE=0
 UPDATE_PATH=0
@@ -39,6 +40,7 @@ Options:
   --lan               デスクトップランチャーで --host 0.0.0.0（他 PC から OpenAI API 共有）を有効化
   --update-path       ~/.bashrc に ~/.local/bin の PATH 設定を追記
   --skip-build        既にビルド済みの release バイナリをそのまま配置
+  --install-dependencies  Ubuntu で不足分の導入確認を省略（apt / swiftly）
   --uninstall         インストール済みのバイナリ・バンドル・デスクトップランチャーを削除
   -h, --help          このヘルプを表示
 EOF
@@ -72,6 +74,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --update-path)
       UPDATE_PATH=1
+      shift
+      ;;
+    --install-dependencies)
+      INSTALL_DEPENDENCIES=1
       shift
       ;;
     --skip-build)
@@ -173,7 +179,10 @@ if ! command -v swift >/dev/null 2>&1; then
   fi
 fi
 
-if ! command -v swift >/dev/null 2>&1; then
+if [[ -r /etc/os-release ]] && (source /etc/os-release && [[ "${ID:-}" == ubuntu ]]); then
+  source "${SCRIPT_DIR}/ubuntu-dependencies.sh"
+  ensure_ubuntu_dependencies
+elif ! command -v swift >/dev/null 2>&1; then
   echo "error: 'swift' コマンドが見つかりません。docs/setup.md の手順で Swift 6.4 を導入してください。" >&2
   exit 1
 fi

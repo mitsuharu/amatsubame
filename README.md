@@ -41,9 +41,16 @@ Swift 6.x で一から設計・開発する、クロスプラットフォーム�
 
 ## かんたん導入（ワンコマンドインストール）
 
-リポジトリ直下で実行します。Windows では不足したビルド環境をインストール時に導入できます。Linux / macOS の `install.sh` は `swiftly` の設定を読み込んで Swift を探しますが、依存パッケージは自動導入しません。下記「開発環境の構築」を参照し、Swift 6.4 と、Linux では Vulkan 開発パッケージを先に用意してください。
+リポジトリ直下で実行します。Ubuntu と Windows では不足したビルド環境をインストール時に導入できます。その他の Linux と macOS では下記「開発環境の構築」を参照し、Swift 6.4 と、Linux では Vulkan 開発パッケージを先に用意してください。
 
 ### Linux（Ubuntu 26.04 LTS 推奨） / macOS（CPU 実験的対応）
+
+Ubuntu では通常ユーザーで `./Scripts/install.sh --update-path` を実行します。不足分を確認して `y` と答えると、次の順で準備してビルドを続けます。
+
+1. C/C++、Vulkan 開発ヘッダ、シェーダーツールなどの未導入パッケージを `dpkg-query` で判定し、必要な場合だけ `sudo apt-get update` と `sudo apt-get install` を実行します。
+2. `swift --version` が成功すれば既存の Swift を使います。失敗した場合は [Swift 公式の手順](https://www.swift.org/install/linux/) に沿って、必要なら `swiftly` を取得・初期化し、ユーザー領域に Swift 6.4.4 を導入して選択します。
+
+確認を省略するには `./Scripts/install.sh --install-dependencies --update-path` を使います。sudo の認証は別途必要です。`--skip-build` でも配置元を調べるため Swift は必要です。`--uninstall` は依存環境を変更しません。GPU ドライバーや検証用ツールは必要に応じて下記の手動手順で導入してください。
 
 > **macOS についての補足**: 現在 macOS は Xcode 26 / Swift 6 でのビルドおよび **`CPUBackend` のみ**動作します（GPU 加速は未実装）。Apple Silicon 向けの `MetalBackend`・Unified Memory 最適化・`.app` バンドル対応は [docs/roadmap.md](docs/roadmap.md) の Phase 7 で計画しています。
 

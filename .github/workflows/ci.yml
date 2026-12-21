@@ -25,6 +25,10 @@ jobs:
       - name: Show Swift version
         run: swift --version
 
+      # 実際にパッケージを変更せず、初回導入と中断の分岐を検証する。
+      - name: Test Ubuntu installer
+        run: bash Scripts/test-ubuntu-dependencies.sh
+
       # PR #15 以降で CVulkan / AmatsubameVulkan とソフトウェア Vulkan（Lavapipe）テストを
       # 実機 GPU なしの CI 上で毎回検証するため、Vulkan 開発ヘッダと Lavapipe ICD を導入する。
       - name: Install Vulkan & Lavapipe dependencies
