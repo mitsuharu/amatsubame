@@ -8,7 +8,8 @@
   $kits = Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' KitsRoot10 -ErrorAction SilentlyContinue
   if ($kits) {
     foreach ($dir in (Get-ChildItem "$kits\Include" -Directory -Filter '10.*' -ErrorAction SilentlyContinue)) {
-      if ((Test-Path "$dir\um\Windows.h") -and (Test-Path "$kits\Lib\$($dir.Name)\um\x64\kernel32.lib")) { return $true }
+      # Windows PowerShell 5.1 では DirectoryInfo の文字列化で名前だけが返る場合がある。
+      if ((Test-Path "$($dir.FullName)\um\Windows.h") -and (Test-Path "$kits\Lib\$($dir.Name)\um\x64\kernel32.lib")) { return $true }
     }
   }
   return $false
