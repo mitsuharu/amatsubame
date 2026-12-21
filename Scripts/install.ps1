@@ -10,6 +10,9 @@ param(
   [int]$Port = 8080,
   [switch]$Lan,
   [switch]$Update,
+  [ValidateSet('stable', 'nightly')]
+  [string]$Channel = 'stable',
+  [string]$TargetRef = '',
   [switch]$StageOnly,
   [switch]$SkipBuild,
   [switch]$InstallDependencies,
@@ -33,6 +36,9 @@ if ($Update -and (Test-Path $MetaFile)) {
     if (-not $PSBoundParameters.ContainsKey("ModelsDir") -and $Prev.models_dir) { $ModelsDir = $Prev.models_dir }
     if (-not $PSBoundParameters.ContainsKey("Port") -and $Prev.port) { $Port = [int]$Prev.port }
     if (-not $PSBoundParameters.ContainsKey("Lan") -and $Prev.lan) { $Lan = $true }
+    if (-not $PSBoundParameters.ContainsKey("Channel") -and $Prev.update_channel -in @('stable', 'nightly')) {
+      $Channel = $Prev.update_channel
+    }
   } catch {}
 }
 
@@ -58,20 +64,38 @@ if ($Uninstall) {
 Push-Location $RepoRoot
 try {
   if ($Update) {
-    Write-Host "[0/3] GitHub (origin/main) から最新の変更を確認しています..."
     . "$PSScriptRoot\windows-update.ps1"
     Assert-GitConfigEnvironment ([Environment]::GetEnvironmentVariables())
     $Dirty = Invoke-UpdateGit status --porcelain
     if ($Dirty) {
       throw "リポジトリ ($RepoRoot) に未コミットの変更があるため自動更新を中止しました。git stash 等で退避してから再実行してください。"
     }
-    $Branch = Invoke-UpdateGit rev-parse --abbrev-ref HEAD
-    if ([string]::IsNullOrWhiteSpace($Branch)) { throw '現在のブランチ名を取得できませんでした。' }
-    if ($Branch -ne "main") {
-      Invoke-UpdateGit checkout main
+    if ($Channel -eq 'stable') {
+      Write-Host "[0/3] GitHub (Stable リリースタグ) から最新の安定版を確認しています..."
+      Invoke-UpdateGit fetch --tags --force origin | Out-Null
+      if (-not [string]::IsNullOrWhiteSpace($TargetRef)) {
+        if ($TargetRef -notmatch '^v\d+\.\d+\.\d+$') {
+          throw "不正なリリースタグ指定です: $TargetRef"
+        }
+        $ResolvedTag = $TargetRef
+      } else {
+        $AllTags = @(Invoke-UpdateGit tag -l 'v[0-9]*.[0-9]*.[0-9]*')
+        $ResolvedTag = Select-LatestStableReleaseTag $AllTags
+      }
+      if (-not $ResolvedTag) {
+        throw '安定版リリースタグ（vX.Y.Z）が見つかりません。開発版を使う場合は -Channel nightly を指定してください。'
+      }
+      Invoke-UpdateGit checkout --detach "refs/tags/$ResolvedTag" | Out-Null
+    } else {
+      Write-Host "[0/3] GitHub (Nightly: origin/main) から最新の変更を確認しています..."
+      $Branch = Invoke-UpdateGit rev-parse --abbrev-ref HEAD
+      if ([string]::IsNullOrWhiteSpace($Branch)) { throw '現在のブランチ名を取得できませんでした。' }
+      if ($Branch -ne "main") {
+        Invoke-UpdateGit checkout main
+      }
+      Invoke-UpdateGit fetch origin main
+      Invoke-UpdateGit pull --ff-only origin main
     }
-    Invoke-UpdateGit fetch origin main
-    Invoke-UpdateGit pull --ff-only origin main
   }
 
   $Revision = ''
@@ -152,11 +176,12 @@ try {
 
   New-Item -ItemType Directory -Force -Path $MetaDir | Out-Null
   @{
-    repo_root  = $RepoRoot
-    prefix     = $InstallDir
-    models_dir = $ModelsDir
-    port       = $Port
-    lan        = [bool]$Lan
+    repo_root      = $RepoRoot
+    prefix         = $InstallDir
+    models_dir     = $ModelsDir
+    port           = $Port
+    lan            = [bool]$Lan
+    update_channel = $Channel
   } | ConvertTo-Json | Set-Content -Path $MetaFile -Encoding UTF8
 
   Write-Host ""

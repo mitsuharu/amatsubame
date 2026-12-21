@@ -20,6 +20,7 @@ public struct AppAboutInfo: Sendable, Codable, Equatable {
   public let installRepoRoot: String?
   public let currentCommit: String?
   public let canSelfUpdate: Bool
+  public let updateChannel: UpdateChannel
 
   enum CodingKeys: String, CodingKey {
     case name
@@ -34,6 +35,7 @@ public struct AppAboutInfo: Sendable, Codable, Equatable {
     case installRepoRoot = "install_repo_root"
     case currentCommit = "current_commit"
     case canSelfUpdate = "can_self_update"
+    case updateChannel = "update_channel"
   }
 
   public init(
@@ -48,7 +50,8 @@ public struct AppAboutInfo: Sendable, Codable, Equatable {
     configPath: String,
     installRepoRoot: String?,
     currentCommit: String?,
-    canSelfUpdate: Bool
+    canSelfUpdate: Bool,
+    updateChannel: UpdateChannel = .stable
   ) {
     self.name = name
     self.version = version
@@ -62,41 +65,50 @@ public struct AppAboutInfo: Sendable, Codable, Equatable {
     self.installRepoRoot = installRepoRoot
     self.currentCommit = currentCommit
     self.canSelfUpdate = canSelfUpdate
+    self.updateChannel = updateChannel
   }
 }
 
 public struct UpdateCheckResult: Sendable, Codable, Equatable {
+  public let channel: UpdateChannel
   public let currentVersion: String
   public let currentCommit: String?
   public let latestReleaseTag: String?
   public let latestCommit: String?
+  public let targetRef: String?
   public let updateAvailable: Bool
   public let statusMessage: String
   public let releaseURL: String
 
   enum CodingKeys: String, CodingKey {
+    case channel
     case currentVersion = "current_version"
     case currentCommit = "current_commit"
     case latestReleaseTag = "latest_release_tag"
     case latestCommit = "latest_commit"
+    case targetRef = "target_ref"
     case updateAvailable = "update_available"
     case statusMessage = "status_message"
     case releaseURL = "release_url"
   }
 
   public init(
+    channel: UpdateChannel = .stable,
     currentVersion: String = AmatsubameInfo.version,
     currentCommit: String? = nil,
     latestReleaseTag: String? = nil,
     latestCommit: String? = nil,
+    targetRef: String? = nil,
     updateAvailable: Bool,
     statusMessage: String,
     releaseURL: String = AmatsubameInfo.releasesURL
   ) {
+    self.channel = channel
     self.currentVersion = currentVersion
     self.currentCommit = currentCommit
     self.latestReleaseTag = latestReleaseTag
     self.latestCommit = latestCommit
+    self.targetRef = targetRef
     self.updateAvailable = updateAvailable
     self.statusMessage = statusMessage
     self.releaseURL = releaseURL
@@ -141,8 +153,10 @@ public struct UpdateJobState: Sendable, Codable, Equatable {
 public protocol AppUpdateTransport: Sendable {
   func resolveInstallRepoRoot() -> String?
   func readCurrentCommit(repoRoot: String) -> String?
-  func checkForUpdate(repoRoot: String?) -> UpdateCheckResult
-  func runUpdate(repoRoot: String) -> (exitCode: Int32, log: String)
+  func checkForUpdate(repoRoot: String?, channel: UpdateChannel) -> UpdateCheckResult
+  func runUpdate(repoRoot: String, channel: UpdateChannel, targetRef: String?) -> (
+    exitCode: Int32, log: String
+  )
 }
 
 // MARK: - 本番実装（GitHub Releases API + ローカル Git リポジトリ / Scripts/install.sh --update）
@@ -201,53 +215,116 @@ public final class DefaultAppUpdateTransport: AppUpdateTransport, @unchecked Sen
     return installedCommit != remote
   }
 
-  public func checkForUpdate(repoRoot: String?) -> UpdateCheckResult {
+  public func checkForUpdate(
+    repoRoot: String?,
+    channel: UpdateChannel = .stable
+  ) -> UpdateCheckResult {
     let currentCommit = repoRoot.flatMap { readCurrentCommit(repoRoot: $0) }
     var latestTag: String?
     var releaseURL = AmatsubameInfo.releasesURL
     var latestCommit: String?
+    var targetRef: String?
     var hasUpdate = false
     var notes: [String] = []
 
-    // 1. GitHub Releases API から最新リリースタグを確認（未リリース 404 は正常扱い）
+    // 1. GitHub Releases API から最新安定リリースタグを確認（未リリース 404 は正常扱い）
     if let rel = fetchLatestGitHubRelease() {
       latestTag = rel.tagName
       if let html = rel.htmlURL, !html.isEmpty {
         releaseURL = html
       }
-      let normalizedTag =
-        rel.tagName.hasPrefix("v") ? String(rel.tagName.dropFirst()) : rel.tagName
-      if repoRoot == nil && Self.compareSemVer(normalizedTag, AmatsubameInfo.version) > 0 {
-        hasUpdate = true
-        notes.append("新しいリリース \(rel.tagName) が利用可能です。")
-      }
     }
 
-    // 2. ローカル Git リポジトリがある場合は origin/main との差分コミットを確認
-    if let repoRoot {
-      let fetchRes = runGit(["fetch", "--quiet", "origin", "main"], cwd: repoRoot)
-      if fetchRes.exitCode == 0 {
-        let remote = runGit(["rev-parse", "origin/main"], cwd: repoRoot)
-        let hash = remote.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        if remote.exitCode == 0 && hash.count == 40 && hash.allSatisfy(\.isHexDigit) {
-          latestCommit = hash
+    switch channel {
+    case .stable:
+      if let repoRoot {
+        _ = runGit(["fetch", "--quiet", "--tags", "origin"], cwd: repoRoot)
+        if latestTag == nil {
+          let tagsOut = runGit(["tag", "-l", "v[0-9]*.[0-9]*.[0-9]*"], cwd: repoRoot)
+          if tagsOut.exitCode == 0 {
+            let candidates = tagsOut.output.split(whereSeparator: \.isNewline).map(String.init)
+            latestTag = Self.selectLatestStableTag(from: candidates)
+          }
+        }
+        if let tag = latestTag {
+          targetRef = tag
+          let resolved = runGit(["rev-parse", "refs/tags/\(tag)^{commit}"], cwd: repoRoot)
+          let hash = resolved.output.trimmingCharacters(in: .whitespacesAndNewlines)
+          if resolved.exitCode == 0 && hash.count == 40 && hash.allSatisfy(\.isHexDigit) {
+            latestCommit = hash
+          }
+          let normalizedTag = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+          let semVerCmp = Self.compareSemVer(normalizedTag, AmatsubameInfo.version)
+          if let targetCommit = latestCommit {
+            hasUpdate = needsInstall(remote: targetCommit)
+            if hasUpdate {
+              if semVerCmp > 0 {
+                notes.append(
+                  "新しい安定版リリース \(tag) (\(targetCommit.prefix(8))) をインストールできます。")
+              } else if currentCommit == nil {
+                notes.append(
+                  "導入済みコミットが未記録です。安定版リリース \(tag) (\(targetCommit.prefix(8))) を適用できます。")
+              } else {
+                notes.append(
+                  "安定版リリース \(tag) (\(targetCommit.prefix(8))) へ切り替えできます。")
+              }
+            }
+          } else {
+            hasUpdate = semVerCmp > 0
+            notes.append("安定版リリース \(tag) のタグを取得できません。Git の接続と設定を確認してください。")
+          }
+        } else {
+          notes.append(
+            "公開済みの安定版リリースが見つかりません（開発版を使う場合は Nightly チャネルを選択してください）。")
+        }
+      } else if let tag = latestTag {
+        targetRef = tag
+        let normalizedTag = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        if Self.compareSemVer(normalizedTag, AmatsubameInfo.version) > 0 {
+          hasUpdate = true
+          notes.append("新しい安定版リリース \(tag) が利用可能です。")
         }
       }
-      // インストーラーが取得するのはリリースタグではなく origin/main。
-      hasUpdate = needsInstall(remote: latestCommit)
-      if let latestCommit {
-        if hasUpdate {
-          let reason = currentCommit == nil ? "導入済みコミットが未記録です。" : "更新があります。"
-          notes.append("\(reason) origin/main (\(latestCommit.prefix(8))) をインストールできます。")
+
+    case .nightly:
+      if let repoRoot {
+        let fetchRes = runGit(["fetch", "--quiet", "origin", "main"], cwd: repoRoot)
+        if fetchRes.exitCode == 0 {
+          let remote = runGit(["rev-parse", "origin/main"], cwd: repoRoot)
+          let hash = remote.output.trimmingCharacters(in: .whitespacesAndNewlines)
+          if remote.exitCode == 0 && hash.count == 40 && hash.allSatisfy(\.isHexDigit) {
+            latestCommit = hash
+          }
         }
-      } else {
-        notes.append("origin/main を確認できません。Git の接続と設定を確認してください。")
+        hasUpdate = needsInstall(remote: latestCommit)
+        if let latestCommit {
+          if hasUpdate {
+            let reason = currentCommit == nil ? "導入済みコミットが未記録です。" : "Nightly 更新があります。"
+            notes.append("\(reason) origin/main (\(latestCommit.prefix(8))) をインストールできます。")
+          }
+        } else {
+          notes.append("origin/main を確認できません。Git の接続と設定を確認してください。")
+        }
+      } else if let tag = latestTag {
+        let normalizedTag = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        if Self.compareSemVer(normalizedTag, AmatsubameInfo.version) > 0 {
+          hasUpdate = true
+          notes.append("新しいリリース \(tag) が利用可能です。")
+        }
       }
     }
 
     let message: String
     if !notes.isEmpty {
       message = notes.joined(separator: " ")
+    } else if channel == .stable, let latestTag {
+      if let latestCommit {
+        message = "Stable は最新リリースです（\(latestTag) / commit \(latestCommit.prefix(8))）。"
+      } else {
+        message = "Stable は最新リリースです（v\(AmatsubameInfo.version) / 最新: \(latestTag)）。"
+      }
+    } else if channel == .nightly, let currentCommit {
+      message = "Nightly は最新状態です（v\(AmatsubameInfo.version) / commit \(currentCommit.prefix(8))）。"
     } else if let latestTag {
       message = "最新バージョンです（v\(AmatsubameInfo.version) / 最新リリース: \(latestTag)）。"
     } else if let currentCommit {
@@ -257,41 +334,76 @@ public final class DefaultAppUpdateTransport: AppUpdateTransport, @unchecked Sen
     }
 
     return UpdateCheckResult(
+      channel: channel,
       currentVersion: AmatsubameInfo.version,
       currentCommit: currentCommit,
       latestReleaseTag: latestTag,
       latestCommit: latestCommit,
+      targetRef: targetRef,
       updateAvailable: hasUpdate,
       statusMessage: message,
       releaseURL: releaseURL
     )
   }
 
-  public func runUpdate(repoRoot: String) -> (exitCode: Int32, log: String) {
+  public func runUpdate(
+    repoRoot: String,
+    channel: UpdateChannel = .stable,
+    targetRef: String? = nil
+  ) -> (exitCode: Int32, log: String) {
+    let safeRef = targetRef.flatMap { Self.isValidReleaseTag($0) ? $0 : nil }
     #if os(Windows)
       let script = URL(fileURLWithPath: repoRoot)
         .appendingPathComponent("Scripts")
         .appendingPathComponent("windows-self-update.ps1").path
+      var args = [
+        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
+        "-ServerId", String(ProcessInfo.processInfo.processIdentifier),
+        "-ServerDirectory", FileManager.default.currentDirectoryPath,
+        "-Channel", channel.rawValue,
+      ]
+      if channel == .stable, let safeRef {
+        args.append(contentsOf: ["-TargetRef", safeRef])
+      }
       let res = runCommand(
         executable: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-        arguments: [
-          "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
-          "-ServerId", String(ProcessInfo.processInfo.processIdentifier),
-          "-ServerDirectory", FileManager.default.currentDirectoryPath,
-        ],
+        arguments: args,
         cwd: repoRoot
       )
     #else
       let script = URL(fileURLWithPath: repoRoot)
         .appendingPathComponent("Scripts")
         .appendingPathComponent("install.sh").path
+      var args = ["bash", script, "--update", "--channel", channel.rawValue]
+      if channel == .stable, let safeRef {
+        args.append(contentsOf: ["--ref", safeRef])
+      }
       let res = runCommand(
         executable: "/usr/bin/env",
-        arguments: ["bash", script, "--update"],
+        arguments: args,
         cwd: repoRoot
       )
     #endif
     return (res.exitCode, res.output)
+  }
+
+  // プレリリース（ハイフン付き）を除外した安定版 SemVer タグ（vX.Y.Z）の判定と最新選択。
+  public static func isValidReleaseTag(_ tag: String) -> Bool {
+    guard tag.hasPrefix("v") else { return false }
+    let body = String(tag.dropFirst())
+    guard !body.contains("-") else { return false }
+    let parts = body.split(separator: ".", omittingEmptySubsequences: false)
+    guard parts.count == 3 else { return false }
+    return parts.allSatisfy { !$0.isEmpty && $0.allSatisfy(\.isNumber) }
+  }
+
+  public static func selectLatestStableTag(from tags: [String]) -> String? {
+    let valid = tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter {
+      isValidReleaseTag($0)
+    }
+    return valid.max { lhs, rhs in
+      compareSemVer(String(lhs.dropFirst()), String(rhs.dropFirst())) < 0
+    }
   }
 
   public static func compareSemVer(_ lhs: String, _ rhs: String) -> Int {
@@ -401,20 +513,24 @@ public final class AppUpdateManager: @unchecked Sendable {
     self.transport = transport
   }
 
-  public func aboutInfo(configPath: String) -> AppAboutInfo {
+  public func aboutInfo(
+    configPath: String,
+    updateChannel: UpdateChannel = .stable
+  ) -> AppAboutInfo {
     let repoRoot = transport.resolveInstallRepoRoot()
     let commit = repoRoot.flatMap { transport.readCurrentCommit(repoRoot: $0) }
     return AppAboutInfo(
       configPath: configPath,
       installRepoRoot: repoRoot,
       currentCommit: commit,
-      canSelfUpdate: repoRoot != nil
+      canSelfUpdate: repoRoot != nil,
+      updateChannel: updateChannel
     )
   }
 
-  public func checkForUpdate() -> UpdateCheckResult {
+  public func checkForUpdate(channel: UpdateChannel = .stable) -> UpdateCheckResult {
     let repoRoot = transport.resolveInstallRepoRoot()
-    return transport.checkForUpdate(repoRoot: repoRoot)
+    return transport.checkForUpdate(repoRoot: repoRoot, channel: channel)
   }
 
   public func currentJobState() -> UpdateJobState {
@@ -429,7 +545,11 @@ public final class AppUpdateManager: @unchecked Sendable {
     case unavailable(String)
   }
 
-  public func startUpdate(asyncExecution: Bool = true) -> StartUpdateOutcome {
+  public func startUpdate(
+    channel: UpdateChannel = .stable,
+    targetRef: String? = nil,
+    asyncExecution: Bool = true
+  ) -> StartUpdateOutcome {
     guard let repoRoot = transport.resolveInstallRepoRoot() else {
       return .unavailable(
         "インストール元リポジトリ情報（~/.amatsubame/install.json）が見つかりません。先に ./Scripts/install.sh を実行してください。"
@@ -443,12 +563,16 @@ public final class AppUpdateManager: @unchecked Sendable {
       return .alreadyRunning(current)
     }
     let startedAt = Int(Date().timeIntervalSince1970)
+    let channelDesc =
+      channel == .stable
+      ? "安定版リリース\(targetRef.map { " (\($0))" } ?? "")"
+      : "Nightly (origin/main)"
     let runningState = UpdateJobState(
       status: "running",
       startedAtEpochSec: startedAt,
       finishedAtEpochSec: nil,
       exitCode: nil,
-      message: "GitHub 最新版の取得とリリース再ビルドを実行中です...",
+      message: "\(channelDesc) の取得とリリース再ビルドを実行中です...",
       log: ""
     )
     jobState = runningState
@@ -456,7 +580,11 @@ public final class AppUpdateManager: @unchecked Sendable {
 
     let work: @Sendable () -> Void = { [weak self] in
       guard let self else { return }
-      let result = self.transport.runUpdate(repoRoot: repoRoot)
+      let result = self.transport.runUpdate(
+        repoRoot: repoRoot,
+        channel: channel,
+        targetRef: targetRef
+      )
       let finishedAt = Int(Date().timeIntervalSince1970)
       let finalState = UpdateJobState(
         status: result.exitCode == 0 ? "succeeded" : "failed",
@@ -464,7 +592,7 @@ public final class AppUpdateManager: @unchecked Sendable {
         finishedAtEpochSec: finishedAt,
         exitCode: result.exitCode,
         message: result.exitCode == 0
-          ? "アップデートが完了しました。新しいバージョンを反映するため amatsubame を再起動してください。"
+          ? "アップデート（\(channelDesc)）が完了しました。新しいバージョンを反映するため amatsubame を再起動してください。"
           : "アップデートに失敗しました（終了コード: \(result.exitCode)）。ログを確認してください。",
         log: result.log
       )

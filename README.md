@@ -125,13 +125,15 @@ Studio の「設定」→「更新を確認」で、実行ファイルの隣の 
 
 ![最新版では更新ボタンが無効になる設定画面](docs/images/studio-update.png)
 
-`Scripts/install.sh` または `Scripts/install.ps1` でインストールした環境では、GitHub（`origin/main`）が更新された際に次の 1 コマンドで最新コミット取得・再ビルド・再配置ができます（未コミットの変更がある場合は安全に中断します）。
+`Scripts/install.sh` または `Scripts/install.ps1` でインストールした環境では、**Stable（GitHub Releases の安定版リリースタグ・既定）** または **Nightly（`origin/main` の最新開発版）** の 2 チャネルから更新先を選び、1 コマンド（または Studio の「設定」タブ）で取得・再ビルド・再配置ができます（未コミットの変更がある場合は安全に中断します）。
 
 ```sh
-amatsubame update
+amatsubame update                          # 設定中チャネル（既定: stable）で更新
+amatsubame update --channel stable         # 安定版リリース（vX.Y.Z タグ）へ更新
+amatsubame update --channel nightly        # 開発版（origin/main 最新）へ更新
 # またはリポジトリ直下で:
-./Scripts/install.sh --update   # Linux / macOS
-.\Scripts\install.ps1 -Update   # Windows PowerShell
+./Scripts/install.sh --update --channel stable    # Linux / macOS
+.\Scripts\install.ps1 -Update -Channel stable     # Windows PowerShell
 ```
 
 Windows では Visual Studio の開発環境を初期化する前に Git の更新を行います。設定画面で `GIT_CONFIG_VALUE_0` などの不足が表示された場合は、起動元から引き継いだ Git の設定が不完全です。サーバーを停止し、スタートメニューから新しく開いた PowerShell でリポジトリのルートに移動して `.\Scripts\install.ps1 -Update` を再実行してください。

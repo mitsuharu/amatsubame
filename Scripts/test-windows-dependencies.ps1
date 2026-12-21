@@ -206,6 +206,11 @@ try {
   if ((Format-RelaunchArguments 'app --open --port 8080') -ne 'app --open --port 8080 --no-open') { throw '--open 後の --no-open 付与に失敗しました' }
   if ((Format-RelaunchArguments 'app --no-open --port 8080') -ne 'app --no-open --port 8080') { throw '既存の --no-open が重複付与されました' }
   if ((Format-RelaunchArguments 'app --no-open --open') -ne 'app --no-open --open --no-open') { throw '末尾 --open の上書きに失敗しました' }
+
+  . "$PSScriptRoot\windows-update.ps1"
+  $picked = Select-LatestStableReleaseTag @('v0.1.0', 'v0.10.0', 'v0.2.0', 'v1.0.0-rc.1', 'invalid')
+  if ($picked -ne 'v0.10.0') { throw "安定版タグ選択が不正です: $picked" }
+  if ($null -ne (Select-LatestStableReleaseTag @('v0.2.0-beta.1', 'nightly'))) { throw 'プレリリースを除外できていません' }
   Write-Host 'OK'
 } finally {
   $env:VULKAN_SDK = $original

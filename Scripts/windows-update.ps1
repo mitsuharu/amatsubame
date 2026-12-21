@@ -27,3 +27,20 @@ function Assert-GitConfigEnvironment($Variables) {
   }
   throw "Git の環境変数 $missing が未設定または不正です。新しい PowerShell から .\Scripts\install.ps1 -Update を実行してください。"
 }
+
+function Select-LatestStableReleaseTag([string[]]$Tags) {
+  $bestTag = $null
+  $bestVersion = $null
+  foreach ($raw in $Tags) {
+    if (-not $raw) { continue }
+    $tag = $raw.Trim()
+    # プレリリースを除いた安定版 SemVer（vX.Y.Z）のみを対象とする。
+    if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') { continue }
+    $ver = [version]$Matches[1]
+    if (-not $bestVersion -or $ver -gt $bestVersion) {
+      $bestVersion = $ver
+      $bestTag = $tag
+    }
+  }
+  return $bestTag
+}

@@ -186,6 +186,16 @@ private struct CancelDownloadRequest: Decodable {
   let id: String
 }
 
+private struct RunUpdateRequest: Decodable {
+  let channel: String?
+  let targetRef: String?
+
+  enum CodingKeys: String, CodingKey {
+    case channel
+    case targetRef = "target_ref"
+  }
+}
+
 // OpenAI 互換 API + Studio モデル管理 API ルーター（HTTP 層とソケット層を分離してユニットテスト容易性を確保）。
 public struct OpenAIRouter: Sendable {
   public let engine: any ChatInferenceBackend
@@ -614,7 +624,8 @@ public struct OpenAIRouter: Sendable {
       }
       let cfgPath =
         sessionManager?.settingsStore.configURL.path ?? AppSettings.defaultConfigURL().path
-      let info = updateManager.aboutInfo(configPath: cfgPath)
+      let savedChannel = sessionManager?.settingsStore.current().updateChannel ?? .stable
+      let info = updateManager.aboutInfo(configPath: cfgPath, updateChannel: savedChannel)
       _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: info).serialize())
 
     case "/api/update/check":
@@ -622,7 +633,24 @@ public struct OpenAIRouter: Sendable {
         _ = writeChunk(methodNotAllowed("Use GET.").serialize())
         return
       }
-      let result = updateManager.checkForUpdate()
+      let savedChannel = sessionManager?.settingsStore.current().updateChannel ?? .stable
+      let resolvedChannel: UpdateChannel
+      if let raw = request.queryParameters["channel"], !raw.isEmpty {
+        guard let parsed = UpdateChannel(parsing: raw) else {
+          _ = writeChunk(
+            errorResponse(
+              statusCode: 400,
+              statusText: "Bad Request",
+              message: "Invalid update channel '\(raw)'. Expected 'stable' or 'nightly'."
+            ).serialize()
+          )
+          return
+        }
+        resolvedChannel = parsed
+      } else {
+        resolvedChannel = savedChannel
+      }
+      let result = updateManager.checkForUpdate(channel: resolvedChannel)
       _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: result).serialize())
 
     case "/api/update/status":
@@ -639,7 +667,45 @@ public struct OpenAIRouter: Sendable {
         return
       }
       let syncMode = request.queryParameters["sync"] == "1"
-      switch updateManager.startUpdate(asyncExecution: !syncMode) {
+      let savedChannel = sessionManager?.settingsStore.current().updateChannel ?? .stable
+      var resolvedChannel = savedChannel
+      var targetRef: String?
+      if !request.body.isEmpty {
+        if let body = try? JSONDecoder().decode(RunUpdateRequest.self, from: request.body) {
+          if let rawCh = body.channel, !rawCh.isEmpty {
+            guard let parsed = UpdateChannel(parsing: rawCh) else {
+              _ = writeChunk(
+                errorResponse(
+                  statusCode: 400,
+                  statusText: "Bad Request",
+                  message: "Invalid update channel '\(rawCh)'. Expected 'stable' or 'nightly'."
+                ).serialize()
+              )
+              return
+            }
+            resolvedChannel = parsed
+          }
+          targetRef = body.targetRef
+        }
+      }
+      if let rawQuery = request.queryParameters["channel"], !rawQuery.isEmpty {
+        guard let parsed = UpdateChannel(parsing: rawQuery) else {
+          _ = writeChunk(
+            errorResponse(
+              statusCode: 400,
+              statusText: "Bad Request",
+              message: "Invalid update channel '\(rawQuery)'. Expected 'stable' or 'nightly'."
+            ).serialize()
+          )
+          return
+        }
+        resolvedChannel = parsed
+      }
+      switch updateManager.startUpdate(
+        channel: resolvedChannel,
+        targetRef: targetRef,
+        asyncExecution: !syncMode
+      ) {
       case .started(let state):
         let code = syncMode ? 200 : 202
         let text = syncMode ? "OK" : "Accepted"

@@ -95,7 +95,7 @@ struct AmatsubameCLI {
         amatsubame app [model-dir-or-gguf] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--no-open] [--gpus all|<uuid1,uuid2>]
         amatsubame dsh-config [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
         amatsubame harness-config [dsh|opencode|continue|aider|cline] [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
-        amatsubame update [--repo <source-repo-dir>]
+        amatsubame update [--channel stable|nightly] [--ref <vX.Y.Z>] [--repo <source-repo-dir>]
         amatsubame --version
         amatsubame --help
       """
@@ -808,20 +808,56 @@ struct AmatsubameCLI {
 
   private static func runSelfUpdate(arguments: [String]) throws {
     var repoOverride: String?
+    var channelOverride: UpdateChannel?
+    var targetRef: String?
     var idx = 0
     while idx < arguments.count {
-      if arguments[idx] == "--repo", idx + 1 < arguments.count {
-        idx += 1
-        repoOverride = arguments[idx]
+      switch arguments[idx] {
+      case "--repo":
+        if idx + 1 < arguments.count {
+          idx += 1
+          repoOverride = arguments[idx]
+        }
+      case "--channel":
+        if idx + 1 < arguments.count {
+          idx += 1
+          guard let parsed = UpdateChannel(parsing: arguments[idx]) else {
+            throw ModelError.invalidSamplingParameter(
+              "Invalid --channel '\(arguments[idx])'. Expected 'stable' or 'nightly'."
+            )
+          }
+          channelOverride = parsed
+        }
+      case "--ref":
+        if idx + 1 < arguments.count {
+          idx += 1
+          guard DefaultAppUpdateTransport.isValidReleaseTag(arguments[idx]) else {
+            throw ModelError.invalidSamplingParameter(
+              "Invalid --ref '\(arguments[idx])'. Expected a stable SemVer tag like v0.1.0."
+            )
+          }
+          targetRef = arguments[idx]
+        }
+      default:
+        break
       }
       idx += 1
     }
+
+    let resolvedChannel = channelOverride ?? AppSettingsStore().current().updateChannel
 
     let repoRoot: String
     if let repoOverride {
       repoRoot = (repoOverride as NSString).expandingTildeInPath
     } else {
-      let metaURL = FileManager.default.homeDirectoryForCurrentUser
+      var home = FileManager.default.homeDirectoryForCurrentUser
+      #if os(Windows)
+        if let profile = ProcessInfo.processInfo.environment["USERPROFILE"], !profile.isEmpty {
+          home = URL(fileURLWithPath: profile)
+        }
+      #endif
+      let metaURL =
+        home
         .appendingPathComponent(".amatsubame")
         .appendingPathComponent("install.json")
       if let data = try? Data(contentsOf: metaURL),
@@ -842,6 +878,7 @@ struct AmatsubameCLI {
       }
     }
 
+    print("Updating amatsubame (channel: \(resolvedChannel.rawValue))...")
     let process = Process()
     #if os(Windows)
       let scriptPath = URL(fileURLWithPath: repoRoot)
@@ -849,13 +886,24 @@ struct AmatsubameCLI {
         .appendingPathComponent("install.ps1").path
       process.executableURL = URL(
         fileURLWithPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
-      process.arguments = ["-ExecutionPolicy", "Bypass", "-File", scriptPath, "-Update"]
+      var psArgs = [
+        "-ExecutionPolicy", "Bypass", "-File", scriptPath, "-Update",
+        "-Channel", resolvedChannel.rawValue,
+      ]
+      if resolvedChannel == .stable, let targetRef {
+        psArgs.append(contentsOf: ["-TargetRef", targetRef])
+      }
+      process.arguments = psArgs
     #else
       let scriptPath = URL(fileURLWithPath: repoRoot)
         .appendingPathComponent("Scripts")
         .appendingPathComponent("install.sh").path
       process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-      process.arguments = ["bash", scriptPath, "--update"]
+      var shArgs = ["bash", scriptPath, "--update", "--channel", resolvedChannel.rawValue]
+      if resolvedChannel == .stable, let targetRef {
+        shArgs.append(contentsOf: ["--ref", targetRef])
+      }
+      process.arguments = shArgs
     #endif
     process.currentDirectoryURL = URL(fileURLWithPath: repoRoot)
     try process.run()

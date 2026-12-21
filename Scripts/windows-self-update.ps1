@@ -1,4 +1,9 @@
-﻿param([Parameter(Mandatory)][int]$ServerId, [Parameter(Mandatory)][string]$ServerDirectory)
+﻿param(
+  [Parameter(Mandatory)][int]$ServerId,
+  [Parameter(Mandatory)][string]$ServerDirectory,
+  [ValidateSet('stable', 'nightly')][string]$Channel = 'stable',
+  [string]$TargetRef = ''
+)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\windows-replace.ps1"
 
@@ -21,7 +26,11 @@ $port = $listener.LocalPort
 $stage = (New-Item -ItemType Directory -Path (Join-Path $dir ([guid]::NewGuid()))).FullName
 try {
   # DevShell の環境変更を再起動先に引き継がない。
-  & "$PSHOME\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PSScriptRoot\install.ps1" -Update -StageOnly -InstallDir $stage
+  $installArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', "$PSScriptRoot\install.ps1", '-Update', '-StageOnly', '-InstallDir', $stage, '-Channel', $Channel)
+  if ($Channel -eq 'stable' -and -not [string]::IsNullOrWhiteSpace($TargetRef)) {
+    $installArgs += @('-TargetRef', $TargetRef)
+  }
+  & "$PSHOME\powershell.exe" @installArgs
   if ($LASTEXITCODE -ne 0) { throw 'ビルドに失敗したためサーバーを継続します。' }
   if (-not (Test-Path -LiteralPath "$stage\amatsubame.exe") -or
       (Get-Content -LiteralPath "$stage\amatsubame.commit" -Raw).Trim() -notmatch '^[a-f0-9]{40}$') {
