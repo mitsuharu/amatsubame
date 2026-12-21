@@ -113,6 +113,8 @@ amatsubame harness-config aider     # Aider 起動コマンド
 amatsubame harness-config cline     # Cline / Roo Code 設定値
 ```
 
+GPU 別の同期・転送計測（`AMATSUBAME_PROFILE=1`）と `bench` の数値比較は [GPU プロファイル](docs/learn/34-gpu-profile.md) を参照してください。
+
 ## アプリのアップデート（GitHub 最新版への更新）
 
 Studio の「設定」→「更新を確認」で、実行ファイルの隣の `amatsubame.commit` に記録したビルド元と `origin/main` を比較します。ソースだけを pull しても導入済みの版は変わりません。「今すぐアップデート」は更新がある場合に有効になります。未確認・確認失敗・最新版・更新中は押せません。旧版やビルド省略で記録がない場合は、確認後に再インストールできます。

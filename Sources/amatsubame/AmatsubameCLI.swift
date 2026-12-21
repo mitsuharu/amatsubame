@@ -444,6 +444,14 @@ struct AmatsubameCLI {
 
     let vocab = loaded.config.vocabSize
     let promptTokens = (0..<promptTokenCount).map { i in (i * 17 + 1) % vocab }
+    if let file = ProcessInfo.processInfo.environment["AMATSUBAME_BENCH_LOGITS"] {
+      var cache: Qwen4Cache? = loaded.model.makeCache(
+        kvPrecision: kvPrecision, kvPageSize: kvPageSize)
+      let logits = try loaded.model.forwardLastTokenLogits(inputIds: promptTokens, cache: &cache)
+      try logits.withUnsafeBytes {
+        try Data($0).write(to: URL(fileURLWithPath: file), options: .withoutOverwriting)
+      }
+    }
     let report = try ModelBenchmark.run(
       model: loaded.model,
       config: BenchmarkConfig(

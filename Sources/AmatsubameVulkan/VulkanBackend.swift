@@ -11,6 +11,9 @@ import Foundation
 #endif
 
 #if canImport(CVulkan)
+  extension VulkanBackend {
+    public func readProfileCounters() -> BackendProfileCounters { device.readProfileCounters() }
+  }
   import CVulkan
 
   // GLSL Compute Shader（SPIR-V 1.5 / Vulkan 1.2）で ComputeBackend 全プリミティブを実行するバックエンド。

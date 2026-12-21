@@ -11,6 +11,20 @@ private func isVulkanTestEnabled() -> Bool {
 
 @Suite("Vulkan Device, Capabilities & Buffer Transfer Tests")
 struct VulkanDeviceTests {
+  @Test("プロファイル有効時だけ転送したバイト数を記録する", .enabled(if: isVulkanTestEnabled()))
+  func profileTransfers() throws {
+    let gpu = try VulkanBackend()
+    let before = gpu.readProfileCounters()
+    let tensor = try gpu.uploadFloat32([1, 2], shape: TensorShape([2]))
+    defer { gpu.release(tensor.buffer) }
+    let values = try gpu.downloadFloat32(tensor)
+    #expect(values == [1, 2])
+    let after = gpu.readProfileCounters()
+    let bytes: UInt64 = ProcessInfo.processInfo.environment["AMATSUBAME_PROFILE"] == "1" ? 8 : 0
+    #expect(after.hostUploadBytes - before.hostUploadBytes == bytes)
+    #expect(after.hostDownloadBytes - before.hostDownloadBytes == bytes)
+  }
+
   @Test("VulkanError provides readable diagnostic descriptions on all platforms")
   func testVulkanErrorDescriptions() {
     let err = VulkanError.vkCallFailed(function: "vkCreateInstance", code: -9)
