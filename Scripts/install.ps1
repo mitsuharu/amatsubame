@@ -10,6 +10,7 @@ param(
   [int]$Port = 8080,
   [switch]$Lan,
   [switch]$Update,
+  [switch]$StageOnly,
   [switch]$SkipBuild,
   [switch]$InstallDependencies,
   [switch]$Uninstall
@@ -22,6 +23,9 @@ $MetaFile = Join-Path $MetaDir "install.json"
 $StartMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
 $ShortcutPath = Join-Path $StartMenuDir "amatsubame Studio.lnk"
 
+if ($StageOnly -and (-not $Update -or -not $PSBoundParameters.ContainsKey('InstallDir'))) {
+  throw '一時配置には -Update と -InstallDir が必要です。'
+}
 if ($Update -and (Test-Path $MetaFile)) {
   try {
     $Prev = Get-Content -Raw -Path $MetaFile | ConvertFrom-Json
@@ -35,6 +39,7 @@ if ($Update -and (Test-Path $MetaFile)) {
 if ($Uninstall) {
   Write-Host "amatsubame をアンインストールしています..."
   if (Test-Path $InstallDir) {
+    Remove-Item -LiteralPath (Join-Path $InstallDir 'amatsubame.commit') -ErrorAction SilentlyContinue
     Remove-Item -Path (Join-Path $InstallDir "amatsubame.exe") -Force -ErrorAction SilentlyContinue
     Remove-Item -Path (Join-Path $InstallDir "amatsubame.ico") -Force -ErrorAction SilentlyContinue
     Remove-Item -Path (Join-Path $InstallDir "amatsubame_AmatsubameVulkan.bundle") -Recurse -Force -ErrorAction SilentlyContinue
@@ -69,6 +74,11 @@ try {
     Invoke-UpdateGit pull --ff-only origin main
   }
 
+  $Revision = ''
+  if (-not $SkipBuild -and (Test-Path (Join-Path $RepoRoot '.git'))) {
+    . "$PSScriptRoot\windows-update.ps1"
+    $Revision = Invoke-UpdateGit rev-parse HEAD
+  }
   # DevShell の初期化で空の Git 設定値が消えることがあるため、更新を先に済ませる。
   . "$PSScriptRoot\windows-dependencies.ps1"
   Initialize-BuildDependencies -SkipBuild:$SkipBuild -InstallDependencies:$InstallDependencies
@@ -100,6 +110,9 @@ try {
       Copy-Item -Path $SrcBundle -Destination $DstBundle -Recurse -Force
     }
   }
+
+  Set-Content -LiteralPath (Join-Path $InstallDir 'amatsubame.commit') -Value $Revision -Encoding Ascii
+  if ($StageOnly) { return }
 
   # ユーザー環境変数 PATH へ追加（未登録の場合のみ）
   $CurrentUserPath = [Environment]::GetEnvironmentVariable("Path", "User")

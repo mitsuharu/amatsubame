@@ -3,6 +3,40 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\windows-dependencies.ps1"
 
 & {
+  . "$PSScriptRoot\windows-replace.ps1"
+  foreach ($fail in @($false, $true)) {
+    $dir = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid()))).FullName
+    $stage = (New-Item -ItemType Directory -Path "$dir\stage").FullName
+    $attempts = [Collections.Generic.List[string]]::new()
+    try {
+      foreach ($file in 'amatsubame.exe', 'amatsubame.commit') {
+        Set-Content "$dir\$file" 'old'
+        Set-Content "$stage\$file" 'new'
+      }
+      New-Item -ItemType Directory "$dir\amatsubame_AmatsubameVulkan.bundle" | Out-Null
+      New-Item -ItemType Directory "$stage\amatsubame_AmatsubameVulkan.resources" | Out-Null
+      try {
+        Invoke-ServerReplacement $dir $stage {
+          $attempts.Add((Get-Content "$dir\amatsubame.exe"))
+          if ($fail -and $attempts.Count -eq 1) { throw '起動失敗' }
+        }
+      } catch {
+        if (-not $fail -or $_.Exception.Message -notlike '*旧版を再起動*') { throw }
+      }
+      $expected = if ($fail) { 'new,old' } else { 'new' }
+      if (($attempts -join ',') -ne $expected -or
+          (Get-Content "$dir\amatsubame.commit") -ne $attempts[-1] -or
+          (Test-Path "$dir\amatsubame_AmatsubameVulkan.bundle") -ne $fail -or
+          (Test-Path "$dir\amatsubame_AmatsubameVulkan.resources") -eq $fail) {
+        throw '実行ファイル・コミット・リソースの差し替え結果が一致しません'
+      }
+    } finally {
+      Remove-Item -LiteralPath $dir -Recurse -Force
+    }
+  }
+}
+
+& {
   . "$PSScriptRoot\windows-update.ps1"
   Assert-GitConfigEnvironment @{}
   Assert-GitConfigEnvironment @{ GIT_CONFIG_COUNT = '0' }
