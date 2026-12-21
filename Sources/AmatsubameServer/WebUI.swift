@@ -760,6 +760,55 @@ public enum WebUI {
           margin-top: 6px;
         }
         .checkbox-line input { width: auto; }
+        .about-hero {
+          display: flex;
+          align-items: center;
+          gap: 18px;
+          flex-wrap: wrap;
+        }
+        .about-icon {
+          width: 64px;
+          height: 64px;
+          border-radius: 16px;
+          display: block;
+          flex-shrink: 0;
+          box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
+        }
+        .link-row {
+          display: flex;
+          gap: 10px;
+          flex-wrap: wrap;
+          margin-top: 12px;
+        }
+        a.link-btn {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          padding: 8px 14px;
+          border-radius: 8px;
+          border: 1px solid var(--border);
+          background: var(--surface-2);
+          color: var(--text);
+          text-decoration: none;
+          font-size: 13px;
+          font-weight: 600;
+          transition: background 0.15s ease, border-color 0.15s ease;
+        }
+        a.link-btn:hover {
+          background: var(--surface-3);
+          border-color: var(--btn-hover-border);
+        }
+        .theme-choice-row {
+          display: flex;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        button.theme-choice.active,
+        button.theme-choice.active:hover:not(:disabled) {
+          background: var(--accent);
+          color: var(--accent-contrast);
+          border-color: transparent;
+        }
         .toast {
           position: fixed;
           right: 18px;
@@ -792,7 +841,8 @@ public enum WebUI {
             <button class="tab-btn active" data-tab="chat" role="tab">チャット</button>
             <button class="tab-btn" data-tab="monitor" role="tab">モニター</button>
             <button class="tab-btn" data-tab="models" role="tab">モデル管理・DL</button>
-            <button class="tab-btn" data-tab="settings" role="tab">エンジン・API / ハーネス</button>
+            <button class="tab-btn" data-tab="settings" role="tab">エンジン・API</button>
+            <button class="tab-btn" data-tab="about" role="tab">設定</button>
           </nav>
         </div>
         <div class="status-strip">
@@ -1242,6 +1292,90 @@ public enum WebUI {
         </div>
       </section>
 
+      <!-- TAB 5: APP SETTINGS & ABOUT -->
+      <section id="tab-about" class="tab-panel">
+        <div class="page-scroll">
+          <div class="page-grid">
+            <!-- About amatsubame Card -->
+            <div class="card">
+              <div class="about-hero">
+                <img src="/icon.png" alt="amatsubame icon" class="about-icon" />
+                <div style="flex:1; min-width:240px;">
+                  <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                    <h3 style="font-size:20px; margin:0;">amatsubame Studio</h3>
+                    <span class="tag ok" id="aboutVersionTag">v0.1.0</span>
+                    <span class="tag" id="aboutTargetTag">Target: Qwen4-35B-A3B</span>
+                    <span class="tag" id="aboutLicenseTag">MIT License</span>
+                  </div>
+                  <p class="card-desc" id="aboutSummary" style="margin:8px 0 0;">
+                    Swift 6.x で一から設計・実装したローカル LLM 推論エンジン 兼 Studio アプリ。
+                  </p>
+                </div>
+              </div>
+              <div class="link-row">
+                <a id="aboutRepoLink" class="link-btn" href="https://github.com/mitsuharu/amatsubame" target="_blank" rel="noopener noreferrer">GitHub リポジトリを開く</a>
+                <a id="aboutReleasesLink" class="link-btn" href="https://github.com/mitsuharu/amatsubame/releases" target="_blank" rel="noopener noreferrer">Releases（リリース一覧）</a>
+                <a id="aboutIssuesLink" class="link-btn" href="https://github.com/mitsuharu/amatsubame/issues" target="_blank" rel="noopener noreferrer">Issues（不具合・要望）</a>
+              </div>
+            </div>
+
+            <div class="two-col">
+              <!-- Software Update Card -->
+              <div class="card">
+                <div class="card-header">
+                  <h3>ソフトウェア更新（GitHub 同期）</h3>
+                  <span class="pill" id="updateStatusPill">状態: <strong id="updateStatusText">未確認</strong></span>
+                </div>
+                <p class="card-desc">
+                  GitHub リポジトリ（Releases / <code>origin/main</code>）の最新状態を確認し、ワンクリックでソース取得・リリース再ビルド・再配置を実行できます。
+                </p>
+                <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;">
+                  <div class="model-path">現在バージョン: <strong id="aboutCurrentVersion">v0.1.0</strong> <span id="aboutCommitLabel"></span></div>
+                  <div class="model-path">インストール元リポジトリ: <code id="aboutRepoRoot">-</code></div>
+                  <div class="model-path" id="updateMessageLine">「更新を確認」を押すと GitHub の最新バージョンをチェックします。</div>
+                </div>
+                <div class="item-actions">
+                  <button id="checkUpdateBtn" class="primary" type="button">更新を確認</button>
+                  <button id="runUpdateBtn" class="ok" type="button">今すぐアップデート</button>
+                </div>
+                <div id="updateLogWrap" style="margin-top:12px; display:none;">
+                  <div class="section-title" style="margin-bottom:4px;">アップデート実行ログ</div>
+                  <pre id="updateLogBox" class="code-box" style="max-height:220px; overflow-y:auto;"></pre>
+                </div>
+              </div>
+
+              <!-- Appearance & App Preferences Card -->
+              <div class="card">
+                <div class="card-header">
+                  <h3>外観・アプリ設定</h3>
+                </div>
+                <p class="card-desc">
+                  テーマ設定はブラウザに保存され、次回起動時も自動で引き継がれます。推論エンジンやモデルフォルダの詳細設定は「エンジン・API」タブから変更できます。
+                </p>
+                <div style="display:flex; flex-direction:column; gap:12px;">
+                  <div>
+                    <div class="section-title" style="margin-bottom:6px;">カラーテーマ</div>
+                    <div class="theme-choice-row">
+                      <button class="theme-choice" data-theme-choice="light" type="button">☀ ライト</button>
+                      <button class="theme-choice" data-theme-choice="dark" type="button">☾ ダーク</button>
+                      <button class="theme-choice" data-theme-choice="system" type="button">システム設定に従う</button>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label>ローカル設定ファイル（config.json）</label>
+                    <input id="aboutConfigPathField" type="text" readonly />
+                  </div>
+                  <div class="item-actions">
+                    <button id="jumpEngineSettingsBtn" type="button">エンジン・API 設定を開く</button>
+                    <button id="jumpModelsFromAboutBtn" type="button">モデル管理・DL を開く</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <div id="toast" class="toast"></div>
 
       <script>
@@ -1299,6 +1433,9 @@ public enum WebUI {
           } else if (tabName === "settings") {
             refreshSettings();
             refreshDshConfig();
+          } else if (tabName === "about") {
+            refreshAboutInfo();
+            refreshUpdateStatus();
           }
         }
         document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -2417,17 +2554,31 @@ public enum WebUI {
           renderMetrics(m);
         }
 
-        // MARK: - Theme Toggle (Light / Dark)
+        // MARK: - Theme Toggle (Light / Dark / System)
 
         let lastMonitorData = null;
-        function applyTheme(theme) {
-          const resolved = theme === "light" ? "light" : "dark";
+        let themePreference = "dark";
+
+        function resolveEffectiveTheme(pref) {
+          if (pref === "light" || pref === "dark") return pref;
+          if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+            return "light";
+          }
+          return "dark";
+        }
+
+        function applyTheme(pref) {
+          themePreference = (pref === "light" || pref === "dark" || pref === "system") ? pref : "dark";
+          const resolved = resolveEffectiveTheme(themePreference);
           document.documentElement.setAttribute("data-theme", resolved);
           const btn = el("themeToggleBtn");
           if (btn) {
             btn.textContent = resolved === "light" ? "☾ ダーク" : "☀ ライト";
           }
-          try { localStorage.setItem("amatsubame-theme", resolved); } catch (_) {}
+          document.querySelectorAll(".theme-choice").forEach((b) => {
+            b.classList.toggle("active", b.dataset.themeChoice === themePreference);
+          });
+          try { localStorage.setItem("amatsubame-theme", themePreference); } catch (_) {}
           if (lastMonitorData) {
             renderMonitorDashboard(lastMonitorData);
           }
@@ -2438,17 +2589,132 @@ public enum WebUI {
           applyTheme(curr === "light" ? "dark" : "light");
         });
 
+        document.querySelectorAll(".theme-choice").forEach((btn) => {
+          btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
+        });
+
         (function initTheme() {
           let saved = null;
           try { saved = localStorage.getItem("amatsubame-theme"); } catch (_) {}
-          if (saved === "light" || saved === "dark") {
+          if (saved === "light" || saved === "dark" || saved === "system") {
             applyTheme(saved);
-          } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
-            applyTheme("light");
           } else {
-            applyTheme("dark");
+            applyTheme("system");
           }
         })();
+
+        // MARK: - About & Software Update
+
+        let updatePollTimer = null;
+
+        async function refreshAboutInfo() {
+          try {
+            const res = await fetch("/api/about", { cache: "no-store" });
+            if (!res.ok) return;
+            const info = await res.json();
+            el("aboutVersionTag").textContent = "v" + info.version;
+            el("aboutTargetTag").textContent = "Target: " + info.target_model;
+            el("aboutLicenseTag").textContent = info.license + " License";
+            el("aboutSummary").textContent = info.summary;
+            el("aboutRepoLink").href = info.repository_url;
+            el("aboutReleasesLink").href = info.releases_url;
+            el("aboutIssuesLink").href = info.issues_url;
+            el("aboutCurrentVersion").textContent = "v" + info.version;
+            el("aboutCommitLabel").textContent = info.current_commit ? `(commit ${info.current_commit})` : "";
+            el("aboutRepoRoot").textContent = info.install_repo_root || "未登録（./Scripts/install.sh で登録されます）";
+            el("aboutConfigPathField").value = info.config_path || "";
+            el("runUpdateBtn").disabled = !info.can_self_update;
+          } catch (_) {}
+        }
+
+        async function checkForUpdates() {
+          const btn = el("checkUpdateBtn");
+          btn.disabled = true;
+          el("updateStatusText").textContent = "確認中...";
+          el("updateMessageLine").textContent = "GitHub の最新リリース・origin/main を確認しています...";
+          try {
+            const res = await fetch("/api/update/check", { cache: "no-store" });
+            const data = await res.json();
+            if (!res.ok) {
+              el("updateStatusText").textContent = "確認失敗";
+              el("updateMessageLine").textContent = "確認エラー: " + ((data.error && data.error.message) || res.status);
+              return;
+            }
+            const pill = el("updateStatusPill");
+            pill.className = "pill " + (data.update_available ? "warn" : "ok");
+            el("updateStatusText").textContent = data.update_available ? "更新あり" : "最新";
+            el("updateMessageLine").textContent = data.status_message;
+          } catch (err) {
+            el("updateStatusText").textContent = "エラー";
+            el("updateMessageLine").textContent = "通信エラー: " + err.message;
+          } finally {
+            btn.disabled = false;
+          }
+        }
+
+        async function refreshUpdateStatus() {
+          try {
+            const res = await fetch("/api/update/status", { cache: "no-store" });
+            if (!res.ok) return;
+            const st = await res.json();
+            renderUpdateJobState(st);
+          } catch (_) {}
+        }
+
+        function renderUpdateJobState(st) {
+          if (!st || st.status === "idle") return;
+          const pill = el("updateStatusPill");
+          pill.className = "pill";
+          if (st.status === "running") {
+            pill.classList.add("warn");
+            el("updateStatusText").textContent = "更新実行中...";
+            el("runUpdateBtn").disabled = true;
+          } else if (st.status === "succeeded") {
+            pill.classList.add("ok");
+            el("updateStatusText").textContent = "更新完了";
+            el("runUpdateBtn").disabled = false;
+            if (updatePollTimer) { clearInterval(updatePollTimer); updatePollTimer = null; }
+            refreshAboutInfo();
+          } else if (st.status === "failed") {
+            pill.classList.add("danger");
+            el("updateStatusText").textContent = "更新失敗";
+            el("runUpdateBtn").disabled = false;
+            if (updatePollTimer) { clearInterval(updatePollTimer); updatePollTimer = null; }
+          }
+          if (st.message) el("updateMessageLine").textContent = st.message;
+          if (st.log) {
+            el("updateLogWrap").style.display = "block";
+            el("updateLogBox").textContent = st.log;
+          }
+        }
+
+        async function triggerSelfUpdate() {
+          el("runUpdateBtn").disabled = true;
+          el("updateStatusText").textContent = "更新開始...";
+          try {
+            const res = await fetch("/api/update/run", { method: "POST" });
+            const data = await res.json();
+            if (!res.ok) {
+              const msg = (data.error && data.error.message) || data.message || ("HTTP " + res.status);
+              el("updateStatusText").textContent = "開始不可";
+              el("updateMessageLine").textContent = msg;
+              el("runUpdateBtn").disabled = false;
+              return;
+            }
+            renderUpdateJobState(data);
+            showToast("アップデートを開始しました");
+            if (updatePollTimer) clearInterval(updatePollTimer);
+            updatePollTimer = setInterval(refreshUpdateStatus, 1500);
+          } catch (err) {
+            el("updateMessageLine").textContent = "通信エラー: " + err.message;
+            el("runUpdateBtn").disabled = false;
+          }
+        }
+
+        el("checkUpdateBtn").addEventListener("click", checkForUpdates);
+        el("runUpdateBtn").addEventListener("click", triggerSelfUpdate);
+        el("jumpEngineSettingsBtn").addEventListener("click", () => switchTab("settings"));
+        el("jumpModelsFromAboutBtn").addEventListener("click", () => switchTab("models"));
 
         async function refreshMonitor() {
           try {
@@ -2494,6 +2760,7 @@ public enum WebUI {
             refreshLocalModels(),
             refreshStatusAndMetrics(),
             refreshMonitor(),
+            refreshAboutInfo(),
             loadPresets(),
             refreshDshConfig(),
           ]);
