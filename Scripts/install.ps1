@@ -35,6 +35,7 @@ if ($Uninstall) {
   Write-Host "amatsubame をアンインストールしています..."
   if (Test-Path $InstallDir) {
     Remove-Item -Path (Join-Path $InstallDir "amatsubame.exe") -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path (Join-Path $InstallDir "amatsubame.ico") -Force -ErrorAction SilentlyContinue
     Remove-Item -Path (Join-Path $InstallDir "amatsubame_AmatsubameVulkan.bundle") -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -Path (Join-Path $InstallDir "amatsubame_AmatsubameVulkan.resources") -Recurse -Force -ErrorAction SilentlyContinue
   }
@@ -111,12 +112,21 @@ try {
     $ArgsStr = "$ArgsStr --models-dir `"$ModelsDir`""
   }
 
+  $SrcIcon = Join-Path $RepoRoot "Assets\Icons\amatsubame.ico"
+  $DstIcon = Join-Path $InstallDir "amatsubame.ico"
+  if (Test-Path $SrcIcon) {
+    Copy-Item -Path $SrcIcon -Destination $DstIcon -Force
+  }
+
   $WshShell = New-Object -ComObject WScript.Shell
   $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
   $Shortcut.TargetPath = Join-Path $InstallDir "amatsubame.exe"
   $Shortcut.Arguments = $ArgsStr
   $Shortcut.WorkingDirectory = $env:USERPROFILE
   $Shortcut.Description = "amatsubame Studio — Local Qwen4 LLM Inference & OpenAI Server"
+  if (Test-Path $DstIcon) {
+    $Shortcut.IconLocation = "$DstIcon,0"
+  }
   $Shortcut.Save()
 
   New-Item -ItemType Directory -Force -Path $MetaDir | Out-Null

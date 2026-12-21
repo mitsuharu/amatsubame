@@ -1010,5 +1010,17 @@ struct OpenAIServerTests {
     #expect(clrHead.contains("200 OK"))
     let cleared = try JSONDecoder().decode(MonitorDashboardSnapshot.self, from: clrBody)
     #expect(cleared.history.count == 1)
+
+    // 4. アプリアイコン (/icon.png, /favicon.ico) とライトテーマ対応 CSS の配信検証
+    let (iconHead, iconBody) = invoke(HTTPRequest(method: "GET", path: "/icon.png"))
+    #expect(iconHead.contains("200 OK"))
+    #expect(iconHead.contains("image/png"))
+    #expect(iconBody.starts(with: [0x89, 0x50, 0x4E, 0x47]))
+
+    let (favHead, favBody) = invoke(HTTPRequest(method: "GET", path: "/favicon.ico"))
+    #expect(favHead.contains("200 OK"))
+    #expect(favBody == iconBody)
+    #expect(WebUI.indexHTML.contains("data-theme=\"light\""))
+    #expect(WebUI.indexHTML.contains("/icon.png"))
   }
 }

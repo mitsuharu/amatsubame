@@ -249,6 +249,22 @@ public struct OpenAIRouter: Sendable {
       )
       _ = writeChunk(resp.serialize())
 
+    case "/icon.png", "/favicon.ico":
+      guard request.method == "GET" else {
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
+        return
+      }
+      var headers = corsHeaders()
+      headers.append(("Content-Type", "image/png"))
+      headers.append(("Cache-Control", "public, max-age=86400"))
+      let resp = HTTPResponse(
+        statusCode: 200,
+        statusText: "OK",
+        headers: headers,
+        body: AppIconData.pngData
+      )
+      _ = writeChunk(resp.serialize())
+
     case "/api/metrics":
       guard request.method == "GET" else {
         _ = writeChunk(methodNotAllowed("Use GET.").serialize())
