@@ -24,6 +24,24 @@ public struct HTTPRequest: Sendable, Equatable {
     }
     return path
   }
+
+  public var queryParameters: [String: String] {
+    guard let qIdx = path.firstIndex(of: "?") else { return [:] }
+    let query = path[path.index(after: qIdx)...]
+    var params: [String: String] = [:]
+    for pair in query.split(separator: "&") {
+      let kv = pair.split(separator: "=", maxSplits: 1)
+      let rawKey = String(kv[0]).replacingOccurrences(of: "+", with: " ")
+      let key = rawKey.removingPercentEncoding ?? rawKey
+      if kv.count == 2 {
+        let rawVal = String(kv[1]).replacingOccurrences(of: "+", with: " ")
+        params[key] = rawVal.removingPercentEncoding ?? rawVal
+      } else {
+        params[key] = ""
+      }
+    }
+    return params
+  }
 }
 
 public struct HTTPResponse: Sendable, Equatable {
@@ -164,12 +182,23 @@ public enum SSEFormatter {
   }
 }
 
-// OpenAI 互換 API ルーター（HTTP 層とソケット層を分離してユニットテスト容易性を確保）。
+private struct CancelDownloadRequest: Decodable {
+  let id: String
+}
+
+// OpenAI 互換 API + Studio モデル管理 API ルーター（HTTP 層とソケット層を分離してユニットテスト容易性を確保）。
 public struct OpenAIRouter: Sendable {
   public let engine: any ChatInferenceBackend
+  public let sessionManager: ModelSessionManager?
 
   public init(engine: any ChatInferenceBackend) {
     self.engine = engine
+    self.sessionManager = engine as? ModelSessionManager
+  }
+
+  public init(sessionManager: ModelSessionManager) {
+    self.engine = sessionManager
+    self.sessionManager = sessionManager
   }
 
   // ストリームの場合は writeChunk へ逐次書き出し、非ストリームは一括 HTTPResponse を書き出す。
@@ -192,10 +221,7 @@ public struct OpenAIRouter: Sendable {
     switch path {
     case "/", "/index.html":
       guard request.method == "GET" else {
-        _ = writeChunk(
-          errorResponse(statusCode: 405, statusText: "Method Not Allowed", message: "Use GET.")
-            .serialize()
-        )
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
         return
       }
       var headers = corsHeaders()
@@ -211,10 +237,7 @@ public struct OpenAIRouter: Sendable {
 
     case "/api/metrics":
       guard request.method == "GET" else {
-        _ = writeChunk(
-          errorResponse(statusCode: 405, statusText: "Method Not Allowed", message: "Use GET.")
-            .serialize()
-        )
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
         return
       }
       let snapshot = engine.metricsSnapshot()
@@ -222,12 +245,311 @@ public struct OpenAIRouter: Sendable {
         jsonResponse(statusCode: 200, statusText: "OK", payload: snapshot).serialize()
       )
 
+    case "/api/status":
+      guard request.method == "GET" else {
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
+        return
+      }
+      if let manager = sessionManager {
+        let state = manager.sessionState()
+        _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: state).serialize())
+      } else {
+        let (h, p) = parseHostHeader(request.headers["host"])
+        let state = ModelSessionState(
+          status: engine.modelId.isEmpty ? "idle" : "ready",
+          loadedModelId: engine.modelId.isEmpty ? nil : engine.modelId,
+          loadedModelPath: nil,
+          backend: engine.backendDescription,
+          loadingMessage: nil,
+          lastError: nil,
+          activeSettings: EngineLoadSettings(),
+          serverHost: h,
+          serverPort: p,
+          lanAddresses: ModelSessionManager.discoverLANIPv4Addresses()
+        )
+        _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: state).serialize())
+      }
+
+    case "/api/settings":
+      guard let manager = sessionManager else {
+        _ = writeChunk(
+          errorResponse(
+            statusCode: 501,
+            statusText: "Not Implemented",
+            message: "Settings store is not enabled on this server."
+          ).serialize()
+        )
+        return
+      }
+      if request.method == "GET" {
+        let current = manager.settingsStore.current()
+        _ = writeChunk(
+          jsonResponse(statusCode: 200, statusText: "OK", payload: current).serialize()
+        )
+      } else if request.method == "POST" {
+        do {
+          let decoded = try JSONDecoder().decode(AppSettings.self, from: request.body)
+          let saved = try manager.settingsStore.update(decoded)
+          _ = writeChunk(
+            jsonResponse(statusCode: 200, statusText: "OK", payload: saved).serialize()
+          )
+        } catch {
+          _ = writeChunk(
+            errorResponse(
+              statusCode: 400,
+              statusText: "Bad Request",
+              message: "Invalid settings payload: \(error)"
+            ).serialize()
+          )
+        }
+      } else {
+        _ = writeChunk(methodNotAllowed("Use GET or POST.").serialize())
+      }
+
+    case "/api/models/local":
+      guard request.method == "GET" else {
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
+        return
+      }
+      let models = sessionManager?.scanLocalModels() ?? []
+      _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: models).serialize())
+
+    case "/api/models/presets":
+      guard request.method == "GET" else {
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
+        return
+      }
+      _ = writeChunk(
+        jsonResponse(
+          statusCode: 200,
+          statusText: "OK",
+          payload: RecommendedModelPreset.defaults
+        ).serialize()
+      )
+
+    case "/api/models/load":
+      guard request.method == "POST" else {
+        _ = writeChunk(methodNotAllowed("Use POST.").serialize())
+        return
+      }
+      guard let manager = sessionManager else {
+        _ = writeChunk(
+          errorResponse(
+            statusCode: 501,
+            statusText: "Not Implemented",
+            message: "Dynamic model loading is not enabled on this server."
+          ).serialize()
+        )
+        return
+      }
+      do {
+        let req = try JSONDecoder().decode(ModelLoadRequest.self, from: request.body)
+        let syncMode = request.queryParameters["sync"] == "1"
+        let state = try manager.loadModel(request: req, asyncLoad: !syncMode)
+        let code = syncMode ? 200 : 202
+        let text = syncMode ? "OK" : "Accepted"
+        _ = writeChunk(jsonResponse(statusCode: code, statusText: text, payload: state).serialize())
+      } catch let err as ModelSessionError {
+        let code: Int
+        let text: String
+        switch err {
+        case .alreadyLoading:
+          code = 409
+          text = "Conflict"
+        case .modelNotFound:
+          code = 404
+          text = "Not Found"
+        case .noModelLoaded, .loaderUnavailable:
+          code = 400
+          text = "Bad Request"
+        }
+        _ = writeChunk(
+          errorResponse(statusCode: code, statusText: text, message: "\(err)").serialize())
+      } catch {
+        _ = writeChunk(
+          errorResponse(
+            statusCode: 400,
+            statusText: "Bad Request",
+            message: "Invalid load request: \(error)"
+          ).serialize()
+        )
+      }
+
+    case "/api/models/unload":
+      guard request.method == "POST" else {
+        _ = writeChunk(methodNotAllowed("Use POST.").serialize())
+        return
+      }
+      guard let manager = sessionManager else {
+        _ = writeChunk(
+          errorResponse(
+            statusCode: 501,
+            statusText: "Not Implemented",
+            message: "Dynamic model unloading is not enabled on this server."
+          ).serialize()
+        )
+        return
+      }
+      let state = manager.unloadModel()
+      _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: state).serialize())
+
+    case "/api/models/hf/search":
+      guard request.method == "GET" else {
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
+        return
+      }
+      guard let manager = sessionManager else {
+        _ = writeChunk(
+          errorResponse(
+            statusCode: 501,
+            statusText: "Not Implemented",
+            message: "Model hub search is not enabled."
+          ).serialize()
+        )
+        return
+      }
+      let query = request.queryParameters["q"] ?? "Qwen4"
+      let limit = Int(request.queryParameters["limit"] ?? "") ?? 12
+      do {
+        let results = try manager.searchHuggingFace(query: query, limit: limit)
+        _ = writeChunk(
+          jsonResponse(statusCode: 200, statusText: "OK", payload: results).serialize()
+        )
+      } catch {
+        _ = writeChunk(
+          errorResponse(
+            statusCode: 502,
+            statusText: "Bad Gateway",
+            message: "\(error)"
+          ).serialize()
+        )
+      }
+
+    case "/api/models/hf/files":
+      guard request.method == "GET" else {
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
+        return
+      }
+      guard let manager = sessionManager else {
+        _ = writeChunk(
+          errorResponse(
+            statusCode: 501,
+            statusText: "Not Implemented",
+            message: "Model hub file listing is not enabled."
+          ).serialize()
+        )
+        return
+      }
+      guard let repo = request.queryParameters["repo"], !repo.isEmpty else {
+        _ = writeChunk(
+          errorResponse(
+            statusCode: 400,
+            statusText: "Bad Request",
+            message: "Query parameter 'repo' is required (e.g. unsloth/Qwen4-35B-A3B-GGUF)."
+          ).serialize()
+        )
+        return
+      }
+      do {
+        let listing = try manager.listHuggingFaceFiles(repoId: repo)
+        _ = writeChunk(
+          jsonResponse(statusCode: 200, statusText: "OK", payload: listing).serialize()
+        )
+      } catch let err as ModelDownloadError {
+        let code =
+          if case .invalidRepoId = err { 400 } else { 502 }
+        let text = code == 400 ? "Bad Request" : "Bad Gateway"
+        _ = writeChunk(
+          errorResponse(statusCode: code, statusText: text, message: "\(err)").serialize())
+      } catch {
+        _ = writeChunk(
+          errorResponse(statusCode: 502, statusText: "Bad Gateway", message: "\(error)").serialize()
+        )
+      }
+
+    case "/api/models/download":
+      guard request.method == "POST" else {
+        _ = writeChunk(methodNotAllowed("Use POST.").serialize())
+        return
+      }
+      guard let manager = sessionManager else {
+        _ = writeChunk(
+          errorResponse(
+            statusCode: 501,
+            statusText: "Not Implemented",
+            message: "Model downloader is not enabled."
+          ).serialize()
+        )
+        return
+      }
+      do {
+        let req = try JSONDecoder().decode(ModelDownloadRequest.self, from: request.body)
+        let syncMode = request.queryParameters["sync"] == "1"
+        let snapshot = try manager.startDownload(request: req, asyncDownload: !syncMode)
+        let code = syncMode ? 200 : 202
+        let text = syncMode ? "OK" : "Accepted"
+        _ = writeChunk(
+          jsonResponse(statusCode: code, statusText: text, payload: snapshot).serialize()
+        )
+      } catch {
+        _ = writeChunk(
+          errorResponse(
+            statusCode: 400,
+            statusText: "Bad Request",
+            message: "\(error)"
+          ).serialize()
+        )
+      }
+
+    case "/api/models/downloads":
+      guard request.method == "GET" else {
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
+        return
+      }
+      let items = sessionManager?.listDownloads() ?? []
+      _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: items).serialize())
+
+    case "/api/models/download/cancel":
+      guard request.method == "POST" else {
+        _ = writeChunk(methodNotAllowed("Use POST.").serialize())
+        return
+      }
+      guard let manager = sessionManager else {
+        _ = writeChunk(
+          errorResponse(
+            statusCode: 501,
+            statusText: "Not Implemented",
+            message: "Model downloader is not enabled."
+          ).serialize()
+        )
+        return
+      }
+      do {
+        let req = try JSONDecoder().decode(CancelDownloadRequest.self, from: request.body)
+        guard let snap = manager.cancelDownload(id: req.id) else {
+          _ = writeChunk(
+            errorResponse(
+              statusCode: 404,
+              statusText: "Not Found",
+              message: "Download task '\(req.id)' not found."
+            ).serialize()
+          )
+          return
+        }
+        _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: snap).serialize())
+      } catch {
+        _ = writeChunk(
+          errorResponse(
+            statusCode: 400,
+            statusText: "Bad Request",
+            message: "Invalid cancel request: \(error)"
+          ).serialize()
+        )
+      }
+
     case "/api/harness/dsh-config":
       guard request.method == "GET" else {
-        _ = writeChunk(
-          errorResponse(statusCode: 405, statusText: "Method Not Allowed", message: "Use GET.")
-            .serialize()
-        )
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
         return
       }
       let (reqHost, reqPort) = parseHostHeader(request.headers["host"])
@@ -240,14 +562,18 @@ public struct OpenAIRouter: Sendable {
 
     case "/health":
       guard request.method == "GET" else {
-        _ = writeChunk(
-          errorResponse(statusCode: 405, statusText: "Method Not Allowed", message: "Use GET.")
-            .serialize()
-        )
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
         return
       }
+      let statusLabel: String
+      if let manager = sessionManager {
+        let st = manager.sessionState().status
+        statusLabel = (st == "ready") ? "ok" : st
+      } else {
+        statusLabel = "ok"
+      }
       let body = HealthResponse(
-        status: "ok",
+        status: statusLabel,
         model: engine.modelId,
         backend: engine.backendDescription
       )
@@ -255,21 +581,16 @@ public struct OpenAIRouter: Sendable {
 
     case "/v1/models":
       guard request.method == "GET" else {
-        _ = writeChunk(
-          errorResponse(statusCode: 405, statusText: "Method Not Allowed", message: "Use GET.")
-            .serialize()
-        )
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
         return
       }
-      let list = ModelListResponse(data: [ModelCard(id: engine.modelId)])
+      let cards: [ModelCard] = engine.modelId.isEmpty ? [] : [ModelCard(id: engine.modelId)]
+      let list = ModelListResponse(data: cards)
       _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: list).serialize())
 
     case "/v1/chat/completions":
       guard request.method == "POST" else {
-        _ = writeChunk(
-          errorResponse(statusCode: 405, statusText: "Method Not Allowed", message: "Use POST.")
-            .serialize()
-        )
+        _ = writeChunk(methodNotAllowed("Use POST.").serialize())
         return
       }
       handleChatCompletions(request: request, writeChunk: writeChunk)
@@ -289,6 +610,17 @@ public struct OpenAIRouter: Sendable {
     request: HTTPRequest,
     writeChunk: (Data) -> Bool
   ) {
+    if let manager = sessionManager, !manager.hasLoadedModel {
+      _ = writeChunk(
+        errorResponse(
+          statusCode: 503,
+          statusText: "Service Unavailable",
+          message: ModelSessionError.noModelLoaded.description
+        ).serialize()
+      )
+      return
+    }
+
     let chatReq: ChatCompletionRequest
     do {
       chatReq = try JSONDecoder().decode(ChatCompletionRequest.self, from: request.body)
@@ -401,6 +733,14 @@ public struct OpenAIRouter: Sendable {
         )
       )
       _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: resp).serialize())
+    } catch let err as ModelSessionError {
+      _ = writeChunk(
+        errorResponse(
+          statusCode: 503,
+          statusText: "Service Unavailable",
+          message: "\(err)"
+        ).serialize()
+      )
     } catch {
       _ = writeChunk(
         errorResponse(
@@ -410,6 +750,10 @@ public struct OpenAIRouter: Sendable {
         ).serialize()
       )
     }
+  }
+
+  private func methodNotAllowed(_ message: String) -> HTTPResponse {
+    errorResponse(statusCode: 405, statusText: "Method Not Allowed", message: message)
   }
 
   private func parseHostHeader(_ header: String?) -> (host: String, port: UInt16) {
@@ -437,7 +781,11 @@ public struct OpenAIRouter: Sendable {
     statusText: String,
     payload: T
   ) -> HTTPResponse {
-    let data = (try? JSONEncoder().encode(payload)) ?? Data("{}".utf8)
+    let encoder = JSONEncoder()
+    if #available(macOS 10.15, *) {
+      encoder.outputFormatting = [.withoutEscapingSlashes]
+    }
+    let data = (try? encoder.encode(payload)) ?? Data("{}".utf8)
     var headers = [("Content-Type", "application/json; charset=utf-8")]
     headers.append(contentsOf: corsHeaders())
     return HTTPResponse(

@@ -674,4 +674,212 @@ struct OpenAIServerTests {
     #expect(dshCfg.yaml.contains("baseURL: \"http://192.168.1.42:8080/v1\""))
     #expect(dshCfg.yaml.contains("id: \"Qwen4-35B-A3B\""))
   }
+
+  // MARK: - Studio ModelSessionManager, AppSettingsStore & Mocked HF Downloader
+
+  private final class MockHFTransport: HuggingFaceTransport, @unchecked Sendable {
+    func searchGGUFModels(query: String, limit: Int) throws -> [HuggingFaceRepoSummary] {
+      [
+        HuggingFaceRepoSummary(
+          id: "unsloth/Qwen4-35B-A3B-GGUF",
+          downloads: 12345,
+          likes: 321,
+          lastModified: "2026-12-20T00:00:00Z"
+        )
+      ]
+    }
+
+    func listGGUFFiles(repoId: String) throws -> [HuggingFaceFileEntry] {
+      guard HuggingFacePathHelper.isValidRepoId(repoId) else {
+        throw ModelDownloadError.invalidRepoId(repoId)
+      }
+      return [
+        HuggingFaceFileEntry(
+          path: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+          sizeBytes: 64,
+          groupName: "UD-Q4_K_M"
+        ),
+        HuggingFaceFileEntry(
+          path: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+          sizeBytes: 64,
+          groupName: "UD-Q4_K_M"
+        ),
+      ]
+    }
+
+    func downloadFile(
+      repoId: String,
+      remotePath: String,
+      to destinationURL: URL,
+      token: String?,
+      shouldCancel: @Sendable @escaping () -> Bool,
+      onProgress: @Sendable @escaping (UInt64, UInt64) -> Void
+    ) throws {
+      if shouldCancel() { throw ModelDownloadError.cancelled }
+      let payload = Data(repeating: 0x41, count: 64)
+      try FileManager.default.createDirectory(
+        at: destinationURL.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+      )
+      try payload.write(to: destinationURL)
+      onProgress(64, 64)
+    }
+  }
+
+  @Test(
+    "ModelSessionManager supports standby startup, local scan, dynamic load/unload, settings persistence, and mocked HF download"
+  )
+  func testStudioSessionManagerLifecycleAndDownloader() throws {
+    let tmpRoot = FileManager.default.temporaryDirectory
+      .appendingPathComponent("amatsubame-studio-test-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+    let modelsDir = tmpRoot.appendingPathComponent("models")
+    let sampleModelDir = modelsDir.appendingPathComponent("Qwen4-35B-A3B-UD-Q4_K_M")
+    try FileManager.default.createDirectory(at: sampleModelDir, withIntermediateDirectories: true)
+    try Data(repeating: 0x01, count: 128).write(
+      to: sampleModelDir.appendingPathComponent("Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf")
+    )
+
+    let configURL = tmpRoot.appendingPathComponent("config.json")
+    let settingsStore = AppSettingsStore(configURL: configURL, extraModelsDirs: [modelsDir.path])
+    let manager = ModelSessionManager(
+      initialBackend: nil,
+      settingsStore: settingsStore,
+      hfTransport: MockHFTransport(),
+      serverHost: "127.0.0.1",
+      serverPort: 18080,
+      loader: { req, _ in
+        let name = req.modelName ?? URL(fileURLWithPath: req.path).lastPathComponent
+        return MockChatEngine(modelId: name, backendDescription: "Mock Vulkan")
+      }
+    )
+    let router = OpenAIRouter(sessionManager: manager)
+
+    func invoke(_ req: HTTPRequest) -> (String, Data) {
+      var collected = Data()
+      router.handle(request: req) { chunk in
+        collected.append(chunk)
+        return true
+      }
+      return splitHTTPResponse(collected) ?? ("", Data())
+    }
+
+    // 1. 待機状態: /health は idle, /v1/models は空, /v1/chat/completions は 503
+    let (hHead, hBody) = invoke(HTTPRequest(method: "GET", path: "/health"))
+    #expect(hHead.contains("200 OK"))
+    let healthIdle = try JSONDecoder().decode(HealthResponse.self, from: hBody)
+    #expect(healthIdle.status == "idle")
+
+    let (_, mBody) = invoke(HTTPRequest(method: "GET", path: "/v1/models"))
+    let modelsIdle = try JSONDecoder().decode(ModelListResponse.self, from: mBody)
+    #expect(modelsIdle.data.isEmpty)
+
+    let chatReqBody = try JSONEncoder().encode(
+      ChatCompletionRequest(messages: [OpenAIChatMessage(role: "user", content: "Hi")])
+    )
+    let (chat503Head, _) = invoke(
+      HTTPRequest(method: "POST", path: "/v1/chat/completions", body: chatReqBody)
+    )
+    #expect(chat503Head.contains("503 Service Unavailable"))
+
+    // 2. ローカルモデル一覧スキャン
+    let (localHead, localBody) = invoke(HTTPRequest(method: "GET", path: "/api/models/local"))
+    #expect(localHead.contains("200 OK"))
+    let localModels = try JSONDecoder().decode([LocalModelEntry].self, from: localBody)
+    #expect(localModels.count == 1)
+    #expect(localModels[0].name == "Qwen4-35B-A3B-UD-Q4_K_M")
+    #expect(localModels[0].quantHint == "UD-Q4_K_M")
+    #expect(localModels[0].isLoaded == false)
+
+    // 3. 動的モデル読み込み（?sync=1）→ チャット可能 → アンロード
+    let loadBody = try JSONEncoder().encode(ModelLoadRequest(path: sampleModelDir.path))
+    let (loadHead, loadRespBody) = invoke(
+      HTTPRequest(method: "POST", path: "/api/models/load?sync=1", body: loadBody)
+    )
+    #expect(loadHead.contains("200 OK"))
+    let loadedState = try JSONDecoder().decode(ModelSessionState.self, from: loadRespBody)
+    #expect(loadedState.status == "ready")
+    #expect(loadedState.loadedModelId == "Qwen4-35B-A3B-UD-Q4_K_M")
+
+    let (chat200Head, _) = invoke(
+      HTTPRequest(method: "POST", path: "/v1/chat/completions", body: chatReqBody)
+    )
+    #expect(chat200Head.contains("200 OK"))
+
+    let (unloadHead, unloadBody) = invoke(HTTPRequest(method: "POST", path: "/api/models/unload"))
+    #expect(unloadHead.contains("200 OK"))
+    let unloadedState = try JSONDecoder().decode(ModelSessionState.self, from: unloadBody)
+    #expect(unloadedState.status == "idle")
+
+    // 4. 設定永続化（GET / POST /api/settings）
+    var updatedSettings = settingsStore.current()
+    updatedSettings.engine.kvPrecision = "q8"
+    updatedSettings.sampling.maxTokens = 1024
+    let (setHead, setBody) = invoke(
+      HTTPRequest(
+        method: "POST",
+        path: "/api/settings",
+        body: try JSONEncoder().encode(updatedSettings)
+      )
+    )
+    #expect(setHead.contains("200 OK"))
+    let savedSettings = try JSONDecoder().decode(AppSettings.self, from: setBody)
+    #expect(savedSettings.engine.kvPrecision == "q8")
+    #expect(savedSettings.sampling.maxTokens == 1024)
+    #expect(FileManager.default.fileExists(atPath: configURL.path))
+
+    // 5. Hugging Face 検索・ファイル一覧・ダウンロード・パストラバーサル拒否
+    let (searchHead, searchBody) = invoke(
+      HTTPRequest(method: "GET", path: "/api/models/hf/search?q=Qwen4")
+    )
+    #expect(searchHead.contains("200 OK"))
+    let repos = try JSONDecoder().decode([HuggingFaceRepoSummary].self, from: searchBody)
+    #expect(repos.first?.id == "unsloth/Qwen4-35B-A3B-GGUF")
+
+    let (filesHead, filesBody) = invoke(
+      HTTPRequest(method: "GET", path: "/api/models/hf/files?repo=unsloth/Qwen4-35B-A3B-GGUF")
+    )
+    #expect(filesHead.contains("200 OK"))
+    let listing = try JSONDecoder().decode(HuggingFaceRepoFilesResponse.self, from: filesBody)
+    #expect(listing.groups.first?.groupName == "UD-Q4_K_M")
+    #expect(listing.groups.first?.files.count == 2)
+
+    let dlReq = ModelDownloadRequest(
+      repoId: "unsloth/Qwen4-35B-A3B-GGUF",
+      files: listing.groups[0].files,
+      folderName: "Downloaded-Qwen4-Q4",
+      destinationDir: modelsDir.path
+    )
+    let (dlHead, dlBody) = invoke(
+      HTTPRequest(
+        method: "POST",
+        path: "/api/models/download?sync=1",
+        body: try JSONEncoder().encode(dlReq)
+      )
+    )
+    #expect(dlHead.contains("200 OK"))
+    let dlSnap = try JSONDecoder().decode(DownloadTaskSnapshot.self, from: dlBody)
+    #expect(dlSnap.id.hasPrefix("dl-"))
+
+    let (_, dlListBody) = invoke(HTTPRequest(method: "GET", path: "/api/models/downloads"))
+    let dlList = try JSONDecoder().decode([DownloadTaskSnapshot].self, from: dlListBody)
+    #expect(dlList.first?.status == "completed")
+    #expect(dlList.first?.completedFiles == 2)
+
+    // パストラバーサル拒否
+    let badDlReq = ModelDownloadRequest(
+      repoId: "unsloth/Qwen4-35B-A3B-GGUF",
+      files: ["../etc/passwd"],
+      folderName: "../escape"
+    )
+    let (badDlHead, _) = invoke(
+      HTTPRequest(
+        method: "POST",
+        path: "/api/models/download",
+        body: try JSONEncoder().encode(badDlReq)
+      )
+    )
+    #expect(badDlHead.contains("400 Bad Request"))
+  }
 }

@@ -1,0 +1,868 @@
+import Foundation
+
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#endif
+
+// MARK: - ローカルモデル一覧・動的セッション管理 DTO
+
+public struct LocalModelEntry: Sendable, Codable, Equatable {
+  public let id: String
+  public let name: String
+  public let path: String
+  public let format: String
+  public let fileCount: Int
+  public let totalBytes: UInt64
+  public let quantHint: String?
+  public let isLoaded: Bool
+
+  enum CodingKeys: String, CodingKey {
+    case id
+    case name
+    case path
+    case format
+    case fileCount = "file_count"
+    case totalBytes = "total_bytes"
+    case quantHint = "quant_hint"
+    case isLoaded = "is_loaded"
+  }
+
+  public init(
+    id: String,
+    name: String,
+    path: String,
+    format: String,
+    fileCount: Int,
+    totalBytes: UInt64,
+    quantHint: String? = nil,
+    isLoaded: Bool = false
+  ) {
+    self.id = id
+    self.name = name
+    self.path = path
+    self.format = format
+    self.fileCount = fileCount
+    self.totalBytes = totalBytes
+    self.quantHint = quantHint
+    self.isLoaded = isLoaded
+  }
+}
+
+public struct ModelLoadRequest: Sendable, Codable, Equatable {
+  public let path: String
+  public let modelName: String?
+  public let plePath: String?
+  public let configPath: String?
+  public let engine: EngineLoadSettings?
+
+  enum CodingKeys: String, CodingKey {
+    case path
+    case modelName = "model_name"
+    case plePath = "ple_path"
+    case configPath = "config_path"
+    case engine
+  }
+
+  public init(
+    path: String,
+    modelName: String? = nil,
+    plePath: String? = nil,
+    configPath: String? = nil,
+    engine: EngineLoadSettings? = nil
+  ) {
+    self.path = path
+    self.modelName = modelName
+    self.plePath = plePath
+    self.configPath = configPath
+    self.engine = engine
+  }
+}
+
+public struct ModelSessionState: Sendable, Codable, Equatable {
+  public let status: String
+  public let loadedModelId: String?
+  public let loadedModelPath: String?
+  public let backend: String
+  public let loadingMessage: String?
+  public let lastError: String?
+  public let activeSettings: EngineLoadSettings
+  public let serverHost: String
+  public let serverPort: UInt16
+  public let lanAddresses: [String]
+
+  enum CodingKeys: String, CodingKey {
+    case status
+    case loadedModelId = "loaded_model_id"
+    case loadedModelPath = "loaded_model_path"
+    case backend
+    case loadingMessage = "loading_message"
+    case lastError = "last_error"
+    case activeSettings = "active_settings"
+    case serverHost = "server_host"
+    case serverPort = "server_port"
+    case lanAddresses = "lan_addresses"
+  }
+
+  public init(
+    status: String,
+    loadedModelId: String?,
+    loadedModelPath: String?,
+    backend: String,
+    loadingMessage: String?,
+    lastError: String?,
+    activeSettings: EngineLoadSettings,
+    serverHost: String,
+    serverPort: UInt16,
+    lanAddresses: [String]
+  ) {
+    self.status = status
+    self.loadedModelId = loadedModelId
+    self.loadedModelPath = loadedModelPath
+    self.backend = backend
+    self.loadingMessage = loadingMessage
+    self.lastError = lastError
+    self.activeSettings = activeSettings
+    self.serverHost = serverHost
+    self.serverPort = serverPort
+    self.lanAddresses = lanAddresses
+  }
+}
+
+public enum ModelSessionError: Error, Sendable, Equatable, CustomStringConvertible {
+  case noModelLoaded
+  case alreadyLoading
+  case modelNotFound(String)
+  case loaderUnavailable
+
+  public var description: String {
+    switch self {
+    case .noModelLoaded:
+      return "No model is currently loaded. Open the Studio UI (/) or POST /api/models/load first."
+    case .alreadyLoading:
+      return "Another model load operation is already in progress."
+    case .modelNotFound(let path):
+      return "Model path does not exist: '\(path)'."
+    case .loaderUnavailable:
+      return "Dynamic model loader is not configured on this server."
+    }
+  }
+}
+
+// MARK: - 動的モデルセッション＆ダウンロードマネージャ
+
+public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendable {
+  public typealias BackendLoader =
+    @Sendable (_ request: ModelLoadRequest, _ settings: EngineLoadSettings) throws ->
+    any ChatInferenceBackend
+
+  public let settingsStore: AppSettingsStore
+  public let hfTransport: any HuggingFaceTransport
+
+  private let loader: BackendLoader?
+  private let stateLock = NSLock()
+  private let downloadLock = NSLock()
+
+  private var activeBackend: (any ChatInferenceBackend)?
+  private var loadedModelPath: String?
+  private var status: String = "idle"
+  private var loadingMessage: String?
+  private var lastError: String?
+  private var activeEngineSettings: EngineLoadSettings
+  private var serverHost: String
+  private var serverPort: UInt16
+
+  private final class ActiveDownload: @unchecked Sendable {
+    var snapshot: DownloadTaskSnapshot
+    var cancelled = false
+    let startTime = ProcessInfo.processInfo.systemUptime
+
+    init(snapshot: DownloadTaskSnapshot) {
+      self.snapshot = snapshot
+    }
+  }
+  private var downloads: [String: ActiveDownload] = [:]
+  private var downloadOrder: [String] = []
+
+  public init(
+    initialBackend: (any ChatInferenceBackend)? = nil,
+    initialModelPath: String? = nil,
+    settingsStore: AppSettingsStore = AppSettingsStore(),
+    hfTransport: any HuggingFaceTransport = DefaultHuggingFaceTransport(),
+    serverHost: String = "127.0.0.1",
+    serverPort: UInt16 = 8080,
+    loader: BackendLoader? = nil
+  ) {
+    self.settingsStore = settingsStore
+    self.hfTransport = hfTransport
+    self.loader = loader
+    self.activeBackend = initialBackend
+    self.loadedModelPath = initialModelPath
+    self.status = initialBackend == nil ? "idle" : "ready"
+    self.activeEngineSettings = settingsStore.current().engine
+    self.serverHost = serverHost
+    self.serverPort = serverPort
+  }
+
+  public func setServerBinding(host: String, port: UInt16) {
+    stateLock.lock()
+    serverHost = host
+    serverPort = port
+    stateLock.unlock()
+  }
+
+  // MARK: - ChatInferenceBackend 準拠
+
+  public var modelId: String {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return activeBackend?.modelId ?? ""
+  }
+
+  public var backendDescription: String {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return activeBackend?.backendDescription ?? "standby"
+  }
+
+  public var hasLoadedModel: Bool {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return activeBackend != nil
+  }
+
+  public func streamChatCompletion(
+    request: ChatCompletionRequest,
+    onEvent: (GenerationEvent) throws -> Bool
+  ) throws -> GenerationSummary {
+    stateLock.lock()
+    let backend = activeBackend
+    stateLock.unlock()
+    guard let backend else {
+      throw ModelSessionError.noModelLoaded
+    }
+    return try backend.streamChatCompletion(request: request, onEvent: onEvent)
+  }
+
+  public func metricsSnapshot() -> ServerMetricsSnapshot {
+    stateLock.lock()
+    let backend = activeBackend
+    let kvPrec = activeEngineSettings.kvPrecision
+    stateLock.unlock()
+    if let backend {
+      return backend.metricsSnapshot()
+    }
+    return ServerMetricsSnapshot(
+      model: "",
+      backend: "standby",
+      kernelTier: "standby",
+      kvPrecision: kvPrec
+    )
+  }
+
+  // MARK: - セッション状態・動的 Load / Unload
+
+  public func sessionState() -> ModelSessionState {
+    stateLock.lock()
+    let st = status
+    let mId = activeBackend?.modelId
+    let mPath = loadedModelPath
+    let bDesc = activeBackend?.backendDescription ?? "standby"
+    let lMsg = loadingMessage
+    let err = lastError
+    let eng = activeEngineSettings
+    let host = serverHost
+    let port = serverPort
+    stateLock.unlock()
+
+    return ModelSessionState(
+      status: st,
+      loadedModelId: mId,
+      loadedModelPath: mPath,
+      backend: bDesc,
+      loadingMessage: lMsg,
+      lastError: err,
+      activeSettings: eng,
+      serverHost: host,
+      serverPort: port,
+      lanAddresses: Self.discoverLANIPv4Addresses()
+    )
+  }
+
+  @discardableResult
+  public func unloadModel() -> ModelSessionState {
+    stateLock.lock()
+    activeBackend = nil
+    loadedModelPath = nil
+    status = "idle"
+    loadingMessage = nil
+    lastError = nil
+    stateLock.unlock()
+    return sessionState()
+  }
+
+  // モデル読み込みを開始する。asyncLoad == true の場合はバックグラウンドスレッドで実行し、
+  // UI や他エンドポイントをブロックしない。
+  @discardableResult
+  public func loadModel(request: ModelLoadRequest, asyncLoad: Bool = true) throws
+    -> ModelSessionState
+  {
+    guard let loader else {
+      throw ModelSessionError.loaderUnavailable
+    }
+    let expandedPath = (request.path as NSString).expandingTildeInPath
+    guard FileManager.default.fileExists(atPath: expandedPath) else {
+      throw ModelSessionError.modelNotFound(expandedPath)
+    }
+
+    let resolvedSettings = request.engine ?? settingsStore.current().engine
+    let normalizedReq = ModelLoadRequest(
+      path: expandedPath,
+      modelName: request.modelName,
+      plePath: request.plePath,
+      configPath: request.configPath,
+      engine: resolvedSettings
+    )
+
+    stateLock.lock()
+    if status == "loading" {
+      stateLock.unlock()
+      throw ModelSessionError.alreadyLoading
+    }
+    // 12 GB VRAM などの GPU で新モデル読み込み前に旧モデルの VRAM スラブを確実に解放する。
+    activeBackend = nil
+    loadedModelPath = nil
+    status = "loading"
+    loadingMessage =
+      "Loading \(URL(fileURLWithPath: expandedPath).lastPathComponent) (\(resolvedSettings.backend))..."
+    lastError = nil
+    activeEngineSettings = resolvedSettings
+    stateLock.unlock()
+
+    let work: @Sendable () -> Void = { [weak self] in
+      guard let self else { return }
+      do {
+        let newBackend = try loader(normalizedReq, resolvedSettings)
+        self.stateLock.lock()
+        self.activeBackend = newBackend
+        self.loadedModelPath = expandedPath
+        self.status = "ready"
+        self.loadingMessage = nil
+        self.lastError = nil
+        self.activeEngineSettings = resolvedSettings
+        self.stateLock.unlock()
+
+        var updated = self.settingsStore.current()
+        updated.engine = resolvedSettings
+        updated.lastLoadedModelPath = expandedPath
+        _ = try? self.settingsStore.update(updated)
+      } catch {
+        self.stateLock.lock()
+        self.activeBackend = nil
+        self.loadedModelPath = nil
+        self.status = "error"
+        self.loadingMessage = nil
+        self.lastError = "\(error)"
+        self.stateLock.unlock()
+      }
+    }
+
+    if asyncLoad {
+      Thread.detachNewThread(work)
+    } else {
+      work()
+    }
+    return sessionState()
+  }
+
+  // MARK: - ローカルモデル探索
+
+  public func scanLocalModels() -> [LocalModelEntry] {
+    let settings = settingsStore.current()
+    stateLock.lock()
+    let currentLoadedPath = loadedModelPath.map {
+      URL(fileURLWithPath: $0).standardizedFileURL.path
+    }
+    stateLock.unlock()
+
+    var entries: [LocalModelEntry] = []
+    var seenPaths: Set<String> = []
+    let fm = FileManager.default
+
+    func addEntry(_ entry: LocalModelEntry) {
+      let canonical = URL(fileURLWithPath: entry.path).standardizedFileURL.path
+      guard seenPaths.insert(canonical).inserted else { return }
+      entries.append(entry)
+    }
+
+    func inspectDirectory(_ dirURL: URL, depth: Int) {
+      guard depth <= 2 else { return }
+      guard
+        let children = try? fm.contentsOfDirectory(
+          at: dirURL,
+          includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
+          options: [.skipsHiddenFiles]
+        )
+      else {
+        return
+      }
+
+      var ggufFiles: [URL] = []
+      var safetensorsFiles: [URL] = []
+      var hasConfigJSON = false
+      var subdirs: [URL] = []
+
+      for child in children {
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: child.path, isDirectory: &isDir) else { continue }
+        if isDir.boolValue {
+          subdirs.append(child)
+        } else {
+          let ext = child.pathExtension.lowercased()
+          if ext == "gguf" {
+            ggufFiles.append(child)
+          } else if ext == "safetensors" {
+            safetensorsFiles.append(child)
+          } else if child.lastPathComponent == "config.json" {
+            hasConfigJSON = true
+          }
+        }
+      }
+
+      if !ggufFiles.isEmpty && depth > 0 {
+        let total = ggufFiles.reduce(UInt64(0)) { acc, file in
+          acc + Self.fileSize(at: file)
+        }
+        let canonical = dirURL.standardizedFileURL.path
+        let name = dirURL.lastPathComponent
+        addEntry(
+          LocalModelEntry(
+            id: canonical,
+            name: name,
+            path: canonical,
+            format: "gguf",
+            fileCount: ggufFiles.count,
+            totalBytes: total,
+            quantHint: Self.extractQuantHint(from: name)
+              ?? Self.extractQuantHint(from: ggufFiles[0].lastPathComponent),
+            isLoaded: canonical == currentLoadedPath
+          )
+        )
+        return
+      } else if !ggufFiles.isEmpty && depth == 0 {
+        // ルートモデルディレクトリ直下に置かれた単体 GGUF ファイル
+        for file in ggufFiles.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+          let canonical = file.standardizedFileURL.path
+          let name = file.deletingPathExtension().lastPathComponent
+          addEntry(
+            LocalModelEntry(
+              id: canonical,
+              name: name,
+              path: canonical,
+              format: "gguf",
+              fileCount: 1,
+              totalBytes: Self.fileSize(at: file),
+              quantHint: Self.extractQuantHint(from: name),
+              isLoaded: canonical == currentLoadedPath
+            )
+          )
+        }
+      }
+
+      if hasConfigJSON && !safetensorsFiles.isEmpty && depth > 0 {
+        let total = safetensorsFiles.reduce(UInt64(0)) { acc, file in
+          acc + Self.fileSize(at: file)
+        }
+        let canonical = dirURL.standardizedFileURL.path
+        let name = dirURL.lastPathComponent
+        addEntry(
+          LocalModelEntry(
+            id: canonical,
+            name: name,
+            path: canonical,
+            format: "safetensors",
+            fileCount: safetensorsFiles.count,
+            totalBytes: total,
+            quantHint: Self.extractQuantHint(from: name),
+            isLoaded: canonical == currentLoadedPath
+          )
+        )
+        return
+      }
+
+      for sub in subdirs.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+        inspectDirectory(sub, depth: depth + 1)
+      }
+    }
+
+    for dirPath in settings.modelsDirs {
+      let url = URL(fileURLWithPath: dirPath)
+      var isDir: ObjCBool = false
+      if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+        inspectDirectory(url, depth: 0)
+      }
+    }
+
+    // ロード済みモデルが探索ディレクトリ外にあっても一覧に表示する。
+    if let loadedPath = currentLoadedPath, !seenPaths.contains(loadedPath) {
+      let loadedURL = URL(fileURLWithPath: loadedPath)
+      addEntry(
+        LocalModelEntry(
+          id: loadedPath,
+          name: loadedURL.lastPathComponent,
+          path: loadedPath,
+          format: loadedURL.pathExtension.lowercased() == "gguf" ? "gguf" : "directory",
+          fileCount: 1,
+          totalBytes: Self.fileSize(at: loadedURL),
+          quantHint: Self.extractQuantHint(from: loadedURL.lastPathComponent),
+          isLoaded: true
+        )
+      )
+    }
+
+    return entries.sorted { lhs, rhs in
+      if lhs.isLoaded != rhs.isLoaded { return lhs.isLoaded }
+      let lhsQwen = lhs.name.lowercased().contains("qwen4")
+      let rhsQwen = rhs.name.lowercased().contains("qwen4")
+      if lhsQwen != rhsQwen { return lhsQwen }
+      return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+    }
+  }
+
+  // MARK: - Hugging Face 検索・ファイル一覧・バックグラウンドダウンロード
+
+  public func searchHuggingFace(query: String, limit: Int = 12) throws -> [HuggingFaceRepoSummary] {
+    try hfTransport.searchGGUFModels(query: query, limit: limit)
+  }
+
+  public func listHuggingFaceFiles(repoId: String) throws -> HuggingFaceRepoFilesResponse {
+    let entries = try hfTransport.listGGUFFiles(repoId: repoId)
+    let groups = HuggingFacePathHelper.groupFiles(entries)
+    return HuggingFaceRepoFilesResponse(repoId: repoId, groups: groups, files: entries)
+  }
+
+  public func listDownloads() -> [DownloadTaskSnapshot] {
+    downloadLock.lock()
+    defer { downloadLock.unlock() }
+    return downloadOrder.reversed().compactMap { downloads[$0]?.snapshot }
+  }
+
+  @discardableResult
+  public func cancelDownload(id: String) -> DownloadTaskSnapshot? {
+    downloadLock.lock()
+    defer { downloadLock.unlock() }
+    guard let task = downloads[id] else { return nil }
+    task.cancelled = true
+    if task.snapshot.status == "queued" || task.snapshot.status == "downloading" {
+      task.snapshot = DownloadTaskSnapshot(
+        id: task.snapshot.id,
+        repoId: task.snapshot.repoId,
+        files: task.snapshot.files,
+        destinationDir: task.snapshot.destinationDir,
+        status: "cancelled",
+        bytesDownloaded: task.snapshot.bytesDownloaded,
+        totalBytes: task.snapshot.totalBytes,
+        speedBytesPerSec: 0,
+        currentFile: task.snapshot.currentFile,
+        completedFiles: task.snapshot.completedFiles,
+        totalFiles: task.snapshot.totalFiles,
+        errorMessage: "Cancelled by user."
+      )
+    }
+    return task.snapshot
+  }
+
+  public func startDownload(request: ModelDownloadRequest, asyncDownload: Bool = true) throws
+    -> DownloadTaskSnapshot
+  {
+    guard HuggingFacePathHelper.isValidRepoId(request.repoId) else {
+      throw ModelDownloadError.invalidRepoId(request.repoId)
+    }
+    guard !request.files.isEmpty else {
+      throw ModelDownloadError.emptyFileList
+    }
+    for file in request.files {
+      guard HuggingFacePathHelper.isSafeRelativePath(file) else {
+        throw ModelDownloadError.unsafePath(file)
+      }
+    }
+
+    let settings = settingsStore.current()
+    let baseDirPath =
+      request.destinationDir.flatMap {
+        let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : (t as NSString).expandingTildeInPath
+      } ?? settings.downloadDir
+
+    let defaultFolder: String = {
+      let repoLeaf = request.repoId.split(separator: "/").last.map(String.init) ?? "model"
+      if let first = request.files.first {
+        let group = HuggingFacePathHelper.inferGroupName(for: first)
+        if group.lowercased().contains(repoLeaf.lowercased()) {
+          return group
+        }
+        return "\(repoLeaf)-\(group)"
+      }
+      return repoLeaf
+    }()
+    let folderName =
+      request.folderName.flatMap {
+        let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+      } ?? defaultFolder
+
+    guard HuggingFacePathHelper.isSafeFolderName(folderName) else {
+      throw ModelDownloadError.unsafePath(folderName)
+    }
+
+    let destURL = URL(fileURLWithPath: baseDirPath).appendingPathComponent(folderName)
+    let taskId = "dl-\(UUID().uuidString.prefix(8).lowercased())"
+    let initial = DownloadTaskSnapshot(
+      id: taskId,
+      repoId: request.repoId,
+      files: request.files,
+      destinationDir: destURL.path,
+      status: "queued",
+      bytesDownloaded: 0,
+      totalBytes: 0,
+      speedBytesPerSec: 0,
+      currentFile: request.files.first,
+      completedFiles: 0,
+      totalFiles: request.files.count,
+      errorMessage: nil
+    )
+
+    let active = ActiveDownload(snapshot: initial)
+    downloadLock.lock()
+    downloads[taskId] = active
+    downloadOrder.append(taskId)
+    downloadLock.unlock()
+
+    let worker: @Sendable () -> Void = { [weak self] in
+      guard let self else { return }
+      self.runDownloadJob(
+        taskId: taskId,
+        request: request,
+        destURL: destURL
+      )
+    }
+
+    if asyncDownload {
+      Thread.detachNewThread(worker)
+    } else {
+      worker()
+    }
+    return initial
+  }
+
+  private func runDownloadJob(
+    taskId: String,
+    request: ModelDownloadRequest,
+    destURL: URL
+  ) {
+    // 事前にファイル合計サイズを取得できる場合は進捗バーの分母に設定する。
+    let knownSizes: [String: UInt64] = {
+      guard let listed = try? hfTransport.listGGUFFiles(repoId: request.repoId) else { return [:] }
+      var map: [String: UInt64] = [:]
+      for entry in listed { map[entry.path] = entry.sizeBytes }
+      return map
+    }()
+    let knownTotalBytes: UInt64 = request.files.reduce(0) { $0 + (knownSizes[$1] ?? 0) }
+    var completedBytesBeforeCurrentFile: UInt64 = 0
+    var completedFileCount = 0
+
+    updateDownload(taskId: taskId) { active in
+      active.snapshot = DownloadTaskSnapshot(
+        id: taskId,
+        repoId: request.repoId,
+        files: request.files,
+        destinationDir: destURL.path,
+        status: "downloading",
+        bytesDownloaded: 0,
+        totalBytes: knownTotalBytes,
+        speedBytesPerSec: 0,
+        currentFile: request.files.first,
+        completedFiles: 0,
+        totalFiles: request.files.count,
+        errorMessage: nil
+      )
+    }
+
+    do {
+      try FileManager.default.createDirectory(at: destURL, withIntermediateDirectories: true)
+
+      for remotePath in request.files {
+        if isDownloadCancelled(taskId: taskId) {
+          throw ModelDownloadError.cancelled
+        }
+        let leafName = URL(fileURLWithPath: remotePath).lastPathComponent
+        let targetFileURL = destURL.appendingPathComponent(leafName)
+        let priorBytes = completedBytesBeforeCurrentFile
+        let priorCompleted = completedFileCount
+
+        try hfTransport.downloadFile(
+          repoId: request.repoId,
+          remotePath: remotePath,
+          to: targetFileURL,
+          token: request.token,
+          shouldCancel: { [weak self] in
+            self?.isDownloadCancelled(taskId: taskId) ?? true
+          },
+          onProgress: { [weak self] fileDownloaded, fileExpected in
+            guard let self else { return }
+            self.updateDownload(taskId: taskId) { active in
+              let totalDownloaded = priorBytes + fileDownloaded
+              let computedTotal = max(knownTotalBytes, priorBytes + fileExpected, totalDownloaded)
+              let elapsed = max(0.05, ProcessInfo.processInfo.systemUptime - active.startTime)
+              let speed = Double(totalDownloaded) / elapsed
+              active.snapshot = DownloadTaskSnapshot(
+                id: taskId,
+                repoId: request.repoId,
+                files: request.files,
+                destinationDir: destURL.path,
+                status: active.cancelled ? "cancelled" : "downloading",
+                bytesDownloaded: totalDownloaded,
+                totalBytes: computedTotal,
+                speedBytesPerSec: speed,
+                currentFile: leafName,
+                completedFiles: priorCompleted,
+                totalFiles: request.files.count,
+                errorMessage: nil
+              )
+            }
+          }
+        )
+
+        completedBytesBeforeCurrentFile += Self.fileSize(at: targetFileURL)
+        completedFileCount += 1
+      }
+
+      updateDownload(taskId: taskId) { active in
+        let elapsed = max(0.05, ProcessInfo.processInfo.systemUptime - active.startTime)
+        active.snapshot = DownloadTaskSnapshot(
+          id: taskId,
+          repoId: request.repoId,
+          files: request.files,
+          destinationDir: destURL.path,
+          status: "completed",
+          bytesDownloaded: completedBytesBeforeCurrentFile,
+          totalBytes: max(knownTotalBytes, completedBytesBeforeCurrentFile),
+          speedBytesPerSec: Double(completedBytesBeforeCurrentFile) / elapsed,
+          currentFile: nil,
+          completedFiles: completedFileCount,
+          totalFiles: request.files.count,
+          errorMessage: nil
+        )
+      }
+    } catch ModelDownloadError.cancelled {
+      updateDownload(taskId: taskId) { active in
+        active.snapshot = DownloadTaskSnapshot(
+          id: taskId,
+          repoId: request.repoId,
+          files: request.files,
+          destinationDir: destURL.path,
+          status: "cancelled",
+          bytesDownloaded: active.snapshot.bytesDownloaded,
+          totalBytes: active.snapshot.totalBytes,
+          speedBytesPerSec: 0,
+          currentFile: active.snapshot.currentFile,
+          completedFiles: completedFileCount,
+          totalFiles: request.files.count,
+          errorMessage: "Cancelled by user."
+        )
+      }
+    } catch {
+      updateDownload(taskId: taskId) { active in
+        active.snapshot = DownloadTaskSnapshot(
+          id: taskId,
+          repoId: request.repoId,
+          files: request.files,
+          destinationDir: destURL.path,
+          status: "failed",
+          bytesDownloaded: active.snapshot.bytesDownloaded,
+          totalBytes: active.snapshot.totalBytes,
+          speedBytesPerSec: 0,
+          currentFile: active.snapshot.currentFile,
+          completedFiles: completedFileCount,
+          totalFiles: request.files.count,
+          errorMessage: "\(error)"
+        )
+      }
+    }
+  }
+
+  private func isDownloadCancelled(taskId: String) -> Bool {
+    downloadLock.lock()
+    defer { downloadLock.unlock() }
+    return downloads[taskId]?.cancelled ?? true
+  }
+
+  private func updateDownload(taskId: String, mutate: (ActiveDownload) -> Void) {
+    downloadLock.lock()
+    if let active = downloads[taskId] {
+      mutate(active)
+    }
+    downloadLock.unlock()
+  }
+
+  // MARK: - ユーティリティ
+
+  private static func fileSize(at url: URL) -> UInt64 {
+    (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
+  }
+
+  private static func extractQuantHint(from name: String) -> String? {
+    let patterns = [
+      #"UD-Q\d_K_[A-Z]+"#,
+      #"IQ\d_[A-Z]+"#,
+      #"Q\d_K_[A-Z]+"#,
+      #"Q\d_0"#,
+      #"FP8"#,
+      #"BF16"#,
+      #"F16"#,
+    ]
+    for pattern in patterns {
+      if let range = name.range(of: pattern, options: [.regularExpression, .caseInsensitive]) {
+        return String(name[range]).uppercased()
+      }
+    }
+    return nil
+  }
+
+  public static func discoverLANIPv4Addresses() -> [String] {
+    #if os(Linux) || canImport(Darwin)
+      var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+      guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return [] }
+      defer { freeifaddrs(first) }
+
+      var results: [String] = []
+      var seen: Set<String> = []
+      var cursor: UnsafeMutablePointer<ifaddrs>? = first
+      while let current = cursor {
+        let flags = Int(current.pointee.ifa_flags)
+        let isUp = (flags & Int(IFF_UP)) != 0
+        let isLoopback = (flags & Int(IFF_LOOPBACK)) != 0
+        if isUp && !isLoopback, let addr = current.pointee.ifa_addr,
+          addr.pointee.sa_family == sa_family_t(AF_INET)
+        {
+          var addrIn = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+          var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+          if inet_ntop(AF_INET, &addrIn.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+            let ip = buf.withUnsafeBufferPointer { ptr -> String in
+              guard let base = ptr.baseAddress else { return "" }
+              return String(cString: base)
+            }
+            if !ip.isEmpty && !ip.hasPrefix("127.") && seen.insert(ip).inserted {
+              results.append(ip)
+            }
+          }
+        }
+        cursor = current.pointee.ifa_next
+      }
+      return results.sorted()
+    #else
+      return []
+    #endif
+  }
+}
