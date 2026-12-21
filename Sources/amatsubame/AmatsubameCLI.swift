@@ -67,6 +67,15 @@ struct AmatsubameCLI {
       }
     case "dsh-config":
       runDSHConfig(arguments: Array(args.dropFirst()))
+    case "harness-config":
+      runHarnessConfig(arguments: Array(args.dropFirst()))
+    case "update":
+      do {
+        try runSelfUpdate(arguments: Array(args.dropFirst()))
+      } catch {
+        FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+        exit(1)
+      }
     default:
       FileHandle.standardError.write(Data("error: unknown command '\(args[0])'\n".utf8))
       printUsage()
@@ -85,6 +94,8 @@ struct AmatsubameCLI {
         amatsubame serve [model-dir-or-gguf] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--open] [--backend cpu|vulkan|auto] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K]
         amatsubame app [model-dir-or-gguf] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--no-open]
         amatsubame dsh-config [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
+        amatsubame harness-config [dsh|opencode|continue|aider|cline] [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
+        amatsubame update [--repo <source-repo-dir>]
         amatsubame --version
         amatsubame --help
       """
@@ -687,6 +698,134 @@ struct AmatsubameCLI {
     print("")
     print("# 環境変数設定（ローカルサーバーのため任意の値で動作）")
     print(cfg.shellExport)
+  }
+
+  private static func runHarnessConfig(arguments: [String]) {
+    var targetHarness = "opencode"
+    var host = "127.0.0.1"
+    var port: UInt16 = 8080
+    var model = "Qwen4-35B-A3B-UD-Q4_K_M"
+    var listAll = false
+
+    var idx = 0
+    while idx < arguments.count {
+      switch arguments[idx] {
+      case "--host":
+        idx += 1
+        if idx < arguments.count { host = arguments[idx] }
+      case "--port":
+        idx += 1
+        if idx < arguments.count, let p = UInt16(arguments[idx]) { port = p }
+      case "--model":
+        idx += 1
+        if idx < arguments.count { model = arguments[idx] }
+      case "--all":
+        listAll = true
+      default:
+        if !arguments[idx].hasPrefix("-") {
+          targetHarness = arguments[idx].lowercased()
+        }
+      }
+      idx += 1
+    }
+
+    let bundle = HarnessConfigBundle.generate(host: host, port: port, modelId: model)
+    if listAll {
+      for item in bundle.harnesses {
+        print("=== \(item.name) (\(item.configPath)) ===")
+        print(item.snippet)
+        if let cmd = item.command {
+          print("\n# 実行 / 環境変数:")
+          print(cmd)
+        }
+        print("")
+      }
+      return
+    }
+
+    guard let item = bundle.entry(for: targetHarness) else {
+      let names = bundle.harnesses.map(\.id).joined(separator: ", ")
+      FileHandle.standardError.write(
+        Data("error: unknown harness '\(targetHarness)'. Available: \(names)\n".utf8)
+      )
+      exit(1)
+    }
+    print("# \(item.name)")
+    print("# 設定先: \(item.configPath)")
+    print(item.snippet)
+    if let cmd = item.command {
+      print("")
+      print("# 実行 / 環境変数:")
+      print(cmd)
+    }
+  }
+
+  private struct InstallMetadata: Decodable {
+    let repoRoot: String
+    enum CodingKeys: String, CodingKey {
+      case repoRoot = "repo_root"
+    }
+  }
+
+  private static func runSelfUpdate(arguments: [String]) throws {
+    var repoOverride: String?
+    var idx = 0
+    while idx < arguments.count {
+      if arguments[idx] == "--repo", idx + 1 < arguments.count {
+        idx += 1
+        repoOverride = arguments[idx]
+      }
+      idx += 1
+    }
+
+    let repoRoot: String
+    if let repoOverride {
+      repoRoot = (repoOverride as NSString).expandingTildeInPath
+    } else {
+      let metaURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".amatsubame")
+        .appendingPathComponent("install.json")
+      if let data = try? Data(contentsOf: metaURL),
+        let meta = try? JSONDecoder().decode(InstallMetadata.self, from: data),
+        !meta.repoRoot.isEmpty
+      {
+        repoRoot = meta.repoRoot
+      } else {
+        let cwd = FileManager.default.currentDirectoryPath
+        let probe = URL(fileURLWithPath: cwd).appendingPathComponent("Scripts/install.sh")
+        if FileManager.default.fileExists(atPath: probe.path) {
+          repoRoot = cwd
+        } else {
+          throw ModelError.invalidSamplingParameter(
+            "Install metadata (~/.amatsubame/install.json) not found. Run ./Scripts/install.sh once or pass --repo <path>."
+          )
+        }
+      }
+    }
+
+    let process = Process()
+    #if os(Windows)
+      let scriptPath = URL(fileURLWithPath: repoRoot)
+        .appendingPathComponent("Scripts")
+        .appendingPathComponent("install.ps1").path
+      process.executableURL = URL(
+        fileURLWithPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+      process.arguments = ["-ExecutionPolicy", "Bypass", "-File", scriptPath, "-Update"]
+    #else
+      let scriptPath = URL(fileURLWithPath: repoRoot)
+        .appendingPathComponent("Scripts")
+        .appendingPathComponent("install.sh").path
+      process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+      process.arguments = ["bash", scriptPath, "--update"]
+    #endif
+    process.currentDirectoryURL = URL(fileURLWithPath: repoRoot)
+    try process.run()
+    process.waitUntilExit()
+    if process.terminationStatus != 0 {
+      throw ModelError.invalidSamplingParameter(
+        "Update script exited with status \(process.terminationStatus)."
+      )
+    }
   }
 
   private struct LoadedModel {

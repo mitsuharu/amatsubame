@@ -474,6 +474,27 @@ public enum WebUI {
           border: 1px solid var(--border);
         }
         .tag.ok { color: var(--ok); background: var(--ok-soft); border-color: rgba(52, 211, 153, 0.35); }
+        .tag.warn { color: var(--warn); background: var(--warn-soft); border-color: rgba(251, 191, 36, 0.4); }
+        .harness-tabs {
+          display: flex;
+          gap: 6px;
+          flex-wrap: wrap;
+          margin-bottom: 12px;
+        }
+        button.harness-tab {
+          padding: 6px 12px;
+          font-size: 12px;
+          border-radius: 7px;
+          background: var(--bg);
+          color: var(--muted);
+          border: 1px solid var(--border);
+        }
+        button.harness-tab.active,
+        button.harness-tab.active:hover:not(:disabled) {
+          background: var(--accent);
+          color: #051320;
+          border-color: transparent;
+        }
         .model-path {
           font-family: var(--mono);
           font-size: 11px;
@@ -611,7 +632,7 @@ public enum WebUI {
           <nav class="tabs" role="tablist">
             <button class="tab-btn active" data-tab="chat" role="tab">チャット</button>
             <button class="tab-btn" data-tab="models" role="tab">モデル管理・DL</button>
-            <button class="tab-btn" data-tab="settings" role="tab">エンジン・API / dsh</button>
+            <button class="tab-btn" data-tab="settings" role="tab">エンジン・API / ハーネス</button>
           </nav>
         </div>
         <div class="status-strip">
@@ -894,21 +915,30 @@ public enum WebUI {
               </div>
             </div>
 
-            <!-- DeepSeek Harness (dsh) Config -->
+            <!-- Agent Harness Config Switcher (dsh / OpenCode / Continue / Aider / Cline) -->
             <div class="card">
               <div class="card-header">
-                <h3>DeepSeek ハーネス（dsh）接続設定</h3>
+                <h3>エージェントハーネス接続設定（dsh / OpenCode / Continue / Aider / Cline）</h3>
                 <div class="item-actions">
-                  <button id="copyDshEnvBtn" class="sm" type="button">環境変数コマンドをコピー</button>
-                  <button id="copyDshYamlBtn" class="sm primary" type="button">YAML をコピー</button>
+                  <button id="copyHarnessCmdBtn" class="sm" type="button" style="display:none;">コマンドをコピー</button>
+                  <button id="copyHarnessSnippetBtn" class="sm primary" type="button">設定をコピー</button>
                 </div>
               </div>
               <p class="card-desc">
-                <code>amatsubame</code> は OpenAI ツール呼び出し（<code>tools</code> / <code>tool_calls</code> / <code>role: "tool"</code>）および <code>reasoning_content</code> のマルチターン履歴再生に完全対応しています。下記を <code>~/.dsh/settings.yaml</code> へ追記してご利用ください。
+                <code>amatsubame</code> は OpenAI 互換 API（<code>tools</code> / <code>tool_calls</code> / <code>role: "tool"</code> / <code>reasoning_content</code>）に対応しており、各ハーネスの設定ファイルを編集するだけでそのまま接続できます。
               </p>
-              <pre id="dshYamlBox" class="code-box">読み込み中...</pre>
-              <div style="margin-top: 10px;">
-                <pre id="dshEnvBox" class="code-box">export AMATSUBAME_API_KEY=local</pre>
+              <div id="harnessTabs" class="harness-tabs"></div>
+              <div class="model-path" id="harnessMetaLine" style="margin-bottom: 8px;">読み込み中...</div>
+              <pre id="harnessSnippetBox" class="code-box">読み込み中...</pre>
+              <div id="harnessCmdWrap" style="margin-top: 10px; display:none;">
+                <div class="section-title" style="margin-bottom:4px;">環境変数 / 起動コマンド</div>
+                <pre id="harnessCmdBox" class="code-box"></pre>
+              </div>
+              <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+                <div class="model-path">
+                  <strong>GitHub 最新版へのアップデート:</strong> インストール済み環境ではターミナルで <code>amatsubame update</code>（または <code>./Scripts/install.sh --update</code>）を実行するだけで最新コミットを取得・再ビルド・更新できます。
+                </div>
+                <button id="copyUpdateCmdBtn" class="sm" type="button">更新コマンドをコピー</button>
               </div>
             </div>
           </div>
@@ -923,7 +953,8 @@ public enum WebUI {
         let currentSettings = null;
         let localModelsCache = [];
         let activeAbort = null;
-        let lastDshConfig = null;
+        let lastHarnessBundle = null;
+        let selectedHarnessId = "dsh";
         let settingsLoadedOnce = false;
 
         const el = (id) => document.getElementById(id);
@@ -1098,17 +1129,17 @@ public enum WebUI {
 
           const card = document.createElement("div");
           card.className = "standby-card";
-          const firstLocal = localModelsCache[0];
+          const firstLocal = localModelsCache.find((m) => m.is_supported !== false);
           const quickBtnHTML = firstLocal
             ? `<button id="quickLoadFirstBtn" class="primary" type="button">検出済みモデルを読み込む（${escapeHTML(firstLocal.name)}）</button>`
             : "";
           card.innerHTML = `
             <h2>amatsubame Studio へようこそ</h2>
-            <p>現在モデルは読み込まれていません。「モデル管理・DL」タブからローカルモデルを読み込むか、Hugging Face から GGUF モデルをダウンロードしてください。OpenAI 互換 API と DeepSeek ハーネス（<code>dsh</code>）もこのサーバーからそのまま利用できます。</p>
+            <p>現在モデルは読み込まれていません。「モデル管理・DL」タブからローカルモデルを読み込むか、Hugging Face から GGUF モデルをダウンロードしてください。OpenAI 互換 API と各種ハーネス（<code>dsh</code> / OpenCode / Continue / Aider / Cline）もこのサーバーからそのまま利用できます。</p>
             <div class="standby-actions">
               ${quickBtnHTML}
               <button id="goModelsTabBtn" class="${firstLocal ? "" : "primary"}" type="button">モデル管理・ダウンロードを開く</button>
-              <button id="goSettingsTabBtn" type="button">エンジン・dsh 設定を見る</button>
+              <button id="goSettingsTabBtn" type="button">エンジン・ハーネス設定を見る</button>
             </div>
           `;
           box.innerHTML = "";
@@ -1156,15 +1187,22 @@ public enum WebUI {
           }
           list.innerHTML = "";
           for (const m of models) {
+            const supported = m.is_supported !== false;
             const item = document.createElement("div");
             item.className = "model-item" + (m.is_loaded ? " loaded" : "");
             const quantTag = m.quant_hint ? `<span class="tag">${escapeHTML(m.quant_hint)}</span>` : "";
+            const archTag = m.architecture
+              ? (supported
+                  ? `<span class="tag ok">対応: ${escapeHTML(m.architecture)}</span>`
+                  : `<span class="tag warn">未対応: ${escapeHTML(m.architecture)}（Qwen4 のみ対応）</span>`)
+              : "";
             const loadedTag = m.is_loaded ? `<span class="tag ok">読み込み済み</span>` : "";
             item.innerHTML = `
               <div class="model-meta">
                 <div class="model-title">
                   <span>${escapeHTML(m.name)}</span>
                   ${quantTag}
+                  ${archTag}
                   <span class="tag">${escapeHTML(m.format.toUpperCase())} · ${m.file_count} file · ${fmtSize(m.total_bytes)}</span>
                   ${loadedTag}
                 </div>
@@ -1184,6 +1222,13 @@ public enum WebUI {
               btnUnload.onclick = () => unloadCurrentModel();
               actions.appendChild(btnChat);
               actions.appendChild(btnUnload);
+            } else if (!supported) {
+              const btnUnsupported = document.createElement("button");
+              btnUnsupported.className = "sm";
+              btnUnsupported.textContent = "未対応モデル";
+              btnUnsupported.disabled = true;
+              btnUnsupported.title = `アーキテクチャ '${m.architecture}' は現在の amatsubame では未対応です（Qwen4 系モデルに対応）`;
+              actions.appendChild(btnUnsupported);
             } else {
               const btnLoad = document.createElement("button");
               btnLoad.className = "sm primary";
@@ -1585,28 +1630,66 @@ public enum WebUI {
           }
         }
 
+        function renderSelectedHarness() {
+          if (!lastHarnessBundle || !lastHarnessBundle.harnesses) return;
+          const tabs = el("harnessTabs");
+          tabs.innerHTML = "";
+          const list = lastHarnessBundle.harnesses;
+          let active = list.find((h) => h.id === selectedHarnessId) || list[0];
+          if (!active) return;
+          selectedHarnessId = active.id;
+
+          for (const h of list) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "harness-tab" + (h.id === active.id ? " active" : "");
+            btn.textContent = h.name;
+            btn.onclick = () => {
+              selectedHarnessId = h.id;
+              renderSelectedHarness();
+            };
+            tabs.appendChild(btn);
+          }
+
+          el("harnessMetaLine").innerHTML =
+            `<strong>設定先:</strong> <code>${escapeHTML(active.config_path)}</code> — ${escapeHTML(active.description)}`;
+          el("harnessSnippetBox").textContent = active.snippet;
+          if (active.command) {
+            el("harnessCmdWrap").style.display = "block";
+            el("harnessCmdBox").textContent = active.command;
+            el("copyHarnessCmdBtn").style.display = "inline-block";
+          } else {
+            el("harnessCmdWrap").style.display = "none";
+            el("copyHarnessCmdBtn").style.display = "none";
+          }
+        }
+
         async function refreshDshConfig() {
           try {
-            const res = await fetch("/api/harness/dsh-config", { cache: "no-store" });
+            const res = await fetch("/api/harness/configs", { cache: "no-store" });
             if (!res.ok) return;
-            const cfg = await res.json();
-            lastDshConfig = cfg;
-            el("dshYamlBox").textContent = cfg.yaml;
-            el("dshEnvBox").textContent = cfg.shell_export;
-            el("curlSnippet").textContent = cfg.curl_example;
+            const bundle = await res.json();
+            lastHarnessBundle = bundle;
+            el("curlSnippet").textContent = bundle.curl_example;
+            renderSelectedHarness();
           } catch (_) {}
         }
 
         el("copyBaseUrlBtn").addEventListener("click", () => copyText(el("apiBaseUrlField").value, "Base URL"));
         el("copyCurlBtn").addEventListener("click", () => {
-          if (lastDshConfig) copyText(lastDshConfig.curl_example, "curl コマンド");
+          if (lastHarnessBundle) copyText(lastHarnessBundle.curl_example, "curl コマンド");
         });
-        el("copyDshYamlBtn").addEventListener("click", () => {
-          if (lastDshConfig) copyText(lastDshConfig.yaml, "dsh YAML");
+        el("copyHarnessSnippetBtn").addEventListener("click", () => {
+          if (!lastHarnessBundle) return;
+          const active = lastHarnessBundle.harnesses.find((h) => h.id === selectedHarnessId);
+          if (active) copyText(active.snippet, active.name + " 設定");
         });
-        el("copyDshEnvBtn").addEventListener("click", () => {
-          if (lastDshConfig) copyText(lastDshConfig.shell_export, "環境変数コマンド");
+        el("copyHarnessCmdBtn").addEventListener("click", () => {
+          if (!lastHarnessBundle) return;
+          const active = lastHarnessBundle.harnesses.find((h) => h.id === selectedHarnessId);
+          if (active && active.command) copyText(active.command, active.name + " コマンド");
         });
+        el("copyUpdateCmdBtn").addEventListener("click", () => copyText("amatsubame update", "更新コマンド"));
 
         // MARK: - Chat SSE Streaming
 

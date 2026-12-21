@@ -560,6 +560,19 @@ public struct OpenAIRouter: Sendable {
       )
       _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: cfg).serialize())
 
+    case "/api/harness/configs":
+      guard request.method == "GET" else {
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
+        return
+      }
+      let (reqHost, reqPort) = parseHostHeader(request.headers["host"])
+      let bundle = HarnessConfigBundle.generate(
+        host: reqHost,
+        port: reqPort,
+        modelId: engine.modelId
+      )
+      _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: bundle).serialize())
+
     case "/health":
       guard request.method == "GET" else {
         _ = writeChunk(methodNotAllowed("Use GET.").serialize())

@@ -882,4 +882,69 @@ struct OpenAIServerTests {
     )
     #expect(badDlHead.contains("400 Bad Request"))
   }
+
+  @Test("Multi-harness config endpoint and GGUF architecture compatibility check work accurately")
+  func testMultiHarnessConfigsAndGGUFArchitecturePeek() throws {
+    let tmpRoot = FileManager.default.temporaryDirectory
+      .appendingPathComponent("amatsubame-arch-test-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpRoot) }
+    try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+
+    func writeMinimalGGUFHeader(to url: URL, arch: String) throws {
+      var data = Data("GGUF".utf8)
+      var ver: UInt32 = 3
+      var nTensors: UInt64 = 0
+      var nKV: UInt64 = 1
+      data.append(Data(bytes: &ver, count: 4))
+      data.append(Data(bytes: &nTensors, count: 8))
+      data.append(Data(bytes: &nKV, count: 8))
+      let key = Data("general.architecture".utf8)
+      var keyLen = UInt64(key.count)
+      var vtype: UInt32 = 8
+      let val = Data(arch.utf8)
+      var valLen = UInt64(val.count)
+      data.append(Data(bytes: &keyLen, count: 8))
+      data.append(key)
+      data.append(Data(bytes: &vtype, count: 4))
+      data.append(Data(bytes: &valLen, count: 8))
+      data.append(val)
+      try data.write(to: url)
+    }
+
+    let qwenURL = tmpRoot.appendingPathComponent("qwen4.gguf")
+    let dsURL = tmpRoot.appendingPathComponent("deepseek.gguf")
+    try writeMinimalGGUFHeader(to: qwenURL, arch: "qwen4exp")
+    try writeMinimalGGUFHeader(to: dsURL, arch: "deepseek41")
+
+    let qwenArch = ModelSessionManager.peekGGUFArchitecture(at: qwenURL)
+    let dsArch = ModelSessionManager.peekGGUFArchitecture(at: dsURL)
+    #expect(qwenArch == "qwen4exp")
+    #expect(dsArch == "deepseek41")
+    #expect(ModelSessionManager.isSupportedArchitecture(qwenArch) == true)
+    #expect(ModelSessionManager.isSupportedArchitecture(dsArch) == false)
+
+    // GET /api/harness/configs が 5 種類のハーネス設定を返すこと
+    let router = OpenAIRouter(engine: MockChatEngine(modelId: "Qwen4-35B-A3B-UD-Q4_K_M"))
+    var raw = Data()
+    router.handle(
+      request: HTTPRequest(
+        method: "GET",
+        path: "/api/harness/configs",
+        headers: ["host": "192.168.10.5:8080"]
+      )
+    ) { chunk in
+      raw.append(chunk)
+      return true
+    }
+    let (head, body) = try #require(splitHTTPResponse(raw))
+    #expect(head.contains("200 OK"))
+    let bundle = try JSONDecoder().decode(HarnessConfigBundle.self, from: body)
+    #expect(bundle.baseURL == "http://192.168.10.5:8080/v1")
+    #expect(bundle.harnesses.map(\.id) == ["dsh", "opencode", "continue", "aider", "cline"])
+    let oc = try #require(bundle.entry(for: "opencode"))
+    #expect(oc.snippet.contains("https://opencode.ai/config.json"))
+    #expect(oc.snippet.contains("@ai-sdk/openai-compatible"))
+    #expect(oc.snippet.contains("reasoning_content"))
+    #expect(oc.snippet.contains("http://192.168.10.5:8080/v1"))
+  }
 }

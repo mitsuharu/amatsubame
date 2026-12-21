@@ -65,14 +65,30 @@ amatsubame dsh-config --host 127.0.0.1 --port 8080  # DeepSeek ハーネス (~/.
 
 スタートメニューに **「amatsubame Studio」** ショートカットが作成され、新しいターミナルから `amatsubame` コマンドが利用可能になります。
 
-## DeepSeek ハーネス（`dsh`）との連携
+## エージェントハーネスとの連携（dsh / OpenCode / Continue / Aider / Cline）
 
-1. `amatsubame app` または `amatsubame serve --host 0.0.0.0` を起動し、Studio UI（または起動引数）で `Qwen4-35B-A3B-UD-Q4_K_M` を読み込みます。
-2. Studio UI の **「エンジン・API / dsh」** タブから YAML をコピーするか、`amatsubame dsh-config` を実行して `~/.dsh/settings.yaml` に追記します。
-3. 環境変数を設定して `dsh` を起動します（ローカルサーバーのため任意のキー値で動作します）。
+`amatsubame` は OpenAI 互換 API（`/v1/chat/completions`、`tools` / `tool_calls` / `role: "tool"` / `reasoning_content`）に対応しているため、ハーネス本体を組み込むのではなく、お使いのハーネスの設定ファイルを編集するだけで接続できます。
+
+1. `amatsubame app` または `amatsubame serve --host 0.0.0.0` を起動し、モデルを読み込みます。
+2. Studio UI の **「エンジン・API / ハーネス」** タブから対象ハーネス（**DeepSeek Harness (`dsh`) / OpenCode / Continue / Aider / Cline・Roo Code**）を選んで設定をコピーするか、CLI で出力します。
 
 ```sh
-export AMATSUBAME_API_KEY=local
+amatsubame harness-config dsh       # ~/.dsh/settings.yaml 用
+amatsubame harness-config opencode  # opencode.json / ~/.config/opencode/opencode.json 用
+amatsubame harness-config continue  # ~/.continue/config.yaml 用
+amatsubame harness-config aider     # Aider 起動コマンド
+amatsubame harness-config cline     # Cline / Roo Code 設定値
+```
+
+## アプリのアップデート（GitHub 最新版への更新）
+
+`Scripts/install.sh` または `Scripts/install.ps1` でインストールした環境では、GitHub（`origin/main`）が更新された際に次の 1 コマンドで最新コミット取得・再ビルド・再配置ができます（未コミットの変更がある場合は安全に中断します）。
+
+```sh
+amatsubame update
+# またはリポジトリ直下で:
+./Scripts/install.sh --update   # Linux / macOS
+.\Scripts\install.ps1 -Update   # Windows PowerShell
 ```
 
 ## 開発環境の構築（導入ガイド）
