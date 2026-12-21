@@ -11,11 +11,15 @@ import Foundation
 
 public struct BackendProfileCounters: Sendable, Equatable {
   // Windows の systemUptime は短いフェンス待ちを測るには分解能が不足する。
-  private static let origin = ContinuousClock.now
-  public static var seconds: Double {
-    let elapsed = origin.duration(to: .now).components
-    return Double(elapsed.seconds) + Double(elapsed.attoseconds) * 1e-18
-  }
+  #if os(Windows)
+    private static let origin = ContinuousClock.now
+    public static var seconds: Double {
+      let elapsed = origin.duration(to: .now).components
+      return Double(elapsed.seconds) + Double(elapsed.attoseconds) * 1e-18
+    }
+  #else
+    public static var seconds: Double { ProcessInfo.processInfo.systemUptime }
+  #endif
   public var queueSubmits: UInt64 = 0
   public var fenceWaits: UInt64 = 0
   public var fenceWaitMs: Double = 0
