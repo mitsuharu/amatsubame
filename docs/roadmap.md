@@ -158,6 +158,8 @@ Windows 実機検証および PR #39〜#49 のコードレビューで洗い出�
 
 **改訂ロードマップ（Windows / PCIe 環境の ROI 順）**
 
+> 実装レベルの詳細設計書（型定義・`Qwen4Cache` マルチバックエンド化・新規 GLSL シェーダー仕様・テスト計画）は [docs/design/multi-gpu-pipeline-and-mul-mat-id.md](design/multi-gpu-pipeline-and-mul-mat-id.md) を参照してください。
+
 RTX 5060 Ti 16 GB × 2（計 32 GB VRAM）では `Qwen4-35B-A3B` の全 40 層（Engram 除く）を VRAM へ完全常駐できるため、**「連続層分割による GPU 間往復の 1 回化」** と **「GPU 完結 `mul_mat_id` による毎層 CPU Top-K 同期の撤廃」** の 2 本柱を最優先します（同期回数を **78 回 → 2 回/tok** へ削減し、`llama.cpp` 対抗水準を狙う）。
 
 | 順序 | 今後の PR 候補 | 狙い・検証内容 | 推奨モデル |
