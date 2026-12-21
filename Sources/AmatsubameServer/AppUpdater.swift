@@ -148,7 +148,14 @@ public protocol AppUpdateTransport: Sendable {
 // MARK: - 本番実装（GitHub Releases API + ローカル Git リポジトリ / Scripts/install.sh --update）
 
 public final class DefaultAppUpdateTransport: AppUpdateTransport, @unchecked Sendable {
-  public init() {}
+  private let installedCommit: String?
+
+  public init(executable: URL? = Bundle.main.executableURL) {
+    let marker = executable?.deletingLastPathComponent().appendingPathComponent("amatsubame.commit")
+    let value = marker.flatMap { try? String(contentsOf: $0, encoding: .utf8) }?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    installedCommit = value.flatMap { $0.count == 40 && $0.allSatisfy(\.isHexDigit) ? $0 : nil }
+  }
 
   private struct InstallMeta: Decodable {
     let repoRoot: String?
@@ -158,7 +165,15 @@ public final class DefaultAppUpdateTransport: AppUpdateTransport, @unchecked Sen
   }
 
   public func resolveInstallRepoRoot() -> String? {
-    let metaURL = FileManager.default.homeDirectoryForCurrentUser
+    var home = FileManager.default.homeDirectoryForCurrentUser
+    #if os(Windows)
+      // install.ps1 と同じユーザープロファイルを参照する。
+      if let profile = ProcessInfo.processInfo.environment["USERPROFILE"], !profile.isEmpty {
+        home = URL(fileURLWithPath: profile)
+      }
+    #endif
+    let metaURL =
+      home
       .appendingPathComponent(".amatsubame")
       .appendingPathComponent("install.json")
     if let data = try? Data(contentsOf: metaURL),
@@ -178,10 +193,12 @@ public final class DefaultAppUpdateTransport: AppUpdateTransport, @unchecked Sen
   }
 
   public func readCurrentCommit(repoRoot: String) -> String? {
-    let res = runGit(["rev-parse", "--short", "HEAD"], cwd: repoRoot)
-    guard res.exitCode == 0 else { return nil }
-    let trimmed = res.output.trimmingCharacters(in: .whitespacesAndNewlines)
-    return trimmed.isEmpty ? nil : trimmed
+    installedCommit
+  }
+
+  func needsInstall(remote: String?) -> Bool {
+    guard let remote else { return false }
+    return installedCommit != remote
   }
 
   public func checkForUpdate(repoRoot: String?) -> UpdateCheckResult {
@@ -200,7 +217,7 @@ public final class DefaultAppUpdateTransport: AppUpdateTransport, @unchecked Sen
       }
       let normalizedTag =
         rel.tagName.hasPrefix("v") ? String(rel.tagName.dropFirst()) : rel.tagName
-      if Self.compareSemVer(normalizedTag, AmatsubameInfo.version) > 0 {
+      if repoRoot == nil && Self.compareSemVer(normalizedTag, AmatsubameInfo.version) > 0 {
         hasUpdate = true
         notes.append("新しいリリース \(rel.tagName) が利用可能です。")
       }
@@ -210,19 +227,21 @@ public final class DefaultAppUpdateTransport: AppUpdateTransport, @unchecked Sen
     if let repoRoot {
       let fetchRes = runGit(["fetch", "--quiet", "origin", "main"], cwd: repoRoot)
       if fetchRes.exitCode == 0 {
-        let localFull = runGit(["rev-parse", "HEAD"], cwd: repoRoot)
-          .output.trimmingCharacters(in: .whitespacesAndNewlines)
-        let remoteFull = runGit(["rev-parse", "origin/main"], cwd: repoRoot)
-          .output.trimmingCharacters(in: .whitespacesAndNewlines)
-        let remoteShort = runGit(["rev-parse", "--short", "origin/main"], cwd: repoRoot)
-          .output.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !remoteShort.isEmpty { latestCommit = remoteShort }
-        if !localFull.isEmpty && !remoteFull.isEmpty && localFull != remoteFull {
-          hasUpdate = true
-          notes.append(
-            "origin/main に新しいコミットがあります（現在: \(currentCommit ?? "?") → 最新: \(remoteShort)）。"
-          )
+        let remote = runGit(["rev-parse", "origin/main"], cwd: repoRoot)
+        let hash = remote.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if remote.exitCode == 0 && hash.count == 40 && hash.allSatisfy(\.isHexDigit) {
+          latestCommit = hash
         }
+      }
+      // インストーラーが取得するのはリリースタグではなく origin/main。
+      hasUpdate = needsInstall(remote: latestCommit)
+      if let latestCommit {
+        if hasUpdate {
+          let reason = currentCommit == nil ? "導入済みコミットが未記録です。" : "更新があります。"
+          notes.append("\(reason) origin/main (\(latestCommit.prefix(8))) をインストールできます。")
+        }
+      } else {
+        notes.append("origin/main を確認できません。Git の接続と設定を確認してください。")
       }
     }
 
@@ -232,7 +251,7 @@ public final class DefaultAppUpdateTransport: AppUpdateTransport, @unchecked Sen
     } else if let latestTag {
       message = "最新バージョンです（v\(AmatsubameInfo.version) / 最新リリース: \(latestTag)）。"
     } else if let currentCommit {
-      message = "最新状態です（v\(AmatsubameInfo.version) / commit \(currentCommit)）。"
+      message = "最新状態です（v\(AmatsubameInfo.version) / commit \(currentCommit.prefix(8))）。"
     } else {
       message = "現在バージョンは v\(AmatsubameInfo.version) です（GitHub Releases をご確認ください）。"
     }
@@ -252,10 +271,14 @@ public final class DefaultAppUpdateTransport: AppUpdateTransport, @unchecked Sen
     #if os(Windows)
       let script = URL(fileURLWithPath: repoRoot)
         .appendingPathComponent("Scripts")
-        .appendingPathComponent("install.ps1").path
+        .appendingPathComponent("windows-self-update.ps1").path
       let res = runCommand(
         executable: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-        arguments: ["-ExecutionPolicy", "Bypass", "-File", script, "-Update"],
+        arguments: [
+          "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
+          "-ServerId", String(ProcessInfo.processInfo.processIdentifier),
+          "-ServerDirectory", FileManager.default.currentDirectoryPath,
+        ],
         cwd: repoRoot
       )
     #else

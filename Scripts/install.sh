@@ -136,6 +136,7 @@ ICON_FILE_512="${ICON_DIR_512}/amatsubame.png"
 if [[ "${UNINSTALL}" -eq 1 ]]; then
   echo "amatsubame をアンインストールしています..."
   rm -f "${INSTALL_BIN_DIR}/amatsubame"
+  rm -f "${INSTALL_BIN_DIR}/amatsubame.commit"
   rm -rf "${INSTALL_BIN_DIR}/amatsubame_AmatsubameVulkan.bundle"
   rm -rf "${INSTALL_BIN_DIR}/amatsubame_AmatsubameVulkan.resources"
   rm -f "${DESKTOP_FILE}" "${ICON_FILE_SVG}" "${ICON_FILE_256}" "${ICON_FILE_512}"
@@ -187,7 +188,9 @@ elif ! command -v swift >/dev/null 2>&1; then
   exit 1
 fi
 
+REVISION=""
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
+  REVISION="$(git rev-parse HEAD 2>/dev/null || true)"
   echo "[1/3] amatsubame をリリースビルドしています (swift build -c release)..."
   swift build -c release
 fi
@@ -254,6 +257,8 @@ EOF
 else
   echo "[3/3] インストール完了"
 fi
+
+printf '%s\n' "${REVISION}" > "${INSTALL_BIN_DIR}/amatsubame.commit"
 
 # 今後の `amatsubame update` 用にインストール情報を保存する
 mkdir -p "${META_DIR}"

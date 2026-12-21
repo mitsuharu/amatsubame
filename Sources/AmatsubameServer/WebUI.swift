@@ -1393,7 +1393,7 @@ public enum WebUI {
                 </div>
                 <div class="item-actions">
                   <button id="checkUpdateBtn" class="primary" type="button">更新を確認</button>
-                  <button id="runUpdateBtn" class="ok" type="button">今すぐアップデート</button>
+                  <button id="runUpdateBtn" class="ok" type="button" disabled>今すぐアップデート</button>
                 </div>
                 <div id="updateLogWrap" style="margin-top:12px; display:none;">
                   <div class="section-title" style="margin-bottom:4px;">アップデート実行ログ</div>
@@ -2722,6 +2722,10 @@ public enum WebUI {
         // MARK: - About & Software Update
 
         let updatePollTimer = null;
+        let canSelfUpdate = false;
+        let availableCommit = null;
+        let previousCommit = null;
+        let disconnectedAt = null;
 
         async function refreshAboutInfo() {
           try {
@@ -2736,15 +2740,19 @@ public enum WebUI {
             el("aboutReleasesLink").href = info.releases_url;
             el("aboutIssuesLink").href = info.issues_url;
             el("aboutCurrentVersion").textContent = "v" + info.version;
-            el("aboutCommitLabel").textContent = info.current_commit ? `(commit ${info.current_commit})` : "";
+            el("aboutCommitLabel").textContent = info.current_commit ? `(commit ${info.current_commit.slice(0, 8)})` : "";
             el("aboutRepoRoot").textContent = info.install_repo_root || "未登録（./Scripts/install.sh で登録されます）";
             el("aboutConfigPathField").value = info.config_path || "";
-            el("runUpdateBtn").disabled = !info.can_self_update;
+            canSelfUpdate = info.can_self_update;
+            el("runUpdateBtn").disabled = !canSelfUpdate || !availableCommit || !!updatePollTimer;
+            return info;
           } catch (_) {}
         }
 
         async function checkForUpdates() {
           const btn = el("checkUpdateBtn");
+          availableCommit = null;
+          el("runUpdateBtn").disabled = true;
           btn.disabled = true;
           el("updateStatusText").textContent = "確認中...";
           el("updateMessageLine").textContent = "GitHub の最新リリース・origin/main を確認しています...";
@@ -2757,8 +2765,11 @@ public enum WebUI {
               return;
             }
             const pill = el("updateStatusPill");
-            pill.className = "pill " + (data.update_available ? "warn" : "ok");
-            el("updateStatusText").textContent = data.update_available ? "更新あり" : "最新";
+            availableCommit = data.update_available ? data.latest_commit : null;
+            previousCommit = data.current_commit;
+            el("runUpdateBtn").disabled = !canSelfUpdate || !availableCommit;
+            pill.className = "pill " + (!data.latest_commit || availableCommit ? "warn" : "ok");
+            el("updateStatusText").textContent = !data.latest_commit ? "確認不可" : availableCommit ? "更新あり" : "最新";
             el("updateMessageLine").textContent = data.status_message;
           } catch (err) {
             el("updateStatusText").textContent = "エラー";
@@ -2770,31 +2781,51 @@ public enum WebUI {
 
         async function refreshUpdateStatus() {
           try {
-            const res = await fetch("/api/update/status", { cache: "no-store" });
-            if (!res.ok) return;
+            const res = await fetch("/api/update/status", { cache: "no-store", signal: AbortSignal.timeout(5000) });
+            if (!res.ok) throw new Error("HTTP " + res.status);
             const st = await res.json();
+            disconnectedAt = null;
+            if (st.status === "idle" && updatePollTimer) {
+              const info = await refreshAboutInfo();
+              if (!info || !updatePollTimer) return;
+              const updated = info.current_commit && info.current_commit !== previousCommit;
+              renderUpdateJobState({
+                status: updated ? "succeeded" : "failed",
+                message: updated ? "新版で再起動しました。ページを再読み込みしてください。" :
+                  "更新を確認できません。旧版への復旧状況は ~/.amatsubame/update.log を確認してください。"
+              });
+              return;
+            }
             renderUpdateJobState(st);
-          } catch (_) {}
+          } catch (_) {
+            if (!updatePollTimer) return;
+            disconnectedAt ??= Date.now();
+            el("updateStatusText").textContent = "再接続中...";
+            if (Date.now() - disconnectedAt > 120000) {
+              renderUpdateJobState({ status: "failed", message: "再接続できません。サーバーと更新ログを確認してください。" });
+            }
+          }
         }
 
         function renderUpdateJobState(st) {
           if (!st || st.status === "idle") return;
+          availableCommit = null;
+          el("checkUpdateBtn").disabled = st.status === "running";
+          el("runUpdateBtn").disabled = true;
           const pill = el("updateStatusPill");
           pill.className = "pill";
           if (st.status === "running") {
             pill.classList.add("warn");
             el("updateStatusText").textContent = "更新実行中...";
-            el("runUpdateBtn").disabled = true;
+            if (!updatePollTimer) updatePollTimer = setInterval(refreshUpdateStatus, 1500);
           } else if (st.status === "succeeded") {
             pill.classList.add("ok");
             el("updateStatusText").textContent = "更新完了";
-            el("runUpdateBtn").disabled = false;
             if (updatePollTimer) { clearInterval(updatePollTimer); updatePollTimer = null; }
             refreshAboutInfo();
           } else if (st.status === "failed") {
             pill.classList.add("danger");
             el("updateStatusText").textContent = "更新失敗";
-            el("runUpdateBtn").disabled = false;
             if (updatePollTimer) { clearInterval(updatePollTimer); updatePollTimer = null; }
           }
           if (st.message) el("updateMessageLine").textContent = st.message;
@@ -2805,6 +2836,10 @@ public enum WebUI {
         }
 
         async function triggerSelfUpdate() {
+          if (!canSelfUpdate || !availableCommit || updatePollTimer) return;
+          if (!confirm("Windows ではビルド後にサーバーが再起動し、実行中の推論が中断されます。更新しますか？")) return;
+          availableCommit = null;
+          el("checkUpdateBtn").disabled = true;
           el("runUpdateBtn").disabled = true;
           el("updateStatusText").textContent = "更新開始...";
           try {
@@ -2814,16 +2849,14 @@ public enum WebUI {
               const msg = (data.error && data.error.message) || data.message || ("HTTP " + res.status);
               el("updateStatusText").textContent = "開始不可";
               el("updateMessageLine").textContent = msg;
-              el("runUpdateBtn").disabled = false;
+              el("checkUpdateBtn").disabled = false;
               return;
             }
             renderUpdateJobState(data);
             showToast("アップデートを開始しました");
-            if (updatePollTimer) clearInterval(updatePollTimer);
-            updatePollTimer = setInterval(refreshUpdateStatus, 1500);
           } catch (err) {
             el("updateMessageLine").textContent = "通信エラー: " + err.message;
-            el("runUpdateBtn").disabled = false;
+            el("checkUpdateBtn").disabled = false;
           }
         }
 

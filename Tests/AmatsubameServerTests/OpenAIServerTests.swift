@@ -1061,6 +1061,26 @@ struct OpenAIServerTests {
     #expect(WebUI.indexHTML.contains("tab-about"))
   }
 
+  @Test func installedRevisionIsIndependentOfCheckout() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let exe = dir.appendingPathComponent("amatsubame")
+    let marker = dir.appendingPathComponent("amatsubame.commit")
+    let hash = String(repeating: "a", count: 40)
+    let legacy = DefaultAppUpdateTransport(executable: exe)
+    #expect(legacy.needsInstall(remote: hash))
+    #expect(!legacy.needsInstall(remote: nil))
+    try (hash + "\r\n").write(to: marker, atomically: true, encoding: .utf8)
+    let installed = DefaultAppUpdateTransport(executable: exe)
+    #expect(!installed.needsInstall(remote: hash))
+    #expect(installed.needsInstall(remote: String(repeating: "b", count: 40)))
+    try "invalid".write(to: marker, atomically: true, encoding: .utf8)
+    #expect(installed.readCurrentCommit(repoRoot: dir.path) == hash)
+    #expect(DefaultAppUpdateTransport(executable: exe).readCurrentCommit(repoRoot: dir.path) == nil)
+    #expect(WebUI.indexHTML.contains(#"id="runUpdateBtn" class="ok" type="button" disabled"#))
+  }
+
   private final class MockUpdateTransport: AppUpdateTransport, @unchecked Sendable {
     func resolveInstallRepoRoot() -> String? { "/tmp/mock-amatsubame" }
     func readCurrentCommit(repoRoot: String) -> String? { "abc1234" }
