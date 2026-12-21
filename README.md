@@ -180,6 +180,14 @@ glslc --version
 
 ### 2. Windows（クロスプラットフォーム対応対象）
 
+#### インストールが途中で止まった場合
+
+- **再起動待ち**が表示された場合は Windows Update の進行状況を確認し、作業を保存して Windows を再起動してから同じコマンドを実行してください。依存環境が不足しているときだけ、導入確認前と各試行の直前に更新の再起動待ちを調べます。`-InstallDependencies` でもこの確認は省略しません。
+- **別のインストールが進行中**（`1618` または winget の `-1978334974 / 0x8A150102`）の場合は、30 秒間隔で同じパッケージを最大 3 回再試行します。競合が続く場合は他のインストールの完了を待ち、解消しなければ再起動して再実行してください。
+- 競合以外では自動再試行せず、パッケージ名、終了コード（10 進・16 進）、日本語の案内を表示します。不明な場合は直前の出力と [winget の終了コード一覧](https://github.com/microsoft/winget-cli/blob/master/doc/windows/package-manager/winget/returnCodes.md) を確認してください。
+
+#### 手動で導入する場合
+
 `winget` がない場合は Microsoft Store で「アプリ インストーラー」を導入するか、以下の手順で手動導入します。導入済みでも検出されない場合はターミナルを開き直してください。既存の Visual Studio に C++ や SDK が不足している場合は Visual Studio Installer の「変更」で追加できます。
 
 1. **Visual Studio Build Tools 2022 / 2026**（「C++ によるデスクトップ開発」+ Windows SDK）を導入。

@@ -32,10 +32,49 @@ function Update-BuildEnvironment {
     [Environment]::GetEnvironmentVariable('Path', 'User')) -join ';')
 }
 
+function Assert-WindowsUpdateReady {
+  if ((Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') -or
+      (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')) {
+    throw 'Windows Update または Windows コンポーネントの更新が再起動待ちです。更新の完了後に Windows を再起動し、install.ps1 を再実行してください。'
+  }
+}
+
+function Install-WingetDependency($id, [string[]]$options) {
+  # PowerShell 7 で呼び出し側がネイティブコマンドの失敗を例外化していても終了コードを判定する。
+  $PSNativeCommandUseErrorActionPreference = $false
+  $maxRetries = 3
+  for ($retry = 0; $retry -le $maxRetries; $retry++) {
+    Assert-WindowsUpdateReady
+    & winget.exe @options
+    $code = $LASTEXITCODE
+    if ($code -eq 0) { return }
+    $detail = '{0} (終了コード {1} / 0x{1:X8})' -f $id, $code
+    # MSI の 1618 は winget を経由すると 0x8A150102 に変換される。
+    if ($code -in @(1618, 0x8A150102)) {
+      if ($retry -eq $maxRetries) {
+        throw "$detail 別のインストールが続いています。完了を待ち、解消しなければ Windows を再起動して install.ps1 を再実行してください。"
+      }
+      Write-Warning "$detail 別のインストールが進行中です。30 秒後に再試行します ($($retry + 1)/$maxRetries)。"
+      Start-Sleep -Seconds 30
+      continue
+    }
+    $reason = switch ($code) {
+      { $_ -in @(3010, 0x8A150109, 0x8A15010A) } { 'Windows を再起動して install.ps1 を再実行してください。' }
+      0x8A150105 { 'ディスクの空き容量を確保してください。' }
+      0x8A150107 { 'インターネット接続を確認してください。' }
+      0x8A15010C { 'インストールがキャンセルされました。' }
+      0x8A15010D { '別のバージョンが導入済みです。README.md の Windows 手順で構成を確認してください。' }
+      default { '導入に失敗しました。直前の winget の出力と README.md の Windows 手順を確認してください。' }
+    }
+    throw "$detail $reason"
+  }
+}
+
 function Initialize-BuildDependencies([switch]$SkipBuild, [switch]$InstallDependencies) {
   $missing = @(Get-MissingDependencies -SkipBuild:$SkipBuild)
   if (-not $missing) { return }
   Write-Host "不足しているビルド環境: $($missing -join ', ')"
+  Assert-WindowsUpdateReady
   if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
     throw 'winget がありません。アプリ インストーラーを導入するか、README.md の Windows 手順で手動導入してください。'
   }
@@ -47,10 +86,7 @@ function Initialize-BuildDependencies([switch]$SkipBuild, [switch]$InstallDepend
     if ($id -eq 'Microsoft.VisualStudio.2022.BuildTools') {
       $options += @('--custom', '--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended')
     }
-    & winget.exe @options
-    if ($LASTEXITCODE -ne 0) {
-      throw "$id の導入に失敗しました (終了コード $LASTEXITCODE)。導入済みの場合は README.md の手順で構成を確認してください。"
-    }
+    Install-WingetDependency $id $options
   }
   Update-BuildEnvironment
   $remaining = @(Get-MissingDependencies -SkipBuild:$SkipBuild)
