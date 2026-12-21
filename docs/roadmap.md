@@ -102,6 +102,10 @@
 | **PR #34** | 完了 | **マルチハーネス設定・`amatsubame update`・GGUF 互換自動判定** | `dsh` / OpenCode / Continue / Aider / Cline 設定生成（API・CLI・UI）、`amatsubame update`（GitHub 同期再ビルド）、GGUF `general.architecture` 判定バッジ | — | 標準/軽量 |
 | **PR #35** | 完了 | **Studio リアルタイムパフォーマンスモニター** | `SystemTelemetryCollector`（`nvidia-smi` + `/proc/stat`・`/proc/meminfo`）、推論中ライブ速度・フェーズ計測、`GET /api/monitor`、3×2 KPI + 2×2 インライン SVG 時系列グラフ・リクエスト履歴 | `32-realtime-performance-monitor.md` | **Neon** |
 | **PR #36** | 完了 | **アプリアイコン導入 & ライト／ダークテーマ対応** | `Assets/Icons/`（PNG / Windows `.ico`）、`GET /icon.png` / `/favicon.ico`、Studio ライト／ダークテーマ切替（`localStorage` 永続化・SVG グラフ連動）、Linux/Windows インストーラーアイコン適用 | — | 標準/軽量 |
+| **PR #37〜#38** | 完了 | **Studio 設定タブ・`v0.1.0` 初期リリース・macOS 計画整理** | `設定` タブ（アプリ情報・更新確認・自己更新 UI）、`v0.1.0` リリース、README 修正、macOS 完全対応（`MetalBackend`）計画の明記 | — | 標準/軽量 |
+| **PR #39〜#44** | 完了 | **Ubuntu / Windows インストーラー依存導入・ビルド環境整備** | `Scripts/windows-dependencies.ps1` / `ubuntu-dependencies.sh`（再起動待ち検出・ロック競合リトライ・CI モックテスト）、MSVC DevShell + Vulkan SDK ビルド設定 | — | 標準/軽量 |
+| **PR #45〜#47** | 完了 | **マルチ GPU モニタリング & MoE 層自動分散配置** | `nvidia-smi` / Vulkan UUID 照合、GPU 別負荷＋CPU フォールバック率可視化、Studio GPU 選択 UI、`GPUPlacement` による副 GPU への MoE 自動分散と RTX 5060 Ti × 2 実測 | `33-multi-gpu-placement.md` | **Neon** |
+| **PR #48〜#49** | 完了 | **Windows 自己更新の安全化（`amatsubame.commit`・ロールバック再起動）** | `GIT_CONFIG_*` 保護、`amatsubame.commit` による稼働バイナリ追跡、`Scripts/windows-self-update.ps1` / `windows-replace.ps1` による一時配置・停止・置換・再起動・自動復旧 | — | 標準/軽量 |
 
 ---
 
@@ -109,9 +113,34 @@
 
 次の開発サイクルで効果が高い順に整理した改修候補です。
 
-### 優先度 A（体験・実用インパクト大）
+### 優先度 A（体験・安定性・運用基盤）
+
+#### PR #39〜#49 フォローアップ小修正（次期 PR 候補・標準/軽量モデル可）
+Windows 実機検証および PR #39〜#49 のコードレビューで洗い出した小さな修正項目です。
+
+| 項目 | 対象ファイル | 内容 |
+|---|---|---|
+| **Windows 再起動時のブラウザ重複起動防止 & OS 別文言** | `Scripts/windows-self-update.ps1`, `Sources/AmatsubameServer/WebUI.swift` | `amatsubame app` で起動中のプロセスを自己更新で再起動する際、`--no-open` を付けて新規タブが毎回増えるのを防ぐ。更新確認ダイアログの「Windows では…」固定文言を OS に合わせて出し分け、Linux/macOS でも更新後の手動再起動案内を明確化する |
+| **`--skip-build` 時の `amatsubame.commit` 保護** | `Scripts/install.sh`, `Scripts/install.ps1` | `--skip-build` / `-SkipBuild` 指定時に `REVISION=""` で `amatsubame.commit` を空上書きしないよう、`.git` がある場合は `HEAD` を記録（または既存マーカーを維持）する |
+| **マルチ GPU の CLI 指定 & 実空き VRAM 考慮** | `Sources/amatsubame/AmatsubameCLI.swift`, `Sources/AmatsubameServer/GPUPlacement.swift` | `bench` / `serve` / `run` でもマルチ GPU を再現できる CLI オプション（例: `--gpus` / `--gpu-uuids`）を追加。`GPUPlacement` で `vramTotalBytes - 5 GiB` 固定ではなく `vramUsedBytes`（Windows DWM 等）を差し引いた実空き VRAM を考慮し、WDDM の共有システムメモリ退避による急激な減速を防ぐ |
+| **非 NVIDIA GPU 向けの列挙拡張（将来）** | `Sources/AmatsubameServer/GPUPlacement.swift`, `Sources/AmatsubameVulkan/VulkanDevice.swift` | `nvidia-smi` に依存しないよう、Vulkan の物理デバイス列挙から直接 UUID / VRAM 容量を取得するフォールバック経路を用意する |
+
+#### アップデートチャネル設計（`stable` リリース版 / `nightly` `main` 追従）
+現状の自己更新は常に `origin/main` を `git pull` する挙動のため、安定運用後はリリース版のみを取得し、開発版を試したい場合だけ `main` へ切り替えられる 2 チャネル制を導入します（推奨モデル: 標準/軽量）。
+
+- **設定と切替 UI / CLI**:
+  - `~/.amatsubame/config.json`（または `install.json`）に `update_channel: "stable" | "nightly"` を永続化。
+  - Studio の「設定」タブにチャネル選択（`Stable（リリース版）` / `Nightly（main 最新）`）を追加し、CLI も `amatsubame update --channel stable|nightly` に対応。
+- **`stable` チャネル（安定版・既定目標）**:
+  - GitHub Releases API（`/releases/latest`、プレリリース除外）で最新タグ（`vX.Y.Z`）を取得し、`AmatsubameInfo.version` と SemVer 比較。
+  - 短期は該当タグをチェックアウトしてソースビルド・配置し、中期は GitHub Actions で生成する Linux / Windows プリビルドバイナリ（`.tar.gz` / `.zip` + SHA-256）を直接差し替えて Swift 未導入環境でも更新可能にする。
+- **`nightly` チャネル（開発版）**:
+  - PR #49 の `amatsubame.commit` + `origin/main` 比較をそのまま活用し、最新コミットを追従する。
+- **共通の安全機構**: チャネル切替時も `windows-replace.ps1` のステージング＋ロールバック機構を共通利用し、起動失敗時は旧バイナリへ自動復旧する。
+
+#### その他の優先度 A 項目
 1. **プレフィックス KV / SSM キャッシュ再利用（Prompt Caching）**: OpenCode / `dsh` 等のエージェント運用では毎ターン長いシステムプロンプト＋ツール定義＋会話履歴の先頭が一致するため、共通プレフィックスの KV ページと GatedDeltaNet 再帰状態をスナップショット再利用すれば 2 ターン目以降の TTFT を数分の 1 へ短縮可能。
-2. **Windows 実機での Vulkan ビルド・動作確認 & プリビルドバイナリ配布（GitHub Releases）**: GitHub Actions で Linux / Windows リリースバイナリを自動生成し、Swift 未導入環境でも 1 コマンドで導入・`amatsubame update` できるようにする。
+2. **Windows / Linux プリビルドバイナリ配布（GitHub Releases）**: `v*` タグ push 時の GitHub Actions で Linux (`x86_64`) / Windows (`x86_64`) リリースバイナリを自動生成し、`stable` チャネル更新と 1 コマンド導入を Swift 不要化する。
 3. **OpenAI Responses API（`POST /v1/responses`）対応**: OpenAI Codex CLI 等の次世代ハーネスからも直接接続可能にする。
 4. **会話セッション保存 & エクスポート（Studio UI）**: ブラウザ側または `~/.amatsubame/sessions/` への履歴保存・Markdown エクスポート・再生成ボタン。
 
@@ -121,22 +150,36 @@
 
 **実装済み**　[PR #45](https://github.com/mitsuharu/amatsubame/pull/45) で GPU 別の負荷と CPU フォールバックを可視化し、[PR #46](https://github.com/mitsuharu/amatsubame/pull/46) で使用する GPU の選択と [MoE 層の自動分散配置](learn/33-multi-gpu-placement.md) に対応しました。既定では全台を候補とし、1 台の VRAM 予算に収まる場合はその 1 台だけを使います。
 
-**実測した課題**　Windows で RTX 5060 Ti 16 GB を 2 枚使い、副 GPU に MoE 19 層を置くと、CPU フォールバックは解消しましたが、Decode 速度はほぼ変わりませんでした。現状は副 GPU が担当する MoE 層ごとに活性値がホストを往復します。まず、転送と同期待ちが生成時間に占める割合を測ります。
+**実測した課題と原因分析**　Windows で RTX 5060 Ti 16 GB（GDDR7 448 GB/s）を 2 枚使い、副 GPU に MoE 19 層を置くと、CPU フォールバック 44,561 回は完全に解消した一方、Decode 速度は横ばい（`31.98 -> 31.42 tok/s`）となり `llama.cpp` に届いていません。
 
 | 構成 | Prefill（tok/s） | Decode（tok/s） | 初回トークンまで（ms） | CPU フォールバック（回） |
 |---|---:|---:|---:|---:|
 | 1 枚 | 123.54 | 31.98 | 570.3 | 44,561 |
 | 2 枚 | 133.45 | 31.42 | 520.5 | 0 |
 
-基準は `fa82872` の `Qwen4-35B-A3B-UD-Q4_K_M`、`hybrid-warmup`、KV は FP32 です。各構成でウォームアップ 1 回を除き、同一入力の反復 3 回と異なる話題の入力 3 回を各 160 トークン生成しました。速度と時間は 6 回の平均、フォールバックは合計です。生成内容には差があるため、数値一致は別途検証します。
+基準は `fa82872` の `Qwen4-35B-A3B-UD-Q4_K_M`、`hybrid-warmup`、KV は FP32 です。各構成でウォームアップ 1 回を除き、同一入力の反復 3 回と異なる話題の入力 3 回を各 160 トークン生成しました。速度と時間は 6 回の平均、フォールバックは合計です。
 
-| 順序 | 今後の PR 候補 | 検証内容 | 推奨モデル |
+- **Decode が伸びない主因（Windows WDDM での GPU-CPU 同期バブル爆増）**:
+  - 現状は 1 枚構成でも全 40 層で毎層 `moeRouterTopK` の結果を CPU へダウンロード同期するため **41 回/tok** の `vkQueueSubmit` + `vkWaitForFences` が発生しています。
+  - さらに 2 枚構成では副 GPU に置いた MoE 19 層ごとに「主 GPU ダウンロード → 副 GPU アップロード → 副 GPU `moeRouterTopK` 同期 → 副 GPU ダウンロード → 主 GPU アップロード」が加わり、**約 78 回/tok** まで同期回数が増加します。
+  - Windows WDDM は 1 回のキュー提出・フェンス待機に約 150〜250 µs 要するため、追加された約 37 回の同期だけで **約 9〜10 ms/tok**（Decode 全体の約 3 割）を消費し、CPU フォールバック解消による短縮分をほぼ相殺しています。
+- **1 枚 vs 2 枚の生成内容差の仮説**: Tiny モデルでは 2 GPU 間の数値一致（`VulkanQwen4ParityTests`）が通っているため、1 枚時の CPU フォールバック 44,561 回（CPU AVX2 `Q8_K` 入力量子化ドット積）と 2 枚時の全層 GPU Vulkan 実行の丸め誤差差が 160 トークン自己回帰中に僅差トークンで分岐している可能性が高いです（Step 1 で 1 ステップ目の logits 誤差を検証して切り分けます）。
+
+**改訂ロードマップ（Windows / PCIe 環境の ROI 順）**
+
+RTX 5060 Ti 16 GB × 2（計 32 GB VRAM）では `Qwen4-35B-A3B` の全 40 層（Engram 除く）を VRAM へ完全常駐できるため、**「連続層分割による GPU 間往復の 1 回化」** と **「GPU 完結 `mul_mat_id` による毎層 CPU Top-K 同期の撤廃」** の 2 本柱を最優先します（同期回数を **78 回 → 2 回/tok** へ削減し、`llama.cpp` 対抗水準を狙う）。
+
+| 順序 | 今後の PR 候補 | 狙い・検証内容 | 推奨モデル |
 |---|---|---|---|
-| 1 | GPU ごとの演算・転送・同期待ちを計測 | Prefill と Decode を分け、1 トークン当たりの転送量・往復回数・待ち時間を比較する | **Neon** |
-| 2 | 連続する Transformer 層をまとめて配置 | Attention、MoE、KV・SSM 状態を同じ GPU に置き、層のグループ境界だけで活性値を渡せるか検証する | **Neon** |
-| 3 | GPU 間のホスト経由転送を削減 | 直接転送が可能な構成を判定し、非対応時のホスト経由経路と転送時間・出力を比較する | **Neon** |
-| 4 | 非同期転送と演算を重ねる | 依存関係のない処理を重ね、待ち時間の短縮とバッファ再利用時の正しさを確認する | **Neon** |
-| 5 | Tensor Parallelism を試作 | 同一層の行列演算を複数 GPU で分担し、結果の集約コストを含めて層単位の配置と比較する | **Neon** |
+| **1** | **GPU 別プロファイリング強化 & 1 ステップ数値一致検証** | Prefill / Decode を分け、各 GPU の演算・ホスト転送・WDDM `vkQueueSubmit`/フェンス待機時間を分離計測する。CPU フォールバック無しの 1 ステップ目 logits 誤差で 1 枚 vs 2 枚の数値一致を確定させる | **Neon** |
+| **2** | **連続 Transformer 層分割（Pipeline Layer Split）＋ 全層常駐バイパス** | Layer `0..k-1` を GPU 0、Layer `k..39` を GPU 1 へ Attention / GatedDeltaNet / HC / MoE / KV・SSM 状態ごと丸ごと配置し、GPU 間転送を **38 往復 → 1 片道（Hyper-Connection 4 ストリーム = 32 KB）** へ削減。合計 VRAM に収まる構成では `OffloadManager` をバイパスし、実空き VRAM（`vramUsedBytes` 差し引き）反映と CLI `--gpus` 指定も併せて導入する | **Neon** |
+| **3** | **GPU 完結 `mul_mat_id`（ルーター Top-K GPU 間接参照 MoE カーネル）** | **最重要の高速化**。全 Expert が VRAM 常駐している層では `moeRouterTopK` の CPU ダウンロードを廃止し、GPU バッファ上の Top-8 インデックスを直接参照する量子化 GEMV / Reduce シェーダーを実行する。各 GPU が **1 回のコマンドバッファ提出で担当 20 層を一気通貫実行** できるようになり、WDDM 同期待ちを **78 回 → 2 回/tok** へ激減させる（1 枚構成の常駐層にも効く） | **Neon** |
+| **4** | **実モデル MTP 投機的デコードの GPU 完全統合（マルチ GPU 対応）** | 全層常駐＋`mul_mat_id` 済みのパイプライン上で、`mtp.*` 層による 2〜3 トークン先読み・一括検証を GPU ゼロコピーで統合し、実効 Decode 速度をさらに 1.4〜1.8× 上積みする | **Neon** |
+
+> **旧案から優先度を下げた項目（優先度 C / 将来検討）**:
+> - **GPU 間 P2P 直接転送（Vulkan External Memory）**: Step 2（連続層分割）後の Decode で GPU 間を跨ぐデータは **1 トークンあたり 32 KB × 1 回のみ**（ホスト Pinned 経由でも 10 µs 未満）となり、Windows GeForce WDDM 上で複雑な P2P 経路を維持する費用対効果が極めて小さいため保留。
+> - **単発 Decode の GPU 間非同期重ね**: `batch = 1` の自己回帰では Layer `L+1` が Layer `L` に厳密依存するため GPU 0 / GPU 1 は同時稼働できない。Chunked Prefill や複数リクエスト同時処理（連続バッチング）導入時に改めて検討する。
+> - **Tensor Parallelism（層内分割）**: 1 層あたり AllReduce 2 回（計 80 同期/tok）が発生し、NVLink 無しの PCIe + Windows WDDM 環境では単発 Decode がむしろ遅くなるため、大規模 Prefill / 高並列バッチ向けとして後回しにする。
 
 各段階で 1 枚構成への性能影響を確認します。Tier 2・3 では Tiny モデルの Prefill と逐次 Decode のロジットを参照値と比較し、Tier 4 では同じ入力順で 1 枚と 2 枚の速度、VRAM、消費電力、CPU フォールバックを再計測します。
 
