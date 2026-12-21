@@ -41,7 +41,7 @@ Swift 6.x で一から設計・開発する、クロスプラットフォーム�
 
 ## かんたん導入（ワンコマンドインストール）
 
-Swift 6.4 と Vulkan 開発パッケージ（下記「開発環境の構築」参照）を用意したうえで、リポジトリ直下で実行します。
+リポジトリ直下で実行します。Windows では不足したビルド環境をインストール時に導入できます。Linux / macOS の `install.sh` は `swiftly` の設定を読み込んで Swift を探しますが、依存パッケージは自動導入しません。下記「開発環境の構築」を参照し、Swift 6.4 と、Linux では Vulkan 開発パッケージを先に用意してください。
 
 ### Linux（Ubuntu 26.04 LTS 推奨） / macOS（CPU 実験的対応）
 
@@ -65,8 +65,12 @@ amatsubame dsh-config --host 127.0.0.1 --port 8080  # DeepSeek ハーネス (~/.
 
 ### Windows (PowerShell)
 
+初回は通常どおり次のコマンドを実行します。C++ ビルドツールと Windows SDK、Swift、Vulkan SDK の不足分が表示されたら、`y` を入力すると [winget](https://learn.microsoft.com/ja-jp/windows/package-manager/winget/) で順に導入します。管理者権限や使用許諾の確認が表示される場合があります。導入後は環境変数を読み直し、再検出に成功するとビルドに進みます。
+
 ```powershell
 .\Scripts\install.ps1
+# スクリプトの導入確認を省略する場合
+.\Scripts\install.ps1 -InstallDependencies
 # モデルディレクトリ指定・LAN 公開を有効にする場合:
 .\Scripts\install.ps1 -ModelsDir "D:\llm-models" -Lan
 ```
@@ -169,9 +173,13 @@ glslc --version
 
 ### 2. Windows（クロスプラットフォーム対応対象）
 
+`winget` がない場合は Microsoft Store で「アプリ インストーラー」を導入するか、以下の手順で手動導入します。導入済みでも検出されない場合はターミナルを開き直してください。既存の Visual Studio に C++ や SDK が不足している場合は Visual Studio Installer の「変更」で追加できます。
+
 1. **Visual Studio Build Tools 2022 / 2026**（「C++ によるデスクトップ開発」+ Windows SDK）を導入。
 2. **Swift 6.4.x for Windows** を公式インストーラまたは `winget install Swift.Toolchain` で導入。
-3. **LunarG Vulkan SDK** を導入し、`VULKAN_SDK` と `glslc.exe` が PATH に通っていることを確認。
+3. **[Vulkan SDK](https://vulkan.lunarg.com/sdk/home)** を導入し、`$env:VULKAN_SDK` が SDK のルートを指し、`glslc --version` が実行できることを確認。
+
+自動導入には `Microsoft.VisualStudio.2022.BuildTools`、`Swift.Toolchain`、`KhronosGroup.VulkanSDK` を使います。Swift はコマンドの有無を確認し、バージョンは固定しません。`swift --version` で確認できます。`-SkipBuild` でもビルド先の取得に Swift が必要です。`-Uninstall` ではビルド環境を確認・削除しません。
 
 ## CLI クイックスタート（ビルド・テスト・実行）
 

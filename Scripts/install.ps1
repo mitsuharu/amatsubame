@@ -11,6 +11,7 @@ param(
   [switch]$Lan,
   [switch]$Update,
   [switch]$SkipBuild,
+  [switch]$InstallDependencies,
   [switch]$Uninstall
 )
 
@@ -49,11 +50,8 @@ if ($Uninstall) {
   exit 0
 }
 
-if (-not (Get-Command swift -ErrorAction SilentlyContinue)) {
-  Write-Error "swift コマンドが見つかりません。winget install Swift.Toolchain 等で Swift 6.4 を導入してください。"
-  exit 1
-}
-
+. "$PSScriptRoot\windows-dependencies.ps1"
+Initialize-BuildDependencies -SkipBuild:$SkipBuild -InstallDependencies:$InstallDependencies
 Push-Location $RepoRoot
 try {
   if ($Update) {
