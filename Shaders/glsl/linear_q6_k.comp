@@ -22,7 +22,14 @@ layout(push_constant) uniform PushConstants {
   uint wByteOffset;
   uint yOffset;
   uint outColStride;
+#ifdef EXPERT_ID
+  uint expertStride;
+  uint inputStride;
+#endif
 } pc;
+
+#define WEIGHT_OFFSET pc.wByteOffset
+#include "linear_expert.glsl"
 
 shared float sReduce[4][32];
 
@@ -54,7 +61,7 @@ void reduceAndStore(uint subRow, uint laneId, bool validCol, uint row, uint outC
   if (gl_SubgroupSize == 32u) {
     float sum = subgroupAdd(val);
     if (validCol && laneId == 0u) {
-      yData[pc.yOffset + row * pc.outFeatures + outCol] = sum;
+      yData[OUTPUT_BASE + row * pc.outFeatures + outCol] = sum;
     }
   } else {
     sReduce[subRow][laneId] = val;
@@ -66,14 +73,14 @@ void reduceAndStore(uint subRow, uint laneId, bool validCol, uint row, uint outC
       barrier();
     }
     if (validCol && laneId == 0u) {
-      yData[pc.yOffset + row * pc.outFeatures + outCol] = sReduce[subRow][0];
+      yData[OUTPUT_BASE + row * pc.outFeatures + outCol] = sReduce[subRow][0];
     }
     barrier();
   }
 }
 
 void main() {
-  uint rowBase = gl_WorkGroupID.z * 4u;
+  uint rowBase = INPUT_ROW * 4u;
   if (rowBase >= pc.rows) {
     return;
   }
@@ -91,11 +98,11 @@ void main() {
   if (validCol) {
     uint numBlocks = pc.inFeatures / 256u;
     uint rowWeightBytes = numBlocks * 210u;
-    uint wRowBase = pc.wByteOffset + outCol * rowWeightBytes;
+    uint wRowBase = WEIGHT_BASE + outCol * rowWeightBytes;
     uint halfIdx = laneId >> 4u;
     uint lBase = (laneId & 15u) * 2u;
     uint isIdx = lBase >> 4u;
-    uint xBase0 = pc.xOffset + rowBase * pc.inFeatures;
+    uint xBase0 = INPUT_BASE + rowBase * pc.inFeatures;
 
     for (uint b = 0u; b < numBlocks; ++b) {
       uint base = wRowBase + b * 210u;
