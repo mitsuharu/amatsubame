@@ -53,7 +53,14 @@ struct AmatsubameCLI {
       }
     case "serve":
       do {
-        try runServe(arguments: Array(args.dropFirst()))
+        try runServe(arguments: Array(args.dropFirst()), defaultOpenBrowser: false)
+      } catch {
+        FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+        exit(1)
+      }
+    case "app":
+      do {
+        try runServe(arguments: Array(args.dropFirst()), defaultOpenBrowser: true)
       } catch {
         FileHandle.standardError.write(Data("error: \(error)\n".utf8))
         exit(1)
@@ -75,7 +82,8 @@ struct AmatsubameCLI {
         amatsubame inspect <model-dir-or-gguf> [--ple <engram.gguf>] [--tensors]
         amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--backend cpu|vulkan|auto] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T]
         amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--json]
-        amatsubame serve <model-dir-or-gguf> [--host 127.0.0.1] [--port 8080] [--backend cpu|vulkan|auto] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8]
+        amatsubame serve [model-dir-or-gguf] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--open] [--backend cpu|vulkan|auto] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K]
+        amatsubame app [model-dir-or-gguf] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--no-open]
         amatsubame dsh-config [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
         amatsubame --version
         amatsubame --help
@@ -426,18 +434,23 @@ struct AmatsubameCLI {
     }
   }
 
-  private static func runServe(arguments: [String]) throws {
+  private static func runServe(arguments: [String], defaultOpenBrowser: Bool) throws {
     var modelPath: String?
     var plePath: String?
     var configPath: String?
     var host = "127.0.0.1"
     var port: UInt16 = 8080
     var modelName: String?
+    var extraModelsDirs: [String] = []
+    var openBrowser = defaultOpenBrowser
+    var hasEngineOverride = false
     var backendName = "auto"
     var offloadSlabs: Int?
     var missStrategyName = "hybrid-warmup"
     var kvPrecision: KVStoragePrecision = .float32
     var kvPageSize = 16
+    var useSpeculative = false
+    var draftTokens = 3
 
     var idx = 0
     while idx < arguments.count {
@@ -452,9 +465,19 @@ struct AmatsubameCLI {
       case "--model-name":
         idx += 1
         if idx < arguments.count { modelName = arguments[idx] }
+      case "--models-dir":
+        idx += 1
+        if idx < arguments.count { extraModelsDirs.append(arguments[idx]) }
+      case "--open":
+        openBrowser = true
+      case "--no-open":
+        openBrowser = false
       case "--backend":
         idx += 1
-        if idx < arguments.count { backendName = arguments[idx].lowercased() }
+        if idx < arguments.count {
+          backendName = arguments[idx].lowercased()
+          hasEngineOverride = true
+        }
       case "--ple":
         idx += 1
         if idx < arguments.count { plePath = arguments[idx] }
@@ -463,65 +486,170 @@ struct AmatsubameCLI {
         if idx < arguments.count { configPath = arguments[idx] }
       case "--offload-slabs":
         idx += 1
-        if idx < arguments.count, let v = Int(arguments[idx]) { offloadSlabs = v }
+        if idx < arguments.count, let v = Int(arguments[idx]) {
+          offloadSlabs = v
+          hasEngineOverride = true
+        }
       case "--miss-strategy":
         idx += 1
-        if idx < arguments.count { missStrategyName = arguments[idx].lowercased() }
+        if idx < arguments.count {
+          missStrategyName = arguments[idx].lowercased()
+          hasEngineOverride = true
+        }
       case "--kv-precision":
         idx += 1
         if idx < arguments.count,
           let parsed = KVStoragePrecision(rawValue: arguments[idx].lowercased())
         {
           kvPrecision = parsed
+          hasEngineOverride = true
         }
       case "--kv-page-size":
         idx += 1
-        if idx < arguments.count, let v = Int(arguments[idx]) { kvPageSize = max(1, v) }
+        if idx < arguments.count, let v = Int(arguments[idx]) {
+          kvPageSize = max(1, v)
+          hasEngineOverride = true
+        }
+      case "--speculative":
+        useSpeculative = true
+        hasEngineOverride = true
+      case "--draft-tokens":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]) {
+          draftTokens = max(1, v)
+          hasEngineOverride = true
+        }
       default:
-        if modelPath == nil {
+        if modelPath == nil, !arg.hasPrefix("-") {
           modelPath = arg
         }
       }
       idx += 1
     }
 
-    guard let path = modelPath else {
-      throw WeightsError.noWeightsFound(path: "<missing model path>")
+    if let modelPath {
+      let parentDir = URL(fileURLWithPath: modelPath).deletingLastPathComponent().path
+      if !parentDir.isEmpty {
+        extraModelsDirs.append(parentDir)
+      }
     }
 
-    let loaded = try loadModelAndConfig(
-      path: path,
-      plePath: plePath,
-      configPath: configPath,
-      backendName: backendName,
-      offloadSlabs: offloadSlabs,
-      missStrategyName: missStrategyName
-    )
-    let dirURL = URL(fileURLWithPath: path)
-    let tokenizer = try? loadTokenizer(from: dirURL, ggufStore: loaded.ggufStore)
-    let resolvedId = modelName ?? dirURL.lastPathComponent
-    let engine = Qwen4ChatEngine(
-      modelId: resolvedId,
-      model: loaded.model,
-      tokenizer: tokenizer,
-      offloadManager: loaded.offloadManager,
-      kvPrecision: kvPrecision,
-      kvPageSize: kvPageSize
-    )
-    let router = OpenAIRouter(engine: engine)
-    let server = try OpenAIHTTPServer(host: host, port: port, router: router)
+    let initialEngineOverride: EngineLoadSettings? =
+      hasEngineOverride
+      ? EngineLoadSettings(
+        backend: backendName,
+        offloadSlabs: offloadSlabs,
+        missStrategy: missStrategyName,
+        kvPrecision: kvPrecision.rawValue,
+        kvPageSize: kvPageSize,
+        speculative: useSpeculative,
+        draftTokens: draftTokens
+      )
+      : nil
 
-    print(
-      "amatsubame OpenAI-compatible server listening on http://\(server.host):\(server.actualPort)"
+    let settingsStore = AppSettingsStore(
+      extraModelsDirs: extraModelsDirs,
+      initialEngineOverrides: initialEngineOverride
     )
-    print("  web gui: http://\(server.host):\(server.actualPort)/")
-    print(
-      "  model: \(resolvedId) (backend: \(engine.backendDescription), kv: \(kvPrecision.rawValue))"
+
+    let backendLoader: ModelSessionManager.BackendLoader = { req, eng in
+      let resolvedKV = KVStoragePrecision(rawValue: eng.kvPrecision.lowercased()) ?? .float32
+      let loaded = try loadModelAndConfig(
+        path: req.path,
+        plePath: req.plePath,
+        configPath: req.configPath,
+        backendName: eng.backend.lowercased(),
+        offloadSlabs: eng.offloadSlabs,
+        missStrategyName: eng.missStrategy.lowercased()
+      )
+      let dirURL = URL(fileURLWithPath: req.path)
+      let tokenizer = try? loadTokenizer(from: dirURL, ggufStore: loaded.ggufStore)
+      let resolvedId = req.modelName ?? dirURL.lastPathComponent
+      return Qwen4ChatEngine(
+        modelId: resolvedId,
+        model: loaded.model,
+        tokenizer: tokenizer,
+        offloadManager: loaded.offloadManager,
+        kvPrecision: resolvedKV,
+        kvPageSize: eng.kvPageSize
+      )
+    }
+
+    let sessionManager = ModelSessionManager(
+      settingsStore: settingsStore,
+      serverHost: host,
+      serverPort: port,
+      loader: backendLoader
     )
+
+    if let path = modelPath {
+      let effectiveEngine = initialEngineOverride ?? settingsStore.current().engine
+      let state = try sessionManager.loadModel(
+        request: ModelLoadRequest(
+          path: path,
+          modelName: modelName,
+          plePath: plePath,
+          configPath: configPath,
+          engine: effectiveEngine
+        ),
+        asyncLoad: false
+      )
+      if state.status == "error", let err = state.lastError {
+        throw ModelError.invalidSamplingParameter(err)
+      }
+    }
+
+    let router = OpenAIRouter(sessionManager: sessionManager)
+    let server = try OpenAIHTTPServer(host: host, port: port, router: router)
+    sessionManager.setServerBinding(host: server.host, port: server.actualPort)
+
+    let browserHost = (server.host == "0.0.0.0") ? "127.0.0.1" : server.host
+    let studioURL = "http://\(browserHost):\(server.actualPort)/"
     print(
-      "  endpoints: GET /, GET /api/metrics, GET /api/harness/dsh-config, GET /health, GET /v1/models, POST /v1/chat/completions"
+      "amatsubame Studio & OpenAI-compatible server listening on http://\(server.host):\(server.actualPort)"
     )
+    print("  Studio Web App: \(studioURL)")
+    if sessionManager.hasLoadedModel {
+      print(
+        "  loaded model: \(sessionManager.modelId) (backend: \(sessionManager.backendDescription))"
+      )
+    } else {
+      print("  mode: standby (no model loaded yet — open Studio UI to load or download a model)")
+    }
+    print("  models dirs: \(settingsStore.current().modelsDirs.joined(separator: ", "))")
+    if server.host == "0.0.0.0" {
+      let ips = ModelSessionManager.discoverLANIPv4Addresses()
+      if !ips.isEmpty {
+        print(
+          "  LAN endpoints: \(ips.map { "http://\($0):\(server.actualPort)/v1" }.joined(separator: ", "))"
+        )
+      }
+    }
+    print(
+      "  OpenAI API: GET /v1/models, POST /v1/chat/completions, GET /health, GET /api/harness/dsh-config"
+    )
+
+    if openBrowser {
+      openURLInDefaultBrowser(studioURL)
+    }
     server.runLoop()
+  }
+
+  private static func openURLInDefaultBrowser(_ urlString: String) {
+    let process = Process()
+    #if os(macOS)
+      process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+      process.arguments = [urlString]
+    #elseif os(Windows)
+      process.executableURL = URL(fileURLWithPath: "C:\\Windows\\System32\\cmd.exe")
+      process.arguments = ["/c", "start", "", urlString]
+    #else
+      process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+      process.arguments = ["xdg-open", urlString]
+    #endif
+    process.standardOutput = Pipe()
+    process.standardError = Pipe()
+    try? process.run()
   }
 
   private static func runDSHConfig(arguments: [String]) {

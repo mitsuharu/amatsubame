@@ -240,6 +240,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     var parser = ReasoningContentParser(startsInsideThink: startsInsideThink)
     let parseToolCalls = !activeTools.isEmpty
     var toolParser = ToolCallStreamParser(tools: activeTools)
+    var pendingDecodeTokens: [Int] = []
     var fullReasoning = ""
     var fullContent = ""
     var collectedToolCalls: [OpenAIToolCall] = []
@@ -299,7 +300,16 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
 
       let piece: String
       if let tokenizer {
-        piece = tokenizer.decode([nextToken], skipSpecialTokens: false)
+        // 4 バイト UTF-8（絵文字や一部漢字）が複数 BPE トークンへ分割されるため、
+        // 不完全な UTF-8 置換文字 (U+FFFD) が消えるまで最大 4 トークン分を結合してから送出する。
+        pendingDecodeTokens.append(nextToken)
+        let candidate = tokenizer.decode(pendingDecodeTokens, skipSpecialTokens: false)
+        if candidate.contains("\u{FFFD}") && pendingDecodeTokens.count < 4 {
+          piece = ""
+        } else {
+          piece = candidate
+          pendingDecodeTokens.removeAll(keepingCapacity: true)
+        }
       } else {
         piece = "[\(nextToken)]"
       }
@@ -360,6 +370,19 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     metricsLock.unlock()
 
     if !cancelled {
+      if let tokenizer, !pendingDecodeTokens.isEmpty {
+        let trailing = tokenizer.decode(pendingDecodeTokens, skipSpecialTokens: false)
+        pendingDecodeTokens.removeAll()
+        for chunk in parser.push(trailing) {
+          if let r = chunk.reasoning {
+            fullReasoning += r
+            _ = try onEvent(GenerationEvent(reasoningDelta: r))
+          }
+          if let c = chunk.content {
+            _ = try emitContentChunk(c)
+          }
+        }
+      }
       for chunk in parser.flush() {
         if let r = chunk.reasoning {
           fullReasoning += r

@@ -1,0 +1,241 @@
+import Foundation
+
+// 推論エンジン読み込み時に適用する設定（Studio UI・CLI・永続化設定で共有）。
+public struct EngineLoadSettings: Sendable, Codable, Equatable {
+  public var backend: String
+  public var offloadSlabs: Int?
+  public var missStrategy: String
+  public var kvPrecision: String
+  public var kvPageSize: Int
+  public var speculative: Bool
+  public var draftTokens: Int
+
+  enum CodingKeys: String, CodingKey {
+    case backend
+    case offloadSlabs = "offload_slabs"
+    case missStrategy = "miss_strategy"
+    case kvPrecision = "kv_precision"
+    case kvPageSize = "kv_page_size"
+    case speculative
+    case draftTokens = "draft_tokens"
+  }
+
+  public init(
+    backend: String = "auto",
+    offloadSlabs: Int? = nil,
+    missStrategy: String = "hybrid-warmup",
+    kvPrecision: String = "f32",
+    kvPageSize: Int = 16,
+    speculative: Bool = false,
+    draftTokens: Int = 3
+  ) {
+    self.backend = backend
+    self.offloadSlabs = offloadSlabs
+    self.missStrategy = missStrategy
+    self.kvPrecision = kvPrecision
+    self.kvPageSize = max(1, kvPageSize)
+    self.speculative = speculative
+    self.draftTokens = max(1, draftTokens)
+  }
+}
+
+// チャット UI の既定サンプリング設定。
+public struct DefaultSamplingSettings: Sendable, Codable, Equatable {
+  public var temperature: Float
+  public var topP: Float
+  public var topK: Int
+  public var minP: Float
+  public var maxTokens: Int
+  public var reasoningEffort: String
+  public var systemPrompt: String
+
+  enum CodingKeys: String, CodingKey {
+    case temperature
+    case topP = "top_p"
+    case topK = "top_k"
+    case minP = "min_p"
+    case maxTokens = "max_tokens"
+    case reasoningEffort = "reasoning_effort"
+    case systemPrompt = "system_prompt"
+  }
+
+  public init(
+    temperature: Float = 0.6,
+    topP: Float = 0.95,
+    topK: Int = 20,
+    minP: Float = 0.0,
+    maxTokens: Int = 512,
+    reasoningEffort: String = "high",
+    systemPrompt: String = ""
+  ) {
+    self.temperature = temperature
+    self.topP = topP
+    self.topK = topK
+    self.minP = minP
+    self.maxTokens = max(1, maxTokens)
+    self.reasoningEffort = reasoningEffort
+    self.systemPrompt = systemPrompt
+  }
+}
+
+// ~/.amatsubame/config.json に永続化するアプリ全体設定。
+public struct AppSettings: Sendable, Codable, Equatable {
+  public var modelsDirs: [String]
+  public var downloadDir: String
+  public var engine: EngineLoadSettings
+  public var sampling: DefaultSamplingSettings
+  public var lastLoadedModelPath: String?
+
+  enum CodingKeys: String, CodingKey {
+    case modelsDirs = "models_dirs"
+    case downloadDir = "download_dir"
+    case engine
+    case sampling
+    case lastLoadedModelPath = "last_loaded_model_path"
+  }
+
+  public init(
+    modelsDirs: [String] = AppSettings.defaultModelsDirs(),
+    downloadDir: String? = nil,
+    engine: EngineLoadSettings = EngineLoadSettings(),
+    sampling: DefaultSamplingSettings = DefaultSamplingSettings(),
+    lastLoadedModelPath: String? = nil
+  ) {
+    let cleaned = Self.deduplicatePaths(modelsDirs)
+    let fallbackDir = Self.defaultUserModelsDir()
+    self.modelsDirs = cleaned.isEmpty ? [fallbackDir] : cleaned
+    if let downloadDir, !downloadDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      self.downloadDir = downloadDir
+    } else {
+      self.downloadDir = self.modelsDirs.first ?? fallbackDir
+    }
+    self.engine = engine
+    self.sampling = sampling
+    self.lastLoadedModelPath = lastLoadedModelPath
+  }
+
+  public static func defaultConfigURL() -> URL {
+    if let envPath = ProcessInfo.processInfo.environment["AMATSUBAME_CONFIG_PATH"],
+      !envPath.isEmpty
+    {
+      return URL(fileURLWithPath: envPath)
+    }
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    return home.appendingPathComponent(".amatsubame").appendingPathComponent("config.json")
+  }
+
+  public static func defaultUserModelsDir() -> String {
+    if let envDir = ProcessInfo.processInfo.environment["AMATSUBAME_MODELS_DIR"],
+      !envDir.isEmpty
+    {
+      return envDir
+    }
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    return home.appendingPathComponent(".amatsubame").appendingPathComponent("models").path
+  }
+
+  public static func defaultModelsDirs(extraDirs: [String] = []) -> [String] {
+    var dirs: [String] = []
+    dirs.append(contentsOf: extraDirs)
+    if let envDir = ProcessInfo.processInfo.environment["AMATSUBAME_MODELS_DIR"],
+      !envDir.isEmpty
+    {
+      for part in envDir.split(separator: ":").map(String.init) where !part.isEmpty {
+        dirs.append(part)
+      }
+    }
+    dirs.append(defaultUserModelsDir())
+    return deduplicatePaths(dirs)
+  }
+
+  public static func deduplicatePaths(_ paths: [String]) -> [String] {
+    var seen: Set<String> = []
+    var result: [String] = []
+    for raw in paths {
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { continue }
+      let expanded = (trimmed as NSString).expandingTildeInPath
+      if seen.insert(expanded).inserted {
+        result.append(expanded)
+      }
+    }
+    return result
+  }
+}
+
+// スレッドセーフな設定読み書きストア。
+public final class AppSettingsStore: @unchecked Sendable {
+  public let configURL: URL
+  private let lock = NSLock()
+  private var cached: AppSettings
+
+  public init(
+    configURL: URL = AppSettings.defaultConfigURL(),
+    extraModelsDirs: [String] = [],
+    initialEngineOverrides: EngineLoadSettings? = nil
+  ) {
+    self.configURL = configURL
+    var loaded: AppSettings
+    if let data = try? Data(contentsOf: configURL),
+      let decoded = try? JSONDecoder().decode(AppSettings.self, from: data)
+    {
+      loaded = decoded
+    } else {
+      loaded = AppSettings(modelsDirs: AppSettings.defaultModelsDirs(extraDirs: extraModelsDirs))
+    }
+
+    if !extraModelsDirs.isEmpty {
+      let merged = AppSettings.deduplicatePaths(extraModelsDirs + loaded.modelsDirs)
+      loaded.modelsDirs = merged
+      if !merged.isEmpty,
+        !FileManager.default.fileExists(atPath: loaded.downloadDir)
+      {
+        loaded.downloadDir = merged[0]
+      }
+    }
+    if let overrides = initialEngineOverrides {
+      loaded.engine = overrides
+    }
+    self.cached = loaded
+  }
+
+  public func current() -> AppSettings {
+    lock.lock()
+    defer { lock.unlock() }
+    return cached
+  }
+
+  @discardableResult
+  public func update(_ newSettings: AppSettings) throws -> AppSettings {
+    var sanitized = newSettings
+    sanitized.modelsDirs = AppSettings.deduplicatePaths(newSettings.modelsDirs)
+    if sanitized.modelsDirs.isEmpty {
+      sanitized.modelsDirs = [AppSettings.defaultUserModelsDir()]
+    }
+    let dlTrimmed = sanitized.downloadDir.trimmingCharacters(in: .whitespacesAndNewlines)
+    sanitized.downloadDir =
+      dlTrimmed.isEmpty
+      ? (sanitized.modelsDirs.first ?? AppSettings.defaultUserModelsDir())
+      : (dlTrimmed as NSString).expandingTildeInPath
+    sanitized.engine.kvPageSize = max(1, sanitized.engine.kvPageSize)
+    sanitized.engine.draftTokens = max(1, sanitized.engine.draftTokens)
+    sanitized.sampling.maxTokens = max(1, sanitized.sampling.maxTokens)
+
+    let encoder = JSONEncoder()
+    if #available(macOS 10.15, *) {
+      encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+    } else {
+      encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    }
+    let data = try encoder.encode(sanitized)
+
+    let dir = configURL.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    try data.write(to: configURL, options: [.atomic])
+
+    lock.lock()
+    cached = sanitized
+    lock.unlock()
+    return sanitized
+  }
+}
