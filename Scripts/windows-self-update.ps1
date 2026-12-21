@@ -14,7 +14,7 @@ $line = (Get-CimInstance Win32_Process -Filter "ProcessId=$ServerId").CommandLin
 if ($line -notmatch '^\s*(?:"[^"]+"|\S+)\s+((?:app|serve)(?:\s.*)?)$') {
   throw 'サーバーの起動引数を取得できません。'
 }
-$launchArgs = $Matches[1]
+$launchArgs = Format-RelaunchArguments $Matches[1]
 $listener = Get-NetTCPConnection -OwningProcess $ServerId -State Listen | Select-Object -First 1
 if (-not $listener) { throw 'サーバーの待受ポートが不明です。' }
 $port = $listener.LocalPort

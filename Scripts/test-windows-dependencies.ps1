@@ -200,6 +200,12 @@ try {
   $swiftReady = $false
   function Update-BuildEnvironment {}
   Assert-Stopped '未検出' { Initialize-BuildDependencies -InstallDependencies }
+
+  . "$PSScriptRoot\windows-replace.ps1"
+  if ((Format-RelaunchArguments 'app') -ne 'app --no-open') { throw 'app 再起動引数に --no-open が付与されていません' }
+  if ((Format-RelaunchArguments 'app --open --port 8080') -ne 'app --open --port 8080 --no-open') { throw '--open 後の --no-open 付与に失敗しました' }
+  if ((Format-RelaunchArguments 'app --no-open --port 8080') -ne 'app --no-open --port 8080') { throw '既存の --no-open が重複付与されました' }
+  if ((Format-RelaunchArguments 'app --no-open --open') -ne 'app --no-open --open --no-open') { throw '末尾 --open の上書きに失敗しました' }
   Write-Host 'OK'
 } finally {
   $env:VULKAN_SDK = $original

@@ -118,12 +118,12 @@
 #### PR #39〜#49 フォローアップ小修正（次期 PR 候補・標準/軽量モデル可）
 Windows 実機検証および PR #39〜#49 のコードレビューで洗い出した小さな修正項目です。
 
-| 項目 | 対象ファイル | 内容 |
-|---|---|---|
-| **Windows 再起動時のブラウザ重複起動防止 & OS 別文言** | `Scripts/windows-self-update.ps1`, `Sources/AmatsubameServer/WebUI.swift` | `amatsubame app` で起動中のプロセスを自己更新で再起動する際、`--no-open` を付けて新規タブが毎回増えるのを防ぐ。更新確認ダイアログの「Windows では…」固定文言を OS に合わせて出し分け、Linux/macOS でも更新後の手動再起動案内を明確化する |
-| **`--skip-build` 時の `amatsubame.commit` 保護** | `Scripts/install.sh`, `Scripts/install.ps1` | `--skip-build` / `-SkipBuild` 指定時に `REVISION=""` で `amatsubame.commit` を空上書きしないよう、`.git` がある場合は `HEAD` を記録（または既存マーカーを維持）する |
-| **マルチ GPU の CLI 指定 & 実空き VRAM 考慮** | `Sources/amatsubame/AmatsubameCLI.swift`, `Sources/AmatsubameServer/GPUPlacement.swift` | `bench` / `serve` / `run` でもマルチ GPU を再現できる CLI オプション（例: `--gpus` / `--gpu-uuids`）を追加。`GPUPlacement` で `vramTotalBytes - 5 GiB` 固定ではなく `vramUsedBytes`（Windows DWM 等）を差し引いた実空き VRAM を考慮し、WDDM の共有システムメモリ退避による急激な減速を防ぐ |
-| **非 NVIDIA GPU 向けの列挙拡張（将来）** | `Sources/AmatsubameServer/GPUPlacement.swift`, `Sources/AmatsubameVulkan/VulkanDevice.swift` | `nvidia-smi` に依存しないよう、Vulkan の物理デバイス列挙から直接 UUID / VRAM 容量を取得するフォールバック経路を用意する |
+| 項目 | 状態 | 対象ファイル | 内容 |
+|---|---|---|---|
+| **Windows 再起動時のブラウザ重複起動防止 & OS 別文言** | 完了 | `Scripts/windows-self-update.ps1`, `Scripts/windows-replace.ps1`, `Sources/AmatsubameServer/WebUI.swift` | `amatsubame app` で起動中のプロセスを自己更新で再起動する際、`--no-open` を付けて新規タブが毎回増えるのを防止。更新確認ダイアログを Windows 自動再起動／Linux・macOS 手動再起動の両方を明示した文言へ改善 |
+| **`--skip-build` 時の `amatsubame.commit` 保護** | 完了 | `Scripts/install.sh`, `Scripts/install.ps1` | `--skip-build` / `-SkipBuild` 指定時も `.git` があれば `HEAD` を記録し、40 桁コミットを取得できない場合は既存の `amatsubame.commit` を空上書きしないよう保護 |
+| **マルチ GPU の CLI 指定（`--gpus`）** | 完了 | `Sources/amatsubame/AmatsubameCLI.swift`, `Sources/AmatsubameServer/GPUPlacement.swift` | `run` / `bench` / `serve` / `app` で `--gpus all\|<uuid1,uuid2>` を指定可能にし、CLI からマルチ GPU 検証を再現できるように対応（なお実空き VRAM の `vramUsedBytes` 差し引きは PR #46 時点で実装済み） |
+| **非 NVIDIA GPU 向けの列挙拡張（将来）** | 未着手 | `Sources/AmatsubameServer/GPUPlacement.swift`, `Sources/AmatsubameVulkan/VulkanDevice.swift` | `nvidia-smi` に依存しないよう、Vulkan の物理デバイス列挙から直接 UUID / VRAM 容量を取得するフォールバック経路を用意する |
 
 #### アップデートチャネル設計（`stable` リリース版 / `nightly` `main` 追従）
 現状の自己更新は常に `origin/main` を `git pull` する挙動のため、安定運用後はリリース版のみを取得し、開発版を試したい場合だけ `main` へ切り替えられる 2 チャネル制を導入します（推奨モデル: 標準/軽量）。
@@ -172,7 +172,7 @@ RTX 5060 Ti 16 GB × 2（計 32 GB VRAM）では `Qwen4-35B-A3B` の全 40 層�
 | 順序 | 今後の PR 候補 | 狙い・検証内容 | 推奨モデル |
 |---|---|---|---|
 | **1** | **GPU 別プロファイリング強化 & 1 ステップ数値一致検証** | Prefill / Decode を分け、各 GPU の演算・ホスト転送・WDDM `vkQueueSubmit`/フェンス待機時間を分離計測する。CPU フォールバック無しの 1 ステップ目 logits 誤差で 1 枚 vs 2 枚の数値一致を確定させる | **Neon** |
-| **2** | **連続 Transformer 層分割（Pipeline Layer Split）＋ 全層常駐バイパス** | Layer `0..k-1` を GPU 0、Layer `k..39` を GPU 1 へ Attention / GatedDeltaNet / HC / MoE / KV・SSM 状態ごと丸ごと配置し、GPU 間転送を **38 往復 → 1 片道（Hyper-Connection 4 ストリーム = 32 KB）** へ削減。合計 VRAM に収まる構成では `OffloadManager` をバイパスし、実空き VRAM（`vramUsedBytes` 差し引き）反映と CLI `--gpus` 指定も併せて導入する | **Neon** |
+| **2** | **連続 Transformer 層分割（Pipeline Layer Split）＋ 全層常駐バイパス** | Layer `0..k-1` を GPU 0、Layer `k..39` を GPU 1 へ Attention / GatedDeltaNet / HC / MoE / KV・SSM 状態ごと丸ごと配置し、GPU 間転送を **38 往復 → 1 片道（Hyper-Connection 4 ストリーム = 32 KB）** へ削減。合計 VRAM に収まる構成では `OffloadManager` をバイパスする | **Neon** |
 | **3** | **GPU 完結 `mul_mat_id`（ルーター Top-K GPU 間接参照 MoE カーネル）** | **最重要の高速化**。全 Expert が VRAM 常駐している層では `moeRouterTopK` の CPU ダウンロードを廃止し、GPU バッファ上の Top-8 インデックスを直接参照する量子化 GEMV / Reduce シェーダーを実行する。各 GPU が **1 回のコマンドバッファ提出で担当 20 層を一気通貫実行** できるようになり、WDDM 同期待ちを **78 回 → 2 回/tok** へ激減させる（1 枚構成の常駐層にも効く） | **Neon** |
 | **4** | **実モデル MTP 投機的デコードの GPU 完全統合（マルチ GPU 対応）** | 全層常駐＋`mul_mat_id` 済みのパイプライン上で、`mtp.*` 層による 2〜3 トークン先読み・一括検証を GPU ゼロコピーで統合し、実効 Decode 速度をさらに 1.4〜1.8× 上積みする | **Neon** |
 

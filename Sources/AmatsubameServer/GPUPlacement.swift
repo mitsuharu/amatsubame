@@ -1,8 +1,44 @@
+import AmatsubameModel
+
 // Studio の GPU 番号と Vulkan の列挙順は異なるため、保存・照合には UUID を使う。
 public struct GPUPlacement: Sendable {
   public let primary: GPUHardwareMetrics
   public let primaryBudget: UInt64
   public let secondaryLayers: [(gpu: GPUHardwareMetrics, layers: Range<Int>)]
+
+  // CLI の `--gpus` 指定（`all` / `auto` またはカンマ区切り UUID）を正規化する。
+  // `nvidia-smi -L` の `GPU-...` 形式をそのまま貼り付けられるよう接頭辞を除去する。
+  public static func parseSelectionFlag(_ raw: String) throws -> [String]? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+      throw ModelError.invalidSamplingParameter(
+        "--gpus には all またはカンマ区切りの GPU UUID を指定してください。"
+      )
+    }
+    let lowered = trimmed.lowercased()
+    if lowered == "all" || lowered == "auto" {
+      return nil
+    }
+    var seen: Set<String> = []
+    var result: [String] = []
+    for part in trimmed.split(separator: ",") {
+      var token = part.trimmingCharacters(in: .whitespacesAndNewlines)
+      if token.lowercased().hasPrefix("gpu-") {
+        token = String(token.dropFirst(4))
+      }
+      let normalized = token.lowercased()
+      guard !normalized.isEmpty else { continue }
+      if seen.insert(normalized).inserted {
+        result.append(normalized)
+      }
+    }
+    guard !result.isEmpty else {
+      throw ModelError.invalidSamplingParameter(
+        "--gpus に有効な GPU UUID が指定されていません。"
+      )
+    }
+    return result
+  }
 
   public init?(
     devices: [GPUHardwareMetrics], selected: [String]?, layerCount: Int,

@@ -89,10 +89,10 @@ struct AmatsubameCLI {
       \(AmatsubameInfo.name) \(AmatsubameInfo.version) (target: \(AmatsubameInfo.targetModel))
       Usage:
         amatsubame inspect <model-dir-or-gguf> [--ple <engram.gguf>] [--tensors]
-        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--backend cpu|vulkan|auto] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T]
-        amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--json]
-        amatsubame serve [model-dir-or-gguf] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--open] [--backend cpu|vulkan|auto] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K]
-        amatsubame app [model-dir-or-gguf] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--no-open]
+        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T]
+        amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--json]
+        amatsubame serve [model-dir-or-gguf] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--open] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K]
+        amatsubame app [model-dir-or-gguf] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--no-open] [--gpus all|<uuid1,uuid2>]
         amatsubame dsh-config [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
         amatsubame harness-config [dsh|opencode|continue|aider|cline] [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
         amatsubame update [--repo <source-repo-dir>]
@@ -173,6 +173,8 @@ struct AmatsubameCLI {
     var draftTokens = 3
     var kvPrecision: KVStoragePrecision = .float32
     var kvPageSize = 16
+    var cliGPUPlacement = false
+    var cliGPUUUIDs: [String]?
 
     var idx = 0
     while idx < arguments.count {
@@ -181,6 +183,12 @@ struct AmatsubameCLI {
       case "--backend":
         idx += 1
         if idx < arguments.count { backendName = arguments[idx].lowercased() }
+      case "--gpus":
+        idx += 1
+        if idx < arguments.count {
+          cliGPUPlacement = true
+          cliGPUUUIDs = try GPUPlacement.parseSelectionFlag(arguments[idx])
+        }
       case "--ple":
         idx += 1
         if idx < arguments.count { plePath = arguments[idx] }
@@ -244,11 +252,16 @@ struct AmatsubameCLI {
       throw WeightsError.noWeightsFound(path: "<missing model directory>")
     }
 
+    let cliPlacementSettings: EngineLoadSettings? =
+      cliGPUPlacement
+      ? EngineLoadSettings(backend: backendName, gpuUUIDs: cliGPUUUIDs)
+      : nil
     let loaded = try loadModelAndConfig(
       path: path,
       plePath: plePath,
       configPath: configPath,
       backendName: backendName,
+      studioSettings: cliPlacementSettings,
       offloadSlabs: offloadSlabs,
       missStrategyName: missStrategyName
     )
@@ -347,6 +360,8 @@ struct AmatsubameCLI {
     var kvPageSize = 16
     var useSpeculative = false
     var draftTokens = 3
+    var cliGPUPlacement = false
+    var cliGPUUUIDs: [String]?
 
     var idx = 0
     while idx < arguments.count {
@@ -355,6 +370,12 @@ struct AmatsubameCLI {
       case "--backend":
         idx += 1
         if idx < arguments.count { backendName = arguments[idx].lowercased() }
+      case "--gpus":
+        idx += 1
+        if idx < arguments.count {
+          cliGPUPlacement = true
+          cliGPUUUIDs = try GPUPlacement.parseSelectionFlag(arguments[idx])
+        }
       case "--ple":
         idx += 1
         if idx < arguments.count { plePath = arguments[idx] }
@@ -406,11 +427,16 @@ struct AmatsubameCLI {
     }
 
     let loadStart = ProcessInfo.processInfo.systemUptime
+    let cliPlacementSettings: EngineLoadSettings? =
+      cliGPUPlacement
+      ? EngineLoadSettings(backend: backendName, gpuUUIDs: cliGPUUUIDs)
+      : nil
     let loaded = try loadModelAndConfig(
       path: path,
       plePath: plePath,
       configPath: configPath,
       backendName: backendName,
+      studioSettings: cliPlacementSettings,
       offloadSlabs: offloadSlabs,
       missStrategyName: missStrategyName
     )
@@ -441,6 +467,9 @@ struct AmatsubameCLI {
         print(text)
       }
     } else {
+      if let summary = loaded.deviceSummary {
+        print("gpu_placement: \(summary)")
+      }
       print(report.formatHumanReadable())
     }
   }
@@ -456,6 +485,7 @@ struct AmatsubameCLI {
     var openBrowser = defaultOpenBrowser
     var hasEngineOverride = false
     var backendName = "auto"
+    var gpuUUIDs: [String]?
     var offloadSlabs: Int?
     var missStrategyName = "hybrid-warmup"
     var kvPrecision: KVStoragePrecision = .float32
@@ -487,6 +517,12 @@ struct AmatsubameCLI {
         idx += 1
         if idx < arguments.count {
           backendName = arguments[idx].lowercased()
+          hasEngineOverride = true
+        }
+      case "--gpus":
+        idx += 1
+        if idx < arguments.count {
+          gpuUUIDs = try GPUPlacement.parseSelectionFlag(arguments[idx])
           hasEngineOverride = true
         }
       case "--ple":
@@ -549,6 +585,7 @@ struct AmatsubameCLI {
       hasEngineOverride
       ? EngineLoadSettings(
         backend: backendName,
+        gpuUUIDs: gpuUUIDs,
         offloadSlabs: offloadSlabs,
         missStrategy: missStrategyName,
         kvPrecision: kvPrecision.rawValue,
