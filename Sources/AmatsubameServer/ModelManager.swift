@@ -325,6 +325,8 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
     }
 
     let resolvedSettings = request.engine ?? settingsStore.current().engine
+    // 不正な選択のために稼働中のモデルを破棄しない。
+    try resolvedSettings.validateGPUSelection()
     let normalizedReq = ModelLoadRequest(
       path: expandedPath,
       modelName: request.modelName,

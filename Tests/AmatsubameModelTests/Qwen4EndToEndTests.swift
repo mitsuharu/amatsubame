@@ -37,6 +37,11 @@ struct Qwen4EndToEndTests {
     // 1. 一括 Prefill による End-to-End ロジットの PyTorch Golden Parity
     var fullCache: Qwen4Cache? = model.makeCache()
     let actualLogits = try model.forward(inputIds: inputIds, cache: &fullCache)
+    let split = try Qwen4Model(
+      config: config, from: weights, backend: CPUBackend(), secondaryMoEBackends: [1: CPUBackend()])
+    var distributedCache: Qwen4Cache? = split.makeCache()
+    let distributed = try split.forward(inputIds: inputIds, cache: &distributedCache)
+    #expect(distributed == actualLogits)
     #expect(fullCache?.processedTokens == inputIds.count)
 
     let logitsParity = GoldenParity.compare(actualLogits, expectedLogits)

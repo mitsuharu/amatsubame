@@ -9,6 +9,7 @@ public enum Qwen4AttentionBlock: Sendable {
 }
 
 public struct Qwen4DecoderLayer: Sendable {
+  private let secondary: (any ComputeBackend)?
   public let layerIndex: Int
   public let ple: Qwen4PLELayer?
   public let attnHyperConnection: HyperConnection
@@ -21,8 +22,10 @@ public struct Qwen4DecoderLayer: Sendable {
     layerIndex: Int,
     from store: any WeightStore,
     onto backend: any ComputeBackend,
+    secondary: (any ComputeBackend)? = nil,
     moeOffloadContext: MoEOffloadContext? = nil
   ) throws {
+    self.secondary = secondary
     self.layerIndex = layerIndex
     let prefix = "model.language_model.layers.\(layerIndex)"
 
@@ -77,9 +80,19 @@ public struct Qwen4DecoderLayer: Sendable {
       config: config,
       layerIndex: layerIndex,
       from: store,
-      onto: backend,
-      offloadContext: moeOffloadContext
+      onto: secondary ?? backend,
+      offloadContext: secondary == nil ? moeOffloadContext : nil
     )
+  }
+
+  func forwardMoE(_ input: TensorView, primary: any ComputeBackend) throws -> TensorView {
+    guard let secondary else { return try mlp.forward(hiddenStates: input, backend: primary) }
+    // 別の Vulkan デバイスにバッファを渡せないため、重みは常駐させて活性値だけを往復する。
+    let remote = try secondary.uploadFloat32(primary.downloadFloat32(input), shape: input.shape)
+    defer { secondary.release(remote.buffer) }
+    let result = try mlp.forward(hiddenStates: remote, backend: secondary)
+    defer { secondary.release(result.buffer) }
+    return try primary.uploadFloat32(secondary.downloadFloat32(result), shape: result.shape)
   }
 }
 
@@ -173,6 +186,7 @@ public struct Qwen4Model: Sendable {
     config: Qwen4Config,
     from store: any WeightStore,
     backend: any ComputeBackend,
+    secondaryMoEBackends: [Int: any ComputeBackend] = [:],
     moeOffloadContext: MoEOffloadContext? = nil
   ) throws {
     try config.validate()
@@ -220,6 +234,7 @@ public struct Qwen4Model: Sendable {
           layerIndex: layerIndex,
           from: store,
           onto: backend,
+          secondary: secondaryMoEBackends[layerIndex],
           moeOffloadContext: moeOffloadContext
         )
       )
@@ -465,10 +480,7 @@ public struct Qwen4Model: Sendable {
       }
 
       let sMoE = profile ? ProcessInfo.processInfo.systemUptime : 0.0
-      let mlpOut = try layer.mlp.forward(
-        hiddenStates: mlpMix.mixedInput,
-        backend: backend
-      )
+      let mlpOut = try layer.forwardMoE(mlpMix.mixedInput, primary: backend)
       if profile { tMoE += (ProcessInfo.processInfo.systemUptime - sMoE) * 1000.0 }
       defer { backend.release(mlpOut.buffer) }
 

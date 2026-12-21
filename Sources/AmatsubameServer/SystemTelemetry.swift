@@ -4,6 +4,7 @@ import Foundation
 // リアルタイムパフォーマンスモニター向けの GPU / CPU / RAM ハードウェアメトリクス。
 public struct GPUHardwareMetrics: Sendable, Codable, Equatable {
   public let index: Int?
+  public let uuid: String?
   public let name: String
   public let utilizationPercent: Double?
   public let vramUsedBytes: UInt64?
@@ -13,7 +14,7 @@ public struct GPUHardwareMetrics: Sendable, Codable, Equatable {
   public let powerLimitWatts: Double?
 
   enum CodingKeys: String, CodingKey {
-    case name, index
+    case name, index, uuid
     case utilizationPercent = "utilization_percent"
     case vramUsedBytes = "vram_used_bytes"
     case vramTotalBytes = "vram_total_bytes"
@@ -25,6 +26,7 @@ public struct GPUHardwareMetrics: Sendable, Codable, Equatable {
   public init(
     name: String,
     index: Int? = nil,
+    uuid: String? = nil,
     utilizationPercent: Double? = nil,
     vramUsedBytes: UInt64? = nil,
     vramTotalBytes: UInt64? = nil,
@@ -34,6 +36,7 @@ public struct GPUHardwareMetrics: Sendable, Codable, Equatable {
   ) {
     self.name = name
     self.index = index
+    self.uuid = uuid
     self.utilizationPercent = utilizationPercent
     self.vramUsedBytes = vramUsedBytes
     self.vramTotalBytes = vramTotalBytes
@@ -165,6 +168,7 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
     }
     // 旧形式は番号なしの 7 列。デバイス名が同じでも番号で区別する。
     let index: Int
+    let uuid = cols.count == 9 ? cols.removeLast() : nil
     if cols.count == 8 {
       guard let id = Int(cols.removeFirst()), id >= 0 else { return nil }
       index = id
@@ -194,6 +198,7 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
     return GPUHardwareMetrics(
       name: name,
       index: index,
+      uuid: uuid.flatMap { $0.hasPrefix("GPU-") ? String($0.dropFirst(4)).lowercased() : nil },
       utilizationPercent: util,
       vramUsedBytes: memUsedMiB.flatMap { UInt64(exactly: $0 * 1024.0 * 1024.0) },
       vramTotalBytes: memTotalMiB.flatMap { UInt64(exactly: $0 * 1024.0 * 1024.0) },
@@ -276,7 +281,7 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executablePath)
     process.arguments = [
-      "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit",
+      "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,uuid",
       "--format=csv,noheader,nounits",
     ]
     let outPipe = Pipe()

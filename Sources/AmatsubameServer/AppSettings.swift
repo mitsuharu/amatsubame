@@ -1,8 +1,10 @@
+import AmatsubameModel
 import Foundation
 
 // 推論エンジン読み込み時に適用する設定（Studio UI・CLI・永続化設定で共有）。
 public struct EngineLoadSettings: Sendable, Codable, Equatable {
   public var backend: String
+  public var gpuUUIDs: [String]?
   public var offloadSlabs: Int?
   public var missStrategy: String
   public var kvPrecision: String
@@ -12,6 +14,7 @@ public struct EngineLoadSettings: Sendable, Codable, Equatable {
 
   enum CodingKeys: String, CodingKey {
     case backend
+    case gpuUUIDs = "gpu_uuids"
     case offloadSlabs = "offload_slabs"
     case missStrategy = "miss_strategy"
     case kvPrecision = "kv_precision"
@@ -22,6 +25,7 @@ public struct EngineLoadSettings: Sendable, Codable, Equatable {
 
   public init(
     backend: String = "auto",
+    gpuUUIDs: [String]? = nil,
     offloadSlabs: Int? = nil,
     missStrategy: String = "hybrid-warmup",
     kvPrecision: String = "f32",
@@ -30,12 +34,19 @@ public struct EngineLoadSettings: Sendable, Codable, Equatable {
     draftTokens: Int = 3
   ) {
     self.backend = backend
+    self.gpuUUIDs = gpuUUIDs
     self.offloadSlabs = offloadSlabs
     self.missStrategy = missStrategy
     self.kvPrecision = kvPrecision
     self.kvPageSize = max(1, kvPageSize)
     self.speculative = speculative
     self.draftTokens = max(1, draftTokens)
+  }
+
+  func validateGPUSelection() throws {
+    if backend.lowercased() != "cpu" && gpuUUIDs?.isEmpty == true {
+      throw ModelError.invalidSamplingParameter("使用する GPU を 1 台以上選択してください。")
+    }
   }
 }
 
@@ -207,6 +218,7 @@ public final class AppSettingsStore: @unchecked Sendable {
 
   @discardableResult
   public func update(_ newSettings: AppSettings) throws -> AppSettings {
+    try newSettings.engine.validateGPUSelection()
     var sanitized = newSettings
     sanitized.modelsDirs = AppSettings.deduplicatePaths(newSettings.modelsDirs)
     if sanitized.modelsDirs.isEmpty {

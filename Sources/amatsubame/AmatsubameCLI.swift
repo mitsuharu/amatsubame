@@ -570,6 +570,7 @@ struct AmatsubameCLI {
         plePath: req.plePath,
         configPath: req.configPath,
         backendName: eng.backend.lowercased(),
+        studioSettings: eng,
         offloadSlabs: eng.offloadSlabs,
         missStrategyName: eng.missStrategy.lowercased()
       )
@@ -579,6 +580,7 @@ struct AmatsubameCLI {
       return Qwen4ChatEngine(
         modelId: resolvedId,
         model: loaded.model,
+        deviceSummary: loaded.deviceSummary,
         tokenizer: tokenizer,
         offloadManager: loaded.offloadManager,
         kvPrecision: resolvedKV,
@@ -829,6 +831,7 @@ struct AmatsubameCLI {
   }
 
   private struct LoadedModel {
+    let deviceSummary: String?
     let config: Qwen4Config
     let model: Qwen4Model
     let offloadManager: OffloadManager?
@@ -901,6 +904,7 @@ struct AmatsubameCLI {
     plePath: String?,
     configPath: String?,
     backendName: String,
+    studioSettings: EngineLoadSettings? = nil,
     offloadSlabs: Int?,
     missStrategyName: String
   ) throws -> LoadedModel {
@@ -933,17 +937,40 @@ struct AmatsubameCLI {
       ggufStore = nil
     }
 
+    let expertMetrics = computeExpertSlabMetrics(config: config, store: store)
+    var placement: GPUPlacement?
+    let explicit = studioSettings?.gpuUUIDs
+    if studioSettings != nil, backendName != "cpu" {
+      let devices = SystemTelemetryCollector.shared.sample(minIntervalSec: 0).gpus
+      placement = GPUPlacement(
+        devices: devices, selected: explicit, layerCount: config.numHiddenLayers,
+        expertBytes: expertMetrics.totalExpertBytes,
+        maxLayerBytes: UInt64(expertMetrics.maxSlabBytes) * UInt64(config.numExperts))
+      if explicit != nil && placement == nil {
+        throw ModelError.invalidSamplingParameter("選択した GPU が見つかりません。エンジン設定を確認してください。")
+      }
+    }
+    let preference = placement?.primary.uuid.map(VulkanDevicePreference.deviceUUID) ?? .automatic
     let backend: any ComputeBackend
     switch backendName {
     case "cpu":
       backend = CPUBackend()
     case "vulkan":
-      backend = try VulkanBackend()
+      backend = try VulkanBackend(preference: preference)
     case "auto":
-      if VulkanDevice.isSupportedPlatform, let vk = try? VulkanBackend() {
+      if explicit != nil {
+        backend = try VulkanBackend(preference: preference)
+      } else if VulkanDevice.isSupportedPlatform,
+        let vk = try? VulkanBackend(preference: preference)
+      {
         backend = vk
       } else {
-        backend = CPUBackend()
+        placement = nil
+        if case .deviceUUID = preference, let vk = try? VulkanBackend() {
+          backend = vk
+        } else {
+          backend = CPUBackend()
+        }
       }
     default:
       throw ModelError.invalidSamplingParameter(
@@ -951,14 +978,25 @@ struct AmatsubameCLI {
       )
     }
 
-    let expertMetrics = computeExpertSlabMetrics(config: config, store: store)
+    var secondary: [Int: any ComputeBackend] = [:]
+    var gpuLabels: [String] = []
+    if let placement, let index = placement.primary.index {
+      gpuLabels.append("GPU \(index)")
+      for (device, layers) in placement.secondaryLayers {
+        guard let uuid = device.uuid, let number = device.index else { continue }
+        let worker = try VulkanBackend(preference: .deviceUUID(uuid))
+        for layer in layers { secondary[layer] = worker }
+        gpuLabels.append("GPU \(number) (MoE \(layers.count) 層)")
+      }
+    }
     var resolvedSlabCount = offloadSlabs
     // 実モデル（例: 20 GB MoE）を 12 GB VRAM GPU で動かす際、--offload-slabs 未指定でも
     // VRAM 超過を防いで自動的に安全スラブ数を計算する。
     if resolvedSlabCount == nil,
       expertMetrics.maxSlabBytes > 0,
       backend.capabilities.vramBytes > 0,
-      expertMetrics.totalExpertBytes > backend.capabilities.vramBytes / 2
+      expertMetrics.totalExpertBytes
+        > min(backend.capabilities.vramBytes / 2, placement?.primaryBudget ?? .max)
     {
       let reserveForResidentAndKV: UInt64 = 4_500_000_000
       let availableForSlabs =
@@ -966,10 +1004,14 @@ struct AmatsubameCLI {
         ? (backend.capabilities.vramBytes - reserveForResidentAndKV)
         : (backend.capabilities.vramBytes / 3)
       // アリーナチャンク確保により maxMemoryAllocationCount (4096) の制約を受けずに VRAM 容量いっぱいまでスラブを配置できる。
-      let maxPossibleSlabs = max(64, config.numHiddenLayers * config.numExperts)
+      let maxPossibleSlabs = max(64, (config.numHiddenLayers - secondary.count) * config.numExperts)
       let autoSlabs = min(
         maxPossibleSlabs,
-        max(64, Int(availableForSlabs / UInt64(expertMetrics.maxSlabBytes)))
+        max(
+          64,
+          Int(
+            min(availableForSlabs, placement?.primaryBudget ?? .max)
+              / UInt64(expertMetrics.maxSlabBytes)))
       )
       resolvedSlabCount = autoSlabs
     }
@@ -1006,9 +1048,11 @@ struct AmatsubameCLI {
       config: config,
       from: store,
       backend: backend,
+      secondaryMoEBackends: secondary,
       moeOffloadContext: offloadContext
     )
     return LoadedModel(
+      deviceSummary: gpuLabels.isEmpty ? nil : gpuLabels.joined(separator: " + "),
       config: config,
       model: model,
       offloadManager: offloadManager,

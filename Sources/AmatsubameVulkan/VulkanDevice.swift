@@ -12,6 +12,7 @@ public enum VulkanDevicePreference: Sendable, Equatable {
   case automatic
   // 列挙順インデックスを明示指定する。
   case deviceIndex(Int)
+  case deviceUUID(String)
   // デバイス名の部分一致（大文字小文字無視）で選択する（例: "RTX 4070", "llvmpipe"）。
   case nameContains(String)
 }
@@ -19,6 +20,7 @@ public enum VulkanDevicePreference: Sendable, Equatable {
 // 検出された Vulkan 物理デバイスの詳細情報（Capability 判定結果を含む）。
 public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
   public let index: Int
+  public let uuid: String?
   public let deviceName: String
   public let deviceType: String
   public let apiVersion: String
@@ -31,6 +33,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
   public init(
     index: Int,
+    uuid: String? = nil,
     deviceName: String,
     deviceType: String,
     apiVersion: String,
@@ -42,6 +45,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     transferQueueFamilyIndex: UInt32?
   ) {
     self.index = index
+    self.uuid = uuid
     self.deviceName = deviceName
     self.deviceType = deviceType
     self.apiVersion = apiVersion
@@ -1400,9 +1404,14 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       subgroupProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES
       var props2 = VkPhysicalDeviceProperties2()
       props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
-      withUnsafeMutablePointer(to: &subgroupProps) { sgPtr in
-        props2.pNext = UnsafeMutableRawPointer(sgPtr)
-        vkGetPhysicalDeviceProperties2(phys, &props2)
+      var identity = VkPhysicalDeviceIDProperties()
+      identity.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES
+      withUnsafeMutablePointer(to: &identity) { idPtr in
+        subgroupProps.pNext = UnsafeMutableRawPointer(idPtr)
+        withUnsafeMutablePointer(to: &subgroupProps) { sgPtr in
+          props2.pNext = UnsafeMutableRawPointer(sgPtr)
+          vkGetPhysicalDeviceProperties2(phys, &props2)
+        }
       }
       let baseProps = props2.properties
       let devName = cString(from: baseProps.deviceName)
@@ -1491,6 +1500,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
       let info = VulkanPhysicalDeviceInfo(
         index: index,
+        uuid: UUID(uuid: identity.deviceUUID).uuidString.lowercased(),
         deviceName: devName,
         deviceType: typeString,
         apiVersion: apiString,
@@ -1519,6 +1529,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         }
       case .deviceIndex(let targetIdx):
         return candidates.first { $0.info.index == targetIdx }
+      case .deviceUUID(let uuid):
+        return candidates.first { $0.info.uuid == uuid.lowercased() }
       case .nameContains(let needle):
         let lowered = needle.lowercased()
         return candidates.first { $0.info.deviceName.lowercased().contains(lowered) }
