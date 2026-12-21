@@ -1,6 +1,7 @@
-﻿# amatsubame ワンコマンドインストーラー（Windows PowerShell）
+﻿# amatsubame ワンコマンドインストーラー＆アップデーター（Windows PowerShell）
 # - リリースビルドして %LOCALAPPDATA%\amatsubame\bin へ amatsubame.exe とリソースを配置
 # - ユーザー PATH への追加とスタートメニューショートカット（amatsubame Studio）を作成
+# - %USERPROFILE%\.amatsubame\install.json に情報を記録し、`amatsubame update` / `-Update` で GitHub 最新版へ更新可能
 
 [CmdletBinding()]
 param(
@@ -8,14 +9,27 @@ param(
   [string]$ModelsDir = "",
   [int]$Port = 8080,
   [switch]$Lan,
+  [switch]$Update,
   [switch]$SkipBuild,
   [switch]$Uninstall
 )
 
 $ErrorActionPreference = "Stop"
-$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$MetaDir = Join-Path $env:USERPROFILE ".amatsubame"
+$MetaFile = Join-Path $MetaDir "install.json"
 $StartMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
 $ShortcutPath = Join-Path $StartMenuDir "amatsubame Studio.lnk"
+
+if ($Update -and (Test-Path $MetaFile)) {
+  try {
+    $Prev = Get-Content -Raw -Path $MetaFile | ConvertFrom-Json
+    if (-not $PSBoundParameters.ContainsKey("InstallDir") -and $Prev.prefix) { $InstallDir = $Prev.prefix }
+    if (-not $PSBoundParameters.ContainsKey("ModelsDir") -and $Prev.models_dir) { $ModelsDir = $Prev.models_dir }
+    if (-not $PSBoundParameters.ContainsKey("Port") -and $Prev.port) { $Port = [int]$Prev.port }
+    if (-not $PSBoundParameters.ContainsKey("Lan") -and $Prev.lan) { $Lan = $true }
+  } catch {}
+}
 
 if ($Uninstall) {
   Write-Host "amatsubame をアンインストールしています..."
@@ -26,6 +40,9 @@ if ($Uninstall) {
   }
   if (Test-Path $ShortcutPath) {
     Remove-Item -Path $ShortcutPath -Force -ErrorAction SilentlyContinue
+  }
+  if (Test-Path $MetaFile) {
+    Remove-Item -Path $MetaFile -Force -ErrorAction SilentlyContinue
   }
   Write-Host "完了しました（%USERPROFILE%\.amatsubame の設定・モデルファイルは保持されています）。"
   exit 0
@@ -38,6 +55,20 @@ if (-not (Get-Command swift -ErrorAction SilentlyContinue)) {
 
 Push-Location $RepoRoot
 try {
+  if ($Update) {
+    Write-Host "[0/3] GitHub (origin/main) から最新の変更を確認しています..."
+    $Dirty = git status --porcelain
+    if ($Dirty) {
+      throw "リポジトリ ($RepoRoot) に未コミットの変更があるため自動更新を中止しました。git stash 等で退避してから再実行してください。"
+    }
+    $Branch = (git rev-parse --abbrev-ref HEAD).Trim()
+    if ($Branch -ne "main") {
+      git checkout main
+    }
+    git fetch origin main
+    git pull --ff-only origin main
+  }
+
   if (-not $SkipBuild) {
     Write-Host "[1/3] amatsubame をリリースビルドしています (swift build -c release)..."
     swift build -c release
@@ -88,15 +119,25 @@ try {
   $Shortcut.Description = "amatsubame Studio — Local Qwen4 LLM Inference & OpenAI Server"
   $Shortcut.Save()
 
+  New-Item -ItemType Directory -Force -Path $MetaDir | Out-Null
+  @{
+    repo_root  = $RepoRoot
+    prefix     = $InstallDir
+    models_dir = $ModelsDir
+    port       = $Port
+    lan        = [bool]$Lan
+  } | ConvertTo-Json | Set-Content -Path $MetaFile -Encoding UTF8
+
   Write-Host ""
   Write-Host "amatsubame のインストールが完了しました！"
   Write-Host "  実行ファイル: $(Join-Path $InstallDir 'amatsubame.exe')"
   Write-Host "  ショートカット: $ShortcutPath"
   Write-Host ""
   Write-Host "使い方:"
-  Write-Host "  amatsubame app                  # Studio UI をブラウザで起動"
-  Write-Host "  amatsubame serve --host 0.0.0.0 # 他 PC からも接続できる OpenAI 互換サーバー起動"
-  Write-Host "  amatsubame dsh-config           # DeepSeek ハーネス (dsh) 用 YAML 設定を出力"
+  Write-Host "  amatsubame app                     # Studio UI をブラウザで起動"
+  Write-Host "  amatsubame serve --host 0.0.0.0    # 他 PC からも接続できる OpenAI 互換サーバー起動"
+  Write-Host "  amatsubame harness-config opencode # OpenCode / dsh / Continue / Aider / Cline 設定を出力"
+  Write-Host "  amatsubame update                  # GitHub 最新版へワンコマンド更新"
 }
 finally {
   Pop-Location

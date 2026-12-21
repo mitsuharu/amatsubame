@@ -1,27 +1,38 @@
 #!/usr/bin/env bash
-# amatsubame ワンコマンドインストーラー（Linux / macOS）
+# amatsubame ワンコマンドインストーラー＆アップデーター（Linux / macOS）
 # - リリースビルドして ~/.local/bin/amatsubame と SPIR-V シェーダーバンドルを配置する
 # - Linux デスクトップ環境ではアプリランチャー（.desktop + SVG アイコン）を登録する
-# - 既存 CLI（inspect / run / bench / serve / dsh-config）と Studio Web アプリ（app）の両方を即座に利用可能にする
+# - インストール先・オプションを ~/.amatsubame/install.json に記録し、`amatsubame update` または
+#   `./Scripts/install.sh --update` で GitHub 最新版（origin/main）へ 1 コマンド更新できる
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+META_DIR="${AMATSUBAME_HOME:-$HOME/.amatsubame}"
+META_FILE="${META_DIR}/install.json"
+
 INSTALL_BIN_DIR="${AMATSUBAME_INSTALL_DIR:-$HOME/.local/bin}"
 MODELS_DIR=""
 EXPOSE_LAN=0
 SKIP_BUILD=0
 UNINSTALL=0
+UPDATE_MODE=0
 UPDATE_PATH=0
 PORT=8080
+
+USER_SET_PREFIX=0
+USER_SET_MODELS_DIR=0
+USER_SET_PORT=0
+USER_SET_LAN=0
 
 usage() {
   cat <<'EOF'
 Usage: Scripts/install.sh [options]
 
 Options:
+  --update            GitHub (origin/main) の最新コミットを取得し、前回設定を引き継いで再ビルド・再配置
   --prefix <dir>      実行ファイルとシェーダーバンドルの配置先 (既定: ~/.local/bin)
   --models-dir <dir>  デスクトップランチャー起動時にスキャンするモデルディレクトリ
   --port <port>       デスクトップランチャーの待ち受けポート (既定: 8080)
@@ -35,20 +46,28 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --update)
+      UPDATE_MODE=1
+      shift
+      ;;
     --prefix)
       INSTALL_BIN_DIR="$2"
+      USER_SET_PREFIX=1
       shift 2
       ;;
     --models-dir)
       MODELS_DIR="$2"
+      USER_SET_MODELS_DIR=1
       shift 2
       ;;
     --port)
       PORT="$2"
+      USER_SET_PORT=1
       shift 2
       ;;
     --lan)
       EXPOSE_LAN=1
+      USER_SET_LAN=1
       shift
       ;;
     --update-path)
@@ -75,6 +94,29 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# --update 時は前回のインストール設定（install.json）を復元する（明示指定があればそちらを優先）
+if [[ "${UPDATE_MODE}" -eq 1 ]] && [[ -f "${META_FILE}" ]] && command -v python3 >/dev/null 2>&1; then
+  read_meta() {
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); v=d.get(sys.argv[2],""); print("" if v is None else v)' "${META_FILE}" "$1" 2>/dev/null || true
+  }
+  if [[ "${USER_SET_PREFIX}" -eq 0 ]]; then
+    PREV_PREFIX="$(read_meta prefix)"
+    [[ -n "${PREV_PREFIX}" ]] && INSTALL_BIN_DIR="${PREV_PREFIX}"
+  fi
+  if [[ "${USER_SET_MODELS_DIR}" -eq 0 ]]; then
+    PREV_MODELS="$(read_meta models_dir)"
+    [[ -n "${PREV_MODELS}" ]] && MODELS_DIR="${PREV_MODELS}"
+  fi
+  if [[ "${USER_SET_PORT}" -eq 0 ]]; then
+    PREV_PORT="$(read_meta port)"
+    [[ -n "${PREV_PORT}" ]] && PORT="${PREV_PORT}"
+  fi
+  if [[ "${USER_SET_LAN}" -eq 0 ]]; then
+    PREV_LAN="$(read_meta lan)"
+    [[ "${PREV_LAN}" == "True" || "${PREV_LAN}" == "true" || "${PREV_LAN}" == "1" ]] && EXPOSE_LAN=1
+  fi
+fi
+
 DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
 DESKTOP_FILE="${DESKTOP_DIR}/amatsubame-studio.desktop"
@@ -86,8 +128,34 @@ if [[ "${UNINSTALL}" -eq 1 ]]; then
   rm -rf "${INSTALL_BIN_DIR}/amatsubame_AmatsubameVulkan.bundle"
   rm -rf "${INSTALL_BIN_DIR}/amatsubame_AmatsubameVulkan.resources"
   rm -f "${DESKTOP_FILE}" "${ICON_FILE}"
+  rm -f "${META_FILE}"
   echo "完了しました（~/.amatsubame 配下の設定・モデルファイルは保持されています）。"
   exit 0
+fi
+
+cd "${REPO_ROOT}"
+
+if [[ "${UPDATE_MODE}" -eq 1 ]]; then
+  echo "[0/3] GitHub (origin/main) から最新の変更を確認しています..."
+  if [[ -n "$(git status --porcelain)" ]]; then
+    echo "error: リポジトリ (${REPO_ROOT}) に未コミットの変更があるため自動更新を中止しました。" >&2
+    echo "       変更を退避（git stash）してから再実行してください。" >&2
+    exit 1
+  fi
+  CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+  if [[ "${CURRENT_BRANCH}" != "main" ]]; then
+    echo "info: 現在のブランチは '${CURRENT_BRANCH}' です。main へ切り替えて更新します..."
+    git checkout main
+  fi
+  git fetch origin main
+  LOCAL_SHA="$(git rev-parse HEAD)"
+  REMOTE_SHA="$(git rev-parse origin/main)"
+  if [[ "${LOCAL_SHA}" == "${REMOTE_SHA}" ]]; then
+    echo "すでに最新です (${LOCAL_SHA:0:7})。バイナリを再確認・再配置します。"
+  else
+    git pull --ff-only origin main
+    echo "更新しました: ${LOCAL_SHA:0:7} -> $(git rev-parse --short HEAD)"
+  fi
 fi
 
 # swiftly がユーザー領域にある場合は自動的に PATH へ読み込む
@@ -104,8 +172,6 @@ if ! command -v swift >/dev/null 2>&1; then
   echo "error: 'swift' コマンドが見つかりません。docs/setup.md の手順で Swift 6.4 を導入してください。" >&2
   exit 1
 fi
-
-cd "${REPO_ROOT}"
 
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
   echo "[1/3] amatsubame をリリースビルドしています (swift build -c release)..."
@@ -182,6 +248,20 @@ else
   echo "[3/3] インストール完了"
 fi
 
+# 今後の `amatsubame update` 用にインストール情報を保存する
+mkdir -p "${META_DIR}"
+LAN_JSON="false"
+[[ "${EXPOSE_LAN}" -eq 1 ]] && LAN_JSON="true"
+cat > "${META_FILE}" <<EOF
+{
+  "repo_root": "${REPO_ROOT}",
+  "prefix": "${INSTALL_BIN_DIR}",
+  "models_dir": "${MODELS_DIR}",
+  "port": ${PORT},
+  "lan": ${LAN_JSON}
+}
+EOF
+
 if [[ "${UPDATE_PATH}" -eq 1 ]] && [[ -f "$HOME/.bashrc" ]]; then
   if ! grep -q "${INSTALL_BIN_DIR}" "$HOME/.bashrc"; then
     echo "export PATH=\"${INSTALL_BIN_DIR}:\$PATH\"" >> "$HOME/.bashrc"
@@ -204,4 +284,5 @@ echo ""
 echo "使い方:"
 echo "  amatsubame app                             # Studio UI をブラウザで起動（モデル管理・DL・チャット）"
 echo "  amatsubame serve --host 0.0.0.0            # 他 PC からも使える OpenAI 互換サーバーとして起動"
-echo "  amatsubame dsh-config                      # DeepSeek ハーネス (dsh) 設定 YAML を出力"
+echo "  amatsubame harness-config opencode         # OpenCode / dsh / Continue / Aider / Cline 設定を出力"
+echo "  amatsubame update                          # GitHub 最新版へワンコマンド更新"

@@ -16,6 +16,8 @@ public struct LocalModelEntry: Sendable, Codable, Equatable {
   public let fileCount: Int
   public let totalBytes: UInt64
   public let quantHint: String?
+  public let architecture: String?
+  public let isSupported: Bool
   public let isLoaded: Bool
 
   enum CodingKeys: String, CodingKey {
@@ -26,6 +28,8 @@ public struct LocalModelEntry: Sendable, Codable, Equatable {
     case fileCount = "file_count"
     case totalBytes = "total_bytes"
     case quantHint = "quant_hint"
+    case architecture
+    case isSupported = "is_supported"
     case isLoaded = "is_loaded"
   }
 
@@ -37,6 +41,8 @@ public struct LocalModelEntry: Sendable, Codable, Equatable {
     fileCount: Int,
     totalBytes: UInt64,
     quantHint: String? = nil,
+    architecture: String? = nil,
+    isSupported: Bool = true,
     isLoaded: Bool = false
   ) {
     self.id = id
@@ -46,6 +52,8 @@ public struct LocalModelEntry: Sendable, Codable, Equatable {
     self.fileCount = fileCount
     self.totalBytes = totalBytes
     self.quantHint = quantHint
+    self.architecture = architecture
+    self.isSupported = isSupported
     self.isLoaded = isLoaded
   }
 }
@@ -431,21 +439,25 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
       }
 
       if !ggufFiles.isEmpty && depth > 0 {
-        let total = ggufFiles.reduce(UInt64(0)) { acc, file in
+        let sortedGGUFs = ggufFiles.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let total = sortedGGUFs.reduce(UInt64(0)) { acc, file in
           acc + Self.fileSize(at: file)
         }
         let canonical = dirURL.standardizedFileURL.path
         let name = dirURL.lastPathComponent
+        let arch = Self.peekGGUFArchitecture(at: sortedGGUFs[0])
         addEntry(
           LocalModelEntry(
             id: canonical,
             name: name,
             path: canonical,
             format: "gguf",
-            fileCount: ggufFiles.count,
+            fileCount: sortedGGUFs.count,
             totalBytes: total,
             quantHint: Self.extractQuantHint(from: name)
-              ?? Self.extractQuantHint(from: ggufFiles[0].lastPathComponent),
+              ?? Self.extractQuantHint(from: sortedGGUFs[0].lastPathComponent),
+            architecture: arch,
+            isSupported: Self.isSupportedArchitecture(arch),
             isLoaded: canonical == currentLoadedPath
           )
         )
@@ -455,6 +467,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
         for file in ggufFiles.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
           let canonical = file.standardizedFileURL.path
           let name = file.deletingPathExtension().lastPathComponent
+          let arch = Self.peekGGUFArchitecture(at: file)
           addEntry(
             LocalModelEntry(
               id: canonical,
@@ -464,6 +477,8 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
               fileCount: 1,
               totalBytes: Self.fileSize(at: file),
               quantHint: Self.extractQuantHint(from: name),
+              architecture: arch,
+              isSupported: Self.isSupportedArchitecture(arch),
               isLoaded: canonical == currentLoadedPath
             )
           )
@@ -476,6 +491,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
         }
         let canonical = dirURL.standardizedFileURL.path
         let name = dirURL.lastPathComponent
+        let arch = Self.peekConfigArchitecture(at: dirURL.appendingPathComponent("config.json"))
         addEntry(
           LocalModelEntry(
             id: canonical,
@@ -485,6 +501,8 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
             fileCount: safetensorsFiles.count,
             totalBytes: total,
             quantHint: Self.extractQuantHint(from: name),
+            architecture: arch,
+            isSupported: Self.isSupportedArchitecture(arch),
             isLoaded: canonical == currentLoadedPath
           )
         )
@@ -523,6 +541,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
 
     return entries.sorted { lhs, rhs in
       if lhs.isLoaded != rhs.isLoaded { return lhs.isLoaded }
+      if lhs.isSupported != rhs.isSupported { return lhs.isSupported }
       let lhsQwen = lhs.name.lowercased().contains("qwen4")
       let rhsQwen = rhs.name.lowercased().contains("qwen4")
       if lhsQwen != rhsQwen { return lhsQwen }
@@ -807,6 +826,57 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
   }
 
   // MARK: - ユーティリティ
+
+  // 現在 amatsubame が推論グラフ実装済みのモデルアーキテクチャを判定する。
+  // アーキテクチャ未記載（テスト用の最小ダミー GGUF 等）は読み込み試行を許可する。
+  public static func isSupportedArchitecture(_ architecture: String?) -> Bool {
+    guard let raw = architecture?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+      !raw.isEmpty
+    else {
+      return true
+    }
+    return raw.hasPrefix("qwen4")
+  }
+
+  // GGUF ファイル先頭 128 KB から general.architecture 文字列を高速に覗き見する（実モデルでも <1ms）。
+  public static func peekGGUFArchitecture(at url: URL) -> String? {
+    guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+    defer { handle.closeFile() }
+    let head = handle.readData(ofLength: 128 * 1024)
+    guard head.count >= 24 else { return nil }
+    // GGUF マジック "GGUF"
+    guard head[0] == 0x47, head[1] == 0x47, head[2] == 0x55, head[3] == 0x46 else { return nil }
+    let keyBytes = Data("general.architecture".utf8)
+    guard let keyRange = head.range(of: keyBytes) else { return nil }
+    let pos = keyRange.upperBound
+    // value_type (UInt32 = 8: string) + str_len (UInt64)
+    guard pos + 12 <= head.count else { return nil }
+    let vtype = head.withUnsafeBytes { raw -> UInt32 in
+      raw.loadUnaligned(fromByteOffset: pos, as: UInt32.self).littleEndian
+    }
+    guard vtype == 8 else { return nil }
+    let strLen = head.withUnsafeBytes { raw -> UInt64 in
+      raw.loadUnaligned(fromByteOffset: pos + 4, as: UInt64.self).littleEndian
+    }
+    guard strLen > 0, strLen <= 128, pos + 12 + Int(strLen) <= head.count else { return nil }
+    let valData = head[(pos + 12)..<(pos + 12 + Int(strLen))]
+    return String(data: valData, encoding: .utf8)
+  }
+
+  private static func peekConfigArchitecture(at configURL: URL) -> String? {
+    struct PartialConfig: Decodable {
+      let modelType: String?
+      enum CodingKeys: String, CodingKey {
+        case modelType = "model_type"
+      }
+    }
+    guard let data = try? Data(contentsOf: configURL),
+      let decoded = try? JSONDecoder().decode(PartialConfig.self, from: data)
+    else {
+      return nil
+    }
+    return decoded.modelType
+  }
 
   private static func fileSize(at url: URL) -> UInt64 {
     (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
