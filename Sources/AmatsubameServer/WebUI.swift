@@ -1,7 +1,8 @@
 import Foundation
 
-// amatsubame serve が GET / で配信する外部依存ゼロの軽量チャット・メトリクス Web GUI。
-// CDN やフロントエンドビルドに依存せず、オフラインのローカル環境で即座に動作する。
+// amatsubame serve / amatsubame app が GET / で配信する外部依存ゼロの Studio Web アプリ UI。
+// CDN やフロントエンドビルド不要でオフライン動作し、チャット・ローカルモデル管理・
+// Hugging Face ダウンロード・推論パラメータ設定・DeepSeek ハーネス (dsh) 設定生成を統合提供する。
 public enum WebUI {
   public static let indexHTML: String = #"""
     <!DOCTYPE html>
@@ -9,21 +10,27 @@ public enum WebUI {
     <head>
       <meta charset="utf-8" />
       <meta name="viewport" content="width=device-width, initial-scale=1" />
-      <title>amatsubame — Local Qwen4 Inference</title>
+      <title>amatsubame Studio — Local Qwen4 Inference</title>
       <style>
         :root {
-          --bg: #0d1117;
-          --panel: #161b22;
-          --panel-alt: #1f2630;
-          --border: #30363d;
-          --text: #e6edf3;
-          --muted: #8b949e;
+          --bg: #0b0f17;
+          --surface: #121824;
+          --surface-2: #192233;
+          --surface-3: #222e44;
+          --border: #2a364d;
+          --text: #e8eef7;
+          --muted: #8fa1bc;
           --accent: #38bdf8;
+          --accent-strong: #0ea5e9;
           --accent-soft: rgba(56, 189, 248, 0.14);
-          --ok: #3fb950;
-          --warn: #d29922;
-          --danger: #f85149;
-          --radius: 10px;
+          --ok: #34d399;
+          --ok-soft: rgba(52, 211, 153, 0.14);
+          --warn: #fbbf24;
+          --warn-soft: rgba(251, 191, 36, 0.14);
+          --danger: #f87171;
+          --danger-soft: rgba(248, 113, 113, 0.15);
+          --radius: 12px;
+          --radius-sm: 8px;
           --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
           --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans JP", sans-serif;
         }
@@ -36,60 +43,145 @@ public enum WebUI {
           display: flex;
           flex-direction: column;
           height: 100vh;
+          overflow: hidden;
         }
+
+        /* Header & Tabs */
         header {
           display: flex;
           align-items: center;
           justify-content: space-between;
-          padding: 12px 18px;
-          background: var(--panel);
+          padding: 10px 18px;
+          background: var(--surface);
           border-bottom: 1px solid var(--border);
-          gap: 12px;
+          gap: 14px;
+          flex-wrap: wrap;
+        }
+        .header-left {
+          display: flex;
+          align-items: center;
+          gap: 16px;
           flex-wrap: wrap;
         }
         .brand {
           display: flex;
           align-items: center;
-          gap: 10px;
+          gap: 9px;
           font-weight: 700;
           font-size: 16px;
           letter-spacing: 0.02em;
         }
+        .brand-tag {
+          font-size: 11px;
+          font-weight: 600;
+          color: var(--accent);
+          background: var(--accent-soft);
+          border: 1px solid rgba(56, 189, 248, 0.35);
+          padding: 2px 7px;
+          border-radius: 999px;
+        }
         .dot {
-          width: 9px;
-          height: 9px;
+          width: 10px;
+          height: 10px;
           border-radius: 50%;
           background: var(--muted);
           display: inline-block;
         }
-        .dot.online { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
-        .badges {
+        .dot.ready { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+        .dot.loading { background: var(--warn); box-shadow: 0 0 8px var(--warn); animation: pulse 1.2s infinite; }
+        .dot.idle { background: var(--accent); }
+        .dot.error { background: var(--danger); }
+        @keyframes pulse {
+          0%, 100% { opacity: 1; }
+          50% { opacity: 0.35; }
+        }
+
+        nav.tabs {
           display: flex;
+          gap: 6px;
+          background: var(--bg);
+          padding: 4px;
+          border-radius: 10px;
+          border: 1px solid var(--border);
+        }
+        button.tab-btn {
+          border: none;
+          background: transparent;
+          color: var(--muted);
+          padding: 6px 14px;
+          border-radius: 7px;
+          font-size: 13px;
+          font-weight: 600;
+          cursor: pointer;
+          transition: all 0.15s ease;
+        }
+        button.tab-btn:hover:not(:disabled) { color: var(--text); background: var(--surface-2); }
+        button.tab-btn.active,
+        button.tab-btn.active:hover:not(:disabled) {
+          background: var(--accent);
+          color: #051320;
+        }
+
+        .status-strip {
+          display: flex;
+          align-items: center;
           gap: 8px;
           flex-wrap: wrap;
           font-family: var(--mono);
           font-size: 12px;
         }
-        .badge {
-          padding: 4px 8px;
-          border-radius: 6px;
-          background: var(--panel-alt);
+        .pill {
+          padding: 4px 9px;
+          border-radius: 7px;
+          background: var(--surface-2);
           border: 1px solid var(--border);
           color: var(--muted);
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
         }
-        .badge strong { color: var(--text); font-weight: 600; }
+        .pill strong { color: var(--text); font-weight: 600; }
+        .pill.ok { border-color: rgba(52, 211, 153, 0.4); background: var(--ok-soft); color: var(--ok); }
+        .pill.warn { border-color: rgba(251, 191, 36, 0.4); background: var(--warn-soft); color: var(--warn); }
+        .pill.danger { border-color: rgba(248, 113, 113, 0.4); background: var(--danger-soft); color: var(--danger); }
+
+        /* Banner for loading/errors */
+        #globalBanner {
+          display: none;
+          padding: 8px 18px;
+          font-size: 13px;
+          border-bottom: 1px solid var(--border);
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+        }
+        #globalBanner.show { display: flex; }
+        #globalBanner.info { background: var(--accent-soft); color: var(--text); }
+        #globalBanner.warn { background: var(--warn-soft); color: var(--warn); }
+        #globalBanner.error { background: var(--danger-soft); color: var(--danger); }
+
+        /* Tab Panels */
+        .tab-panel {
+          display: none;
+          flex: 1;
+          min-height: 0;
+          flex-direction: column;
+        }
+        .tab-panel.active { display: flex; }
+
+        /* Metrics bar */
         .metrics-bar {
           display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+          grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
           gap: 10px;
           padding: 10px 18px;
-          background: #11161d;
+          background: #0e141f;
           border-bottom: 1px solid var(--border);
         }
         .metric-card {
-          background: var(--panel);
+          background: var(--surface);
           border: 1px solid var(--border);
-          border-radius: var(--radius);
+          border-radius: var(--radius-sm);
           padding: 8px 12px;
         }
         .metric-label {
@@ -111,24 +203,39 @@ public enum WebUI {
           color: var(--muted);
           margin-top: 2px;
         }
+
+        /* Chat Tab */
         .workspace {
           display: grid;
-          grid-template-columns: 260px 1fr;
+          grid-template-columns: 280px 1fr;
           flex: 1;
           min-height: 0;
         }
-        @media (max-width: 820px) {
+        @media (max-width: 860px) {
           .workspace { grid-template-columns: 1fr; }
-          aside { display: none; }
+          aside.sidebar { display: none; }
         }
-        aside {
-          background: var(--panel);
+        aside.sidebar {
+          background: var(--surface);
           border-right: 1px solid var(--border);
           padding: 14px;
           overflow-y: auto;
           display: flex;
           flex-direction: column;
-          gap: 12px;
+          gap: 11px;
+        }
+        .section-title {
+          font-size: 12px;
+          font-weight: 700;
+          text-transform: uppercase;
+          letter-spacing: 0.05em;
+          color: var(--muted);
+          margin: 4px 0 2px;
+        }
+        .field-row {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          gap: 8px;
         }
         .field label {
           display: block;
@@ -141,16 +248,21 @@ public enum WebUI {
           background: var(--bg);
           color: var(--text);
           border: 1px solid var(--border);
-          border-radius: 6px;
+          border-radius: 7px;
           padding: 7px 9px;
           font-family: var(--mono);
           font-size: 12px;
         }
         .field textarea {
           font-family: var(--sans);
-          min-height: 70px;
+          min-height: 68px;
           resize: vertical;
         }
+        .field input:focus, .field select:focus, .field textarea:focus {
+          outline: none;
+          border-color: var(--accent);
+        }
+
         .chat-pane {
           display: flex;
           flex-direction: column;
@@ -159,19 +271,44 @@ public enum WebUI {
         #messages {
           flex: 1;
           overflow-y: auto;
-          padding: 18px;
+          padding: 18px 22px;
           display: flex;
           flex-direction: column;
           gap: 14px;
         }
+        .standby-card {
+          max-width: 640px;
+          margin: 24px auto;
+          background: var(--surface);
+          border: 1px solid var(--border);
+          border-radius: var(--radius);
+          padding: 22px 24px;
+          line-height: 1.65;
+        }
+        .standby-card h2 {
+          margin: 0 0 8px;
+          font-size: 18px;
+        }
+        .standby-card p {
+          margin: 0 0 14px;
+          color: var(--muted);
+          font-size: 14px;
+        }
+        .standby-actions {
+          display: flex;
+          gap: 10px;
+          flex-wrap: wrap;
+        }
+
         .msg {
-          max-width: 860px;
-          padding: 12px 15px;
+          max-width: 880px;
+          padding: 12px 16px;
           border-radius: var(--radius);
           border: 1px solid var(--border);
-          line-height: 1.6;
+          line-height: 1.65;
           white-space: pre-wrap;
           word-break: break-word;
+          font-size: 14px;
         }
         .msg.user {
           align-self: flex-end;
@@ -180,7 +317,7 @@ public enum WebUI {
         }
         .msg.assistant {
           align-self: flex-start;
-          background: var(--panel);
+          background: var(--surface);
           width: 100%;
         }
         .msg-role {
@@ -188,12 +325,14 @@ public enum WebUI {
           font-family: var(--mono);
           color: var(--muted);
           margin-bottom: 6px;
+          display: flex;
+          justify-content: space-between;
         }
         details.reasoning {
           margin-bottom: 10px;
           background: var(--bg);
           border: 1px solid var(--border);
-          border-radius: 6px;
+          border-radius: 7px;
           padding: 6px 10px;
         }
         details.reasoning summary {
@@ -210,11 +349,26 @@ public enum WebUI {
           font-family: var(--mono);
           white-space: pre-wrap;
         }
+        .tool-call-box {
+          margin-top: 8px;
+          padding: 8px 10px;
+          border-radius: 7px;
+          background: #0d1522;
+          border: 1px solid rgba(56, 189, 248, 0.35);
+          font-family: var(--mono);
+          font-size: 12px;
+        }
+        .tool-call-title {
+          color: var(--accent);
+          font-weight: 700;
+          margin-bottom: 4px;
+        }
+
         .composer {
           display: flex;
           gap: 10px;
           padding: 12px 18px;
-          background: var(--panel);
+          background: var(--surface);
           border-top: 1px solid var(--border);
         }
         #prompt {
@@ -224,191 +378,1287 @@ public enum WebUI {
           background: var(--bg);
           color: var(--text);
           border: 1px solid var(--border);
-          border-radius: 8px;
+          border-radius: 9px;
           padding: 10px 12px;
           font-family: var(--sans);
           font-size: 14px;
           resize: vertical;
         }
+
+        /* Scrollable Page Panels (Models & Settings) */
+        .page-scroll {
+          flex: 1;
+          overflow-y: auto;
+          padding: 20px 24px 36px;
+        }
+        .page-grid {
+          max-width: 1180px;
+          margin: 0 auto;
+          display: flex;
+          flex-direction: column;
+          gap: 20px;
+        }
+        .two-col {
+          display: grid;
+          grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+          gap: 18px;
+        }
+        .card {
+          background: var(--surface);
+          border: 1px solid var(--border);
+          border-radius: var(--radius);
+          padding: 18px 20px;
+        }
+        .card-header {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          margin-bottom: 12px;
+          flex-wrap: wrap;
+        }
+        .card h3 {
+          margin: 0;
+          font-size: 15px;
+          font-weight: 700;
+        }
+        .card-desc {
+          font-size: 13px;
+          color: var(--muted);
+          margin: 0 0 14px;
+          line-height: 1.55;
+        }
+
+        .model-list {
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+        }
+        .model-item {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 14px;
+          padding: 12px 14px;
+          background: var(--surface-2);
+          border: 1px solid var(--border);
+          border-radius: var(--radius-sm);
+          flex-wrap: wrap;
+        }
+        .model-item.loaded {
+          border-color: rgba(52, 211, 153, 0.55);
+          background: rgba(52, 211, 153, 0.06);
+        }
+        .model-meta {
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+          min-width: 240px;
+          flex: 1;
+        }
+        .model-title {
+          font-weight: 700;
+          font-size: 14px;
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        .tag {
+          font-family: var(--mono);
+          font-size: 11px;
+          padding: 2px 7px;
+          border-radius: 5px;
+          background: var(--surface-3);
+          color: var(--accent);
+          border: 1px solid var(--border);
+        }
+        .tag.ok { color: var(--ok); background: var(--ok-soft); border-color: rgba(52, 211, 153, 0.35); }
+        .model-path {
+          font-family: var(--mono);
+          font-size: 11px;
+          color: var(--muted);
+          word-break: break-all;
+        }
+        .item-actions {
+          display: flex;
+          gap: 8px;
+          align-items: center;
+          flex-wrap: wrap;
+        }
+
+        .inline-bar {
+          display: flex;
+          gap: 8px;
+          flex-wrap: wrap;
+          align-items: center;
+        }
+        .inline-bar input {
+          flex: 1;
+          min-width: 200px;
+          background: var(--bg);
+          color: var(--text);
+          border: 1px solid var(--border);
+          border-radius: 7px;
+          padding: 8px 10px;
+          font-family: var(--mono);
+          font-size: 12px;
+        }
+
+        .progress-track {
+          width: 100%;
+          height: 8px;
+          background: var(--bg);
+          border-radius: 999px;
+          overflow: hidden;
+          border: 1px solid var(--border);
+          margin: 6px 0;
+        }
+        .progress-fill {
+          height: 100%;
+          background: linear-gradient(90deg, var(--accent-strong), var(--ok));
+          transition: width 0.25s ease;
+        }
+
+        pre.code-box {
+          margin: 0;
+          background: var(--bg);
+          border: 1px solid var(--border);
+          border-radius: 8px;
+          padding: 12px 14px;
+          font-family: var(--mono);
+          font-size: 12px;
+          color: #dbe7f5;
+          overflow-x: auto;
+          line-height: 1.55;
+        }
+
+        /* Buttons */
         button {
           border: 1px solid var(--border);
           border-radius: 8px;
-          padding: 9px 16px;
+          padding: 8px 14px;
           font-weight: 600;
+          font-size: 13px;
           cursor: pointer;
-          background: var(--panel-alt);
+          background: var(--surface-2);
           color: var(--text);
+          transition: background 0.15s ease, border-color 0.15s ease;
+        }
+        button:hover:not(:disabled) {
+          background: var(--surface-3);
+          border-color: #3b4c6b;
         }
         button.primary {
           background: var(--accent);
-          color: #06131f;
+          color: #051320;
           border-color: transparent;
         }
+        button.primary:hover:not(:disabled) {
+          background: #58c9fa;
+        }
+        button.ok {
+          background: var(--ok-soft);
+          color: var(--ok);
+          border-color: rgba(52, 211, 153, 0.45);
+        }
         button.danger {
-          background: rgba(248, 81, 73, 0.16);
+          background: var(--danger-soft);
           color: var(--danger);
-          border-color: rgba(248, 81, 73, 0.45);
+          border-color: rgba(248, 113, 113, 0.45);
+        }
+        button.sm {
+          padding: 5px 10px;
+          font-size: 12px;
         }
         button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+        .checkbox-line {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          font-size: 13px;
+          margin-top: 6px;
+        }
+        .checkbox-line input { width: auto; }
+        .toast {
+          position: fixed;
+          right: 18px;
+          bottom: 18px;
+          background: var(--surface-2);
+          border: 1px solid var(--accent);
+          color: var(--text);
+          padding: 10px 15px;
+          border-radius: 9px;
+          font-size: 13px;
+          box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+          opacity: 0;
+          pointer-events: none;
+          transition: opacity 0.2s ease;
+          z-index: 99;
+        }
+        .toast.show { opacity: 1; }
       </style>
     </head>
     <body>
       <header>
-        <div class="brand">
-          <span id="statusDot" class="dot"></span>
-          <span>amatsubame</span>
+        <div class="header-left">
+          <div class="brand">
+            <span id="statusDot" class="dot"></span>
+            <span>amatsubame</span>
+            <span class="brand-tag">Studio</span>
+          </div>
+          <nav class="tabs" role="tablist">
+            <button class="tab-btn active" data-tab="chat" role="tab">チャット</button>
+            <button class="tab-btn" data-tab="models" role="tab">モデル管理・DL</button>
+            <button class="tab-btn" data-tab="settings" role="tab">エンジン・API / dsh</button>
+          </nav>
         </div>
-        <div class="badges">
-          <span class="badge">model: <strong id="badgeModel">-</strong></span>
-          <span class="badge">backend: <strong id="badgeBackend">-</strong></span>
-          <span class="badge">tier: <strong id="badgeTier">-</strong></span>
+        <div class="status-strip">
+          <span class="pill" id="pillStatus">状態: <strong id="badgeStatus">確認中</strong></span>
+          <span class="pill">model: <strong id="badgeModel">未読み込み</strong></span>
+          <span class="pill">backend: <strong id="badgeBackend">-</strong></span>
+          <button id="quickUnloadBtn" class="sm danger" type="button" style="display:none;">アンロード</button>
         </div>
       </header>
 
-      <section class="metrics-bar">
-        <div class="metric-card">
-          <div class="metric-label">Decode Speed</div>
-          <div class="metric-value" id="metricTPS">-- tok/s</div>
-          <div class="metric-sub" id="metricTTFT">TTFT: -- ms</div>
+      <div id="globalBanner">
+        <span id="globalBannerText"></span>
+        <button id="globalBannerClose" class="sm" type="button">閉じる</button>
+      </div>
+
+      <!-- TAB 1: CHAT -->
+      <section id="tab-chat" class="tab-panel active">
+        <div class="metrics-bar">
+          <div class="metric-card">
+            <div class="metric-label">Decode Speed</div>
+            <div class="metric-value" id="metricTPS">-- tok/s</div>
+            <div class="metric-sub" id="metricTTFT">TTFT: -- ms</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-label">MoE Expert LRU Cache</div>
+            <div class="metric-value" id="metricHitRate">Standby</div>
+            <div class="metric-sub" id="metricOffloadDetail">モデル読み込み後に表示</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-label">Paged KV &amp; Sparse Attn</div>
+            <div class="metric-value" id="metricKV">--</div>
+            <div class="metric-sub" id="metricSparse">read ratio: 100%</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-label">Memory / Requests</div>
+            <div class="metric-value" id="metricMem">--</div>
+            <div class="metric-sub" id="metricTotals">0 req · 0 tok</div>
+          </div>
         </div>
-        <div class="metric-card">
-          <div class="metric-label">MoE Expert LRU Cache</div>
-          <div class="metric-value" id="metricHitRate">Resident</div>
-          <div class="metric-sub" id="metricOffloadDetail">no offload active</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">Paged KV &amp; Sparse Attn</div>
-          <div class="metric-value" id="metricKV">--</div>
-          <div class="metric-sub" id="metricSparse">read ratio: 100%</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">Memory / Requests</div>
-          <div class="metric-value" id="metricMem">--</div>
-          <div class="metric-sub" id="metricTotals">0 req · 0 tok</div>
+
+        <div class="workspace">
+          <aside class="sidebar">
+            <div class="section-title">推論パラメータ</div>
+            <div class="field">
+              <label for="systemPrompt">System Prompt</label>
+              <textarea id="systemPrompt" placeholder="例: あなたは親切な日本語アシスタントです。"></textarea>
+            </div>
+            <div class="field">
+              <label for="reasoningEffort">Reasoning Effort (Qwen4)</label>
+              <select id="reasoningEffort">
+                <option value="high" selected>high（標準思考）</option>
+                <option value="xhigh">xhigh（深い思考）</option>
+                <option value="low">low（軽量思考）</option>
+                <option value="off">off（思考なし・高速）</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label for="maxTokens">Max Tokens</label>
+                <input id="maxTokens" type="number" value="512" min="1" max="32768" />
+              </div>
+              <div class="field">
+                <label for="temperature">Temperature</label>
+                <input id="temperature" type="number" value="0.6" min="0" max="2" step="0.05" />
+              </div>
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label for="topP">Top-P</label>
+                <input id="topP" type="number" value="0.95" min="0" max="1" step="0.01" />
+              </div>
+              <div class="field">
+                <label for="topK">Top-K</label>
+                <input id="topK" type="number" value="20" min="0" max="1000" />
+              </div>
+            </div>
+            <div class="field">
+              <label for="minP">Min-P</label>
+              <input id="minP" type="number" value="0.0" min="0" max="1" step="0.01" />
+            </div>
+            <button id="saveSamplingBtn" type="button">既定値として保存</button>
+            <button id="clearBtn" type="button">チャット履歴をクリア</button>
+          </aside>
+
+          <main class="chat-pane">
+            <div id="messages"></div>
+            <form id="chatForm" class="composer">
+              <textarea id="prompt" placeholder="メッセージを入力（Ctrl+Enter / Cmd+Enter で送信）"></textarea>
+              <button id="sendBtn" class="primary" type="submit">送信</button>
+              <button id="stopBtn" class="danger" type="button" disabled>停止</button>
+            </form>
+          </main>
         </div>
       </section>
 
-      <div class="workspace">
-        <aside>
-          <div class="field">
-            <label for="systemPrompt">System Prompt</label>
-            <textarea id="systemPrompt" placeholder="You are a helpful assistant."></textarea>
-          </div>
-          <div class="field">
-            <label for="maxTokens">Max Tokens</label>
-            <input id="maxTokens" type="number" value="256" min="1" max="8192" />
-          </div>
-          <div class="field">
-            <label for="temperature">Temperature</label>
-            <input id="temperature" type="number" value="0.6" min="0" max="2" step="0.1" />
-          </div>
-          <div class="field">
-            <label for="reasoningEffort">Reasoning Effort (Qwen4)</label>
-            <select id="reasoningEffort">
-              <option value="medium" selected>medium</option>
-              <option value="low">low</option>
-              <option value="high">high</option>
-              <option value="off">off</option>
-            </select>
-          </div>
-          <button id="clearBtn" type="button">Clear Chat</button>
-        </aside>
+      <!-- TAB 2: MODELS & DOWNLOADER -->
+      <section id="tab-models" class="tab-panel">
+        <div class="page-scroll">
+          <div class="page-grid">
+            <!-- Local Models -->
+            <div class="card">
+              <div class="card-header">
+                <h3>ローカルモデル一覧</h3>
+                <div class="item-actions">
+                  <button id="rescanModelsBtn" class="sm" type="button">再スキャン</button>
+                </div>
+              </div>
+              <p class="card-desc">
+                探索対象ディレクトリ内の GGUF / Safetensors モデルを自動検出します。ボタン 1 つで動的読み込み・切り替え・VRAM 解放ができます。
+              </p>
+              <div id="localModelsList" class="model-list">
+                <div class="model-path">読み込み中...</div>
+              </div>
+              <div style="margin-top: 14px;">
+                <div class="section-title">パスを直接指定して読み込む</div>
+                <div class="inline-bar" style="margin-top: 6px;">
+                  <input id="manualModelPath" type="text" placeholder="/mnt/data/llm-models/Qwen4-35B-A3B-UD-Q4_K_M" />
+                  <button id="manualLoadBtn" class="primary" type="button">このパスを読み込む</button>
+                </div>
+              </div>
+            </div>
 
-        <main class="chat-pane">
-          <div id="messages"></div>
-          <form id="chatForm" class="composer">
-            <textarea id="prompt" placeholder="メッセージを入力（Ctrl+Enter / Cmd+Enter で送信）"></textarea>
-            <button id="sendBtn" class="primary" type="submit">Send</button>
-            <button id="stopBtn" class="danger" type="button" disabled>Stop</button>
-          </form>
-        </main>
-      </div>
+            <!-- Active Downloads Queue -->
+            <div class="card" id="downloadsCard">
+              <div class="card-header">
+                <h3>ダウンロード状況</h3>
+                <span class="pill">保存先: <strong id="downloadDirLabel">-</strong></span>
+              </div>
+              <div id="downloadsList" class="model-list">
+                <div class="model-path">進行中または最近のダウンロードはありません。</div>
+              </div>
+            </div>
+
+            <!-- Presets & HF Search -->
+            <div class="two-col">
+              <div class="card">
+                <div class="card-header">
+                  <h3>おすすめモデル（Qwen4 プリセット）</h3>
+                </div>
+                <p class="card-desc">
+                  amatsubame で検証済みの推奨モデルです。「ファイルを表示」を押すと分割 GGUF をまとめてダウンロードできます。
+                </p>
+                <div id="presetsList" class="model-list"></div>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <h3>Hugging Face モデル検索（GGUF）</h3>
+                </div>
+                <p class="card-desc">
+                  Hugging Face Hub から GGUF リポジトリを検索し、量子化バリアント単位で直接ダウンロードできます。
+                </p>
+                <div class="inline-bar" style="margin-bottom: 10px;">
+                  <input id="hfSearchInput" type="text" value="Qwen4-35B-A3B" placeholder="キーワード（例: Qwen4, unsloth）" />
+                  <button id="hfSearchBtn" class="primary" type="button">検索</button>
+                </div>
+                <div class="field" style="margin-bottom: 10px;">
+                  <label for="hfTokenInput">Hugging Face Token（任意・限定リポジトリ用・保存されません）</label>
+                  <input id="hfTokenInput" type="password" placeholder="hf_... (通常は空欄で OK)" />
+                </div>
+                <div id="hfSearchResults" class="model-list">
+                  <div class="model-path">検索ボタンを押すか、左のおすすめプリセットを選択してください。</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- HF File Picker -->
+            <div class="card" id="hfFilesCard" style="display:none;">
+              <div class="card-header">
+                <h3 id="hfFilesTitle">リポジトリ内 GGUF ファイル</h3>
+                <button id="hfFilesCloseBtn" class="sm" type="button">閉じる</button>
+              </div>
+              <div id="hfFilesList" class="model-list"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: ENGINE, LAN API & DEEPSEEK HARNESS -->
+      <section id="tab-settings" class="tab-panel">
+        <div class="page-scroll">
+          <div class="page-grid">
+            <div class="two-col">
+              <!-- Engine Settings -->
+              <div class="card">
+                <div class="card-header">
+                  <h3>推論エンジン・オフロード設定</h3>
+                </div>
+                <p class="card-desc">
+                  設定は <code>~/.amatsubame/config.json</code> に保存され、次回モデル読み込み時から適用されます。
+                </p>
+                <div style="display:flex; flex-direction:column; gap:11px;">
+                  <div class="field-row">
+                    <div class="field">
+                      <label for="engBackend">計算バックエンド</label>
+                      <select id="engBackend">
+                        <option value="auto">auto（Vulkan 優先・自動判定）</option>
+                        <option value="vulkan">vulkan（GPU 強制）</option>
+                        <option value="cpu">cpu（CPU 参照実装）</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="engMissStrategy">MoE キャッシュミス戦略</label>
+                      <select id="engMissStrategy">
+                        <option value="hybrid-warmup">hybrid-warmup（推奨・最速）</option>
+                        <option value="dma-fallback">dma-fallback（DMA 優先）</option>
+                        <option value="hybrid">hybrid（CPU フォールバック）</option>
+                        <option value="dma">dma（全 VRAM 転送）</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="field-row">
+                    <div class="field">
+                      <label for="engOffloadSlabs">VRAM Offload Slabs（空欄=自動計算）</label>
+                      <input id="engOffloadSlabs" type="number" min="1" placeholder="自動（VRAM から最適計算）" />
+                    </div>
+                    <div class="field">
+                      <label for="engKvPrecision">KV キャッシュ精度</label>
+                      <select id="engKvPrecision">
+                        <option value="f32">f32（高精度・標準）</option>
+                        <option value="f16">f16（メモリ半減）</option>
+                        <option value="q8">q8（長文向け 1/4 圧縮）</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="field-row">
+                    <div class="field">
+                      <label for="engKvPageSize">KV ページサイズ</label>
+                      <input id="engKvPageSize" type="number" min="1" max="256" value="16" />
+                    </div>
+                    <div class="field">
+                      <label for="engDraftTokens">MTP ドラフトトークン数</label>
+                      <input id="engDraftTokens" type="number" min="1" max="8" value="3" />
+                    </div>
+                  </div>
+                  <label class="checkbox-line">
+                    <input id="engSpeculative" type="checkbox" />
+                    <span>MTP 投機的デコード設定を有効化</span>
+                  </label>
+                  <div class="field">
+                    <label for="modelsDirsInput">モデル探索ディレクトリ（1 行に 1 パス）</label>
+                    <textarea id="modelsDirsInput" rows="3"></textarea>
+                  </div>
+                  <div class="field">
+                    <label for="downloadDirInput">新規ダウンロード保存先ディレクトリ</label>
+                    <input id="downloadDirInput" type="text" />
+                  </div>
+                  <div class="item-actions" style="margin-top:4px;">
+                    <button id="saveEngineSettingsBtn" class="primary" type="button">設定を保存</button>
+                    <button id="reloadWithSettingsBtn" class="ok" type="button">この設定で現在モデルを再読み込み</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- OpenAI API & LAN Sharing -->
+              <div class="card">
+                <div class="card-header">
+                  <h3>OpenAI 互換 API・LAN 共有</h3>
+                </div>
+                <p class="card-desc">
+                  既存 CLI・OpenAI SDK・他 PC からの接続先情報です。他 PC から利用する場合は <code>amatsubame serve --host 0.0.0.0</code> で起動してください。
+                </p>
+                <div style="display:flex; flex-direction:column; gap:12px;">
+                  <div class="field">
+                    <label>OpenAI Base URL（現在接続中）</label>
+                    <div class="inline-bar">
+                      <input id="apiBaseUrlField" type="text" readonly />
+                      <button id="copyBaseUrlBtn" class="sm" type="button">コピー</button>
+                    </div>
+                  </div>
+                  <div id="lanAddressesBox" class="model-path"></div>
+                  <div>
+                    <div class="card-header" style="margin-bottom:6px;">
+                      <span class="section-title">curl 疎通テストコマンド</span>
+                      <button id="copyCurlBtn" class="sm" type="button">コピー</button>
+                    </div>
+                    <pre id="curlSnippet" class="code-box">読み込み中...</pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- DeepSeek Harness (dsh) Config -->
+            <div class="card">
+              <div class="card-header">
+                <h3>DeepSeek ハーネス（dsh）接続設定</h3>
+                <div class="item-actions">
+                  <button id="copyDshEnvBtn" class="sm" type="button">環境変数コマンドをコピー</button>
+                  <button id="copyDshYamlBtn" class="sm primary" type="button">YAML をコピー</button>
+                </div>
+              </div>
+              <p class="card-desc">
+                <code>amatsubame</code> は OpenAI ツール呼び出し（<code>tools</code> / <code>tool_calls</code> / <code>role: "tool"</code>）および <code>reasoning_content</code> のマルチターン履歴再生に完全対応しています。下記を <code>~/.dsh/settings.yaml</code> へ追記してご利用ください。
+              </p>
+              <pre id="dshYamlBox" class="code-box">読み込み中...</pre>
+              <div style="margin-top: 10px;">
+                <pre id="dshEnvBox" class="code-box">export AMATSUBAME_API_KEY=local</pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <div id="toast" class="toast"></div>
 
       <script>
         const historyMessages = [];
-        let currentModel = "qwen4";
+        let currentSession = null;
+        let currentSettings = null;
+        let localModelsCache = [];
         let activeAbort = null;
+        let lastDshConfig = null;
+        let settingsLoadedOnce = false;
 
         const el = (id) => document.getElementById(id);
-        const fmtMiB = (bytes) => (bytes / (1024 * 1024)).toFixed(1) + " MiB";
+        const fmtSize = (bytes) => {
+          if (!bytes || bytes <= 0) return "0 B";
+          const gib = bytes / (1024 * 1024 * 1024);
+          if (gib >= 1) return gib.toFixed(2) + " GiB";
+          const mib = bytes / (1024 * 1024);
+          if (mib >= 1) return mib.toFixed(1) + " MiB";
+          return (bytes / 1024).toFixed(1) + " KiB";
+        };
+        const fmtMiB = (bytes) => ((bytes || 0) / (1024 * 1024)).toFixed(1) + " MiB";
 
-        async function refreshMetrics() {
+        let toastTimer = null;
+        function showToast(msg) {
+          const t = el("toast");
+          t.textContent = msg;
+          t.classList.add("show");
+          clearTimeout(toastTimer);
+          toastTimer = setTimeout(() => t.classList.remove("show"), 2600);
+        }
+
+        function showBanner(kind, text) {
+          const b = el("globalBanner");
+          b.className = "show " + kind;
+          el("globalBannerText").textContent = text;
+        }
+        function hideBanner() {
+          el("globalBanner").className = "";
+        }
+        el("globalBannerClose").addEventListener("click", hideBanner);
+
+        function switchTab(tabName) {
+          document.querySelectorAll(".tab-btn").forEach((btn) => {
+            btn.classList.toggle("active", btn.dataset.tab === tabName);
+          });
+          document.querySelectorAll(".tab-panel").forEach((panel) => {
+            panel.classList.toggle("active", panel.id === "tab-" + tabName);
+          });
+          if (tabName === "models") {
+            refreshLocalModels();
+            refreshDownloads();
+          } else if (tabName === "settings") {
+            refreshSettings();
+            refreshDshConfig();
+          }
+        }
+        document.querySelectorAll(".tab-btn").forEach((btn) => {
+          btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+        });
+
+        async function copyText(text, label) {
           try {
-            const res = await fetch("/api/metrics", { cache: "no-store" });
-            if (!res.ok) throw new Error("HTTP " + res.status);
-            const m = await res.json();
-            currentModel = m.model || currentModel;
-            el("statusDot").classList.add("online");
-            el("badgeModel").textContent = m.model || "-";
-            el("badgeBackend").textContent = m.backend || "-";
-            el("badgeTier").textContent = m.kernel_tier || "-";
-
-            el("metricTPS").textContent = (m.last_decode_tokens_per_sec || 0).toFixed(2) + " tok/s";
-            el("metricTTFT").textContent = "TTFT: " + (m.last_ttft_ms || 0).toFixed(1) + " ms";
-
-            if (m.offload) {
-              const pct = ((m.offload.hit_rate || 0) * 100).toFixed(1);
-              el("metricHitRate").textContent = pct + "%";
-              el("metricOffloadDetail").textContent =
-                `hit ${m.offload.cache_hits} / miss ${m.offload.cache_misses} · DMA ${fmtMiB(m.offload.bytes_transferred_to_vram)}`;
-            } else {
-              el("metricHitRate").textContent = "Resident";
-              el("metricOffloadDetail").textContent = "all experts resident";
-            }
-
-            el("metricKV").textContent = `${(m.kv_precision || "f32").toUpperCase()} · ${fmtMiB(m.last_kv_cache_bytes || 0)}`;
-            if (m.sparse) {
-              const ratio = ((m.sparse.kv_read_ratio || 1) * 100).toFixed(1);
-              el("metricSparse").textContent =
-                `sparse ${m.sparse.sparse_queries} / dense ${m.sparse.dense_queries} (${ratio}%)`;
-            }
-
-            const rssText = m.host_rss_bytes ? `RSS ${fmtMiB(m.host_rss_bytes)}` : "RSS --";
-            const vramText = m.vram_bytes ? `VRAM ${fmtMiB(m.vram_bytes)}` : "CPU";
-            el("metricMem").textContent = rssText;
-            el("metricTotals").textContent =
-              `${vramText} · ${m.total_requests} req · ${m.total_completion_tokens} tok`;
+            await navigator.clipboard.writeText(text);
+            showToast(label + " をコピーしました");
           } catch (_) {
-            el("statusDot").classList.remove("online");
+            showToast("コピーに失敗しました（ブラウザ権限を確認してください）");
           }
         }
 
+        // MARK: - Status & Metrics Polling
+
+        async function refreshStatusAndMetrics() {
+          try {
+            const [stRes, mRes] = await Promise.all([
+              fetch("/api/status", { cache: "no-store" }),
+              fetch("/api/metrics", { cache: "no-store" }),
+            ]);
+            if (stRes.ok) {
+              const st = await stRes.json();
+              const prevStatus = currentSession ? currentSession.status : null;
+              currentSession = st;
+              renderSessionHeader(st);
+              if (prevStatus === "loading" && st.status === "ready") {
+                showToast("モデル読み込み完了: " + st.loaded_model_id);
+                refreshLocalModels();
+                refreshDshConfig();
+              } else if (prevStatus === "loading" && st.status === "error") {
+                showBanner("error", "モデル読み込みに失敗しました: " + (st.last_error || ""));
+              }
+            }
+            if (mRes.ok) {
+              renderMetrics(await mRes.json());
+            }
+          } catch (_) {
+            el("statusDot").className = "dot error";
+            el("badgeStatus").textContent = "切断";
+          }
+        }
+
+        function renderSessionHeader(st) {
+          const dot = el("statusDot");
+          const pill = el("pillStatus");
+          const unloadBtn = el("quickUnloadBtn");
+
+          dot.className = "dot " + (st.status || "idle");
+          pill.className = "pill";
+
+          if (st.status === "ready") {
+            pill.classList.add("ok");
+            el("badgeStatus").textContent = "稼働中";
+            el("badgeModel").textContent = st.loaded_model_id || "-";
+            el("badgeBackend").textContent = st.backend || "-";
+            unloadBtn.style.display = "inline-block";
+            hideBanner();
+          } else if (st.status === "loading") {
+            pill.classList.add("warn");
+            el("badgeStatus").textContent = "読み込み中";
+            el("badgeModel").textContent = st.loading_message || "Loading...";
+            el("badgeBackend").textContent = st.active_settings ? st.active_settings.backend : "-";
+            unloadBtn.style.display = "none";
+            showBanner("warn", st.loading_message || "モデルを読み込んでいます...");
+          } else if (st.status === "error") {
+            pill.classList.add("danger");
+            el("badgeStatus").textContent = "エラー";
+            el("badgeModel").textContent = "未読み込み";
+            el("badgeBackend").textContent = "-";
+            unloadBtn.style.display = "none";
+            if (st.last_error) showBanner("error", "エラー: " + st.last_error);
+          } else {
+            el("badgeStatus").textContent = "待機中";
+            el("badgeModel").textContent = "未読み込み";
+            el("badgeBackend").textContent = "standby";
+            unloadBtn.style.display = "none";
+          }
+
+          renderStandbyIfEmpty();
+          renderLanInfo(st);
+        }
+
+        function renderMetrics(m) {
+          el("metricTPS").textContent = (m.last_decode_tokens_per_sec || 0).toFixed(2) + " tok/s";
+          el("metricTTFT").textContent = "TTFT: " + (m.last_ttft_ms || 0).toFixed(1) + " ms";
+
+          if (!m.model) {
+            el("metricHitRate").textContent = "Standby";
+            el("metricOffloadDetail").textContent = "モデル未読み込み";
+          } else if (m.offload) {
+            const pct = ((m.offload.hit_rate || 0) * 100).toFixed(1);
+            el("metricHitRate").textContent = pct + "%";
+            el("metricOffloadDetail").textContent =
+              `hit ${m.offload.cache_hits} / miss ${m.offload.cache_misses} · DMA ${fmtMiB(m.offload.bytes_transferred_to_vram)}`;
+          } else {
+            el("metricHitRate").textContent = "Resident";
+            el("metricOffloadDetail").textContent = "all experts resident";
+          }
+
+          el("metricKV").textContent =
+            `${(m.kv_precision || "f32").toUpperCase()} · ${fmtMiB(m.last_kv_cache_bytes || 0)}`;
+          if (m.sparse) {
+            const ratio = ((m.sparse.kv_read_ratio || 1) * 100).toFixed(1);
+            el("metricSparse").textContent =
+              `sparse ${m.sparse.sparse_queries} / dense ${m.sparse.dense_queries} (${ratio}%)`;
+          }
+
+          const rssText = m.host_rss_bytes ? `RSS ${fmtMiB(m.host_rss_bytes)}` : "RSS --";
+          const vramText = m.vram_bytes ? `VRAM ${fmtMiB(m.vram_bytes)}` : "CPU";
+          el("metricMem").textContent = rssText;
+          el("metricTotals").textContent =
+            `${vramText} · ${m.total_requests} req · ${m.total_completion_tokens} tok`;
+        }
+
+        function renderStandbyIfEmpty() {
+          const box = el("messages");
+          if (historyMessages.length > 0) return;
+          if (currentSession && currentSession.status === "ready") {
+            const existing = box.querySelector(".standby-card");
+            if (existing) existing.remove();
+            return;
+          }
+          if (box.querySelector(".standby-card")) return;
+
+          const card = document.createElement("div");
+          card.className = "standby-card";
+          const firstLocal = localModelsCache[0];
+          const quickBtnHTML = firstLocal
+            ? `<button id="quickLoadFirstBtn" class="primary" type="button">検出済みモデルを読み込む（${escapeHTML(firstLocal.name)}）</button>`
+            : "";
+          card.innerHTML = `
+            <h2>amatsubame Studio へようこそ</h2>
+            <p>現在モデルは読み込まれていません。「モデル管理・DL」タブからローカルモデルを読み込むか、Hugging Face から GGUF モデルをダウンロードしてください。OpenAI 互換 API と DeepSeek ハーネス（<code>dsh</code>）もこのサーバーからそのまま利用できます。</p>
+            <div class="standby-actions">
+              ${quickBtnHTML}
+              <button id="goModelsTabBtn" class="${firstLocal ? "" : "primary"}" type="button">モデル管理・ダウンロードを開く</button>
+              <button id="goSettingsTabBtn" type="button">エンジン・dsh 設定を見る</button>
+            </div>
+          `;
+          box.innerHTML = "";
+          box.appendChild(card);
+
+          const goModels = el("goModelsTabBtn");
+          if (goModels) goModels.addEventListener("click", () => switchTab("models"));
+          const goSettings = el("goSettingsTabBtn");
+          if (goSettings) goSettings.addEventListener("click", () => switchTab("settings"));
+          const quickFirst = el("quickLoadFirstBtn");
+          if (quickFirst && firstLocal) {
+            quickFirst.addEventListener("click", () => loadModelByPath(firstLocal.path));
+          }
+        }
+
+        function escapeHTML(str) {
+          return String(str || "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;");
+        }
+
+        // MARK: - Local Models & Load/Unload
+
+        async function refreshLocalModels() {
+          try {
+            const res = await fetch("/api/models/local", { cache: "no-store" });
+            if (!res.ok) return;
+            localModelsCache = await res.json();
+            renderLocalModels(localModelsCache);
+            if (!currentSession || currentSession.status !== "ready") {
+              const existing = el("messages").querySelector(".standby-card");
+              if (existing) existing.remove();
+              renderStandbyIfEmpty();
+            }
+          } catch (_) {}
+        }
+
+        function renderLocalModels(models) {
+          const list = el("localModelsList");
+          if (!models || models.length === 0) {
+            list.innerHTML = `<div class="model-path">探索ディレクトリにモデルが見つかりませんでした。下の Hugging Face 検索からダウンロードするか、探索ディレクトリを設定してください。</div>`;
+            return;
+          }
+          list.innerHTML = "";
+          for (const m of models) {
+            const item = document.createElement("div");
+            item.className = "model-item" + (m.is_loaded ? " loaded" : "");
+            const quantTag = m.quant_hint ? `<span class="tag">${escapeHTML(m.quant_hint)}</span>` : "";
+            const loadedTag = m.is_loaded ? `<span class="tag ok">読み込み済み</span>` : "";
+            item.innerHTML = `
+              <div class="model-meta">
+                <div class="model-title">
+                  <span>${escapeHTML(m.name)}</span>
+                  ${quantTag}
+                  <span class="tag">${escapeHTML(m.format.toUpperCase())} · ${m.file_count} file · ${fmtSize(m.total_bytes)}</span>
+                  ${loadedTag}
+                </div>
+                <div class="model-path">${escapeHTML(m.path)}</div>
+              </div>
+              <div class="item-actions"></div>
+            `;
+            const actions = item.querySelector(".item-actions");
+            if (m.is_loaded) {
+              const btnChat = document.createElement("button");
+              btnChat.className = "sm primary";
+              btnChat.textContent = "チャットする";
+              btnChat.onclick = () => switchTab("chat");
+              const btnUnload = document.createElement("button");
+              btnUnload.className = "sm danger";
+              btnUnload.textContent = "アンロード";
+              btnUnload.onclick = () => unloadCurrentModel();
+              actions.appendChild(btnChat);
+              actions.appendChild(btnUnload);
+            } else {
+              const btnLoad = document.createElement("button");
+              btnLoad.className = "sm primary";
+              btnLoad.textContent = "読み込む";
+              btnLoad.disabled = currentSession && currentSession.status === "loading";
+              btnLoad.onclick = () => loadModelByPath(m.path);
+              actions.appendChild(btnLoad);
+            }
+            list.appendChild(item);
+          }
+        }
+
+        async function loadModelByPath(path, engineOverride) {
+          if (!path || !path.trim()) return;
+          try {
+            showBanner("warn", "モデル読み込みを開始しています: " + path);
+            const body = { path: path.trim() };
+            if (engineOverride) body.engine = engineOverride;
+            const res = await fetch("/api/models/load", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(body),
+            });
+            const data = await res.json();
+            if (!res.ok) {
+              const msg = (data.error && data.error.message) || ("HTTP " + res.status);
+              showBanner("error", "読み込みエラー: " + msg);
+              return;
+            }
+            currentSession = data;
+            renderSessionHeader(data);
+            showToast("モデル読み込みを開始しました");
+          } catch (err) {
+            showBanner("error", "通信エラー: " + err.message);
+          }
+        }
+
+        async function unloadCurrentModel() {
+          try {
+            const res = await fetch("/api/models/unload", { method: "POST" });
+            if (res.ok) {
+              currentSession = await res.json();
+              renderSessionHeader(currentSession);
+              refreshLocalModels();
+              refreshDshConfig();
+              showToast("モデルをアンロードしメモリを解放しました");
+            }
+          } catch (_) {}
+        }
+
+        el("quickUnloadBtn").addEventListener("click", unloadCurrentModel);
+        el("rescanModelsBtn").addEventListener("click", () => {
+          refreshLocalModels();
+          showToast("ローカルモデルを再スキャンしました");
+        });
+        el("manualLoadBtn").addEventListener("click", () => {
+          loadModelByPath(el("manualModelPath").value);
+        });
+
+        // MARK: - Presets, HF Search & Downloads
+
+        async function loadPresets() {
+          try {
+            const res = await fetch("/api/models/presets");
+            if (!res.ok) return;
+            const presets = await res.json();
+            const box = el("presetsList");
+            box.innerHTML = "";
+            for (const p of presets) {
+              const item = document.createElement("div");
+              item.className = "model-item";
+              item.innerHTML = `
+                <div class="model-meta">
+                  <div class="model-title">
+                    <span>${escapeHTML(p.title)}</span>
+                    <span class="tag">${escapeHTML(p.estimated_size_label)}</span>
+                  </div>
+                  <div class="model-path">${escapeHTML(p.description)} (${escapeHTML(p.hardware_note)})</div>
+                </div>
+                <div class="item-actions">
+                  <button class="sm primary" type="button">ファイルを表示</button>
+                </div>
+              `;
+              item.querySelector("button").addEventListener("click", () => {
+                inspectHFRepo(p.repo_id, p.quant_tag);
+              });
+              box.appendChild(item);
+            }
+          } catch (_) {}
+        }
+
+        async function searchHFModels() {
+          const q = el("hfSearchInput").value.trim() || "Qwen4";
+          const resultsBox = el("hfSearchResults");
+          resultsBox.innerHTML = `<div class="model-path">Hugging Face を検索中...</div>`;
+          try {
+            const res = await fetch("/api/models/hf/search?q=" + encodeURIComponent(q));
+            const data = await res.json();
+            if (!res.ok) {
+              resultsBox.innerHTML = `<div class="model-path">検索失敗: ${escapeHTML((data.error && data.error.message) || res.status)}</div>`;
+              return;
+            }
+            if (!data.length) {
+              resultsBox.innerHTML = `<div class="model-path">該当する GGUF リポジトリが見つかりませんでした。</div>`;
+              return;
+            }
+            resultsBox.innerHTML = "";
+            for (const repo of data) {
+              const item = document.createElement("div");
+              item.className = "model-item";
+              item.innerHTML = `
+                <div class="model-meta">
+                  <div class="model-title">${escapeHTML(repo.id)}</div>
+                  <div class="model-path">DL: ${(repo.downloads || 0).toLocaleString()} · Likes: ${repo.likes || 0}</div>
+                </div>
+                <div class="item-actions">
+                  <button class="sm" type="button">ファイル一覧</button>
+                </div>
+              `;
+              item.querySelector("button").addEventListener("click", () => inspectHFRepo(repo.id));
+              resultsBox.appendChild(item);
+            }
+          } catch (err) {
+            resultsBox.innerHTML = `<div class="model-path">通信エラー: ${escapeHTML(err.message)}</div>`;
+          }
+        }
+
+        el("hfSearchBtn").addEventListener("click", searchHFModels);
+        el("hfSearchInput").addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            searchHFModels();
+          }
+        });
+        el("hfFilesCloseBtn").addEventListener("click", () => {
+          el("hfFilesCard").style.display = "none";
+        });
+
+        async function inspectHFRepo(repoId, highlightTag) {
+          const card = el("hfFilesCard");
+          const list = el("hfFilesList");
+          el("hfFilesTitle").textContent = "GGUF ファイル一覧: " + repoId;
+          card.style.display = "block";
+          list.innerHTML = `<div class="model-path">ファイル一覧を取得中...</div>`;
+          card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+
+          try {
+            const res = await fetch("/api/models/hf/files?repo=" + encodeURIComponent(repoId));
+            const data = await res.json();
+            if (!res.ok) {
+              list.innerHTML = `<div class="model-path">取得失敗: ${escapeHTML((data.error && data.error.message) || res.status)}</div>`;
+              return;
+            }
+            const groups = data.groups || [];
+            if (!groups.length) {
+              list.innerHTML = `<div class="model-path">このリポジトリ内に GGUF ファイルが見つかりませんでした。</div>`;
+              return;
+            }
+            list.innerHTML = "";
+            // 推奨タグが一致するものを先頭へ表示
+            const sorted = [...groups].sort((a, b) => {
+              if (!highlightTag) return a.group_name.localeCompare(b.group_name);
+              const am = a.group_name.toLowerCase().includes(highlightTag.toLowerCase()) ? 0 : 1;
+              const bm = b.group_name.toLowerCase().includes(highlightTag.toLowerCase()) ? 0 : 1;
+              return am - bm || a.group_name.localeCompare(b.group_name);
+            });
+
+            for (const g of sorted) {
+              const isHighlighted = highlightTag && g.group_name.toLowerCase().includes(highlightTag.toLowerCase());
+              const item = document.createElement("div");
+              item.className = "model-item" + (isHighlighted ? " loaded" : "");
+              item.innerHTML = `
+                <div class="model-meta">
+                  <div class="model-title">
+                    <span>${escapeHTML(g.group_name)}</span>
+                    <span class="tag">${g.files.length} file · ${fmtSize(g.total_bytes)}</span>
+                    ${isHighlighted ? `<span class="tag ok">推奨</span>` : ""}
+                  </div>
+                  <div class="model-path">${escapeHTML(g.files.join(", "))}</div>
+                </div>
+                <div class="item-actions">
+                  <button class="sm primary" type="button">ダウンロード開始</button>
+                </div>
+              `;
+              item.querySelector("button").addEventListener("click", () => {
+                startModelDownload(repoId, g.files, g.group_name);
+              });
+              list.appendChild(item);
+            }
+          } catch (err) {
+            list.innerHTML = `<div class="model-path">通信エラー: ${escapeHTML(err.message)}</div>`;
+          }
+        }
+
+        async function startModelDownload(repoId, files, groupName) {
+          const token = el("hfTokenInput").value.trim() || null;
+          const repoLeaf = repoId.split("/").pop() || "model";
+          const folderName = groupName.toLowerCase().includes("qwen")
+            ? groupName
+            : `${repoLeaf}-${groupName}`;
+          try {
+            const res = await fetch("/api/models/download", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                repo_id: repoId,
+                files: files,
+                folder_name: folderName,
+                token: token,
+              }),
+            });
+            const data = await res.json();
+            if (!res.ok) {
+              showBanner("error", "ダウンロード開始エラー: " + ((data.error && data.error.message) || res.status));
+              return;
+            }
+            showToast("ダウンロードを開始しました: " + folderName);
+            refreshDownloads();
+            el("downloadsCard").scrollIntoView({ behavior: "smooth", block: "nearest" });
+          } catch (err) {
+            showBanner("error", "通信エラー: " + err.message);
+          }
+        }
+
+        async function refreshDownloads() {
+          try {
+            const res = await fetch("/api/models/downloads", { cache: "no-store" });
+            if (!res.ok) return;
+            const tasks = await res.json();
+            const list = el("downloadsList");
+            if (!tasks.length) {
+              list.innerHTML = `<div class="model-path">進行中または最近のダウンロードはありません。</div>`;
+              return;
+            }
+            list.innerHTML = "";
+            for (const t of tasks) {
+              const pct = t.total_bytes > 0
+                ? Math.min(100, (t.bytes_downloaded / t.total_bytes) * 100)
+                : (t.status === "completed" ? 100 : 0);
+              const speedMBs = ((t.speed_bytes_per_sec || 0) / (1024 * 1024)).toFixed(1);
+              const item = document.createElement("div");
+              item.className = "model-item";
+              item.innerHTML = `
+                <div class="model-meta">
+                  <div class="model-title">
+                    <span>${escapeHTML(t.repo_id)}</span>
+                    <span class="tag ${t.status === "completed" ? "ok" : ""}">${escapeHTML(t.status)}</span>
+                    <span class="tag">${t.completed_files}/${t.total_files} files</span>
+                  </div>
+                  <div class="progress-track"><div class="progress-fill" style="width:${pct.toFixed(1)}%"></div></div>
+                  <div class="model-path">
+                    ${fmtSize(t.bytes_downloaded)} / ${t.total_bytes ? fmtSize(t.total_bytes) : "?"} (${pct.toFixed(1)}%)
+                    ${t.status === "downloading" ? ` · ${speedMBs} MB/s · ${escapeHTML(t.current_file || "")}` : ""}
+                    ${t.error_message ? ` · ${escapeHTML(t.error_message)}` : ""}
+                    <br/>保存先: ${escapeHTML(t.destination_dir)}
+                  </div>
+                </div>
+                <div class="item-actions"></div>
+              `;
+              const actions = item.querySelector(".item-actions");
+              if (t.status === "downloading" || t.status === "queued") {
+                const cancelBtn = document.createElement("button");
+                cancelBtn.className = "sm danger";
+                cancelBtn.textContent = "キャンセル";
+                cancelBtn.onclick = async () => {
+                  await fetch("/api/models/download/cancel", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ id: t.id }),
+                  });
+                  refreshDownloads();
+                };
+                actions.appendChild(cancelBtn);
+              } else if (t.status === "completed") {
+                const loadBtn = document.createElement("button");
+                loadBtn.className = "sm primary";
+                loadBtn.textContent = "このモデルを読み込む";
+                loadBtn.onclick = () => loadModelByPath(t.destination_dir);
+                actions.appendChild(loadBtn);
+              }
+              list.appendChild(item);
+            }
+          } catch (_) {}
+        }
+
+        // MARK: - Settings & DeepSeek Harness
+
+        async function refreshSettings() {
+          try {
+            const res = await fetch("/api/settings", { cache: "no-store" });
+            if (!res.ok) return;
+            const s = await res.json();
+            currentSettings = s;
+
+            el("downloadDirLabel").textContent = s.download_dir || "-";
+            el("downloadDirInput").value = s.download_dir || "";
+            el("modelsDirsInput").value = (s.models_dirs || []).join("\n");
+
+            if (s.engine) {
+              el("engBackend").value = s.engine.backend || "auto";
+              el("engMissStrategy").value = s.engine.miss_strategy || "hybrid-warmup";
+              el("engOffloadSlabs").value = s.engine.offload_slabs != null ? String(s.engine.offload_slabs) : "";
+              el("engKvPrecision").value = s.engine.kv_precision || "f32";
+              el("engKvPageSize").value = String(s.engine.kv_page_size || 16);
+              el("engSpeculative").checked = Boolean(s.engine.speculative);
+              el("engDraftTokens").value = String(s.engine.draft_tokens || 3);
+            }
+
+            if (s.sampling && !settingsLoadedOnce) {
+              settingsLoadedOnce = true;
+              el("systemPrompt").value = s.sampling.system_prompt || "";
+              el("reasoningEffort").value = s.sampling.reasoning_effort || "high";
+              el("maxTokens").value = String(s.sampling.max_tokens || 512);
+              el("temperature").value = String(s.sampling.temperature ?? 0.6);
+              el("topP").value = String(s.sampling.top_p ?? 0.95);
+              el("topK").value = String(s.sampling.top_k ?? 20);
+              el("minP").value = String(s.sampling.min_p ?? 0.0);
+            }
+          } catch (_) {}
+        }
+
+        function collectSettingsFromForm() {
+          const dirs = el("modelsDirsInput").value
+            .split("\n")
+            .map((line) => line.trim())
+            .filter((line) => line.length > 0);
+          const slabsRaw = el("engOffloadSlabs").value.trim();
+          const slabs = slabsRaw ? parseInt(slabsRaw, 10) : null;
+          return {
+            models_dirs: dirs.length ? dirs : (currentSettings ? currentSettings.models_dirs : []),
+            download_dir: el("downloadDirInput").value.trim() || (dirs[0] || ""),
+            engine: {
+              backend: el("engBackend").value,
+              offload_slabs: Number.isFinite(slabs) && slabs > 0 ? slabs : null,
+              miss_strategy: el("engMissStrategy").value,
+              kv_precision: el("engKvPrecision").value,
+              kv_page_size: parseInt(el("engKvPageSize").value, 10) || 16,
+              speculative: el("engSpeculative").checked,
+              draft_tokens: parseInt(el("engDraftTokens").value, 10) || 3,
+            },
+            sampling: {
+              temperature: parseFloat(el("temperature").value) || 0,
+              top_p: parseFloat(el("topP").value) || 0.95,
+              top_k: parseInt(el("topK").value, 10) || 20,
+              min_p: parseFloat(el("minP").value) || 0,
+              max_tokens: parseInt(el("maxTokens").value, 10) || 512,
+              reasoning_effort: el("reasoningEffort").value,
+              system_prompt: el("systemPrompt").value,
+            },
+            last_loaded_model_path: currentSession ? currentSession.loaded_model_path : null,
+          };
+        }
+
+        async function saveSettings(showFeedback) {
+          const payload = collectSettingsFromForm();
+          const res = await fetch("/api/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          if (res.ok) {
+            currentSettings = await res.json();
+            el("downloadDirLabel").textContent = currentSettings.download_dir || "-";
+            if (showFeedback) showToast("設定を ~/.amatsubame/config.json に保存しました");
+            refreshLocalModels();
+            return currentSettings;
+          } else {
+            showBanner("error", "設定の保存に失敗しました");
+            return null;
+          }
+        }
+
+        el("saveEngineSettingsBtn").addEventListener("click", () => saveSettings(true));
+        el("saveSamplingBtn").addEventListener("click", () => saveSettings(true));
+        el("reloadWithSettingsBtn").addEventListener("click", async () => {
+          const saved = await saveSettings(false);
+          if (!saved) return;
+          const targetPath = (currentSession && currentSession.loaded_model_path) || saved.last_loaded_model_path;
+          if (!targetPath) {
+            showToast("現在読み込まれているモデルがありません。モデル管理タブから選択してください。");
+            return;
+          }
+          await loadModelByPath(targetPath, saved.engine);
+        });
+
+        function renderLanInfo(st) {
+          const origin = window.location.origin;
+          el("apiBaseUrlField").value = origin + "/v1";
+          const lanBox = el("lanAddressesBox");
+          const port = st.server_port || window.location.port || 8080;
+          if (st.server_host === "0.0.0.0" && st.lan_addresses && st.lan_addresses.length) {
+            lanBox.textContent = "LAN 公開中（他 PC から接続可能）: " +
+              st.lan_addresses.map((ip) => `http://${ip}:${port}/v1`).join(" , ");
+          } else if (st.lan_addresses && st.lan_addresses.length) {
+            lanBox.textContent =
+              `現在は ${st.server_host}:${port} のみ待ち受け中です。他 PC から共有する場合は --host 0.0.0.0 で起動してください（この PC の LAN IP 候補: ${st.lan_addresses.join(", ")}）`;
+          } else {
+            lanBox.textContent = `待ち受けアドレス: ${st.server_host}:${port}`;
+          }
+        }
+
+        async function refreshDshConfig() {
+          try {
+            const res = await fetch("/api/harness/dsh-config", { cache: "no-store" });
+            if (!res.ok) return;
+            const cfg = await res.json();
+            lastDshConfig = cfg;
+            el("dshYamlBox").textContent = cfg.yaml;
+            el("dshEnvBox").textContent = cfg.shell_export;
+            el("curlSnippet").textContent = cfg.curl_example;
+          } catch (_) {}
+        }
+
+        el("copyBaseUrlBtn").addEventListener("click", () => copyText(el("apiBaseUrlField").value, "Base URL"));
+        el("copyCurlBtn").addEventListener("click", () => {
+          if (lastDshConfig) copyText(lastDshConfig.curl_example, "curl コマンド");
+        });
+        el("copyDshYamlBtn").addEventListener("click", () => {
+          if (lastDshConfig) copyText(lastDshConfig.yaml, "dsh YAML");
+        });
+        el("copyDshEnvBtn").addEventListener("click", () => {
+          if (lastDshConfig) copyText(lastDshConfig.shell_export, "環境変数コマンド");
+        });
+
+        // MARK: - Chat SSE Streaming
+
         function appendMessageElement(role, initialText) {
+          const box = el("messages");
+          const standby = box.querySelector(".standby-card");
+          if (standby) standby.remove();
+
           const wrap = document.createElement("div");
           wrap.className = "msg " + role;
           const roleLabel = document.createElement("div");
           roleLabel.className = "msg-role";
-          roleLabel.textContent = role;
+          roleLabel.textContent = role === "user" ? "User" : `Assistant (${(currentSession && currentSession.loaded_model_id) || "model"})`;
           wrap.appendChild(roleLabel);
 
           let reasoningBody = null;
           let reasoningBox = null;
+          let toolCallsBox = null;
           if (role === "assistant") {
             reasoningBox = document.createElement("details");
             reasoningBox.className = "reasoning";
             reasoningBox.style.display = "none";
             const summary = document.createElement("summary");
-            summary.textContent = "Thinking (reasoning_content)";
+            summary.textContent = "思考プロセス (reasoning_content)";
             reasoningBody = document.createElement("div");
             reasoningBody.className = "reasoning-body";
             reasoningBox.appendChild(summary);
             reasoningBox.appendChild(reasoningBody);
             wrap.appendChild(reasoningBox);
+
+            toolCallsBox = document.createElement("div");
+            wrap.appendChild(toolCallsBox);
           }
 
           const contentDiv = document.createElement("div");
           contentDiv.textContent = initialText || "";
           wrap.appendChild(contentDiv);
 
-          const box = el("messages");
           box.appendChild(wrap);
           box.scrollTop = box.scrollHeight;
-          return { wrap, contentDiv, reasoningBox, reasoningBody };
+          return { wrap, contentDiv, reasoningBox, reasoningBody, toolCallsBox };
         }
 
         async function sendChat(text) {
           const trimmed = text.trim();
           if (!trimmed || activeAbort) return;
+
+          if (currentSession && currentSession.status !== "ready") {
+            showToast("先にモデルを読み込んでください");
+            switchTab("models");
+            return;
+          }
 
           appendMessageElement("user", trimmed);
           historyMessages.push({ role: "user", content: trimmed });
@@ -432,17 +1682,25 @@ public enum WebUI {
               headers: { "Content-Type": "application/json" },
               signal: activeAbort.signal,
               body: JSON.stringify({
-                model: currentModel,
+                model: (currentSession && currentSession.loaded_model_id) || "qwen4",
                 messages: payloadMessages,
                 stream: true,
-                max_tokens: parseInt(el("maxTokens").value, 10) || 256,
+                max_tokens: parseInt(el("maxTokens").value, 10) || 512,
                 temperature: parseFloat(el("temperature").value) || 0,
+                top_p: parseFloat(el("topP").value) || 0.95,
+                top_k: parseInt(el("topK").value, 10) || 20,
+                min_p: parseFloat(el("minP").value) || 0,
                 reasoning_effort: el("reasoningEffort").value,
               }),
             });
 
             if (!res.ok) {
-              ui.contentDiv.textContent = "Error: HTTP " + res.status;
+              let msg = "HTTP " + res.status;
+              try {
+                const errData = await res.json();
+                if (errData.error && errData.error.message) msg = errData.error.message;
+              } catch (_) {}
+              ui.contentDiv.textContent = "Error: " + msg;
               return;
             }
 
@@ -470,6 +1728,14 @@ public enum WebUI {
                     ui.reasoningBox.style.display = "block";
                     ui.reasoningBody.textContent = fullReasoning;
                   }
+                  if (delta.tool_calls && ui.toolCallsBox) {
+                    for (const tc of delta.tool_calls) {
+                      const card = document.createElement("div");
+                      card.className = "tool-call-box";
+                      card.innerHTML = `<div class="tool-call-title">tool_call: ${escapeHTML(tc.function && tc.function.name)}</div><div>${escapeHTML(tc.function && tc.function.arguments)}</div>`;
+                      ui.toolCallsBox.appendChild(card);
+                    }
+                  }
                   if (delta.content) {
                     fullContent += delta.content;
                     ui.contentDiv.textContent = fullContent;
@@ -478,7 +1744,11 @@ public enum WebUI {
                 }
               }
             }
-            historyMessages.push({ role: "assistant", content: fullContent });
+            historyMessages.push({
+              role: "assistant",
+              content: fullContent,
+              reasoning_content: fullReasoning || undefined,
+            });
           } catch (err) {
             if (err.name === "AbortError") {
               ui.contentDiv.textContent = fullContent + "\n[stopped]";
@@ -489,7 +1759,7 @@ public enum WebUI {
             activeAbort = null;
             el("sendBtn").disabled = false;
             el("stopBtn").disabled = true;
-            refreshMetrics();
+            refreshStatusAndMetrics();
           }
         }
 
@@ -515,10 +1785,25 @@ public enum WebUI {
         el("clearBtn").addEventListener("click", () => {
           historyMessages.length = 0;
           el("messages").textContent = "";
+          renderStandbyIfEmpty();
         });
 
-        refreshMetrics();
-        setInterval(refreshMetrics, 3000);
+        // Initial Bootstrap
+        (async function init() {
+          await Promise.all([
+            refreshSettings(),
+            refreshLocalModels(),
+            refreshStatusAndMetrics(),
+            loadPresets(),
+            refreshDshConfig(),
+          ]);
+          setInterval(() => {
+            refreshStatusAndMetrics();
+            if (el("tab-models").classList.contains("active")) {
+              refreshDownloads();
+            }
+          }, 2500);
+        })();
       </script>
     </body>
     </html>
