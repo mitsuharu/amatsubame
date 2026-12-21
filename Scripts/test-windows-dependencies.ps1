@@ -91,7 +91,10 @@ $ErrorActionPreference = 'Stop'
     } catch {
       if ($stopAt -gt $stableCommands.Count) {
         if ($_.Exception.Message -ne 'build-init') { throw }
-      } elseif ($_.Exception.Message -notlike "git $($stableCommands[$stopAt - 1])*終了コード 1*") { throw }
+      } else {
+        $escaped = [Management.Automation.WildcardPattern]::Escape("git $($stableCommands[$stopAt - 1])")
+        if ($_.Exception.Message -notlike "$escaped*終了コード 1*") { throw }
+      }
     }
     if (($calls -join '|') -ne ($stableCommands[0..($stopAt - 1)] -join '|')) {
       throw 'Stable の Git 実行順序が不正です'
