@@ -2,6 +2,20 @@
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\windows-dependencies.ps1"
 
+& {
+  function Join-Path { 'vswhere.exe' }
+  function vswhere.exe { 'C:\BuildTools' }
+  function Get-ItemPropertyValue { 'C:\Kits' }
+  function Get-ChildItem {
+    [pscustomobject]@{ Name = '10.0.26100.0'; FullName = 'C:\Kits\Include\10.0.26100.0' }
+  }
+  function Test-Path($Path) {
+    $Path -in @('vswhere.exe', 'C:\Kits\Include\10.0.26100.0\um\Windows.h',
+      'C:\Kits\Lib\10.0.26100.0\um\x64\kernel32.lib')
+  }
+  if (-not (Test-WindowsBuildTools)) { throw 'Windows SDK の絶対パスを検出できません' }
+}
+
 function Test-WindowsBuildTools { return $script:toolsReady }
 function Get-Command($Name, $CommandType, $ErrorAction) {
   if ($Name -eq 'swift.exe') { return $script:swiftReady }
