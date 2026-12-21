@@ -42,6 +42,22 @@ struct Qwen4EndToEndTests {
     var distributedCache: Qwen4Cache? = split.makeCache()
     let distributed = try split.forward(inputIds: inputIds, cache: &distributedCache)
     #expect(distributed == actualLogits)
+    let worker = CPUBackend()
+    let pipeline = try Qwen4Model(
+      config: config, from: weights, backend: CPUBackend(), layerBackends: [2: worker, 3: worker])
+    var pipelineCache: Qwen4Cache? = pipeline.makeCache()
+    let initial = try pipeline.forward(inputIds: inputIds, cache: &pipelineCache)
+    #expect(initial == actualLogits)
+    for token in [expectedNextToken, 1, 2] {
+      let result = try pipeline.forward(inputIds: [token], cache: &pipelineCache)
+      let reference = try split.forward(inputIds: [token], cache: &distributedCache)
+      #expect(result == reference)
+    }
+    var speculativeCache: Qwen4Cache?
+    let speculative = try pipeline.generateSpeculative(
+      promptTokens: inputIds, maxNewTokens: 8, finalCache: &speculativeCache)
+    let baseline = try model.generate(promptTokens: inputIds, maxNewTokens: 8)
+    #expect(speculative.tokens == baseline)
     #expect(fullCache?.processedTokens == inputIds.count)
 
     let logitsParity = GoldenParity.compare(actualLogits, expectedLogits)

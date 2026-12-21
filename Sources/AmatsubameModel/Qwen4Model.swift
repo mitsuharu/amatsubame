@@ -9,6 +9,7 @@ public enum Qwen4AttentionBlock: Sendable {
 }
 
 public struct Qwen4DecoderLayer: Sendable {
+  public let backend: any ComputeBackend
   fileprivate let secondary: (any ComputeBackend)?
   public let layerIndex: Int
   public let ple: Qwen4PLELayer?
@@ -25,6 +26,7 @@ public struct Qwen4DecoderLayer: Sendable {
     secondary: (any ComputeBackend)? = nil,
     moeOffloadContext: MoEOffloadContext? = nil
   ) throws {
+    self.backend = backend
     self.secondary = secondary
     self.layerIndex = layerIndex
     let prefix = "model.language_model.layers.\(layerIndex)"
@@ -187,6 +189,7 @@ public struct Qwen4Model: Sendable {
     from store: any WeightStore,
     backend: any ComputeBackend,
     secondaryMoEBackends: [Int: any ComputeBackend] = [:],
+    layerBackends: [Int: any ComputeBackend] = [:],
     moeOffloadContext: MoEOffloadContext? = nil
   ) throws {
     try config.validate()
@@ -228,25 +231,28 @@ public struct Qwen4Model: Sendable {
     var loadedLayers: [Qwen4DecoderLayer] = []
     loadedLayers.reserveCapacity(config.numHiddenLayers)
     for layerIndex in 0..<config.numHiddenLayers {
+      let owner = layerBackends[layerIndex] ?? backend
       loadedLayers.append(
         try Qwen4DecoderLayer(
           config: config,
           layerIndex: layerIndex,
           from: store,
-          onto: backend,
+          onto: owner,
           secondary: secondaryMoEBackends[layerIndex],
-          moeOffloadContext: moeOffloadContext
+          moeOffloadContext: (owner as AnyObject) === (backend as AnyObject)
+            ? moeOffloadContext : nil
         )
       )
     }
     self.layers = loadedLayers
 
+    let outputBackend = loadedLayers.last?.backend ?? backend
     self.finalMixer = try HyperConnection(
       config: config,
       prefix: "model.language_model.hyper_connection_mixer",
       useCombine: false,
       from: store,
-      onto: backend
+      onto: outputBackend
     )
 
     self.lmHead = try WeightLoader.loadMatrix(
@@ -254,7 +260,7 @@ public struct Qwen4Model: Sendable {
       outFeatures: config.vocabSize,
       inFeatures: config.hiddenSize,
       from: store,
-      onto: backend
+      onto: outputBackend
     )
 
     if let mtpConfig = config.mtp, Qwen4MTPModule.hasWeights(in: store) {
@@ -301,21 +307,30 @@ public struct Qwen4Model: Sendable {
       }
     }
 
-    let deviceStateBox: DeltaNetDeviceStateBox? =
-      backend.capabilities.vramBytes > 0
-      ? DeltaNetDeviceStateBox(backend: backend)
-      : nil
-    let deviceKVBox: AttentionDeviceKVBox? =
-      backend.capabilities.vramBytes > 0
-      ? AttentionDeviceKVBox(backend: backend)
-      : nil
+    var stateBoxes: [ObjectIdentifier: DeltaNetDeviceStateBox] = [:]
+    var kvBoxes: [ObjectIdentifier: AttentionDeviceKVBox] = [:]
+    var states: [Int: DeltaNetDeviceStateBox] = [:]
+    var kv: [Int: AttentionDeviceKVBox] = [:]
+    for layer in layers where layer.backend.capabilities.vramBytes > 0 {
+      let key = ObjectIdentifier(layer.backend as AnyObject)
+      switch layer.attention {
+      case .linear:
+        let box = stateBoxes[key] ?? DeltaNetDeviceStateBox(backend: layer.backend)
+        stateBoxes[key] = box
+        states[layer.layerIndex] = box
+      case .full:
+        let box = kvBoxes[key] ?? AttentionDeviceKVBox(backend: layer.backend)
+        kvBoxes[key] = box
+        kv[layer.layerIndex] = box
+      }
+    }
 
     return Qwen4Cache(
       kvCaches: kvCaches,
       deltaNetStates: deltaStates,
       pleStates: pleStates,
-      deltaNetDeviceStates: deviceStateBox,
-      attentionDeviceKV: deviceKVBox
+      states: states,
+      kv: kv
     )
   }
 
@@ -358,7 +373,7 @@ public struct Qwen4Model: Sendable {
     let phase = (cache?.processedTokens ?? 0) == 0 ? "prefill" : "decode"
     var deviceSamples: [(any ComputeBackend, BackendProfileCounters)] = []
     if profile {
-      for gpu in [backend] + layers.compactMap(\.secondary) {
+      for gpu in [backend] + layers.map(\.backend) + layers.compactMap(\.secondary) {
         if !deviceSamples.contains(where: { ($0.0 as AnyObject) === (gpu as AnyObject) }) {
           deviceSamples.append((gpu, gpu.readProfileCounters()))
         }
@@ -383,10 +398,19 @@ public struct Qwen4Model: Sendable {
       hcCount: config.hcCount,
       backend: backend
     )
-    defer { backend.release(hiddenStates.buffer) }
+    var owner = backend
+    defer { owner.release(hiddenStates.buffer) }
 
     // 2. N 層デコーダループ
     for layer in layers {
+      let backend = layer.backend
+      if (owner as AnyObject) !== (backend as AnyObject) {
+        let next = try backend.uploadFloat32(
+          owner.downloadFloat32(hiddenStates), shape: hiddenStates.shape)
+        owner.release(hiddenStates.buffer)
+        hiddenStates = next
+        owner = backend
+      }
       if let ple = layer.ple {
         let s = profile ? BackendProfileCounters.seconds : 0.0
         var pleState = cache?.pleStates[layer.layerIndex]
@@ -437,7 +461,7 @@ public struct Qwen4Model: Sendable {
           hiddenStates: attnMix.mixedInput,
           state: &deltaState,
           stepCheckpoints: &deltaCheckpoints,
-          deviceStateBox: cache?.deltaNetDeviceStates,
+          deviceStateBox: cache?.deltaNetDeviceStatesByLayer[layer.layerIndex],
           backend: backend
         )
         if let updated = deltaState {
@@ -454,7 +478,7 @@ public struct Qwen4Model: Sendable {
         attnOut = try sparseAttn.forward(
           hiddenStates: attnMix.mixedInput,
           cache: &kvCache,
-          deviceKVBox: cache?.attentionDeviceKV,
+          deviceKVBox: cache?.attentionDeviceKVByLayer[layer.layerIndex],
           backend: backend
         )
         if let updated = kvCache {
@@ -530,6 +554,7 @@ public struct Qwen4Model: Sendable {
     }
 
     let sLM = profile ? BackendProfileCounters.seconds : 0.0
+    let backend = owner
     let finalMix = try finalMixer.mix(hyperInput: finalInput, backend: backend)
     defer { backend.release(finalMix.mixedInput.buffer) }
 

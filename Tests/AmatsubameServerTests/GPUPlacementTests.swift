@@ -43,7 +43,16 @@ struct GPUPlacementTests {
     let both = try #require(plan(20_000_000_000))
     #expect(both.secondaryLayers.count == 1)
     #expect(both.secondaryLayers.first?.gpu.index == 0)
-    #expect(both.secondaryLayers.first?.layers == 11..<20)
+    #expect(both.secondaryLayers.first?.layers == 12..<20)
+    #expect(both.fullyResident)
+    #expect(both.stages.flatMap(\.layers) == Array(0..<20))
+    #expect(both.stages.first?.layers == 0..<12)
+    let spill = try #require(
+      GPUPlacement(
+        devices: devices, selected: nil, layerCount: 24, expertBytes: 24_000_000_000,
+        maxLayerBytes: 1_000_000_000))
+    #expect(spill.stages.map(\.usesOffload) == [true, false])
+    #expect(spill.stages.map(\.layers) == [0..<16, 16..<24])
     let selected = try #require(plan(20_000_000_000, ["a"]))
     #expect(selected.primary.index == 0)
     #expect(selected.secondaryLayers.isEmpty)

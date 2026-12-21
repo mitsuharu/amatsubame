@@ -467,8 +467,10 @@ public struct Qwen4Cache: Sendable {
   public var kvCaches: [Int: LayerKVCache]
   public var deltaNetStates: [Int: GatedDeltaNetState]
   public var pleStates: [Int: PLEState]
-  public let deltaNetDeviceStates: DeltaNetDeviceStateBox?
-  public let attentionDeviceKV: AttentionDeviceKVBox?
+  public let deltaNetDeviceStatesByLayer: [Int: DeltaNetDeviceStateBox]
+  public let attentionDeviceKVByLayer: [Int: AttentionDeviceKVBox]
+  private let uniqueDeltaNetBoxes: [DeltaNetDeviceStateBox]
+  private let uniqueAttentionKVBoxes: [AttentionDeviceKVBox]
   public private(set) var processedTokens: Int
 
   public init(
@@ -476,19 +478,28 @@ public struct Qwen4Cache: Sendable {
     deltaNetStates: [Int: GatedDeltaNetState],
     pleStates: [Int: PLEState],
     deltaNetDeviceStates: DeltaNetDeviceStateBox? = nil,
-    attentionDeviceKV: AttentionDeviceKVBox? = nil
+    attentionDeviceKV: AttentionDeviceKVBox? = nil,
+    states: [Int: DeltaNetDeviceStateBox] = [:], kv: [Int: AttentionDeviceKVBox] = [:]
   ) {
     self.kvCaches = kvCaches
     self.deltaNetStates = deltaNetStates
     self.pleStates = pleStates
-    self.deltaNetDeviceStates = deltaNetDeviceStates
-    self.attentionDeviceKV = attentionDeviceKV
+    deltaNetDeviceStatesByLayer =
+      deltaNetDeviceStates.map { box in deltaNetStates.mapValues { _ in box } } ?? states
+    attentionDeviceKVByLayer =
+      attentionDeviceKV.map { box in kvCaches.mapValues { _ in box } } ?? kv
+    uniqueDeltaNetBoxes = Dictionary(
+      grouping: deltaNetDeviceStatesByLayer.values, by: ObjectIdentifier.init
+    ).values.compactMap(\.first)
+    uniqueAttentionKVBoxes = Dictionary(
+      grouping: attentionDeviceKVByLayer.values, by: ObjectIdentifier.init
+    ).values.compactMap(\.first)
     self.processedTokens = 0
   }
 
   public mutating func syncDeviceStatesToHost() throws {
-    if let box = deltaNetDeviceStates {
-      for key in deltaNetStates.keys {
+    for key in deltaNetStates.keys {
+      if let box = deltaNetDeviceStatesByLayer[key] {
         if var hostState = deltaNetStates[key] {
           try box.syncLayerToHost(layerIndex: key, into: &hostState)
           deltaNetStates[key] = hostState
@@ -499,7 +510,7 @@ public struct Qwen4Cache: Sendable {
 
   public var totalKVCacheBytes: Int {
     let hostBytes = kvCaches.values.reduce(0) { $0 + $1.activeStorageBytes }
-    let deviceBytes = attentionDeviceKV?.activeBytes ?? 0
+    let deviceBytes = uniqueAttentionKVBoxes.reduce(0) { $0 + $1.activeBytes }
     return hostBytes + deviceBytes
   }
 
@@ -526,22 +537,21 @@ public struct Qwen4Cache: Sendable {
       )
     }
     for key in kvCaches.keys {
-      if attentionDeviceKV?.hasLayer(key) == true {
+      if attentionDeviceKVByLayer[key]?.hasLayer(key) == true {
         continue
       }
       try kvCaches[key]?.truncate(to: newProcessedTokens)
     }
-    self.attentionDeviceKV?.truncateAll(to: newProcessedTokens)
+    for box in uniqueAttentionKVBoxes { box.truncateAll(to: newProcessedTokens) }
     if let snapshotIndex,
-      let restoredOnDevice = try self.deltaNetDeviceStates?.restoreAllFromSnapshot(
-        slotIndex: snapshotIndex
-      ),
-      restoredOnDevice
+      !uniqueDeltaNetBoxes.isEmpty,
+      try uniqueDeltaNetBoxes.allSatisfy({ try $0.restoreAllFromSnapshot(slotIndex: snapshotIndex) }
+      )
     {
       // GPU 常駐 GDN 状態は GPU->GPU スナップショットコピーで復元済み（ホスト往復ゼロ）。
     } else {
       self.deltaNetStates = snapshot.deltaNetStates
-      self.deltaNetDeviceStates?.clear()
+      for box in uniqueDeltaNetBoxes { box.clear() }
     }
     self.pleStates = snapshot.pleStates
     self.processedTokens = newProcessedTokens
@@ -551,11 +561,11 @@ public struct Qwen4Cache: Sendable {
     for key in kvCaches.keys {
       kvCaches[key]?.reset()
     }
-    attentionDeviceKV?.clear()
+    for box in uniqueAttentionKVBoxes { box.clear() }
     for key in deltaNetStates.keys {
       deltaNetStates[key]?.reset()
     }
-    deltaNetDeviceStates?.clear()
+    for box in uniqueDeltaNetBoxes { box.clear() }
     for key in pleStates.keys {
       pleStates[key]?.reset()
     }

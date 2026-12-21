@@ -322,14 +322,18 @@ struct VulkanQwen4ParityTests {
     let cpuLogits = try cpuModel.forward(inputIds: inputIds, cache: &cpuCache)
     let gpuLogits = try gpuModel.forward(inputIds: inputIds, cache: &gpuCache)
 
-    // 物理 GPU が複数ある実機では、指定された 2 台間で活性値を往復させる。
-    if let ids = ProcessInfo.processInfo.environment["AMATSUBAME_TEST_GPU_UUIDS"] {
-      let pair = ids.split(separator: ",").map(String.init)
-      try #require(pair.count == 2 && pair[0] != pair[1])
-      let primary = try VulkanBackend(preference: .deviceUUID(pair[0]))
-      let secondary = try VulkanBackend(preference: .deviceUUID(pair[1]))
+    // CI でも別々の論理デバイスを使い、バッファの所有権を検証する。
+    do {
+      let pair =
+        ProcessInfo.processInfo.environment["AMATSUBAME_TEST_GPU_UUIDS"]?.split(separator: ",").map(
+          String.init) ?? []
+      try #require(pair.isEmpty || (pair.count == 2 && pair[0] != pair[1]))
+      let primary = try VulkanBackend(preference: pair.isEmpty ? .automatic : .deviceUUID(pair[0]))
+      let secondary = try VulkanBackend(
+        preference: pair.isEmpty ? .automatic : .deviceUUID(pair[1]))
       let split = try Qwen4Model(
-        config: config, from: modelStore, backend: primary, secondaryMoEBackends: [1: secondary])
+        config: config, from: modelStore, backend: primary,
+        layerBackends: [2: secondary, 3: secondary])
       var splitCache: Qwen4Cache? = split.makeCache()
       let splitLogits = try split.forward(inputIds: inputIds, cache: &splitCache)
       #expect(maxAbsError(splitLogits, goldenLogits) < 1e-4)
@@ -338,6 +342,10 @@ struct VulkanQwen4ParityTests {
       let reference = try gpuModel.forward(inputIds: [goldenNextToken], cache: &referenceCache)
       let decoded = try split.forward(inputIds: [goldenNextToken], cache: &splitCache)
       #expect(maxAbsError(decoded, reference) < 1e-4)
+      try splitCache?.syncDeviceStatesToHost()
+      splitCache?.reset()
+      let again = try split.forward(inputIds: inputIds, cache: &splitCache)
+      #expect(maxAbsError(again, goldenLogits) < 1e-4)
     }
 
     let cpuVsGpuErr = maxAbsError(cpuLogits, gpuLogits)
