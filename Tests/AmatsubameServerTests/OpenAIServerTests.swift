@@ -1082,30 +1082,76 @@ struct OpenAIServerTests {
   }
 
   private final class MockUpdateTransport: AppUpdateTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var lastCheckedChannel: UpdateChannel?
+    private(set) var lastRunChannel: UpdateChannel?
+    private(set) var lastRunTargetRef: String?
+
     func resolveInstallRepoRoot() -> String? { "/tmp/mock-amatsubame" }
     func readCurrentCommit(repoRoot: String) -> String? { "abc1234" }
-    func checkForUpdate(repoRoot: String?) -> UpdateCheckResult {
-      UpdateCheckResult(
+    func checkForUpdate(repoRoot: String?, channel: UpdateChannel) -> UpdateCheckResult {
+      lock.lock()
+      lastCheckedChannel = channel
+      lock.unlock()
+      if channel == .nightly {
+        return UpdateCheckResult(
+          channel: .nightly,
+          currentVersion: AmatsubameInfo.version,
+          currentCommit: "abc1234",
+          latestReleaseTag: "v0.2.0",
+          latestCommit: "fed9876",
+          targetRef: nil,
+          updateAvailable: true,
+          statusMessage: "Nightly 更新があります。origin/main (fed9876) をインストールできます。"
+        )
+      }
+      return UpdateCheckResult(
+        channel: .stable,
         currentVersion: AmatsubameInfo.version,
         currentCommit: "abc1234",
         latestReleaseTag: "v0.2.0",
         latestCommit: "def5678",
+        targetRef: "v0.2.0",
         updateAvailable: true,
-        statusMessage: "新しいリリース v0.2.0 が利用可能です。"
+        statusMessage: "新しい安定版リリース v0.2.0 (def5678) をインストールできます。"
       )
     }
-    func runUpdate(repoRoot: String) -> (exitCode: Int32, log: String) {
-      (0, "Updated successfully to def5678\n")
+    func runUpdate(repoRoot: String, channel: UpdateChannel, targetRef: String?) -> (
+      exitCode: Int32, log: String
+    ) {
+      lock.lock()
+      lastRunChannel = channel
+      lastRunTargetRef = targetRef
+      lock.unlock()
+      return (0, "Updated successfully (\(channel.rawValue) \(targetRef ?? "main"))\n")
     }
   }
 
-  @Test("About info (v0.1.0), update check, and self-update endpoints work cleanly")
+  @Test(
+    "About info (v0.1.0), update channels (stable/nightly), and self-update endpoints work cleanly")
   func testAboutAndUpdateEndpoints() throws {
     #expect(AmatsubameInfo.version == "0.1.0")
     #expect(DefaultAppUpdateTransport.compareSemVer("0.2.0", "0.1.0") > 0)
     #expect(DefaultAppUpdateTransport.compareSemVer("0.1.0", "0.1.0") == 0)
+    #expect(DefaultAppUpdateTransport.isValidReleaseTag("v0.1.0"))
+    #expect(!DefaultAppUpdateTransport.isValidReleaseTag("v0.2.0-rc.1"))
+    #expect(!DefaultAppUpdateTransport.isValidReleaseTag("main"))
+    #expect(
+      DefaultAppUpdateTransport.selectLatestStableTag(from: [
+        "v0.1.0", "v0.10.0", "v0.2.0", "v1.0.0-beta.1", "invalid",
+      ]) == "v0.10.0"
+    )
+    #expect(UpdateChannel(parsing: "STABLE") == .stable)
+    #expect(UpdateChannel(parsing: "nightly") == .nightly)
+    #expect(UpdateChannel(parsing: "unknown") == nil)
 
-    let updater = AppUpdateManager(transport: MockUpdateTransport())
+    // 旧形式の config.json（update_channel なし）が既定値 .stable でデコードできることを検証する。
+    let legacyJSON = Data(#"{"models_dirs":["/tmp/models"],"download_dir":"/tmp/models"}"#.utf8)
+    let legacyDecoded = try JSONDecoder().decode(AppSettings.self, from: legacyJSON)
+    #expect(legacyDecoded.updateChannel == .stable)
+
+    let transport = MockUpdateTransport()
+    let updater = AppUpdateManager(transport: transport)
     let router = OpenAIRouter(engine: MockChatEngine(), updateManager: updater)
 
     func invoke(_ req: HTTPRequest) -> (String, Data) {
@@ -1124,18 +1170,39 @@ struct OpenAIServerTests {
     #expect(about.repositoryURL == "https://github.com/mitsuharu/amatsubame")
     #expect(about.currentCommit == "abc1234")
     #expect(about.canSelfUpdate == true)
+    #expect(about.updateChannel == .stable)
 
     let (chkHead, chkBody) = invoke(HTTPRequest(method: "GET", path: "/api/update/check"))
     #expect(chkHead.contains("200 OK"))
     let check = try JSONDecoder().decode(UpdateCheckResult.self, from: chkBody)
+    #expect(check.channel == .stable)
     #expect(check.updateAvailable == true)
     #expect(check.latestReleaseTag == "v0.2.0")
+    #expect(check.targetRef == "v0.2.0")
+    #expect(transport.lastCheckedChannel == .stable)
 
-    let (runHead, runBody) = invoke(HTTPRequest(method: "POST", path: "/api/update/run?sync=1"))
+    let (nightlyHead, nightlyBody) = invoke(
+      HTTPRequest(method: "GET", path: "/api/update/check?channel=nightly")
+    )
+    #expect(nightlyHead.contains("200 OK"))
+    let nightlyCheck = try JSONDecoder().decode(UpdateCheckResult.self, from: nightlyBody)
+    #expect(nightlyCheck.channel == .nightly)
+    #expect(nightlyCheck.latestCommit == "fed9876")
+    #expect(transport.lastCheckedChannel == .nightly)
+
+    let (badHead, _) = invoke(HTTPRequest(method: "GET", path: "/api/update/check?channel=canary"))
+    #expect(badHead.contains("400 Bad Request"))
+
+    let runPayload = Data(#"{"channel":"stable","target_ref":"v0.2.0"}"#.utf8)
+    let (runHead, runBody) = invoke(
+      HTTPRequest(method: "POST", path: "/api/update/run?sync=1", body: runPayload)
+    )
     #expect(runHead.contains("200 OK"))
     let job = try JSONDecoder().decode(UpdateJobState.self, from: runBody)
     #expect(job.status == "succeeded")
     #expect(job.exitCode == 0)
-    #expect(job.log.contains("Updated successfully"))
+    #expect(job.log.contains("Updated successfully (stable v0.2.0)"))
+    #expect(transport.lastRunChannel == .stable)
+    #expect(transport.lastRunTargetRef == "v0.2.0")
   }
 }

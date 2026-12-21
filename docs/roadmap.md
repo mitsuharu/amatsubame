@@ -126,17 +126,8 @@ Windows 実機検証および PR #39〜#49 のコードレビューで洗い出�
 | **非 NVIDIA GPU 向けの列挙拡張（将来）** | 未着手 | `Sources/AmatsubameServer/GPUPlacement.swift`, `Sources/AmatsubameVulkan/VulkanDevice.swift` | `nvidia-smi` に依存しないよう、Vulkan の物理デバイス列挙から直接 UUID / VRAM 容量を取得するフォールバック経路を用意する |
 
 #### アップデートチャネル設計（`stable` リリース版 / `nightly` `main` 追従）
-現状の自己更新は常に `origin/main` を `git pull` する挙動のため、安定運用後はリリース版のみを取得し、開発版を試したい場合だけ `main` へ切り替えられる 2 チャネル制を導入します（推奨モデル: 標準/軽量）。
-
-- **設定と切替 UI / CLI**:
-  - `~/.amatsubame/config.json`（または `install.json`）に `update_channel: "stable" | "nightly"` を永続化。
-  - Studio の「設定」タブにチャネル選択（`Stable（リリース版）` / `Nightly（main 最新）`）を追加し、CLI も `amatsubame update --channel stable|nightly` に対応。
-- **`stable` チャネル（安定版・既定目標）**:
-  - GitHub Releases API（`/releases/latest`、プレリリース除外）で最新タグ（`vX.Y.Z`）を取得し、`AmatsubameInfo.version` と SemVer 比較。
-  - 短期は該当タグをチェックアウトしてソースビルド・配置し、中期は GitHub Actions で生成する Linux / Windows プリビルドバイナリ（`.tar.gz` / `.zip` + SHA-256）を直接差し替えて Swift 未導入環境でも更新可能にする。
-- **`nightly` チャネル（開発版）**:
-  - PR #49 の `amatsubame.commit` + `origin/main` 比較をそのまま活用し、最新コミットを追従する。
-- **共通の安全機構**: チャネル切替時も `windows-replace.ps1` のステージング＋ロールバック機構を共通利用し、起動失敗時は旧バイナリへ自動復旧する。
+- **実装済み（ソースビルド方式）**: `~/.amatsubame/config.json`（`update_channel`）および `install.json` へのチャネル永続化、Studio「設定」タブでの `Stable` / `Nightly` 切替 UI、`amatsubame update --channel stable|nightly [--ref vX.Y.Z]`、`Scripts/install.sh` / `Scripts/install.ps1` / `Scripts/windows-self-update.ps1` のチャネル対応（`stable` = 安定版 SemVer タグの detached HEAD チェックアウト、`nightly` = `origin/main` 追従、Windows ロールバック共通利用）。
+- **今後の拡張（中期）**: GitHub Actions で生成する Linux / Windows プリビルドバイナリ（`.tar.gz` / `.zip` + SHA-256）を `stable` チャネルで直接差し替えられるようにし、Swift 未導入環境でも更新可能にする。
 
 #### その他の優先度 A 項目
 1. **プレフィックス KV / SSM キャッシュ再利用（Prompt Caching）**: OpenCode / `dsh` 等のエージェント運用では毎ターン長いシステムプロンプト＋ツール定義＋会話履歴の先頭が一致するため、共通プレフィックスの KV ページと GatedDeltaNet 再帰状態をスナップショット再利用すれば 2 ターン目以降の TTFT を数分の 1 へ短縮可能。

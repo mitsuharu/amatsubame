@@ -89,6 +89,23 @@ public struct DefaultSamplingSettings: Sendable, Codable, Equatable {
   }
 }
 
+// アップデートチャネル（安定版リリース / main 追従開発版）。
+public enum UpdateChannel: String, Sendable, Codable, Equatable, CaseIterable {
+  case stable
+  case nightly
+
+  public init?(parsing raw: String) {
+    switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "stable", "release":
+      self = .stable
+    case "nightly", "main":
+      self = .nightly
+    default:
+      return nil
+    }
+  }
+}
+
 // ~/.amatsubame/config.json に永続化するアプリ全体設定。
 public struct AppSettings: Sendable, Codable, Equatable {
   public var modelsDirs: [String]
@@ -96,6 +113,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
   public var engine: EngineLoadSettings
   public var sampling: DefaultSamplingSettings
   public var lastLoadedModelPath: String?
+  public var updateChannel: UpdateChannel
 
   enum CodingKeys: String, CodingKey {
     case modelsDirs = "models_dirs"
@@ -103,6 +121,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
     case engine
     case sampling
     case lastLoadedModelPath = "last_loaded_model_path"
+    case updateChannel = "update_channel"
   }
 
   public init(
@@ -110,7 +129,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
     downloadDir: String? = nil,
     engine: EngineLoadSettings = EngineLoadSettings(),
     sampling: DefaultSamplingSettings = DefaultSamplingSettings(),
-    lastLoadedModelPath: String? = nil
+    lastLoadedModelPath: String? = nil,
+    updateChannel: UpdateChannel = .stable
   ) {
     let cleaned = Self.deduplicatePaths(modelsDirs)
     let fallbackDir = Self.defaultUserModelsDir()
@@ -123,6 +143,33 @@ public struct AppSettings: Sendable, Codable, Equatable {
     self.engine = engine
     self.sampling = sampling
     self.lastLoadedModelPath = lastLoadedModelPath
+    self.updateChannel = updateChannel
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    let fallbackDirs = Self.defaultModelsDirs()
+    let rawDirs = try container.decodeIfPresent([String].self, forKey: .modelsDirs) ?? fallbackDirs
+    let cleaned = Self.deduplicatePaths(rawDirs)
+    let resolvedDirs = cleaned.isEmpty ? [Self.defaultUserModelsDir()] : cleaned
+    self.modelsDirs = resolvedDirs
+    if let dl = try container.decodeIfPresent(String.self, forKey: .downloadDir),
+      !dl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    {
+      self.downloadDir = dl
+    } else {
+      self.downloadDir = resolvedDirs.first ?? Self.defaultUserModelsDir()
+    }
+    self.engine =
+      try container.decodeIfPresent(EngineLoadSettings.self, forKey: .engine)
+      ?? EngineLoadSettings()
+    self.sampling =
+      try container.decodeIfPresent(DefaultSamplingSettings.self, forKey: .sampling)
+      ?? DefaultSamplingSettings()
+    self.lastLoadedModelPath = try container.decodeIfPresent(
+      String.self, forKey: .lastLoadedModelPath)
+    self.updateChannel =
+      try container.decodeIfPresent(UpdateChannel.self, forKey: .updateChannel) ?? .stable
   }
 
   public static func defaultConfigURL() -> URL {

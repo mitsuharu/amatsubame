@@ -1384,12 +1384,19 @@ public enum WebUI {
                   <span class="pill" id="updateStatusPill">状態: <strong id="updateStatusText">未確認</strong></span>
                 </div>
                 <p class="card-desc">
-                  GitHub リポジトリ（Releases / <code>origin/main</code>）の最新状態を確認し、ワンクリックでソース取得・リリース再ビルド・再配置を実行できます。
+                  アップデートチャネル（<strong>Stable</strong> = GitHub Releases 安定版 / <strong>Nightly</strong> = <code>origin/main</code> 最新開発版）を選び、ワンクリックでソース取得・リリース再ビルド・再配置を実行できます。
                 </p>
                 <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;">
+                  <div class="field" style="max-width:340px;">
+                    <label for="updateChannelSelect">アップデートチャネル</label>
+                    <select id="updateChannelSelect">
+                      <option value="stable">Stable（安定版リリース）</option>
+                      <option value="nightly">Nightly（main 最新開発版）</option>
+                    </select>
+                  </div>
                   <div class="model-path">現在バージョン: <strong id="aboutCurrentVersion">v0.1.0</strong> <span id="aboutCommitLabel"></span></div>
                   <div class="model-path">インストール元リポジトリ: <code id="aboutRepoRoot">-</code></div>
-                  <div class="model-path" id="updateMessageLine">「更新を確認」を押すと GitHub の最新バージョンをチェックします。</div>
+                  <div class="model-path" id="updateMessageLine">「更新を確認」を押すと選択中のチャネルの最新バージョンをチェックします。</div>
                 </div>
                 <div class="item-actions">
                   <button id="checkUpdateBtn" class="primary" type="button">更新を確認</button>
@@ -2045,6 +2052,9 @@ public enum WebUI {
             el("downloadDirLabel").textContent = s.download_dir || "-";
             el("downloadDirInput").value = s.download_dir || "";
             el("modelsDirsInput").value = (s.models_dirs || []).join("\n");
+            if (el("updateChannelSelect")) {
+              el("updateChannelSelect").value = s.update_channel || "stable";
+            }
 
             if (s.engine) {
               el("engBackend").value = s.engine.backend || "auto";
@@ -2104,6 +2114,7 @@ public enum WebUI {
               system_prompt: el("systemPrompt").value,
             },
             last_loaded_model_path: currentSession ? currentSession.loaded_model_path : null,
+            update_channel: (el("updateChannelSelect") && el("updateChannelSelect").value) || (currentSettings && currentSettings.update_channel) || "stable",
           };
         }
 
@@ -2724,8 +2735,14 @@ public enum WebUI {
         let updatePollTimer = null;
         let canSelfUpdate = false;
         let availableCommit = null;
+        let availableTargetRef = null;
         let previousCommit = null;
         let disconnectedAt = null;
+
+        function selectedUpdateChannel() {
+          const sel = el("updateChannelSelect");
+          return (sel && sel.value === "nightly") ? "nightly" : "stable";
+        }
 
         async function refreshAboutInfo() {
           try {
@@ -2743,6 +2760,9 @@ public enum WebUI {
             el("aboutCommitLabel").textContent = info.current_commit ? `(commit ${info.current_commit.slice(0, 8)})` : "";
             el("aboutRepoRoot").textContent = info.install_repo_root || "未登録（./Scripts/install.sh で登録されます）";
             el("aboutConfigPathField").value = info.config_path || "";
+            if (el("updateChannelSelect") && info.update_channel) {
+              el("updateChannelSelect").value = info.update_channel;
+            }
             canSelfUpdate = info.can_self_update;
             el("runUpdateBtn").disabled = !canSelfUpdate || !availableCommit || !!updatePollTimer;
             return info;
@@ -2751,13 +2771,17 @@ public enum WebUI {
 
         async function checkForUpdates() {
           const btn = el("checkUpdateBtn");
+          const channel = selectedUpdateChannel();
           availableCommit = null;
+          availableTargetRef = null;
           el("runUpdateBtn").disabled = true;
           btn.disabled = true;
           el("updateStatusText").textContent = "確認中...";
-          el("updateMessageLine").textContent = "GitHub の最新リリース・origin/main を確認しています...";
+          el("updateMessageLine").textContent = channel === "nightly"
+            ? "Nightly チャネル（origin/main）の最新コミットを確認しています..."
+            : "Stable チャネル（GitHub Releases）の最新リリースを確認しています...";
           try {
-            const res = await fetch("/api/update/check", { cache: "no-store" });
+            const res = await fetch("/api/update/check?channel=" + encodeURIComponent(channel), { cache: "no-store" });
             const data = await res.json();
             if (!res.ok) {
               el("updateStatusText").textContent = "確認失敗";
@@ -2766,10 +2790,12 @@ public enum WebUI {
             }
             const pill = el("updateStatusPill");
             availableCommit = data.update_available ? data.latest_commit : null;
+            availableTargetRef = data.update_available ? (data.target_ref || null) : null;
             previousCommit = data.current_commit;
             el("runUpdateBtn").disabled = !canSelfUpdate || !availableCommit;
-            pill.className = "pill " + (!data.latest_commit || availableCommit ? "warn" : "ok");
-            el("updateStatusText").textContent = !data.latest_commit ? "確認不可" : availableCommit ? "更新あり" : "最新";
+            const checkedOk = Boolean(data.latest_commit || data.latest_release_tag);
+            pill.className = "pill " + (!checkedOk || data.update_available ? "warn" : "ok");
+            el("updateStatusText").textContent = !checkedOk ? "確認不可" : data.update_available ? "更新あり" : "最新";
             el("updateMessageLine").textContent = data.status_message;
           } catch (err) {
             el("updateStatusText").textContent = "エラー";
@@ -2811,6 +2837,7 @@ public enum WebUI {
           if (!st || st.status === "idle") return;
           availableCommit = null;
           el("checkUpdateBtn").disabled = st.status === "running";
+          if (el("updateChannelSelect")) el("updateChannelSelect").disabled = st.status === "running";
           el("runUpdateBtn").disabled = true;
           const pill = el("updateStatusPill");
           pill.className = "pill";
@@ -2837,19 +2864,29 @@ public enum WebUI {
 
         async function triggerSelfUpdate() {
           if (!canSelfUpdate || !availableCommit || updatePollTimer) return;
-          if (!confirm("アップデートを開始します。Windows ではビルド完了後にサーバーが自動再起動し実行中の推論が中断されます。Linux / macOS では完了後にサーバーを再起動すると新版が反映されます。続行しますか？")) return;
+          const channel = selectedUpdateChannel();
+          const targetRef = availableTargetRef;
+          const label = channel === "nightly" ? "Nightly (origin/main)" : `Stable (${targetRef || "最新リリース"})`;
+          if (!confirm(`${label} へのアップデートを開始します。Windows ではビルド完了後にサーバーが自動再起動し実行中の推論が中断されます。Linux / macOS では完了後にサーバーを再起動すると新版が反映されます。続行しますか？`)) return;
           availableCommit = null;
+          availableTargetRef = null;
           el("checkUpdateBtn").disabled = true;
           el("runUpdateBtn").disabled = true;
+          el("updateChannelSelect").disabled = true;
           el("updateStatusText").textContent = "更新開始...";
           try {
-            const res = await fetch("/api/update/run", { method: "POST" });
+            const res = await fetch("/api/update/run", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ channel, target_ref: targetRef }),
+            });
             const data = await res.json();
             if (!res.ok) {
               const msg = (data.error && data.error.message) || data.message || ("HTTP " + res.status);
               el("updateStatusText").textContent = "開始不可";
               el("updateMessageLine").textContent = msg;
               el("checkUpdateBtn").disabled = false;
+              el("updateChannelSelect").disabled = false;
               return;
             }
             renderUpdateJobState(data);
@@ -2857,9 +2894,23 @@ public enum WebUI {
           } catch (err) {
             el("updateMessageLine").textContent = "通信エラー: " + err.message;
             el("checkUpdateBtn").disabled = false;
+            el("updateChannelSelect").disabled = false;
           }
         }
 
+        el("updateChannelSelect").addEventListener("change", async () => {
+          const channel = selectedUpdateChannel();
+          availableCommit = null;
+          availableTargetRef = null;
+          el("runUpdateBtn").disabled = true;
+          if (currentSettings) {
+            await saveSettings(false);
+          }
+          showToast(channel === "nightly"
+            ? "アップデートチャネルを Nightly (origin/main) に切り替えました"
+            : "アップデートチャネルを Stable (リリース版) に切り替えました");
+          await checkForUpdates();
+        });
         el("checkUpdateBtn").addEventListener("click", checkForUpdates);
         el("runUpdateBtn").addEventListener("click", triggerSelfUpdate);
         el("jumpEngineSettingsBtn").addEventListener("click", () => switchTab("settings"));
