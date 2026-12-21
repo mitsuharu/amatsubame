@@ -2,7 +2,8 @@ import AmatsubameBackend
 import AmatsubameModel
 import Foundation
 
-// Web GUI や運用監視クライアント向けに GET /api/metrics で返すリアルタイム推論メトリクス。
+// Web GUI や運用監視クライアント向けに GET /api/metrics・GET /api/monitor で返す
+// リアルタイム推論メトリクスと時系列履歴スキーマ。
 public struct ServerOffloadMetrics: Sendable, Codable, Equatable {
   public let slabCapacity: Int
   public let cacheHits: UInt64
@@ -51,6 +52,48 @@ public struct ServerSparseMetrics: Sendable, Codable, Equatable {
   }
 }
 
+public struct RequestTelemetryRecord: Sendable, Codable, Equatable {
+  public let timestampEpochSec: Int
+  public let model: String
+  public let promptTokens: Int
+  public let completionTokens: Int
+  public let ttftMs: Double
+  public let prefillTokensPerSec: Double
+  public let decodeTokensPerSec: Double
+  public let finishReason: String
+
+  enum CodingKeys: String, CodingKey {
+    case timestampEpochSec = "timestamp_epoch_sec"
+    case model
+    case promptTokens = "prompt_tokens"
+    case completionTokens = "completion_tokens"
+    case ttftMs = "ttft_ms"
+    case prefillTokensPerSec = "prefill_tokens_per_sec"
+    case decodeTokensPerSec = "decode_tokens_per_sec"
+    case finishReason = "finish_reason"
+  }
+
+  public init(
+    timestampEpochSec: Int = Int(Date().timeIntervalSince1970),
+    model: String,
+    promptTokens: Int,
+    completionTokens: Int,
+    ttftMs: Double,
+    prefillTokensPerSec: Double,
+    decodeTokensPerSec: Double,
+    finishReason: String
+  ) {
+    self.timestampEpochSec = timestampEpochSec
+    self.model = model
+    self.promptTokens = promptTokens
+    self.completionTokens = completionTokens
+    self.ttftMs = ttftMs
+    self.prefillTokensPerSec = prefillTokensPerSec
+    self.decodeTokensPerSec = decodeTokensPerSec
+    self.finishReason = finishReason
+  }
+}
+
 public struct ServerMetricsSnapshot: Sendable, Codable, Equatable {
   public let model: String
   public let backend: String
@@ -63,9 +106,17 @@ public struct ServerMetricsSnapshot: Sendable, Codable, Equatable {
   public let totalPromptTokens: Int
   public let totalCompletionTokens: Int
   public let lastTTFTMs: Double
+  public let lastPrefillTokensPerSec: Double
   public let lastDecodeTokensPerSec: Double
+  public let isGenerating: Bool
+  public let currentPhase: String
+  public let liveDecodeTokensPerSec: Double
+  public let activePromptTokens: Int
+  public let activeGeneratedTokens: Int
+  public let peakDecodeTokensPerSec: Double
   public let offload: ServerOffloadMetrics?
   public let sparse: ServerSparseMetrics?
+  public let recentRequests: [RequestTelemetryRecord]
 
   enum CodingKeys: String, CodingKey {
     case model
@@ -79,9 +130,17 @@ public struct ServerMetricsSnapshot: Sendable, Codable, Equatable {
     case totalPromptTokens = "total_prompt_tokens"
     case totalCompletionTokens = "total_completion_tokens"
     case lastTTFTMs = "last_ttft_ms"
+    case lastPrefillTokensPerSec = "last_prefill_tokens_per_sec"
     case lastDecodeTokensPerSec = "last_decode_tokens_per_sec"
+    case isGenerating = "is_generating"
+    case currentPhase = "current_phase"
+    case liveDecodeTokensPerSec = "live_decode_tokens_per_sec"
+    case activePromptTokens = "active_prompt_tokens"
+    case activeGeneratedTokens = "active_generated_tokens"
+    case peakDecodeTokensPerSec = "peak_decode_tokens_per_sec"
     case offload
     case sparse
+    case recentRequests = "recent_requests"
   }
 
   public init(
@@ -96,9 +155,17 @@ public struct ServerMetricsSnapshot: Sendable, Codable, Equatable {
     totalPromptTokens: Int = 0,
     totalCompletionTokens: Int = 0,
     lastTTFTMs: Double = 0,
+    lastPrefillTokensPerSec: Double = 0,
     lastDecodeTokensPerSec: Double = 0,
+    isGenerating: Bool = false,
+    currentPhase: String = "idle",
+    liveDecodeTokensPerSec: Double = 0,
+    activePromptTokens: Int = 0,
+    activeGeneratedTokens: Int = 0,
+    peakDecodeTokensPerSec: Double = 0,
     offload: ServerOffloadMetrics? = nil,
-    sparse: ServerSparseMetrics? = nil
+    sparse: ServerSparseMetrics? = nil,
+    recentRequests: [RequestTelemetryRecord] = []
   ) {
     self.model = model
     self.backend = backend
@@ -111,8 +178,190 @@ public struct ServerMetricsSnapshot: Sendable, Codable, Equatable {
     self.totalPromptTokens = totalPromptTokens
     self.totalCompletionTokens = totalCompletionTokens
     self.lastTTFTMs = lastTTFTMs
+    self.lastPrefillTokensPerSec = lastPrefillTokensPerSec
     self.lastDecodeTokensPerSec = lastDecodeTokensPerSec
+    self.isGenerating = isGenerating
+    self.currentPhase = currentPhase
+    self.liveDecodeTokensPerSec = liveDecodeTokensPerSec
+    self.activePromptTokens = activePromptTokens
+    self.activeGeneratedTokens = activeGeneratedTokens
+    self.peakDecodeTokensPerSec = peakDecodeTokensPerSec
     self.offload = offload
     self.sparse = sparse
+    self.recentRequests = recentRequests
+  }
+}
+
+// MARK: - リアルタイムモニター時系列ポイント & スナップショット
+
+public struct MonitorSamplePoint: Sendable, Codable, Equatable {
+  public let timestampEpochSec: Int
+  public let phase: String
+  public let decodeTokensPerSec: Double
+  public let prefillTokensPerSec: Double
+  public let gpuUtilPercent: Double?
+  public let gpuTempC: Double?
+  public let gpuPowerWatts: Double?
+  public let vramUsedMiB: Double?
+  public let cpuUsagePercent: Double?
+  public let ramUsedGiB: Double?
+  public let rssGiB: Double?
+  public let cacheHitRatePercent: Double?
+  public let dmaMBPerSec: Double
+
+  enum CodingKeys: String, CodingKey {
+    case timestampEpochSec = "t"
+    case phase
+    case decodeTokensPerSec = "decode_tps"
+    case prefillTokensPerSec = "prefill_tps"
+    case gpuUtilPercent = "gpu_util"
+    case gpuTempC = "gpu_temp"
+    case gpuPowerWatts = "gpu_power"
+    case vramUsedMiB = "vram_used_mib"
+    case cpuUsagePercent = "cpu_util"
+    case ramUsedGiB = "ram_used_gib"
+    case rssGiB = "rss_gib"
+    case cacheHitRatePercent = "cache_hit_pct"
+    case dmaMBPerSec = "dma_mb_s"
+  }
+
+  public init(
+    timestampEpochSec: Int,
+    phase: String,
+    decodeTokensPerSec: Double,
+    prefillTokensPerSec: Double,
+    gpuUtilPercent: Double?,
+    gpuTempC: Double?,
+    gpuPowerWatts: Double?,
+    vramUsedMiB: Double?,
+    cpuUsagePercent: Double?,
+    ramUsedGiB: Double?,
+    rssGiB: Double?,
+    cacheHitRatePercent: Double?,
+    dmaMBPerSec: Double
+  ) {
+    self.timestampEpochSec = timestampEpochSec
+    self.phase = phase
+    self.decodeTokensPerSec = decodeTokensPerSec
+    self.prefillTokensPerSec = prefillTokensPerSec
+    self.gpuUtilPercent = gpuUtilPercent
+    self.gpuTempC = gpuTempC
+    self.gpuPowerWatts = gpuPowerWatts
+    self.vramUsedMiB = vramUsedMiB
+    self.cpuUsagePercent = cpuUsagePercent
+    self.ramUsedGiB = ramUsedGiB
+    self.rssGiB = rssGiB
+    self.cacheHitRatePercent = cacheHitRatePercent
+    self.dmaMBPerSec = dmaMBPerSec
+  }
+}
+
+public struct MonitorDashboardSnapshot: Sendable, Codable, Equatable {
+  public let metrics: ServerMetricsSnapshot
+  public let hardware: SystemHardwareSnapshot
+  public let dmaMBPerSec: Double
+  public let history: [MonitorSamplePoint]
+
+  enum CodingKeys: String, CodingKey {
+    case metrics
+    case hardware
+    case dmaMBPerSec = "dma_mb_per_sec"
+    case history
+  }
+
+  public init(
+    metrics: ServerMetricsSnapshot,
+    hardware: SystemHardwareSnapshot,
+    dmaMBPerSec: Double,
+    history: [MonitorSamplePoint]
+  ) {
+    self.metrics = metrics
+    self.hardware = hardware
+    self.dmaMBPerSec = dmaMBPerSec
+    self.history = history
+  }
+}
+
+// 直近 120 サンプル（約 2 分間）の時系列履歴と PCIe DMA 瞬時帯域を保持するスレッドセーフリングバッファ。
+public final class MonitorHistoryRecorder: @unchecked Sendable {
+  public let maxPoints: Int
+  private let lock = NSLock()
+  private var points: [MonitorSamplePoint] = []
+  private var lastUptime: TimeInterval = 0
+  private var lastDMABytes: UInt64 = 0
+  private var lastDMAMBPerSec: Double = 0
+
+  public init(maxPoints: Int = 120) {
+    self.maxPoints = max(10, maxPoints)
+  }
+
+  public func clear() {
+    lock.lock()
+    points.removeAll(keepingCapacity: true)
+    lastDMAMBPerSec = 0
+    lock.unlock()
+  }
+
+  public func record(
+    metrics: ServerMetricsSnapshot,
+    hardware: SystemHardwareSnapshot
+  ) -> MonitorDashboardSnapshot {
+    let now = ProcessInfo.processInfo.systemUptime
+    let epoch = Int(Date().timeIntervalSince1970)
+    let currDMABytes = metrics.offload?.bytesTransferredToVRAM ?? 0
+
+    lock.lock()
+    let dt = lastUptime > 0 ? (now - lastUptime) : 0
+    var dmaMBs = lastDMAMBPerSec
+    if dt >= 0.2 {
+      if currDMABytes >= lastDMABytes {
+        let deltaMB = Double(currDMABytes - lastDMABytes) / (1024.0 * 1024.0)
+        dmaMBs = deltaMB / dt
+      } else {
+        dmaMBs = 0
+      }
+      lastDMAMBPerSec = dmaMBs
+      lastDMABytes = currDMABytes
+    } else if lastUptime == 0 {
+      lastDMABytes = currDMABytes
+      dmaMBs = 0
+    }
+
+    let shouldAppend = points.isEmpty || dt >= 0.75
+    if shouldAppend {
+      lastUptime = now
+      let activeDecodeTPS =
+        metrics.isGenerating
+        ? metrics.liveDecodeTokensPerSec
+        : metrics.lastDecodeTokensPerSec
+      let point = MonitorSamplePoint(
+        timestampEpochSec: epoch,
+        phase: metrics.currentPhase,
+        decodeTokensPerSec: activeDecodeTPS,
+        prefillTokensPerSec: metrics.lastPrefillTokensPerSec,
+        gpuUtilPercent: hardware.gpu?.utilizationPercent,
+        gpuTempC: hardware.gpu?.temperatureC,
+        gpuPowerWatts: hardware.gpu?.powerWatts,
+        vramUsedMiB: hardware.gpu?.vramUsedBytes.map { Double($0) / (1024.0 * 1024.0) },
+        cpuUsagePercent: hardware.cpuUsagePercent,
+        ramUsedGiB: hardware.ramUsedBytes.map { Double($0) / (1024.0 * 1024.0 * 1024.0) },
+        rssGiB: hardware.processRSSBytes.map { Double($0) / (1024.0 * 1024.0 * 1024.0) },
+        cacheHitRatePercent: metrics.offload.map { $0.hitRate * 100.0 },
+        dmaMBPerSec: dmaMBs
+      )
+      points.append(point)
+      if points.count > maxPoints {
+        points.removeFirst(points.count - maxPoints)
+      }
+    }
+    let snapshotHistory = points
+    lock.unlock()
+
+    return MonitorDashboardSnapshot(
+      metrics: metrics,
+      hardware: hardware,
+      dmaMBPerSec: dmaMBs,
+      history: snapshotHistory
+    )
   }
 }

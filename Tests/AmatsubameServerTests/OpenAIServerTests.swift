@@ -947,4 +947,68 @@ struct OpenAIServerTests {
     #expect(oc.snippet.contains("reasoning_content"))
     #expect(oc.snippet.contains("http://192.168.10.5:8080/v1"))
   }
+
+  @Test("SystemTelemetryCollector parsers and /api/monitor dashboard endpoint work accurately")
+  func testSystemTelemetryParsersAndMonitorEndpoint() throws {
+    // 1. nvidia-smi CSV パース検証
+    let smiLine = "NVIDIA GeForce RTX 4070, 84, 11420, 12282, 62, 168.45, 200.00\n"
+    let gpu = try #require(SystemTelemetryCollector.parseNvidiaSmiCSV(smiLine))
+    #expect(gpu.name == "NVIDIA GeForce RTX 4070")
+    #expect(gpu.utilizationPercent == 84)
+    #expect(gpu.vramUsedBytes == UInt64(11420) * 1024 * 1024)
+    #expect(gpu.vramTotalBytes == UInt64(12282) * 1024 * 1024)
+    #expect(gpu.temperatureC == 62)
+    #expect(gpu.powerWatts == 168.45)
+    #expect(gpu.powerLimitWatts == 200.00)
+
+    // 2. Linux /proc/stat & /proc/meminfo パース検証
+    let prevStat = try #require(
+      SystemTelemetryCollector.parseLinuxCPUStat("cpu  1000 0 500 8500 0 0 0 0 0 0\n")
+    )
+    let currStat = try #require(
+      SystemTelemetryCollector.parseLinuxCPUStat("cpu  1400 0 700 8900 0 0 0 0 0 0\n")
+    )
+    // dTotal = 1000, dIdle = 400 -> 60% busy
+    let cpuPct = try #require(
+      SystemTelemetryCollector.computeCPUUsagePercent(previous: prevStat, current: currStat)
+    )
+    #expect(abs(cpuPct - 60.0) < 0.01)
+
+    let memSample = """
+      MemTotal:       65536000 kB
+      MemFree:        10000000 kB
+      MemAvailable:   32768000 kB
+      """
+    let mem = try #require(SystemTelemetryCollector.parseLinuxMemInfo(memSample))
+    #expect(mem.totalBytes == 65_536_000 * 1024)
+    #expect(mem.usedBytes == 32_768_000 * 1024)
+
+    // 3. GET /api/monitor および POST /api/monitor/clear の HTTP 結合検証
+    let recorder = MonitorHistoryRecorder(maxPoints: 30)
+    let router = OpenAIRouter(
+      engine: MockChatEngine(modelId: "Qwen4-35B-A3B"),
+      monitorRecorder: recorder
+    )
+
+    func invoke(_ req: HTTPRequest) -> (String, Data) {
+      var collected = Data()
+      router.handle(request: req) { chunk in
+        collected.append(chunk)
+        return true
+      }
+      return splitHTTPResponse(collected) ?? ("", Data())
+    }
+
+    let (monHead, monBody) = invoke(HTTPRequest(method: "GET", path: "/api/monitor"))
+    #expect(monHead.contains("200 OK"))
+    let dash = try JSONDecoder().decode(MonitorDashboardSnapshot.self, from: monBody)
+    #expect(dash.metrics.model == "Qwen4-35B-A3B")
+    #expect(dash.hardware.cpuCoreCount > 0)
+    #expect(dash.history.count == 1)
+
+    let (clrHead, clrBody) = invoke(HTTPRequest(method: "POST", path: "/api/monitor/clear"))
+    #expect(clrHead.contains("200 OK"))
+    let cleared = try JSONDecoder().decode(MonitorDashboardSnapshot.self, from: clrBody)
+    #expect(cleared.history.count == 1)
+  }
 }

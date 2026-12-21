@@ -85,9 +85,17 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
   private var totalPromptTokens = 0
   private var totalCompletionTokens = 0
   private var lastTTFTMs: Double = 0
+  private var lastPrefillTokensPerSec: Double = 0
   private var lastDecodeTokensPerSec: Double = 0
+  private var peakDecodeTokensPerSec: Double = 0
+  private var isGenerating = false
+  private var currentPhase = "idle"
+  private var liveDecodeTokensPerSec: Double = 0
+  private var activePromptTokens = 0
+  private var activeGeneratedTokens = 0
   private var lastKVCacheBytes: UInt64 = 0
   private var lastSparseStats: SparseAttentionStats?
+  private var recentRequests: [RequestTelemetryRecord] = []
 
   public init(
     modelId: String,
@@ -121,9 +129,17 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     let pToks = totalPromptTokens
     let cToks = totalCompletionTokens
     let ttft = lastTTFTMs
+    let prefillTPS = lastPrefillTokensPerSec
     let tps = lastDecodeTokensPerSec
+    let peakTPS = peakDecodeTokensPerSec
+    let genActive = isGenerating
+    let phase = currentPhase
+    let liveTPS = liveDecodeTokensPerSec
+    let actPrompt = activePromptTokens
+    let actGen = activeGeneratedTokens
     let kvBytes = lastKVCacheBytes
     let sparse = lastSparseStats
+    let history = recentRequests
     metricsLock.unlock()
 
     return ServerMetricsSnapshot(
@@ -138,9 +154,17 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       totalPromptTokens: pToks,
       totalCompletionTokens: cToks,
       lastTTFTMs: ttft,
+      lastPrefillTokensPerSec: prefillTPS,
       lastDecodeTokensPerSec: tps,
+      isGenerating: genActive,
+      currentPhase: phase,
+      liveDecodeTokensPerSec: liveTPS,
+      activePromptTokens: actPrompt,
+      activeGeneratedTokens: actGen,
+      peakDecodeTokensPerSec: peakTPS,
       offload: offloadManager.map { ServerOffloadMetrics(from: $0.stats()) },
-      sparse: sparse.map { ServerSparseMetrics(from: $0) }
+      sparse: sparse.map { ServerSparseMetrics(from: $0) },
+      recentRequests: history
     )
   }
 
@@ -277,9 +301,25 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       }
     }
 
+    metricsLock.lock()
+    isGenerating = true
+    currentPhase = "prefill"
+    activePromptTokens = promptTokens.count
+    activeGeneratedTokens = 0
+    liveDecodeTokensPerSec = 0
+    metricsLock.unlock()
+
+    defer {
+      metricsLock.lock()
+      isGenerating = false
+      currentPhase = "idle"
+      metricsLock.unlock()
+    }
+
     let prefillStart = ProcessInfo.processInfo.systemUptime
     let prefillLogits = try model.forward(inputIds: promptTokens, cache: &cache)
     let ttftMs = max(0, (ProcessInfo.processInfo.systemUptime - prefillStart) * 1000.0)
+    let prefillTPS = ttftMs > 0 ? (Double(promptTokens.count) / (ttftMs / 1000.0)) : 0
     let vocab = model.config.vocabSize
     let lastStart = (promptTokens.count - 1) * vocab
     var nextToken = try TokenSampler.sample(
@@ -287,6 +327,13 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       parameters: params,
       generator: &rng
     )
+
+    metricsLock.lock()
+    currentPhase = "decode"
+    lastTTFTMs = ttftMs
+    lastPrefillTokensPerSec = prefillTPS
+    lastKVCacheBytes = UInt64(cache?.totalKVCacheBytes ?? 0)
+    metricsLock.unlock()
 
     let decodeStart = ProcessInfo.processInfo.systemUptime
     var decodeStepCount = 0
@@ -345,6 +392,14 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       if step + 1 < maxNewTokens {
         let stepLogits = try model.forward(inputIds: [nextToken], cache: &cache)
         decodeStepCount += 1
+        let nowElapsed = max(0.001, ProcessInfo.processInfo.systemUptime - decodeStart)
+        let runningTPS = Double(decodeStepCount) / nowElapsed
+        metricsLock.lock()
+        activeGeneratedTokens = completionTokens
+        liveDecodeTokensPerSec = runningTPS
+        if runningTPS > peakDecodeTokensPerSec { peakDecodeTokensPerSec = runningTPS }
+        lastKVCacheBytes = UInt64(cache?.totalKVCacheBytes ?? 0)
+        metricsLock.unlock()
         nextToken = try TokenSampler.sample(
           logits: stepLogits,
           parameters: params,
@@ -359,14 +414,32 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       ? Double(decodeStepCount) / decodeElapsed
       : (completionTokens > 0 && ttftMs > 0 ? Double(completionTokens) / (ttftMs / 1000.0) : 0)
 
+    let record = RequestTelemetryRecord(
+      model: modelId,
+      promptTokens: promptTokens.count,
+      completionTokens: completionTokens,
+      ttftMs: ttftMs,
+      prefillTokensPerSec: prefillTPS,
+      decodeTokensPerSec: decodeTPS,
+      finishReason: cancelled ? "cancelled" : finishReason
+    )
+
     metricsLock.lock()
     totalRequests += 1
     totalPromptTokens += promptTokens.count
     totalCompletionTokens += completionTokens
     lastTTFTMs = ttftMs
+    lastPrefillTokensPerSec = prefillTPS
     lastDecodeTokensPerSec = decodeTPS
+    liveDecodeTokensPerSec = decodeTPS
+    activeGeneratedTokens = completionTokens
+    if decodeTPS > peakDecodeTokensPerSec { peakDecodeTokensPerSec = decodeTPS }
     lastKVCacheBytes = UInt64(cache?.totalKVCacheBytes ?? 0)
     lastSparseStats = cache?.totalSparseAttentionStats
+    recentRequests.insert(record, at: 0)
+    if recentRequests.count > 20 {
+      recentRequests.removeLast(recentRequests.count - 20)
+    }
     metricsLock.unlock()
 
     if !cancelled {

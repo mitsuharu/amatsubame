@@ -190,15 +190,29 @@ private struct CancelDownloadRequest: Decodable {
 public struct OpenAIRouter: Sendable {
   public let engine: any ChatInferenceBackend
   public let sessionManager: ModelSessionManager?
+  public let monitorRecorder: MonitorHistoryRecorder
+  public let telemetryCollector: SystemTelemetryCollector
 
-  public init(engine: any ChatInferenceBackend) {
+  public init(
+    engine: any ChatInferenceBackend,
+    monitorRecorder: MonitorHistoryRecorder = MonitorHistoryRecorder(),
+    telemetryCollector: SystemTelemetryCollector = .shared
+  ) {
     self.engine = engine
     self.sessionManager = engine as? ModelSessionManager
+    self.monitorRecorder = monitorRecorder
+    self.telemetryCollector = telemetryCollector
   }
 
-  public init(sessionManager: ModelSessionManager) {
+  public init(
+    sessionManager: ModelSessionManager,
+    monitorRecorder: MonitorHistoryRecorder = MonitorHistoryRecorder(),
+    telemetryCollector: SystemTelemetryCollector = .shared
+  ) {
     self.engine = sessionManager
     self.sessionManager = sessionManager
+    self.monitorRecorder = monitorRecorder
+    self.telemetryCollector = telemetryCollector
   }
 
   // ストリームの場合は writeChunk へ逐次書き出し、非ストリームは一括 HTTPResponse を書き出す。
@@ -243,6 +257,31 @@ public struct OpenAIRouter: Sendable {
       let snapshot = engine.metricsSnapshot()
       _ = writeChunk(
         jsonResponse(statusCode: 200, statusText: "OK", payload: snapshot).serialize()
+      )
+
+    case "/api/monitor":
+      guard request.method == "GET" else {
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
+        return
+      }
+      let metrics = engine.metricsSnapshot()
+      let hardware = telemetryCollector.sample()
+      let dashboard = monitorRecorder.record(metrics: metrics, hardware: hardware)
+      _ = writeChunk(
+        jsonResponse(statusCode: 200, statusText: "OK", payload: dashboard).serialize()
+      )
+
+    case "/api/monitor/clear":
+      guard request.method == "POST" else {
+        _ = writeChunk(methodNotAllowed("Use POST.").serialize())
+        return
+      }
+      monitorRecorder.clear()
+      let metrics = engine.metricsSnapshot()
+      let hardware = telemetryCollector.sample()
+      let dashboard = monitorRecorder.record(metrics: metrics, hardware: hardware)
+      _ = writeChunk(
+        jsonResponse(statusCode: 200, statusText: "OK", payload: dashboard).serialize()
       )
 
     case "/api/status":

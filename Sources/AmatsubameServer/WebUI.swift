@@ -495,6 +495,123 @@ public enum WebUI {
           color: #051320;
           border-color: transparent;
         }
+
+        /* Real-time Monitor Tab */
+        .monitor-toolbar {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          flex-wrap: wrap;
+        }
+        .kpi-grid {
+          display: grid;
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+          gap: 12px;
+        }
+        @media (max-width: 920px) {
+          .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        }
+        @media (max-width: 560px) {
+          .kpi-grid { grid-template-columns: 1fr; }
+        }
+        .kpi-card {
+          background: var(--surface);
+          border: 1px solid var(--border);
+          border-radius: var(--radius);
+          padding: 14px 16px;
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+        }
+        .kpi-head {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          font-size: 11px;
+          color: var(--muted);
+          text-transform: uppercase;
+          letter-spacing: 0.04em;
+        }
+        .kpi-main {
+          font-family: var(--mono);
+          font-size: 22px;
+          font-weight: 700;
+          color: var(--accent);
+        }
+        .kpi-main.ok { color: var(--ok); }
+        .kpi-main.warn { color: var(--warn); }
+        .kpi-sub {
+          font-family: var(--mono);
+          font-size: 11px;
+          color: var(--muted);
+          line-height: 1.45;
+        }
+        .chart-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+          gap: 16px;
+        }
+        @media (max-width: 600px) {
+          .chart-grid { grid-template-columns: 1fr; }
+        }
+        .chart-card {
+          background: var(--surface);
+          border: 1px solid var(--border);
+          border-radius: var(--radius);
+          padding: 14px 16px;
+        }
+        .chart-header {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          margin-bottom: 10px;
+          flex-wrap: wrap;
+        }
+        .chart-title {
+          font-size: 13px;
+          font-weight: 700;
+        }
+        .chart-legend {
+          display: flex;
+          gap: 12px;
+          font-family: var(--mono);
+          font-size: 11px;
+          color: var(--muted);
+        }
+        .legend-dot {
+          width: 8px;
+          height: 8px;
+          border-radius: 50%;
+          display: inline-block;
+          margin-right: 5px;
+        }
+        .chart-svg {
+          width: 100%;
+          height: 165px;
+          display: block;
+          background: var(--bg);
+          border: 1px solid var(--border);
+          border-radius: 8px;
+        }
+        table.req-table {
+          width: 100%;
+          border-collapse: collapse;
+          font-family: var(--mono);
+          font-size: 12px;
+        }
+        table.req-table th, table.req-table td {
+          text-align: left;
+          padding: 8px 10px;
+          border-bottom: 1px solid var(--border);
+        }
+        table.req-table th {
+          color: var(--muted);
+          font-weight: 600;
+          font-size: 11px;
+          text-transform: uppercase;
+        }
         .model-path {
           font-family: var(--mono);
           font-size: 11px;
@@ -631,6 +748,7 @@ public enum WebUI {
           </div>
           <nav class="tabs" role="tablist">
             <button class="tab-btn active" data-tab="chat" role="tab">チャット</button>
+            <button class="tab-btn" data-tab="monitor" role="tab">モニター</button>
             <button class="tab-btn" data-tab="models" role="tab">モデル管理・DL</button>
             <button class="tab-btn" data-tab="settings" role="tab">エンジン・API / ハーネス</button>
           </nav>
@@ -728,7 +846,143 @@ public enum WebUI {
         </div>
       </section>
 
-      <!-- TAB 2: MODELS & DOWNLOADER -->
+      <!-- TAB 2: REAL-TIME PERFORMANCE MONITOR -->
+      <section id="tab-monitor" class="tab-panel">
+        <div class="page-scroll">
+          <div class="page-grid">
+            <div class="monitor-toolbar">
+              <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                <span class="pill" id="monPhasePill">フェーズ: <strong id="monPhaseText">IDLE</strong></span>
+                <span class="pill" id="monActiveTokPill">進行中: <strong id="monActiveTokText">0 tok</strong></span>
+                <span class="pill">累計: <strong id="monTotalsPill">0 req · 0 in / 0 out</strong></span>
+              </div>
+              <div class="item-actions">
+                <label style="font-size:12px; color:var(--muted);">更新間隔:</label>
+                <select id="monIntervalSelect" style="background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:7px; padding:5px 8px; font-size:12px;">
+                  <option value="1000" selected>1 秒（リアルタイム）</option>
+                  <option value="2000">2 秒</option>
+                  <option value="5000">5 秒</option>
+                  <option value="0">一時停止</option>
+                </select>
+                <button id="monClearBtn" class="sm" type="button">グラフ履歴クリア</button>
+              </div>
+            </div>
+
+            <!-- 6 Hero KPI Cards -->
+            <div class="kpi-grid">
+              <div class="kpi-card">
+                <div class="kpi-head"><span>生成速度 (Decode)</span><span id="monDecodeState">LIVE</span></div>
+                <div class="kpi-main" id="monDecodeTPS">0.00 tok/s</div>
+                <div class="kpi-sub" id="monDecodeSub">Peak: 0.00 tok/s · 0 tok</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-head"><span>プロンプト処理 (Prefill)</span><span>TTFT</span></div>
+                <div class="kpi-main ok" id="monPrefillTPS">0.00 tok/s</div>
+                <div class="kpi-sub" id="monPrefillSub">TTFT: 0.0 ms · 0 prompt tok</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-head"><span>GPU / VRAM</span><span id="monGpuTemp">-- °C</span></div>
+                <div class="kpi-main" id="monGpuUtil">-- %</div>
+                <div class="progress-track"><div class="progress-fill" id="monVramBar" style="width:0%"></div></div>
+                <div class="kpi-sub" id="monGpuSub">GPU 未検出 / CPU モード</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-head"><span>CPU / システム RAM</span><span id="monCpuCores">-- cores</span></div>
+                <div class="kpi-main" id="monCpuUtil">-- %</div>
+                <div class="progress-track"><div class="progress-fill" id="monRamBar" style="width:0%"></div></div>
+                <div class="kpi-sub" id="monRamSub">RAM: -- · RSS: --</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-head"><span>MoE Expert キャッシュ</span><span id="monSlabsCount">Resident</span></div>
+                <div class="kpi-main ok" id="monCacheHit">-- %</div>
+                <div class="progress-track"><div class="progress-fill" id="monCacheBar" style="width:0%"></div></div>
+                <div class="kpi-sub" id="monCacheSub">hit 0 / miss 0 / CPU fallback 0</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-head"><span>PCIe DMA / KV キャッシュ</span><span id="monKvPrec">F32</span></div>
+                <div class="kpi-main warn" id="monDmaRate">0.0 MB/s</div>
+                <div class="kpi-sub" id="monDmaSub">累計 DMA: 0.0 MiB · KV: 0.0 MiB</div>
+              </div>
+            </div>
+
+            <!-- 2x2 Real-Time SVG Charts -->
+            <div class="chart-grid">
+              <div class="chart-card">
+                <div class="chart-header">
+                  <span class="chart-title">推論スループット推移（tok/s）</span>
+                  <div class="chart-legend">
+                    <span><span class="legend-dot" style="background:#38bdf8;"></span>Decode: <strong id="legDecode">0.0</strong></span>
+                    <span><span class="legend-dot" style="background:#34d399;"></span>Prefill: <strong id="legPrefill">0.0</strong></span>
+                  </div>
+                </div>
+                <svg id="chartThroughput" class="chart-svg" viewBox="0 0 480 165" preserveAspectRatio="none"></svg>
+              </div>
+
+              <div class="chart-card">
+                <div class="chart-header">
+                  <span class="chart-title">GPU 使用率・消費電力・温度推移</span>
+                  <div class="chart-legend">
+                    <span><span class="legend-dot" style="background:#38bdf8;"></span>GPU %: <strong id="legGpuUtil">--</strong></span>
+                    <span><span class="legend-dot" style="background:#fbbf24;"></span>Power W: <strong id="legGpuPower">--</strong></span>
+                  </div>
+                </div>
+                <svg id="chartGPU" class="chart-svg" viewBox="0 0 480 165" preserveAspectRatio="none"></svg>
+              </div>
+
+              <div class="chart-card">
+                <div class="chart-header">
+                  <span class="chart-title">CPU 使用率 &amp; MoE キャッシュヒット率（%）</span>
+                  <div class="chart-legend">
+                    <span><span class="legend-dot" style="background:#a78bfa;"></span>CPU %: <strong id="legCpuUtil">--</strong></span>
+                    <span><span class="legend-dot" style="background:#34d399;"></span>Hit %: <strong id="legCacheHit">--</strong></span>
+                  </div>
+                </div>
+                <svg id="chartHybrid" class="chart-svg" viewBox="0 0 480 165" preserveAspectRatio="none"></svg>
+              </div>
+
+              <div class="chart-card">
+                <div class="chart-header">
+                  <span class="chart-title">PCIe DMA 転送帯域（MB/s） &amp; プロセス RSS（GiB）</span>
+                  <div class="chart-legend">
+                    <span><span class="legend-dot" style="background:#fbbf24;"></span>DMA MB/s: <strong id="legDma">0.0</strong></span>
+                    <span><span class="legend-dot" style="background:#f472b6;"></span>RSS GiB: <strong id="legRss">--</strong></span>
+                  </div>
+                </div>
+                <svg id="chartDMA" class="chart-svg" viewBox="0 0 480 165" preserveAspectRatio="none"></svg>
+              </div>
+            </div>
+
+            <!-- Recent Inference Requests Table -->
+            <div class="card">
+              <div class="card-header">
+                <h3>直近リクエストのパフォーマンス履歴</h3>
+                <span class="model-path">チャット・OpenCode・dsh・curl など全クライアントからの推論を記録</span>
+              </div>
+              <div style="overflow-x:auto;">
+                <table class="req-table">
+                  <thead>
+                    <tr>
+                      <th>時刻</th>
+                      <th>モデル</th>
+                      <th>Prompt</th>
+                      <th>Output</th>
+                      <th>TTFT</th>
+                      <th>Prefill</th>
+                      <th>Decode</th>
+                      <th>終了理由</th>
+                    </tr>
+                  </thead>
+                  <tbody id="monRequestsBody">
+                    <tr><td colspan="8" style="color:var(--muted);">まだ推論リクエストがありません。チャットや外部ハーネスから推論を実行するとここに記録されます。</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: MODELS & DOWNLOADER -->
       <section id="tab-models" class="tab-panel">
         <div class="page-scroll">
           <div class="page-grid">
@@ -994,7 +1248,9 @@ public enum WebUI {
           document.querySelectorAll(".tab-panel").forEach((panel) => {
             panel.classList.toggle("active", panel.id === "tab-" + tabName);
           });
-          if (tabName === "models") {
+          if (tabName === "monitor") {
+            refreshMonitor();
+          } else if (tabName === "models") {
             refreshLocalModels();
             refreshDownloads();
           } else if (tabName === "settings") {
@@ -1086,7 +1342,10 @@ public enum WebUI {
         }
 
         function renderMetrics(m) {
-          el("metricTPS").textContent = (m.last_decode_tokens_per_sec || 0).toFixed(2) + " tok/s";
+          const shownTPS = m.is_generating
+            ? (m.live_decode_tokens_per_sec || 0)
+            : (m.last_decode_tokens_per_sec || 0);
+          el("metricTPS").textContent = shownTPS.toFixed(2) + " tok/s";
           el("metricTTFT").textContent = "TTFT: " + (m.last_ttft_ms || 0).toFixed(1) + " ms";
 
           if (!m.model) {
@@ -1871,15 +2130,293 @@ public enum WebUI {
           renderStandbyIfEmpty();
         });
 
+        // MARK: - Real-Time Performance Monitor (SVG Charts + Hardware Telemetry)
+
+        let monitorTimer = null;
+        let monitorIntervalMs = 1000;
+
+        function renderSVGChart(svgId, history, seriesConfigs, fixedMaxY) {
+          const svg = el(svgId);
+          if (!svg) return;
+          const W = 480;
+          const H = 165;
+          const padL = 42;
+          const padR = 10;
+          const padT = 12;
+          const padB = 20;
+          const plotW = W - padL - padR;
+          const plotH = H - padT - padB;
+
+          let maxVal = fixedMaxY || 1;
+          if (!fixedMaxY) {
+            let observed = 0;
+            for (const s of seriesConfigs) {
+              for (const pt of history) {
+                const v = s.get(pt);
+                if (typeof v === "number" && Number.isFinite(v) && v > observed) {
+                  observed = v;
+                }
+              }
+            }
+            maxVal = observed > 0 ? observed * 1.18 : 10;
+          }
+
+          let parts = [];
+          // 横グリッド線（4分割）
+          for (let i = 0; i <= 4; i++) {
+            const frac = i / 4;
+            const y = padT + plotH * (1 - frac);
+            const label = (maxVal * frac);
+            const labelTxt = label >= 100 ? label.toFixed(0) : label.toFixed(1);
+            parts.push(`<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#1f2a3d" stroke-width="1"/>`);
+            parts.push(`<text x="${padL - 5}" y="${(y + 3).toFixed(1)}" text-anchor="end" fill="#6f829e" font-size="10" font-family="ui-monospace,monospace">${labelTxt}</text>`);
+          }
+
+          const n = history.length;
+          if (n === 0) {
+            parts.push(`<text x="${W / 2}" y="${H / 2}" text-anchor="middle" fill="#6f829e" font-size="12">サンプリング中...</text>`);
+            svg.innerHTML = parts.join("");
+            return;
+          }
+
+          const xFor = (idx) => {
+            if (n <= 1) return padL + plotW;
+            return padL + (idx / (n - 1)) * plotW;
+          };
+          const yFor = (val) => {
+            const clamped = Math.max(0, Math.min(maxVal, val));
+            return padT + plotH * (1 - clamped / maxVal);
+          };
+
+          for (const s of seriesConfigs) {
+            const coords = [];
+            for (let i = 0; i < n; i++) {
+              const raw = s.get(history[i]);
+              if (typeof raw === "number" && Number.isFinite(raw)) {
+                const scaled = s.scale ? raw * s.scale : raw;
+                coords.push([xFor(i), yFor(scaled)]);
+              }
+            }
+            if (coords.length === 0) continue;
+            const linePts = coords.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+            if (s.fill && coords.length >= 2) {
+              const firstX = coords[0][0].toFixed(1);
+              const lastX = coords[coords.length - 1][0].toFixed(1);
+              const baseY = (padT + plotH).toFixed(1);
+              parts.push(`<polygon points="${firstX},${baseY} ${linePts} ${lastX},${baseY}" fill="${s.fill}"/>`);
+            }
+            parts.push(`<polyline fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${linePts}"/>`);
+            const last = coords[coords.length - 1];
+            parts.push(`<circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="3.2" fill="${s.color}"/>`);
+          }
+
+          // 下端タイムレンジ表示
+          if (n >= 2) {
+            const spanSec = Math.max(1, history[n - 1].t - history[0].t);
+            parts.push(`<text x="${padL}" y="${H - 4}" fill="#6f829e" font-size="10" font-family="ui-monospace,monospace">-${spanSec}s</text>`);
+            parts.push(`<text x="${W - padR}" y="${H - 4}" text-anchor="end" fill="#6f829e" font-size="10" font-family="ui-monospace,monospace">now</text>`);
+          }
+
+          svg.innerHTML = parts.join("");
+        }
+
+        function renderMonitorDashboard(data) {
+          const m = data.metrics || {};
+          const hw = data.hardware || {};
+          const hist = data.history || [];
+
+          // 1. Phase & totals bar
+          const phasePill = el("monPhasePill");
+          phasePill.className = "pill";
+          if (m.current_phase === "decode") {
+            phasePill.classList.add("ok");
+            el("monPhaseText").textContent = "生成中 (DECODE)";
+          } else if (m.current_phase === "prefill") {
+            phasePill.classList.add("warn");
+            el("monPhaseText").textContent = "プロンプト処理中 (PREFILL)";
+          } else {
+            el("monPhaseText").textContent = "待機中 (IDLE)";
+          }
+          el("monActiveTokText").textContent = m.is_generating
+            ? `${m.active_prompt_tokens || 0} in → ${m.active_generated_tokens || 0} out`
+            : "0 tok";
+          el("monTotalsPill").textContent =
+            `${m.total_requests || 0} req · ${m.total_prompt_tokens || 0} in / ${m.total_completion_tokens || 0} out`;
+
+          // 2. KPI Cards
+          const liveDecode = m.is_generating
+            ? (m.live_decode_tokens_per_sec || 0)
+            : (m.last_decode_tokens_per_sec || 0);
+          el("monDecodeState").textContent = m.is_generating ? "LIVE" : "LAST";
+          el("monDecodeTPS").textContent = liveDecode.toFixed(2) + " tok/s";
+          el("monDecodeSub").textContent =
+            `Peak: ${(m.peak_decode_tokens_per_sec || 0).toFixed(2)} tok/s · 累計 ${m.total_completion_tokens || 0} tok`;
+
+          const prefillTPS = m.last_prefill_tokens_per_sec || 0;
+          el("monPrefillTPS").textContent = prefillTPS.toFixed(1) + " tok/s";
+          el("monPrefillSub").textContent =
+            `TTFT: ${(m.last_ttft_ms || 0).toFixed(1)} ms · 累計 ${m.total_prompt_tokens || 0} prompt tok`;
+
+          const gpu = hw.gpu;
+          if (gpu) {
+            const utilStr = gpu.utilization_percent != null ? gpu.utilization_percent.toFixed(0) + " %" : "-- %";
+            el("monGpuUtil").textContent = utilStr;
+            el("monGpuTemp").textContent = gpu.temperature_c != null ? `${gpu.temperature_c.toFixed(0)} °C` : "-- °C";
+            const vUsed = gpu.vram_used_bytes || 0;
+            const vTot = gpu.vram_total_bytes || m.vram_bytes || 1;
+            const vPct = Math.min(100, (vUsed / vTot) * 100);
+            el("monVramBar").style.width = vPct.toFixed(1) + "%";
+            const pwr = gpu.power_watts != null
+              ? `${gpu.power_watts.toFixed(1)}W${gpu.power_limit_watts ? "/" + gpu.power_limit_watts.toFixed(0) + "W" : ""}`
+              : "-- W";
+            el("monGpuSub").textContent =
+              `${gpu.name} · VRAM ${fmtSize(vUsed)} / ${fmtSize(vTot)} (${vPct.toFixed(0)}%) · ${pwr}`;
+          } else {
+            el("monGpuUtil").textContent = "CPU";
+            el("monGpuTemp").textContent = "--";
+            el("monVramBar").style.width = "0%";
+            el("monGpuSub").textContent = m.vram_bytes
+              ? `${m.backend} · VRAM ${fmtSize(m.vram_bytes)}`
+              : "NVIDIA GPU 未検出 / CPU バックエンド";
+          }
+
+          el("monCpuCores").textContent = `${hw.cpu_core_count || 0} threads`;
+          el("monCpuUtil").textContent = hw.cpu_usage_percent != null
+            ? hw.cpu_usage_percent.toFixed(1) + " %"
+            : "-- %";
+          const rUsed = hw.ram_used_bytes || 0;
+          const rTot = hw.ram_total_bytes || 1;
+          const rPct = hw.ram_used_bytes != null ? Math.min(100, (rUsed / rTot) * 100) : 0;
+          el("monRamBar").style.width = rPct.toFixed(1) + "%";
+          const rssBytes = hw.process_rss_bytes || m.host_rss_bytes || 0;
+          el("monRamSub").textContent =
+            `RAM ${hw.ram_used_bytes != null ? fmtSize(rUsed) : "--"} / ${fmtSize(rTot)} · Process RSS ${rssBytes ? fmtSize(rssBytes) : "--"}`;
+
+          if (m.offload) {
+            const hitPct = (m.offload.hit_rate || 0) * 100;
+            el("monSlabsCount").textContent = `${m.offload.slab_capacity} slabs`;
+            el("monCacheHit").textContent = hitPct.toFixed(1) + " %";
+            el("monCacheBar").style.width = Math.min(100, hitPct).toFixed(1) + "%";
+            el("monCacheSub").textContent =
+              `hit ${m.offload.cache_hits} / miss ${m.offload.cache_misses} / CPU ${m.offload.cpu_fallbacks}`;
+          } else {
+            el("monSlabsCount").textContent = m.model ? "Resident" : "Standby";
+            el("monCacheHit").textContent = m.model ? "100 %" : "-- %";
+            el("monCacheBar").style.width = m.model ? "100%" : "0%";
+            el("monCacheSub").textContent = m.model ? "全エキスパート常駐" : "モデル未読み込み";
+          }
+
+          const dmaMBs = data.dma_mb_per_sec || 0;
+          const totalDMA = (m.offload && m.offload.bytes_transferred_to_vram) || 0;
+          el("monKvPrec").textContent = (m.kv_precision || "f32").toUpperCase();
+          el("monDmaRate").textContent = dmaMBs.toFixed(1) + " MB/s";
+          el("monDmaSub").textContent =
+            `累計 DMA: ${fmtMiB(totalDMA)} · KV: ${fmtMiB(m.last_kv_cache_bytes || 0)}`;
+
+          // 3. Legend & SVG Time-Series Charts
+          el("legDecode").textContent = liveDecode.toFixed(2);
+          el("legPrefill").textContent = prefillTPS.toFixed(1);
+          el("legGpuUtil").textContent = gpu && gpu.utilization_percent != null ? gpu.utilization_percent.toFixed(0) + "%" : "--";
+          el("legGpuPower").textContent = gpu && gpu.power_watts != null ? gpu.power_watts.toFixed(1) + "W" : "--";
+          el("legCpuUtil").textContent = hw.cpu_usage_percent != null ? hw.cpu_usage_percent.toFixed(1) + "%" : "--";
+          el("legCacheHit").textContent = m.offload ? ((m.offload.hit_rate || 0) * 100).toFixed(1) + "%" : "--";
+          el("legDma").textContent = dmaMBs.toFixed(1);
+          el("legRss").textContent = rssBytes ? (rssBytes / (1024 * 1024 * 1024)).toFixed(2) : "--";
+
+          renderSVGChart("chartThroughput", hist, [
+            { color: "#34d399", fill: "rgba(52, 211, 153, 0.12)", get: (p) => p.prefill_tps },
+            { color: "#38bdf8", fill: "rgba(56, 189, 248, 0.18)", get: (p) => p.decode_tps },
+          ]);
+
+          const powerScale = gpu && gpu.power_limit_watts > 0 ? (100.0 / gpu.power_limit_watts) : 0.5;
+          renderSVGChart("chartGPU", hist, [
+            { color: "#38bdf8", fill: "rgba(56, 189, 248, 0.16)", get: (p) => p.gpu_util },
+            { color: "#fbbf24", fill: null, get: (p) => p.gpu_power, scale: powerScale },
+          ], 100);
+
+          renderSVGChart("chartHybrid", hist, [
+            { color: "#a78bfa", fill: "rgba(167, 139, 250, 0.15)", get: (p) => p.cpu_util },
+            { color: "#34d399", fill: "rgba(52, 211, 153, 0.12)", get: (p) => p.cache_hit_pct },
+          ], 100);
+
+          renderSVGChart("chartDMA", hist, [
+            { color: "#fbbf24", fill: "rgba(251, 191, 36, 0.16)", get: (p) => p.dma_mb_s },
+            { color: "#f472b6", fill: null, get: (p) => p.rss_gib },
+          ]);
+
+          // 4. Recent Requests Table
+          const tbody = el("monRequestsBody");
+          const reqs = m.recent_requests || [];
+          if (!reqs.length) {
+            tbody.innerHTML = `<tr><td colspan="8" style="color:var(--muted);">まだ推論リクエストがありません。チャットや外部ハーネスから推論を実行するとここに記録されます。</td></tr>`;
+          } else {
+            tbody.innerHTML = reqs.map((r) => {
+              const dt = new Date((r.timestamp_epoch_sec || 0) * 1000);
+              const timeStr = dt.toTimeString().slice(0, 8);
+              const reasonClass = r.finish_reason === "stop" || r.finish_reason === "tool_calls" ? "ok" : "warn";
+              return `<tr>
+                <td>${escapeHTML(timeStr)}</td>
+                <td>${escapeHTML(r.model)}</td>
+                <td>${r.prompt_tokens}</td>
+                <td>${r.completion_tokens}</td>
+                <td>${(r.ttft_ms || 0).toFixed(1)} ms</td>
+                <td>${(r.prefill_tokens_per_sec || 0).toFixed(1)} tok/s</td>
+                <td style="color:var(--accent); font-weight:700;">${(r.decode_tokens_per_sec || 0).toFixed(2)} tok/s</td>
+                <td><span class="tag ${reasonClass}">${escapeHTML(r.finish_reason)}</span></td>
+              </tr>`;
+            }).join("");
+          }
+
+          renderMetrics(m);
+        }
+
+        async function refreshMonitor() {
+          try {
+            const res = await fetch("/api/monitor", { cache: "no-store" });
+            if (!res.ok) return;
+            renderMonitorDashboard(await res.json());
+          } catch (_) {}
+        }
+
+        function resetMonitorPolling() {
+          if (monitorTimer) clearInterval(monitorTimer);
+          monitorTimer = null;
+          if (monitorIntervalMs > 0) {
+            monitorTimer = setInterval(() => {
+              if (el("tab-monitor").classList.contains("active") || activeAbort) {
+                refreshMonitor();
+              }
+            }, monitorIntervalMs);
+          }
+        }
+
+        el("monIntervalSelect").addEventListener("change", (e) => {
+          monitorIntervalMs = parseInt(e.target.value, 10) || 0;
+          resetMonitorPolling();
+          if (monitorIntervalMs > 0) refreshMonitor();
+        });
+
+        el("monClearBtn").addEventListener("click", async () => {
+          try {
+            const res = await fetch("/api/monitor/clear", { method: "POST" });
+            if (res.ok) {
+              renderMonitorDashboard(await res.json());
+              showToast("モニターのグラフ履歴をクリアしました");
+            }
+          } catch (_) {}
+        });
+
         // Initial Bootstrap
         (async function init() {
           await Promise.all([
             refreshSettings(),
             refreshLocalModels(),
             refreshStatusAndMetrics(),
+            refreshMonitor(),
             loadPresets(),
             refreshDshConfig(),
           ]);
+          resetMonitorPolling();
           setInterval(() => {
             refreshStatusAndMetrics();
             if (el("tab-models").classList.contains("active")) {
