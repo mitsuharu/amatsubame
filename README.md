@@ -28,7 +28,7 @@ Swift 6.x で一から設計・開発する、クロスプラットフォーム�
 
 ## 主な特徴
 
-- **Swift 6.x クロスプラットフォーム**: Linux（Ubuntu 26.04 LTS）・Windows を主対象、macOS 任意対応（将来 `MetalBackend` を差し替え可能）。
+- **Swift 6.x クロスプラットフォーム**: Linux（Ubuntu 26.04 LTS）・Windows を主対象とし、macOS は現在 CPU 動作（実験的・任意対応）。将来 `MetalBackend` による Apple Silicon 完全対応を予定。
 - **高速 Vulkan + AVX2 ハイブリッド推論エンジン**:
   - `VulkanBackend`: GPU 常駐 KV/SSM・ハードウェア `dp4a` 量子化行列積・4-warp 高占有率 GEMV・GGUF 結合射影ゼロコピー共有・VRAM アリーナ自動スラブ配置・GPU/CPU 非同期オーバーラップ。
   - RTX 4070（12 GB VRAM）+ Ryzen 7 5700X（64 GB RAM）での `Qwen4-35B-A3B-UD-Q4_K_M` 実測: **`pp64 = 152.79 tok/s`**、**`tg16 = 37.1〜38.5 tok/s`**（単発ピーク `45.0 tok/s`）。
@@ -43,7 +43,9 @@ Swift 6.x で一から設計・開発する、クロスプラットフォーム�
 
 Swift 6.4 と Vulkan 開発パッケージ（下記「開発環境の構築」参照）を用意したうえで、リポジトリ直下で実行します。
 
-### Linux / macOS
+### Linux（Ubuntu 26.04 LTS 推奨） / macOS（CPU 実験的対応）
+
+> **macOS についての補足**: 現在 macOS は Xcode 26 / Swift 6 でのビルドおよび **`CPUBackend` のみ**動作します（GPU 加速は未実装）。Apple Silicon 向けの `MetalBackend`・Unified Memory 最適化・`.app` バンドル対応は [docs/roadmap.md](docs/roadmap.md) の Phase 7 で計画しています。
 
 ```sh
 ./Scripts/install.sh --update-path

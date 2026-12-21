@@ -122,7 +122,10 @@
 8. **CPU 側 MoE 実行のマルチトークンバッチ化 & 非同期 2 段階先読みプリフェッチ**: コールドエキスパートの DDR4 帯域効率引き上げと、ルーター予測による先行 DMA 配置。
 
 ### 優先度 C（対応モデル・プラットフォーム拡大）
-9. **他モデルアーキテクチャ対応（例: `deepseek41` / DeepSeek v4.1 Flash、Qwen3 等）**: `AmatsubameModel` にモデルグラフ抽象化を導入し、`ModelManager` で自動切替できるように拡張。
-10. **`MetalBackend`（macOS / Apple Silicon 対応）**: `ComputeBackend` プロトコル差し替えで Unified Memory 環境に最適化。
+9. **macOS 完全対応（Apple Silicon / Metal）**:
+   - **`MetalBackend` 実装**: `ComputeBackend` プロトコル準拠の Metal Compute シェーダー（RMSNorm / RoPE / GatedDeltaNet / Sparse Attention / 量子化 GEMV・GEMM / `simdgroup_matrix`）を実装し、Apple Silicon の Unified Memory（GPU/CPU ゼロコピー共有）を活かした高速推論に対応。
+   - **Apple Silicon NEON / Accelerate（`CAmatsubameSIMD` ARM64 経路）**: CPU フォールバックや小規模演算の NEON SIMD 最適化。
+   - **ネイティブ配布体験**: macOS `.app` バンドル（添付済みの `amatsubame-macOS-1024.png` / `AppIcon.icns` 適用）、メニューバー常駐または独立ウィンドウ起動、Homebrew Formula / `.dmg` 配布、macOS 向けシステム監視（メモリ・GPU テレメトリ）。
+10. **他モデルアーキテクチャ対応（例: `deepseek41` / DeepSeek v4.1 Flash、Qwen3 等）**: `AmatsubameModel` にモデルグラフ抽象化を導入し、`ModelManager` で自動切替できるように拡張。
 11. **ネイティブ FP4 経路（RTX 5000 Blackwell 等）**: `Capability` 判定による次世代量子化カーネル自動切替。
 12. **マルチモーダル（Vision Encoder） & ネイティブデスクトップウィンドウ化**: 画像入力対応や、軽量 WebView ラッパーによる独立アプリウィンドウ起動。
