@@ -397,4 +397,96 @@ struct VulkanQwen4ParityTests {
     #expect(gpuGenerated == cpuGenerated)
     #expect(gpuGenerated.first == goldenNextToken)
   }
+
+  @Test(
+    "Real-model scale expandStreams and PLE GPU kernels match CPUBackend across Prefill and Decode",
+    .enabled(if: isVulkanModelParityEnabled())
+  )
+  func testRealScaleExpandStreamsAndPLEParity() throws {
+    let cpu = CPUBackend()
+    let gpu = try VulkanBackend(enableValidation: true)
+
+    let seqLen = 64
+    let hcCount = 4
+    let hiddenSize = 2048
+    let hcWidth = hcCount * hiddenSize
+    let kernelSize = 4
+    let dilation = 3
+    let histLen = (kernelSize - 1) * dilation
+
+    let embedsData: [Float] = (0..<(seqLen * hiddenSize)).map { sin(Float($0) * 0.013) }
+    let cpuEmb = try cpu.uploadFloat32(embedsData, shape: TensorShape([seqLen, hiddenSize]))
+    let gpuEmb = try gpu.uploadFloat32(embedsData, shape: TensorShape([seqLen, hiddenSize]))
+    defer {
+      cpu.release(cpuEmb.buffer)
+      gpu.release(gpuEmb.buffer)
+    }
+    let cpuExp = try HyperConnection.expandStreams(
+      embeddings: cpuEmb, hcCount: hcCount, backend: cpu)
+    let gpuExp = try HyperConnection.expandStreams(
+      embeddings: gpuEmb, hcCount: hcCount, backend: gpu)
+    defer {
+      cpu.release(cpuExp.buffer)
+      gpu.release(gpuExp.buffer)
+    }
+    #expect(maxAbsError(try gpu.downloadFloat32(gpuExp), try cpu.downloadFloat32(cpuExp)) < 1e-6)
+
+    let kData: [Float] = (0..<(seqLen * hcWidth)).map { cos(Float($0) * 0.007) }
+    let qData: [Float] = (0..<(seqLen * hcWidth)).map { sin(Float($0) * 0.011) }
+    let vData: [Float] = (0..<(seqLen * hiddenSize)).map { sin(Float($0) * 0.017) * 0.5 }
+    let wData: [Float] = (0..<(hcWidth * kernelSize)).map { cos(Float($0) * 0.019) * 0.25 }
+    let hInit = [Float](repeating: 0, count: hcWidth * histLen)
+
+    let cpuK = try cpu.uploadFloat32(kData, shape: TensorShape([seqLen, hcWidth]))
+    let cpuQ = try cpu.uploadFloat32(qData, shape: TensorShape([seqLen, hcWidth]))
+    let cpuV = try cpu.uploadFloat32(vData, shape: TensorShape([seqLen, hiddenSize]))
+    let cpuGated = try cpu.allocateTensor(shape: TensorShape([seqLen, hcWidth]))
+    try cpu.pleGatedValue(
+      keyNormed: cpuK, queryNormed: cpuQ, value: cpuV, hcCount: hcCount, output: cpuGated)
+
+    let gpuK = try gpu.uploadFloat32(kData, shape: TensorShape([seqLen, hcWidth]))
+    let gpuQ = try gpu.uploadFloat32(qData, shape: TensorShape([seqLen, hcWidth]))
+    let gpuV = try gpu.uploadFloat32(vData, shape: TensorShape([seqLen, hiddenSize]))
+    let gpuGated = try gpu.allocateTensor(shape: TensorShape([seqLen, hcWidth]))
+    try gpu.pleGatedValue(
+      keyNormed: gpuK, queryNormed: gpuQ, value: gpuV, hcCount: hcCount, output: gpuGated)
+    defer {
+      cpu.release(cpuK.buffer)
+      cpu.release(cpuQ.buffer)
+      cpu.release(cpuV.buffer)
+      cpu.release(cpuGated.buffer)
+      gpu.release(gpuK.buffer)
+      gpu.release(gpuQ.buffer)
+      gpu.release(gpuV.buffer)
+      gpu.release(gpuGated.buffer)
+    }
+    let gatedErr = maxAbsError(try gpu.downloadFloat32(gpuGated), try cpu.downloadFloat32(cpuGated))
+    #expect(gatedErr < 1e-4, "pleGatedValue maxAbsError=\(gatedErr)")
+
+    let cpuW = try cpu.uploadFloat32(wData, shape: TensorShape([hcWidth, kernelSize]))
+    let cpuH = try cpu.uploadFloat32(hInit, shape: TensorShape([hcWidth, histLen]))
+    let cpuOut = try cpu.allocateTensor(shape: TensorShape([seqLen, hcWidth]))
+    try cpu.pleDilatedConv1DSiLUAdd(
+      input: cpuGated, weight: cpuW, history: cpuH, residual: cpuGated,
+      kernelSize: kernelSize, dilation: dilation, updateHistory: true, output: cpuOut)
+
+    let gpuW = try gpu.uploadFloat32(wData, shape: TensorShape([hcWidth, kernelSize]))
+    let gpuH = try gpu.uploadFloat32(hInit, shape: TensorShape([hcWidth, histLen]))
+    let gpuOut = try gpu.allocateTensor(shape: TensorShape([seqLen, hcWidth]))
+    try gpu.pleDilatedConv1DSiLUAdd(
+      input: gpuGated, weight: gpuW, history: gpuH, residual: gpuGated,
+      kernelSize: kernelSize, dilation: dilation, updateHistory: true, output: gpuOut)
+    defer {
+      cpu.release(cpuW.buffer)
+      cpu.release(cpuH.buffer)
+      cpu.release(cpuOut.buffer)
+      gpu.release(gpuW.buffer)
+      gpu.release(gpuH.buffer)
+      gpu.release(gpuOut.buffer)
+    }
+    let convErr = maxAbsError(try gpu.downloadFloat32(gpuOut), try cpu.downloadFloat32(cpuOut))
+    let histErr = maxAbsError(try gpu.downloadFloat32(gpuH), try cpu.downloadFloat32(cpuH))
+    #expect(convErr < 1e-4, "pleDilatedConv1DSiLUAdd maxAbsError=\(convErr)")
+    #expect(histErr < 1e-4, "pleDilatedConv1DSiLUAdd history maxAbsError=\(histErr)")
+  }
 }

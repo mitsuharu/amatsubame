@@ -3,13 +3,20 @@ set -euo pipefail
 
 # GLSL Compute Shader（Shaders/glsl/*.comp）を SPIR-V へコンパイルし、
 # spirv-val で全シェーダーを厳密検証して Sources/AmatsubameVulkan/Shaders/*.spv へ出力する。
-# Baseline カーネルは vulkan1.2、Cooperative Matrix カーネル（*_coopmat.comp）は vulkan1.3 を対象とする。
-# --check を指定した場合は既存 .spv との完全一致（未再ビルド漏れがないこと）を検証する。
+# Baseline カーネルは vulkan1.2、Cooperative Matrix / dp4a カーネルは vulkan1.3 を対象とする。
+# --check を指定した場合は以下を検証する:
+#   1. 全 GLSL ソースのコンパイルおよび spirv-val 通過
+#   2. コミット済み全 .spv の存在および spirv-val 通過
+#   3. LF 正規化済み GLSL ソースの SHA-256 マニフェスト（Shaders/glsl.sha256）の一致
+# 注: Windows Vulkan SDK（shaderc 2026.5 等）と Ubuntu 26.04 apt（shaderc 2026.1）では
+#     vulkan1.3 -O の命令再結合が異なるため、生バイナリの cmp -s ではなく
+#     ソースマニフェスト + 両側 spirv-val 検証でクロスプラットフォーム開発と更新漏れ防止を両立する。
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 GLSL_DIR="${ROOT_DIR}/Shaders/glsl"
 OUT_DIR="${ROOT_DIR}/Sources/AmatsubameVulkan/Shaders"
+MANIFEST="${SCRIPT_DIR}/glsl.sha256"
 
 CHECK_MODE=0
 if [[ "${1:-}" == "--check" ]]; then
@@ -27,6 +34,23 @@ if [[ "${CHECK_MODE}" -eq 1 ]]; then
   trap 'rm -rf "${TMP_DIR}"' EXIT
 fi
 
+generate_manifest() {
+  local out_file="$1"
+  : > "${out_file}"
+  local src
+  while IFS= read -r src; do
+    [[ -n "${src}" ]] || continue
+    local rel="glsl/$(basename "${src}")"
+    local hash
+    hash="$(tr -d '\r' < "${src}" | sha256sum | awk '{print $1}')"
+    printf '%s  %s\n' "${hash}" "${rel}" >> "${out_file}"
+  done < <(
+    for f in "${GLSL_DIR}"/*.comp "${GLSL_DIR}"/*.glsl; do
+      [[ -e "${f}" ]] && printf '%s\n' "${f}"
+    done | LC_ALL=C sort
+  )
+}
+
 count=0
 for src in "${GLSL_DIR}"/*.comp; do
   [[ -e "${src}" ]] || continue
@@ -34,11 +58,13 @@ for src in "${GLSL_DIR}"/*.comp; do
   variants=("")
   case "$name" in
     linear_f32|linear_q4_k|linear_q5_k|linear_q6_k|linear_q8_0|linear_iq4_nl|linear_iq4_xs) variants+=("_id") ;;
+    linear_q4_k_dp4a|linear_q5_k_dp4a|linear_q6_k_dp4a|linear_q8_0_dp4a|linear_iq4_xs_dp4a) variants+=("_id" "_gate_up_id") ;;
   esac
   for suffix in "${variants[@]}"; do
     base="$name$suffix"
     flags=()
-    if [[ -n "$suffix" ]]; then flags+=(-DEXPERT_ID); fi
+    if [[ "$suffix" == "_id" ]]; then flags+=(-DEXPERT_ID); fi
+    if [[ "$suffix" == "_gate_up_id" ]]; then flags+=(-DEXPERT_ID -DFUSED_GATE_UP); fi
     if [[ "${CHECK_MODE}" -eq 1 ]]; then
       target="${TMP_DIR}/${base}.spv"
     else
@@ -46,7 +72,7 @@ for src in "${GLSL_DIR}"/*.comp; do
     fi
 
     target_env="vulkan1.2"
-    if [[ "${base}" == *_coopmat || "${base}" == *_dp4a ]]; then
+    if [[ "${base}" == *_coopmat || "${base}" == *_dp4a || "${base}" == *_dp4a_* ]]; then
       target_env="vulkan1.3"
     fi
 
@@ -55,13 +81,25 @@ for src in "${GLSL_DIR}"/*.comp; do
 
     if [[ "${CHECK_MODE}" -eq 1 ]]; then
       committed="${OUT_DIR}/${base}.spv"
-      if [[ ! -f "${committed}" ]] || ! cmp -s "${target}" "${committed}"; then
-        echo "Error: SPIR-V out of date for ${base}.comp. Run Shaders/compile.sh." >&2
+      if [[ ! -f "${committed}" ]]; then
+        echo "Error: Missing committed SPIR-V for ${base}.comp. Run Shaders/compile.sh." >&2
         exit 1
       fi
+      spirv-val --target-env "${target_env}" "${committed}"
     fi
     count=$((count + 1))
   done
 done
 
-echo "Compiled and validated ${count} SPIR-V compute shaders (baseline=vulkan1.2, coopmat=vulkan1.3)."
+if [[ "${CHECK_MODE}" -eq 1 ]]; then
+  current_manifest="${TMP_DIR}/glsl.sha256"
+  generate_manifest "${current_manifest}"
+  if [[ ! -f "${MANIFEST}" ]] || ! cmp -s "${current_manifest}" "${MANIFEST}"; then
+    echo "Error: Shaders/glsl.sha256 is out of date. Recompile SPIR-V and update Shaders/glsl.sha256." >&2
+    exit 1
+  fi
+else
+  generate_manifest "${MANIFEST}"
+fi
+
+echo "Compiled and validated ${count} SPIR-V compute shaders (baseline=vulkan1.2, coopmat/dp4a=vulkan1.3)."

@@ -32,6 +32,7 @@ public struct BackendProfileCounters: Sendable, Equatable {
 // CPUBackend・VulkanBackend・将来の MetalBackend が共通で実装する演算抽象化プロトコル。
 public protocol ComputeBackend: Sendable {
   func readProfileCounters() -> BackendProfileCounters
+  func consumeGPUTimingSummary() -> [(name: String, calls: UInt64, ms: Double)]
   var capabilities: DeviceCapabilities { get }
 
   func allocate(bytes: Int, usage: BufferUsage) throws -> DeviceBuffer
@@ -242,6 +243,7 @@ public protocol ComputeBackend: Sendable {
 
 extension ComputeBackend {
   public func readProfileCounters() -> BackendProfileCounters { .init() }
+  public func consumeGPUTimingSummary() -> [(name: String, calls: UInt64, ms: Double)] { [] }
   public func kickPendingWork() throws {
     // 既定実装は同期バックエンド（CPUBackend 等）向けの no-op。
   }

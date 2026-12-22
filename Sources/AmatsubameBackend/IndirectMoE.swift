@@ -46,8 +46,31 @@ public protocol IndirectMoEBackend: ComputeBackend {
   func linearIndirectExperts(
     input: TensorView, perSlotInput: Bool, matrix: ExpertMatrix, topkPacked: DeviceBuffer,
     topK: Int, output: TensorView) throws
+  func linearIndirectGateUpSiLU(
+    input: TensorView, gate: ExpertMatrix, up: ExpertMatrix, topkPacked: DeviceBuffer,
+    topK: Int, output: TensorView) throws
   func moeReduceWeightedDevice(
     accum: TensorView, expertOutputs: TensorView, topkPacked: DeviceBuffer, topK: Int) throws
+}
+
+extension IndirectMoEBackend {
+  public func linearIndirectGateUpSiLU(
+    input: TensorView, gate: ExpertMatrix, up: ExpertMatrix, topkPacked: DeviceBuffer,
+    topK: Int, output: TensorView
+  ) throws {
+    let shape = output.shape
+    let gBuf = try allocateTensor(shape: shape)
+    defer { release(gBuf.buffer) }
+    let uBuf = try allocateTensor(shape: shape)
+    defer { release(uBuf.buffer) }
+    try linearIndirectExperts(
+      input: input, perSlotInput: false, matrix: gate, topkPacked: topkPacked,
+      topK: topK, output: gBuf)
+    try linearIndirectExperts(
+      input: input, perSlotInput: false, matrix: up, topkPacked: topkPacked,
+      topK: topK, output: uBuf)
+    try siluMul(gate: gBuf, up: uBuf, output: output)
+  }
 }
 
 extension ComputeBackend {

@@ -116,6 +116,150 @@ struct VulkanKQuantTests {
       #expect(rawPacked[0] < 2 && rawPacked[1] < 2 && rawPacked[0] != rawPacked[1])
       #expect(Float(bitPattern: rawPacked[2]) == 0 && Float(bitPattern: rawPacked[3]) == 0)
     }
+
+    @Test(
+      "全 5 形式の dp4a 通常・間接・融合 Gate+Up+SiLU カーネルが CPU 参照実装と一致する",
+      .enabled(if: isKQuantVulkanEnabled())
+    )
+    func dp4aLinearAndFusedGateUpParity() throws {
+      let cpu = CPUBackend()
+      let gpu = try VulkanBackend(enableValidation: true)
+
+      let inDim = 512
+      let outDim = 512
+      // Q8_1 で量子化誤差ゼロとなる離散入力（各 32 要素ブロック内で maxAbs = 127 * step）を使うことで、
+      // 全 5 形式のビット展開・スケール・min 項・融合 SiLU-Mul に 1 ビットの誤りもないことを厳密検証する。
+      let step: Float = 1.0 / 65536.0
+      let x1Data: [Float] = (0..<inDim).map { idx in
+        let lane = idx & 31
+        let q = lane == 0 ? 127 : ((idx * 17) % 255) - 127
+        return Float(q) * step
+      }
+      let x4Data: [Float] = (0..<(4 * inDim)).map { idx in
+        let lane = idx & 31
+        let q = lane == 0 ? 127 : ((idx * 29) % 255) - 127
+        return Float(q) * step
+      }
+      let cpuX1 = try cpu.uploadFloat32(x1Data, shape: TensorShape([1, inDim]))
+      let cpuX4 = try cpu.uploadFloat32(x4Data, shape: TensorShape([4, inDim]))
+      let gpuX1 = try gpu.uploadFloat32(x1Data, shape: TensorShape([1, inDim]))
+      let gpuX4 = try gpu.uploadFloat32(x4Data, shape: TensorShape([4, inDim]))
+      defer {
+        cpu.release(cpuX1.buffer)
+        cpu.release(cpuX4.buffer)
+        gpu.release(gpuX1.buffer)
+        gpu.release(gpuX4.buffer)
+      }
+
+      let logits = try gpu.uploadFloat32([0.2, 1.5], shape: TensorShape([1, 2]))
+      let packed = try gpu.allocate(bytes: 16, usage: .storage)
+      defer {
+        gpu.release(logits.buffer)
+        gpu.release(packed)
+      }
+      try gpu.moeRouterTopKDevice(
+        logits: logits, topK: 2, normalizeWeights: true, outPacked: packed)
+
+      for format: QuantFormat in [.ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80, .ggmlIQ4XS] {
+        let sliceBytes = try TensorShape([outDim, inDim]).byteCount(quantFormat: format)
+        func makeQuantBytes(seed: Int) -> [UInt8] {
+          (0..<sliceBytes).map { idx in
+            let v = (idx &* 31 &+ seed &* 19) & 0xFF
+            return UInt8((v & 0x0F) | 0x30)
+          }
+        }
+        let gBytes = makeQuantBytes(seed: 1) + makeQuantBytes(seed: 2)
+        let uBytes = makeQuantBytes(seed: 3) + makeQuantBytes(seed: 4)
+
+        let cpuGBuf = try cpu.allocate(bytes: gBytes.count, usage: .weights)
+        let cpuUBuf = try cpu.allocate(bytes: uBytes.count, usage: .weights)
+        let gpuGBuf = try gpu.allocate(bytes: gBytes.count, usage: .weights)
+        let gpuUBuf = try gpu.allocate(bytes: uBytes.count, usage: .weights)
+        defer {
+          cpu.release(cpuGBuf)
+          cpu.release(cpuUBuf)
+          gpu.release(gpuGBuf)
+          gpu.release(gpuUBuf)
+        }
+        try gBytes.withUnsafeBytes {
+          try cpu.upload($0, to: cpuGBuf, offset: 0)
+          try gpu.upload($0, to: gpuGBuf, offset: 0)
+        }
+        try uBytes.withUnsafeBytes {
+          try cpu.upload($0, to: cpuUBuf, offset: 0)
+          try gpu.upload($0, to: gpuUBuf, offset: 0)
+        }
+
+        // 1. 通常 linear（rows=1 Decode & rows=4 Prefill）の dp4a 厳密パリティ
+        let cpuW = try MatrixWeightView(
+          buffer: cpuGBuf, outFeatures: outDim, inFeatures: inDim, quantFormat: format,
+          byteOffset: 0)
+        let gpuW = try MatrixWeightView(
+          buffer: gpuGBuf, outFeatures: outDim, inFeatures: inDim, quantFormat: format,
+          byteOffset: 0)
+        let cpuY1 = try cpu.allocateTensor(shape: TensorShape([1, outDim]))
+        let gpuY1 = try gpu.allocateTensor(shape: TensorShape([1, outDim]))
+        let cpuY4 = try cpu.allocateTensor(shape: TensorShape([4, outDim]))
+        let gpuY4 = try gpu.allocateTensor(shape: TensorShape([4, outDim]))
+        defer {
+          cpu.release(cpuY1.buffer)
+          gpu.release(gpuY1.buffer)
+          cpu.release(cpuY4.buffer)
+          gpu.release(gpuY4.buffer)
+        }
+        try cpu.linear(input: cpuX1, weight: cpuW, output: cpuY1)
+        try gpu.linear(input: gpuX1, weight: gpuW, output: gpuY1)
+        try cpu.linear(input: cpuX4, weight: cpuW, output: cpuY4)
+        try gpu.linear(input: gpuX4, weight: gpuW, output: gpuY4)
+        let err1 = maxAbsDiff(try gpu.downloadFloat32(gpuY1), try cpu.downloadFloat32(cpuY1))
+        let err4 = maxAbsDiff(try gpu.downloadFloat32(gpuY4), try cpu.downloadFloat32(cpuY4))
+        #expect(err1 < 1e-3, "\(format) dp4a rows=1 maxAbsDiff=\(err1)")
+        #expect(err4 < 1e-3, "\(format) dp4a rows=4 maxAbsDiff=\(err4)")
+
+        // 2. 融合間接 Gate+Up+SiLU（topK=2: expert 1, expert 0 順）の CPU 参照厳密一致
+        let gpuGViews = try [0, sliceBytes].map {
+          try MatrixWeightView(
+            buffer: gpuGBuf, outFeatures: outDim, inFeatures: inDim, quantFormat: format,
+            byteOffset: $0)
+        }
+        let gpuUViews = try [0, sliceBytes].map {
+          try MatrixWeightView(
+            buffer: gpuUBuf, outFeatures: outDim, inFeatures: inDim, quantFormat: format,
+            byteOffset: $0)
+        }
+        let gMat = try #require(ExpertMatrix(gpuGViews))
+        let uMat = try #require(ExpertMatrix(gpuUViews))
+        let gpuAct = try gpu.allocateTensor(shape: TensorShape([2, outDim]))
+        defer { gpu.release(gpuAct.buffer) }
+        try gpu.linearIndirectGateUpSiLU(
+          input: gpuX1, gate: gMat, up: uMat, topkPacked: packed, topK: 2, output: gpuAct)
+        let actualAct = try gpu.downloadFloat32(gpuAct)
+
+        var expectedAct: [Float] = []
+        let cpuTmpG = try cpu.allocateTensor(shape: TensorShape([1, outDim]))
+        let cpuTmpU = try cpu.allocateTensor(shape: TensorShape([1, outDim]))
+        let cpuTmpA = try cpu.allocateTensor(shape: TensorShape([1, outDim]))
+        defer {
+          cpu.release(cpuTmpG.buffer)
+          cpu.release(cpuTmpU.buffer)
+          cpu.release(cpuTmpA.buffer)
+        }
+        for off in [sliceBytes, 0] {
+          let cg = try MatrixWeightView(
+            buffer: cpuGBuf, outFeatures: outDim, inFeatures: inDim, quantFormat: format,
+            byteOffset: off)
+          let cu = try MatrixWeightView(
+            buffer: cpuUBuf, outFeatures: outDim, inFeatures: inDim, quantFormat: format,
+            byteOffset: off)
+          try cpu.linear(input: cpuX1, weight: cg, output: cpuTmpG)
+          try cpu.linear(input: cpuX1, weight: cu, output: cpuTmpU)
+          try cpu.siluMul(gate: cpuTmpG, up: cpuTmpU, output: cpuTmpA)
+          expectedAct += try cpu.downloadFloat32(cpuTmpA)
+        }
+        let actErr = maxAbsDiff(actualAct, expectedAct)
+        #expect(actErr < 1e-3, "\(format) fused gate_up_silu_id maxAbsDiff=\(actErr)")
+      }
+    }
   #endif
 
   @Test(

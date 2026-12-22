@@ -617,6 +617,16 @@ public struct Qwen4Model: Sendable {
             Double(now.hostUploadBytes - old.hostUploadBytes) / 1024,
             Double(now.hostDownloadBytes - old.hostDownloadBytes) / 1024)
         FileHandle.standardError.write(Data(line.utf8))
+        let timing = gpu.consumeGPUTimingSummary()
+        if !timing.isEmpty {
+          let sumMs = timing.reduce(0.0) { $0 + $1.ms }
+          let top = timing.prefix(12).map {
+            String(format: "%@=%.2fms(%llu)", $0.name, $0.ms, $0.calls)
+          }.joined(separator: " ")
+          let tLine = String(
+            format: "[gpu-timing gpu=%d seq=%d sum=%.2fms] %@\n", index, seqLen, sumMs, top)
+          FileHandle.standardError.write(Data(tLine.utf8))
+        }
       }
     }
     return Qwen4ForwardOutput(
