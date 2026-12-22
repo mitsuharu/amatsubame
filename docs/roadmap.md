@@ -106,6 +106,9 @@
 | **PR #39〜#44** | 完了 | **Ubuntu / Windows インストーラー依存導入・ビルド環境整備** | `Scripts/windows-dependencies.ps1` / `ubuntu-dependencies.sh`（再起動待ち検出・ロック競合リトライ・CI モックテスト）、MSVC DevShell + Vulkan SDK ビルド設定 | — | 標準/軽量 |
 | **PR #45〜#47** | 完了 | **マルチ GPU モニタリング & MoE 層自動分散配置** | `nvidia-smi` / Vulkan UUID 照合、GPU 別負荷＋CPU フォールバック率可視化、Studio GPU 選択 UI、`GPUPlacement` による副 GPU への MoE 自動分散と RTX 5060 Ti × 2 実測 | `33-multi-gpu-placement.md` | **Neon** |
 | **PR #48〜#49** | 完了 | **Windows 自己更新の安全化（`amatsubame.commit`・ロールバック再起動）** | `GIT_CONFIG_*` 保護、`amatsubame.commit` による稼働バイナリ追跡、`Scripts/windows-self-update.ps1` / `windows-replace.ps1` による一時配置・停止・置換・再起動・自動復旧 | — | 標準/軽量 |
+| **PR #50〜#55** | 完了 | **アップデートチャネル（`stable`/`nightly`）・CLI `--gpus`・`v0.1.1`・マルチ GPU 設計書** | `stable`/`nightly` チャネル切替、`--gpus` 指定、`v0.1.1` リリース、`docs/design/multi-gpu-pipeline-and-mul-mat-id.md`、ドキュメント専用 PR の CI 除外 | — | 標準/軽量 |
+| **PR #56〜#58** | 完了 | **マルチ GPU 連続層分割・GPU 完結 `mul_mat_id`（Step 1〜3）** | GPU 別同期・転送計測、連続層分割と KV/GDN 所有権、全 7 形式の GPU 完結間接 MoE（Decode `26.36 -> 44.30 tok/s`、同期 `84 -> 7 waits`） | `34-gpu-profile.md`, `35-gpu-stages.md`, `36-indirect-moe.md` | **Neon** |
+| **PR #59〜#61** | 完了 | **GPU `expandStreams`/PLE・5 形式 `dp4a`・GDN128 レジスタ化・カーネル融合・`VK_KHR_push_descriptor`** | Decode 同期 `7 -> 2 waits`、5 形式 `dp4a` + 融合 Gate/Up/SiLU、GDN128 4-warp×32-col レジスタ化、融合 4 カーネル＋`kickPendingWork()`（2× RTX 5060 Ti で Prefill `220.4 tok/s` / Decode `59.2 tok/s`・定常 `63.5 tok/s`） | `37-dp4a-and-fused-moe.md`, `38-vulkan-overhead-and-kernel-fusion.md` | **Neon** |
 
 ---
 
@@ -176,31 +179,33 @@ RTX 5060 Ti 16 GB × 2、Qwen4-35B-A3B-UD-Q4_K_M、FP32 KV。Unsloth Desktop 同
   - Windows WDDM は 1 回のキュー提出・フェンス待機に約 150〜250 µs 要するため、追加された約 37 回の同期だけで **約 9〜10 ms/tok**（Decode 全体の約 3 割）を消費し、CPU フォールバック解消による短縮分をほぼ相殺しています。
 - **1 枚 vs 2 枚の生成内容差の仮説**: Tiny モデルでは 2 GPU 間の数値一致（`VulkanQwen4ParityTests`）が通っているため、1 枚時の CPU フォールバック 44,561 回（CPU AVX2 `Q8_K` 入力量子化ドット積）と 2 枚時の全層 GPU Vulkan 実行の丸め誤差差が 160 トークン自己回帰中に僅差トークンで分岐している可能性が高いです（Step 1 で 1 ステップ目の logits 誤差を検証して切り分けます）。
 
-**改訂ロードマップ（Windows / PCIe 環境の ROI 順）**
+**PR #56〜#61 の達成実績（2× RTX 5060 Ti 16 GB / `Qwen4-35B-A3B-UD-Q4_K_M` / 64 入力 + 64 生成）**
 
-> 実装レベルの詳細設計書（型定義・`Qwen4Cache` マルチバックエンド化・新規 GLSL シェーダー仕様・テスト計画）は [docs/design/multi-gpu-pipeline-and-mul-mat-id.md](design/multi-gpu-pipeline-and-mul-mat-id.md) を参照してください。
+| 段階 | Prefill 64 tok | Decode 64 tok 平均 | Decode 定常（1 tok） | 最終 Decode 同期回数 | 主な実装 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| PR #56（Step 1） | 157.25 tok/s | 26.36 tok/s | — | 84 waits (46 + 38) | GPU 別同期・転送計測、高分解能時計 |
+| PR #57（Step 2） | 157.25 tok/s | 34.18 tok/s | — | 47 waits (26 + 21) | 連続層分割・キャッシュ所有権・MTP 配置 |
+| PR #58（Step 3） | 164.10 tok/s (390 ms) | 44.30 tok/s (22.57 ms) | ~20.6 ms/tok (48.5 tok/s) | 7 waits (6 + 1) | 全 7 形式の GPU 完結 `mul_mat_id` |
+| PR #59 | 166.3 tok/s (385 ms) | 46.15 tok/s (21.67 ms) | ~19.6 ms/tok (51.0 tok/s) | 2 waits (1 + 1) | GPU `expandStreams` / PLE |
+| PR #60 | 179.7 tok/s (356 ms) | 46.09 tok/s (21.70 ms) | ~20.3 ms/tok (49.3 tok/s) | 2 waits (1 + 1) | 5 形式 `dp4a` + 融合 Gate/Up/SiLU + GPU タイムスタンプ |
+| **PR #61（現在 `main`）** | **220.44 tok/s (290.34 ms)** | **59.19 tok/s (16.90 ms)** | **15.7–15.8 ms/tok (63.5 tok/s)** | **2 waits (1 + 1)** | GDN128 レジスタ化・融合 4 カーネル・`VK_KHR_push_descriptor`・`kickPendingWork()` |
 
-RTX 5060 Ti 16 GB × 2（計 32 GB VRAM）では `Qwen4-35B-A3B` の全 40 層（Engram 除く）を VRAM へ完全常駐できるため、**「連続層分割による GPU 間往復の 1 回化」** と **「GPU 完結 `mul_mat_id` による毎層 CPU Top-K 同期の撤廃」** の 2 本柱を最優先します（同期回数を **78 回 → 2 回/tok** へ削減し、`llama.cpp` 対抗水準を狙う）。
+**次期 Vulkan 高速化ロードマップ（`AMATSUBAME_GPU_TIMING=1` 実測ボトルネック起点・ROI 順）**
 
-| 順序 | 今後の PR 候補 | 狙い・検証内容 | 推奨モデル |
-|---|---|---|---|
-| **1** | **GPU 別プロファイリング強化 & 1 ステップ数値一致検証** | Prefill / Decode を分け、各 GPU の演算・ホスト転送・WDDM `vkQueueSubmit`/フェンス待機時間を分離計測する。CPU フォールバック無しの 1 ステップ目 logits 誤差で 1 枚 vs 2 枚の数値一致を確定させる | **Neon** |
-| **2** | **連続 Transformer 層分割（Pipeline Layer Split）＋ 全層常駐バイパス** | Layer `0..k-1` を GPU 0、Layer `k..39` を GPU 1 へ Attention / GatedDeltaNet / HC / MoE / KV・SSM 状態ごと丸ごと配置し、GPU 間転送を **38 往復 → 1 片道（Hyper-Connection 4 ストリーム = 32 KB）** へ削減。合計 VRAM に収まる構成では `OffloadManager` をバイパスする | **Neon** |
-| **3** | **GPU 完結 `mul_mat_id`（ルーター Top-K GPU 間接参照 MoE カーネル）** | **最重要の高速化**。全 Expert が VRAM 常駐している層では `moeRouterTopK` の CPU ダウンロードを廃止し、GPU バッファ上の Top-8 インデックスを直接参照する量子化 GEMV / Reduce シェーダーを実行する。各 GPU が **1 回のコマンドバッファ提出で担当 20 層を一気通貫実行** できるようになり、WDDM 同期待ちを **78 回 → 2 回/tok** へ激減させる（1 枚構成の常駐層にも効く） | **Neon** |
-| **4** | **実モデル MTP 投機的デコードの GPU 完全統合（マルチ GPU 対応）** | 全層常駐＋`mul_mat_id` 済みのパイプライン上で、`mtp.*` 層による 2〜3 トークン先読み・一括検証を GPU ゼロコピーで統合し、実効 Decode 速度をさらに 1.4〜1.8× 上積みする | **Neon** |
+> PR #61 実測（Decode 定常 `15.7 ms` = GPU 実時間 `13.85 ms` + ホスト/同期 `1.85 ms`、Prefill `290 ms`）の内訳から、残差の大部分は次の 5 施策で回収できます。各項目を「1 PR = 1 概念」で順次実装・実測します。
 
-> **旧案から優先度を下げた項目（優先度 C / 将来検討）**:
-> - **GPU 間 P2P 直接転送（Vulkan External Memory）**: Step 2（連続層分割）後の Decode で GPU 間を跨ぐデータは **1 トークンあたり 32 KB × 1 回のみ**（ホスト Pinned 経由でも 10 µs 未満）となり、Windows GeForce WDDM 上で複雑な P2P 経路を維持する費用対効果が極めて小さいため保留。
-> - **単発 Decode の GPU 間非同期重ね**: `batch = 1` の自己回帰では Layer `L+1` が Layer `L` に厳密依存するため GPU 0 / GPU 1 は同時稼働できない。Chunked Prefill や複数リクエスト同時処理（連続バッチング）導入時に改めて検討する。
-> - **Tensor Parallelism（層内分割）**: 1 層あたり AllReduce 2 回（計 80 同期/tok）が発生し、NVLink 無しの PCIe + Windows WDDM 環境では単発 Decode がむしろ遅くなるため、大規模 Prefill / 高並列バッチ向けとして後回しにする。
+| 順序 | 次期 PR 候補 | 対象・ボトルネック根拠（2× RTX 5060 Ti 実測） | 目標効果 | 推奨モデル |
+| --- | --- | --- | --- | --- |
+| **1** | **Decode `Q8_0` 低効率シェイプ最適化 & MoE `Q8_1` 直接出力・`down + reduce` 融合** | `linear_q8_0[8192x256]`（`2.18 ms` / 帯域効率 18%）と `[2048x4096]`（`2.33 ms` / 34%）の専用カーネル・`Q8_1` 融合化。さらに `_gate_up_id` からの `Q8_1` 直接出力で `down_proj` 前 `quantize_q8_1` 40 回を削除し、`down + reduce` を融合 | Decode 定常 **63.5 → 75–82 tok/s**（1 枚構成にも有効） | **Neon** |
+| **2** | **Prefill / Multi-Token MoE 一括間接ディスパッチ（Grouped `mul_mat_id`）** | `seq=64` の Prefill MoE で 256 エキスパート個別ループにより 15,000 回超の小ディスパッチ（`quantize_q8_1` 4,349 回 = `48 ms`、小スライス GEMV `>110 ms`）が発生。1 層 3 ディスパッチの一括間接経路（同一エキスパートグルーピング対応）へ統合し、MTP 検証（`seq=2..4`）の GPU 完結基盤も兼ねる | Prefill **220 → 450–550+ tok/s** | **Neon** |
+| **3** | **マルチ GPU MTP（Multi-Token Prediction）投機的デコードの GPU 完結統合** | 上記 2 のマルチトークン GPU `mul_mat_id` 上で `mtp.*` 層による 2〜4 トークン先読み＋一括検証を GPU ゼロコピー統合（2 waits 維持） | 実効 Decode **100–130+ tok/s**（`llama.cpp` 単発超え） | **Neon** |
+| **4** | **`VK_KHR_cooperative_matrix`（Tensor Core）量子化 GEMM** | Prefill 密射影 `linear_q8_0_dp4a`（`92 ms`）・`linear_bf16_f16`（`26.5 ms`）を共有メモリタイル展開＋`16×16×16` MMA で処理（`M >= 16`） | Prefill **600–900+ tok/s** | **Neon** |
+| **5** | **GPU 0/1 先行コマンド記録・細粒度 RAW バリア・GPU KV キャッシュ FP16 圧縮** | GPU 0 実行中の GPU 1 先行記録でホスト記録待ち（`~0.9 ms`）を隠蔽し、バッファ単位 RAW バリアで Shared/Routed Expert を重複実行。併せて GPU KV を FP16/Q8_0 圧縮＆Split-K FlashDecoding 化 | Decode **+5–10%** & 長文 Attention 帯域/VRAM 半減 | **Neon** |
 
-各段階で 1 枚構成への性能影響を確認します。Tier 2・3 では Tiny モデルの Prefill と逐次 Decode のロジットを参照値と比較し、Tier 4 では同じ入力順で 1 枚と 2 枚の速度、VRAM、消費電力、CPU フォールバックを再計測します。
-
-#### その他の高速化候補
-5. **GPU KV キャッシュの FP16 / Q8_0 圧縮カーネル化**: GPU 上 KV を `f16` / `q8` 圧縮シェーダーで保持し、長コンテキスト時の Attention 帯域と VRAM 消費を 2〜4× 削減。
-6. **実モデル MTP（Multi-Token Prediction）の GPU パス完全統合 & 並列検証**: GPU ゼロコピーの MTP ドラフト＋一括検証を `Qwen4ChatEngine` へ統合し、生成速度のさらなる上積み（目標 50〜60+ tok/s）を狙う。
-7. **マルチトークン融合 MoE & Cooperative Matrix 量子化 GEMM**: Prefill（`M >= 16`）や MTP 検証で複数トークンを同一エキスパート重み読み出しで共有処理し、Prefill / 検証をさらに高速化。
-8. **CPU 側 MoE 実行のマルチトークンバッチ化 & 非同期 2 段階先読みプリフェッチ**: コールドエキスパートの DDR4 帯域効率引き上げと、ルーター予測による先行 DMA 配置。
+> **引き続き優先度 C / 将来検討とする項目**:
+> - **GPU 間 P2P 直接転送（Vulkan External Memory）**: 連続層分割後の Decode で GPU 間を跨ぐデータは 1 トークンあたり 32 KB × 1 回のみ（ホスト Pinned 経由でも 10 µs 未満）であり、Windows GeForce WDDM 上での複雑性に対して効果が小さいため保留。
+> - **Tensor Parallelism（層内分割）**: 1 層あたり AllReduce 2 回（計 80 同期/tok）が PCIe + Windows WDDM で逆効果になりやすいため、大規模バッチ向けとして後回し。
+> - **CPU 側 MoE 実行のマルチトークンバッチ化 & 非同期 2 段階先読みプリフェッチ**: 低 VRAM（1 枚オフロード）構成向けの中期改善として維持。
 
 ### 優先度 C（対応モデル・プラットフォーム拡大）
 9. **macOS 完全対応（Apple Silicon / Metal）**:
