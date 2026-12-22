@@ -1,0 +1,33 @@
+#version 450
+
+// 埋め込みベクトル [seqLen, hiddenSize] を hcCount ストリームへ複製展開し [seqLen, hcCount * hiddenSize] を作る。
+// ホスト往復（download -> CPU copy -> upload）を撤廃して GPU 内で完結させる。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint hcCount;
+  uint hiddenSize;
+  uint xOffset;
+  uint yOffset;
+} pc;
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint hcWidth = pc.hcCount * pc.hiddenSize;
+  uint total = pc.seqLen * hcWidth;
+  if (idx >= total) {
+    return;
+  }
+  uint t = idx / hcWidth;
+  uint rem = idx - t * hcWidth;
+  uint d = rem % pc.hiddenSize;
+  yData[pc.yOffset + idx] = xData[pc.xOffset + t * pc.hiddenSize + d];
+}

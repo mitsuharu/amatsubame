@@ -136,22 +136,18 @@ public struct HyperConnection: Sendable {
     }
     let seqLen = embeddings.shape.dimensions[0]
     let hiddenSize = embeddings.shape.dimensions[1]
-    let src = try backend.downloadFloat32(embeddings)
-    var dst = [Float](repeating: 0, count: seqLen * hcCount * hiddenSize)
-
-    for t in 0..<seqLen {
-      let srcBase = t * hiddenSize
-      for stream in 0..<hcCount {
-        let dstBase = (t * hcCount + stream) * hiddenSize
-        for d in 0..<hiddenSize {
-          dst[dstBase + d] = src[srcBase + d]
-        }
-      }
+    let output = try backend.allocateTensor(shape: try TensorShape([seqLen, hcCount * hiddenSize]))
+    do {
+      try backend.hyperConnectionExpandStreams(
+        embeddings: embeddings,
+        hcCount: hcCount,
+        output: output
+      )
+      return output
+    } catch {
+      backend.release(output.buffer)
+      throw error
     }
-    return try backend.uploadFloat32(
-      dst,
-      shape: try TensorShape([seqLen, hcCount * hiddenSize])
-    )
   }
 
   // hyperInput: [seqLen, hcCount * hiddenSize] -> mixedInput: [seqLen, hiddenSize]

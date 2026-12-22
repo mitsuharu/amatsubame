@@ -1,0 +1,81 @@
+#version 450
+
+// Qwen4 PLE 向け Dilated Causal Conv1D + SiLU + 残差加算 + 履歴インプレース更新カーネル。
+// 1 スレッド = 1 チャネル c を担当し、CPU 同期なしで全 seqLen ステップの畳み込みと履歴更新を完結させる。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  float wData[];
+};
+layout(set = 0, binding = 2) buffer HistoryBuf {
+  float histData[];
+};
+layout(set = 0, binding = 3) readonly buffer ResidualBuf {
+  float resData[];
+};
+layout(set = 0, binding = 4) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint hcWidth;
+  uint kernelSize;
+  uint dilation;
+  uint histLen;
+  uint updateHistory;
+} pc;
+
+void main() {
+  uint c = gl_GlobalInvocationID.x;
+  if (c >= pc.hcWidth) {
+    return;
+  }
+
+  uint wBase = c * pc.kernelSize;
+  uint hBase = c * pc.histLen;
+
+  // 直近 histLen 個（最大 32）をレジスタへ退避してから出力・履歴更新を行う。
+  float prevHist[32];
+  for (uint i = 0u; i < pc.histLen; ++i) {
+    prevHist[i] = histData[hBase + i];
+  }
+
+  for (uint t = 0u; t < pc.seqLen; ++t) {
+    float acc = 0.0;
+    for (uint k = 0u; k < pc.kernelSize; ++k) {
+      int srcT = int(t) - int((pc.kernelSize - 1u - k) * pc.dilation);
+      float val = 0.0;
+      if (srcT >= 0) {
+        val = xData[uint(srcT) * pc.hcWidth + c];
+      } else {
+        int histIdx = int(pc.histLen) + srcT;
+        if (histIdx >= 0) {
+          val = prevHist[uint(histIdx)];
+        }
+      }
+      acc += val * wData[wBase + k];
+    }
+    uint idx = t * pc.hcWidth + c;
+    yData[idx] = resData[idx] + acc / (1.0 + exp(-acc));
+  }
+
+  if (pc.updateHistory != 0u && pc.histLen > 0u) {
+    if (pc.seqLen >= pc.histLen) {
+      for (uint i = 0u; i < pc.histLen; ++i) {
+        histData[hBase + i] = xData[(pc.seqLen - pc.histLen + i) * pc.hcWidth + c];
+      }
+    } else {
+      uint shift = pc.seqLen;
+      for (uint i = 0u; i < pc.histLen - shift; ++i) {
+        histData[hBase + i] = prevHist[i + shift];
+      }
+      for (uint i = 0u; i < shift; ++i) {
+        histData[hBase + (pc.histLen - shift) + i] = xData[i * pc.hcWidth + c];
+      }
+    }
+  }
+}

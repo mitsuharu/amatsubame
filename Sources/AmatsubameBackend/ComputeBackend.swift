@@ -183,6 +183,31 @@ public protocol ComputeBackend: Sendable {
     output: TensorView
   ) throws
 
+  func hyperConnectionExpandStreams(
+    embeddings: TensorView,
+    hcCount: Int,
+    output: TensorView
+  ) throws
+
+  func pleGatedValue(
+    keyNormed: TensorView,
+    queryNormed: TensorView,
+    value: TensorView,
+    hcCount: Int,
+    output: TensorView
+  ) throws
+
+  func pleDilatedConv1DSiLUAdd(
+    input: TensorView,
+    weight: TensorView,
+    history: TensorView,
+    residual: TensorView,
+    kernelSize: Int,
+    dilation: Int,
+    updateHistory: Bool,
+    output: TensorView
+  ) throws
+
   // MoE Wave 4 融合リダクション: 最大 8 個のエキスパート出力を 1 パスで accum へ重み付き加算する。
   func moeReduceWeighted(
     accum: TensorView,
@@ -861,6 +886,130 @@ extension ComputeBackend {
       try upload(raw, to: state.buffer, offset: state.byteOffset)
     }
     try coreOut.withUnsafeBytes { raw in
+      try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
+
+  public func hyperConnectionExpandStreams(
+    embeddings: TensorView,
+    hcCount: Int,
+    output: TensorView
+  ) throws {
+    let seqLen = embeddings.shape.dimensions[0]
+    let hiddenSize = embeddings.shape.dimensions[1]
+    let src = try downloadFloat32(embeddings)
+    var dst = [Float](repeating: 0, count: seqLen * hcCount * hiddenSize)
+    for t in 0..<seqLen {
+      let srcBase = t * hiddenSize
+      for stream in 0..<hcCount {
+        let dstBase = (t * hcCount + stream) * hiddenSize
+        for d in 0..<hiddenSize {
+          dst[dstBase + d] = src[srcBase + d]
+        }
+      }
+    }
+    try dst.withUnsafeBytes { raw in
+      try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
+
+  public func pleGatedValue(
+    keyNormed: TensorView,
+    queryNormed: TensorView,
+    value: TensorView,
+    hcCount: Int,
+    output: TensorView
+  ) throws {
+    let seqLen = value.shape.dimensions[0]
+    let hiddenSize = value.shape.dimensions[1]
+    let kVals = try downloadFloat32(keyNormed)
+    let qVals = try downloadFloat32(queryNormed)
+    let vVals = try downloadFloat32(value)
+    let invSqrtH: Float = 1.0 / sqrtf(Float(hiddenSize))
+    var out = [Float](repeating: 0, count: seqLen * hcCount * hiddenSize)
+    for t in 0..<seqLen {
+      let vBase = t * hiddenSize
+      for stream in 0..<hcCount {
+        let base = (t * hcCount + stream) * hiddenSize
+        var dot: Float = 0
+        for d in 0..<hiddenSize {
+          dot += kVals[base + d] * qVals[base + d]
+        }
+        let rawGate = dot * invSqrtH
+        let absClamped = max(abs(rawGate), 1e-6)
+        let sign: Float = rawGate > 0 ? 1.0 : (rawGate < 0 ? -1.0 : 0.0)
+        let shaped = sqrtf(absClamped) * sign
+        let sigGate = 1.0 / (1.0 + expf(-shaped))
+        for d in 0..<hiddenSize {
+          out[base + d] = sigGate * vVals[vBase + d]
+        }
+      }
+    }
+    try out.withUnsafeBytes { raw in
+      try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
+
+  public func pleDilatedConv1DSiLUAdd(
+    input: TensorView,
+    weight: TensorView,
+    history: TensorView,
+    residual: TensorView,
+    kernelSize: Int,
+    dilation: Int,
+    updateHistory: Bool,
+    output: TensorView
+  ) throws {
+    let seqLen = input.shape.dimensions[0]
+    let hcWidth = input.shape.dimensions[1]
+    let histLen = history.shape.dimensions[1]
+    let xVals = try downloadFloat32(input)
+    let wVals = try downloadFloat32(weight)
+    var hVals = try downloadFloat32(history)
+    var out = try downloadFloat32(residual)
+    let initialHist = hVals
+
+    for c in 0..<hcWidth {
+      let wBase = c * kernelSize
+      let hBase = c * histLen
+      for t in 0..<seqLen {
+        var acc: Float = 0
+        for k in 0..<kernelSize {
+          let srcT = t - (kernelSize - 1 - k) * dilation
+          let val: Float
+          if srcT >= 0 {
+            val = xVals[srcT * hcWidth + c]
+          } else {
+            let histIdx = histLen + srcT
+            val = histIdx >= 0 ? initialHist[hBase + histIdx] : 0
+          }
+          acc += val * wVals[wBase + k]
+        }
+        out[t * hcWidth + c] += acc / (1.0 + expf(-acc))
+      }
+      if updateHistory && histLen > 0 {
+        if seqLen >= histLen {
+          for i in 0..<histLen {
+            hVals[hBase + i] = xVals[(seqLen - histLen + i) * hcWidth + c]
+          }
+        } else {
+          let shift = seqLen
+          for i in 0..<(histLen - shift) {
+            hVals[hBase + i] = initialHist[hBase + i + shift]
+          }
+          for i in 0..<shift {
+            hVals[hBase + (histLen - shift) + i] = xVals[i * hcWidth + c]
+          }
+        }
+      }
+    }
+
+    if updateHistory {
+      try hVals.withUnsafeBytes { raw in
+        try upload(raw, to: history.buffer, offset: history.byteOffset)
+      }
+    }
+    try out.withUnsafeBytes { raw in
       try upload(raw, to: output.buffer, offset: output.byteOffset)
     }
   }

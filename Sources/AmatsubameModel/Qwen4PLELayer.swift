@@ -42,6 +42,7 @@ public struct Qwen4PLELayer: Sendable {
   public let normQuery: TensorView
   public let normConv: TensorView
   public let conv1dWeight: [Float]
+  public let conv1dWeightView: TensorView
 
   public init(
     config: Qwen4Config,
@@ -133,6 +134,11 @@ public struct Qwen4PLELayer: Sendable {
       )
     }
     self.conv1dWeight = try store.loadFloat32(for: convKey)
+    self.conv1dWeightView = try backend.uploadFloat32(
+      self.conv1dWeight,
+      shape: try TensorShape([hcWidth, convKernelSize]),
+      usage: .weights
+    )
   }
 
   public func makeInitialState() -> PLEState {
@@ -246,6 +252,7 @@ public struct Qwen4PLELayer: Sendable {
     inputIds: [Int],
     state: inout PLEState?,
     stepCheckpoints: inout [PLEState]?,
+    deviceStateBox: PLEDeviceStateBox? = nil,
     backend: any ComputeBackend
   ) throws -> TensorView {
     let seqLen = inputIds.count
@@ -258,6 +265,10 @@ public struct Qwen4PLELayer: Sendable {
     }
 
     var localState = state ?? makeInitialState()
+    if stepCheckpoints != nil, let deviceStateBox {
+      // 投機的デコード検証時は GPU 常駐 conv 履歴をホストへ取り出してからチェックポイントを作成する。
+      try deviceStateBox.syncLayerToHost(layerIndex: layerIndex, into: &localState)
+    }
     let initialPreviousTokens = localState.previousTokens
     let initialConvHistory = localState.convHistory
     var lookupState: PLEState? = localState
@@ -303,7 +314,56 @@ public struct Qwen4PLELayer: Sendable {
     defer { backend.release(valueView.buffer) }
     try backend.linear(input: embedView, weight: valueProj, output: valueView)
 
-    // 2. ストリーム別ゲート: signed_sqrt((key_normed . query_normed) / sqrt(H)) -> sigmoid * value
+    let histLen = localState.convHistoryLength
+    if let deviceStateBox, stepCheckpoints == nil, histLen > 0, histLen <= 32 {
+      // GPU 完結高速経路: ストリーム別ゲート・norm_conv・Dilated Causal Conv1D + SiLU + 残差加算を
+      // 一切ホストへ読み戻さずに完結させ、Layer 1 での 4 回の WDDM フェンス待機をゼロにする。
+      let gatedView = try backend.allocateTensor(shape: hiddenStates.shape)
+      defer { backend.release(gatedView.buffer) }
+      try backend.pleGatedValue(
+        keyNormed: keyNormed,
+        queryNormed: queryNormed,
+        value: valueView,
+        hcCount: hcCount,
+        output: gatedView
+      )
+
+      let convNormedView = try backend.allocateTensor(shape: hiddenStates.shape)
+      defer { backend.release(convNormedView.buffer) }
+      try backend.rmsNorm(
+        input: gatedView,
+        weight: normConv,
+        eps: rmsNormEps,
+        weightOffset: normWeightOffset,
+        groupSize: hiddenSize,
+        output: convNormedView
+      )
+
+      let devHist = try deviceStateBox.getOrCreate(layerIndex: layerIndex, initial: localState)
+      let outView = try backend.allocateTensor(shape: hiddenStates.shape)
+      do {
+        try backend.pleDilatedConv1DSiLUAdd(
+          input: convNormedView,
+          weight: conv1dWeightView,
+          history: devHist,
+          residual: gatedView,
+          kernelSize: convKernelSize,
+          dilation: convDilation,
+          updateHistory: state != nil,
+          output: outView
+        )
+      } catch {
+        backend.release(outView.buffer)
+        throw error
+      }
+      if state != nil {
+        state = localState
+      }
+      return outView
+    }
+
+    // 2. ホスト参照経路（CPUBackend または投機的デコードのステップ別スナップショット採取時）
+    deviceStateBox?.invalidateLayer(layerIndex)
     let kVals = try backend.downloadFloat32(keyNormed)
     let qVals = try backend.downloadFloat32(queryNormed)
     let vVals = try backend.downloadFloat32(valueView)
@@ -344,7 +404,6 @@ public struct Qwen4PLELayer: Sendable {
     )
     let convInput = try backend.downloadFloat32(convNormedView)
 
-    let histLen = localState.convHistoryLength
     var output = gatedValue
 
     for c in 0..<hcWidth {
