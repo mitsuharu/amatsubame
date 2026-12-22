@@ -1,10 +1,33 @@
-// dp4a 量子化カーネルの通常・Expert 間接・融合 Gate+Up+SiLU 共通定義。
+// dp4a 量子化カーネルの通常・Expert 間接（単一/マルチトークン）・融合 Gate+Up+SiLU 共通定義。
+// pc.inputStride のビット配置（EXPERT_ID 時）:
+//   bits  0..23: 1 行あたりの入力ストライド（Q8_1 uint32 ワード数）
+//   bits 24..30: topK（0 は seqLen == 1 互換、>= 1 は multi-token バッチ）
+//   bit  31    : 1 = perSlotInput（slot ごと入力）、0 = トークン共有入力
 #ifdef EXPERT_ID
 layout(set = 0, binding = 3) readonly buffer Selection { uint packedIds[]; };
+uint dp4aTopK() {
+  return (pc.inputStride >> 24u) & 0x7Fu;
+}
+uint dp4aExpertId() {
+  uint k = dp4aTopK();
+  if (k == 0u) {
+    return packedIds[gl_WorkGroupID.z];
+  }
+  uint tok = gl_WorkGroupID.z / k;
+  uint slot = gl_WorkGroupID.z - tok * k;
+  return packedIds[tok * (k * 2u) + slot];
+}
+uint dp4aInputOffset() {
+  uint stride = pc.inputStride & 0x00FFFFFFu;
+  uint k = dp4aTopK();
+  bool perSlot = (pc.inputStride & 0x80000000u) != 0u;
+  uint rowIdx = (perSlot || k == 0u) ? gl_WorkGroupID.z : (gl_WorkGroupID.z / k);
+  return pc.xBlockOffset + rowIdx * stride;
+}
 #define DP4A_INPUT_ROW 0u
-#define DP4A_X_BASE (pc.xBlockOffset + gl_WorkGroupID.z * pc.inputStride)
+#define DP4A_X_BASE dp4aInputOffset()
 #define DP4A_Y_BASE (pc.yOffset + gl_WorkGroupID.z * pc.outFeatures)
-#define DP4A_W_BASE (pc.wByteOffset + packedIds[gl_WorkGroupID.z] * pc.expertStride)
+#define DP4A_W_BASE (pc.wByteOffset + dp4aExpertId() * pc.expertStride)
 #else
 #define DP4A_INPUT_ROW gl_WorkGroupID.z
 #define DP4A_X_BASE pc.xBlockOffset
@@ -15,7 +38,7 @@ layout(set = 0, binding = 3) readonly buffer Selection { uint packedIds[]; };
 #ifdef FUSED_GATE_UP
 layout(set = 0, binding = 4) readonly buffer UpWeightBuf { uint wUpU32[]; };
 #ifdef EXPERT_ID
-#define DP4A_WUP_BASE (pc.upByteOffset + packedIds[gl_WorkGroupID.z] * pc.upExpertStride)
+#define DP4A_WUP_BASE (pc.upByteOffset + dp4aExpertId() * pc.upExpertStride)
 #else
 #define DP4A_WUP_BASE pc.upByteOffset
 #endif

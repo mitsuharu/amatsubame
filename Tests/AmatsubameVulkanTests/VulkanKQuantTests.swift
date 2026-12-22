@@ -258,6 +258,81 @@ struct VulkanKQuantTests {
         }
         let actErr = maxAbsDiff(actualAct, expectedAct)
         #expect(actErr < 1e-3, "\(format) fused gate_up_silu_id maxAbsDiff=\(actErr)")
+
+        // 3. マルチトークン（seqLen=4, topK=2）一括間接 MoE（Gate+Up+SiLU -> Down -> Reduce）
+        //    Prefill および MTP 検証で使う GPU 完結バッチ経路の厳密一致を全 5 形式で検証する。
+        let batchLogitsData: [Float] = [
+          0.2, 1.5,
+          1.8, -0.3,
+          -0.5, 0.9,
+          0.7, 0.7,
+        ]
+        let gpuBatchLogits = try gpu.uploadFloat32(batchLogitsData, shape: TensorShape([4, 2]))
+        let cpuBatchLogits = try cpu.uploadFloat32(batchLogitsData, shape: TensorShape([4, 2]))
+        let batchPacked = try gpu.allocate(bytes: 4 * 16, usage: .storage)
+        let gpuBatchAct = try gpu.allocateTensor(shape: TensorShape([8, outDim]))
+        let gpuBatchOut = try gpu.allocateTensor(shape: TensorShape([8, inDim]))
+        let initBatchAccum = (0..<(4 * inDim)).map { Float(sin(Double($0) * 0.03)) * 0.1 }
+        let gpuBatchAccum = try gpu.uploadFloat32(initBatchAccum, shape: TensorShape([4, inDim]))
+        defer {
+          gpu.release(gpuBatchLogits.buffer)
+          cpu.release(cpuBatchLogits.buffer)
+          gpu.release(batchPacked)
+          gpu.release(gpuBatchAct.buffer)
+          gpu.release(gpuBatchOut.buffer)
+          gpu.release(gpuBatchAccum.buffer)
+        }
+        try gpu.moeRouterTopKDevice(
+          logits: gpuBatchLogits, topK: 2, normalizeWeights: true, outPacked: batchPacked)
+        try gpu.linearIndirectGateUpSiLU(
+          input: gpuX4, gate: gMat, up: uMat, topkPacked: batchPacked, topK: 2,
+          output: gpuBatchAct)
+        try gpu.linearIndirectExperts(
+          input: gpuBatchAct, perSlotInput: true, matrix: gMat, topkPacked: batchPacked, topK: 2,
+          output: gpuBatchOut)
+        try gpu.moeReduceWeightedDevice(
+          accum: gpuBatchAccum, expertOutputs: gpuBatchOut, topkPacked: batchPacked, topK: 2)
+        let actualBatchAct = try gpu.downloadFloat32(gpuBatchAct)
+        let actualBatchAccum = try gpu.downloadFloat32(gpuBatchAccum)
+
+        let cpuBatchTopK = try cpu.moeRouterTopK(
+          logits: cpuBatchLogits, topK: 2, normalizeWeights: true)
+        var expectedBatchAct: [Float] = []
+        var expectedBatchAccum = initBatchAccum
+        let cpuTokOut = try cpu.allocateTensor(shape: TensorShape([1, inDim]))
+        defer { cpu.release(cpuTokOut.buffer) }
+        for t in 0..<4 {
+          let tokX = try TensorView(
+            buffer: cpuX4.buffer, shape: TensorShape([1, inDim]), dtype: .float32,
+            byteOffset: t * inDim * 4)
+          for s in 0..<2 {
+            let eid = cpuBatchTopK.indices[t * 2 + s]
+            let w = cpuBatchTopK.weights[t * 2 + s]
+            let off = eid * sliceBytes
+            let cg = try MatrixWeightView(
+              buffer: cpuGBuf, outFeatures: outDim, inFeatures: inDim, quantFormat: format,
+              byteOffset: off)
+            let cu = try MatrixWeightView(
+              buffer: cpuUBuf, outFeatures: outDim, inFeatures: inDim, quantFormat: format,
+              byteOffset: off)
+            try cpu.linear(input: tokX, weight: cg, output: cpuTmpG)
+            try cpu.linear(input: tokX, weight: cu, output: cpuTmpU)
+            try cpu.siluMul(gate: cpuTmpG, up: cpuTmpU, output: cpuTmpA)
+            expectedBatchAct += try cpu.downloadFloat32(cpuTmpA)
+            try cpu.linear(input: cpuTmpA, weight: cg, output: cpuTokOut)
+            let outVals = try cpu.downloadFloat32(cpuTokOut)
+            for d in 0..<inDim {
+              expectedBatchAccum[t * inDim + d] += outVals[d] * w
+            }
+          }
+        }
+        let batchActErr = maxAbsDiff(actualBatchAct, expectedBatchAct)
+        #expect(batchActErr < 1e-3, "\(format) batched gate_up_id maxAbsDiff=\(batchActErr)")
+        let batchScale = max(1.0, expectedBatchAccum.map { abs($0) }.max() ?? 1.0)
+        let batchAccumRelErr = maxAbsDiff(actualBatchAccum, expectedBatchAccum) / batchScale
+        #expect(
+          batchAccumRelErr < 2e-2,
+          "\(format) batched indirect MoE reduce relErr=\(batchAccumRelErr)")
       }
     }
   #endif

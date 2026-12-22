@@ -122,4 +122,44 @@ struct VulkanDeviceTests {
     let emptyBuf = try device.allocateBuffer(bytes: 0, usage: .storage)
     device.releaseBuffer(emptyBuf)
   }
+
+  @Test(
+    "同一バッチ内で解放された .storage スクラッチを再利用しても WAR/WAW バリアで結果が壊れない",
+    .enabled(if: isVulkanTestEnabled())
+  )
+  func intraBatchScratchBufferReusePreservesCorrectness() throws {
+    let gpu = try VulkanBackend(enableValidation: true)
+    let count = 1024
+    let shape = try TensorShape([count])
+    let baseData = (0..<count).map { Float($0 + 1) * 0.25 }
+    var current = try gpu.uploadFloat32(baseData, shape: shape)
+    defer { gpu.release(current.buffer) }
+
+    // 同一サイズの中間バッファを連続確保・解放しつつ 12 段の演算を 1 バッチ内で連結し、
+    // 即時プール再利用と WAR/WAW バリア挿入が数値・Validation 双方で破綻しないことを保証する。
+    for step in 0..<12 {
+      let tmp = try gpu.allocateTensor(shape: shape)
+      let next = try gpu.allocateTensor(shape: shape)
+      let factor: Float = (step % 2 == 0) ? 1.5 : 0.75
+      try gpu.elementwiseScale(input: current, scale: factor, output: tmp)
+      try gpu.elementwiseAdd(lhs: tmp, rhs: current, output: next)
+      gpu.release(tmp.buffer)
+      gpu.release(current.buffer)
+      current = next
+    }
+
+    let actual = try gpu.downloadFloat32(current)
+    var expectedScale: Float = 1.0
+    for step in 0..<12 {
+      let factor: Float = (step % 2 == 0) ? 1.5 : 0.75
+      expectedScale *= (factor + 1.0)
+    }
+    var maxErr: Float = 0
+    for i in 0..<count {
+      let expVal = baseData[i] * expectedScale
+      let rel = abs(actual[i] - expVal) / max(1.0, abs(expVal))
+      if rel > maxErr { maxErr = rel }
+    }
+    #expect(maxErr < 1e-5, "intra-batch reuse relErr=\(maxErr)")
+  }
 }

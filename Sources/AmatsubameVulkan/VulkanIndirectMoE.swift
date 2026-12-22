@@ -126,12 +126,23 @@ import AmatsubameCore
       topK: Int, output: TensorView
     ) throws {
       let w = matrix.first
-      guard (1...16).contains(topK), topK <= matrix.count, topkPacked.byteCount >= 8 * topK,
+      guard (1...16).contains(topK), topK <= matrix.count,
         input.dtype == .float32, output.dtype == .float32,
-        input.shape.dimensions == [perSlotInput ? topK : 1, w.inFeatures],
-        output.shape.dimensions == [topK, w.outFeatures]
+        input.shape.rank == 2, output.shape.rank == 2,
+        input.shape.dimensions[1] == w.inFeatures,
+        output.shape.dimensions[1] == w.outFeatures,
+        output.shape.dimensions[0].isMultiple(of: topK)
       else {
         throw VulkanError.invalidDispatch(reason: "間接 GEMV の形状が不正です")
+      }
+      let totalSlots = output.shape.dimensions[0]
+      let seqLen = totalSlots / topK
+      let expectedInputRows = perSlotInput ? totalSlots : seqLen
+      guard seqLen > 0, totalSlots <= 65535,
+        input.shape.dimensions[0] == expectedInputRows,
+        topkPacked.byteCount >= seqLen * 8 * topK
+      else {
+        throw VulkanError.invalidDispatch(reason: "間接 GEMV のバッチ形状または Top-K バッファが不正です")
       }
       let kernel = try dispatcher.selectLinearKernel(
         rows: 1, outFeatures: w.outFeatures, inFeatures: w.inFeatures, format: w.quantFormat,
@@ -140,12 +151,18 @@ import AmatsubameCore
         for: kernel, rows: 1, outFeatures: w.outFeatures, inFeatures: w.inFeatures,
         byteOffset: w.byteOffset, expertStride: matrix.stride, isIndirect: true)
       {
-        let inputRows = perSlotInput ? topK : 1
-        let qBuf = try quantizeInputQ81(input: input, rows: inputRows, inDim: w.inFeatures)
+        let qBuf = try quantizeInputQ81(input: input, rows: expectedInputRows, inDim: w.inFeatures)
         defer { device.releaseBuffer(qBuf) }
         let groups = (w.outFeatures + 3) / 4
         let width = min(groups, 32768)
         let qRowWords = (w.inFeatures / 32) * 10
+        let packedStride: UInt32
+        if seqLen == 1 {
+          packedStride = perSlotInput ? UInt32(qRowWords) : 0
+        } else {
+          packedStride =
+            UInt32(qRowWords) | (UInt32(topK) << 24) | (perSlotInput ? 0x8000_0000 : 0)
+        }
         struct PC {
           let rows, outFeatures, inFeatures, x, weight, y, width, stride, inputStride: UInt32
         }
@@ -153,7 +170,7 @@ import AmatsubameCore
           rows: 1, outFeatures: UInt32(w.outFeatures), inFeatures: UInt32(w.inFeatures),
           x: 0, weight: UInt32(w.byteOffset), y: UInt32(output.byteOffset / 4),
           width: UInt32(width), stride: UInt32(matrix.stride),
-          inputStride: perSlotInput ? UInt32(qRowWords) : 0)
+          inputStride: packedStride)
         let pipe = try pipelines.pipeline(
           named: dp4aBase + "_id", bindingCount: 4, pushConstantSize: MemoryLayout<PC>.size)
         let buffers = try [qBuf, w.buffer, output.buffer, topkPacked].map {
@@ -161,7 +178,7 @@ import AmatsubameCore
         }
         try pipe.dispatch(
           buffers: buffers, pushConstants: pc, groupCountX: UInt32(width),
-          groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(topK),
+          groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
           writeBindingMask: 4)
         dispatcher.recordDispatch(kernel)
         return
@@ -170,6 +187,13 @@ import AmatsubameCore
       let tile = kernel == .baselineF32 || kernel == .baselineIQ4NL ? 1 : 4
       let groups = (w.outFeatures + tile - 1) / tile
       let width = min(groups, 32768)
+      let packedStride: UInt32
+      if seqLen == 1 {
+        packedStride = perSlotInput ? UInt32(w.inFeatures) : 0
+      } else {
+        packedStride =
+          UInt32(w.inFeatures) | (UInt32(topK) << 24) | (perSlotInput ? 0x8000_0000 : 0)
+      }
       struct PC {
         let rows, outFeatures, inFeatures, x, weight, y, width, stride, inputStride: UInt32
       }
@@ -178,7 +202,7 @@ import AmatsubameCore
         x: UInt32(input.byteOffset / 4), weight: UInt32(w.byteOffset / unit),
         y: UInt32(output.byteOffset / 4),
         width: UInt32(width), stride: UInt32(matrix.stride / unit),
-        inputStride: perSlotInput ? UInt32(w.inFeatures) : 0)
+        inputStride: packedStride)
       let pipe = try pipelines.pipeline(
         named: kernel.rawValue + "_id", bindingCount: 4, pushConstantSize: MemoryLayout<PC>.size)
       let buffers = try [input.buffer, w.buffer, output.buffer, topkPacked].map {
@@ -186,7 +210,7 @@ import AmatsubameCore
       }
       try pipe.dispatch(
         buffers: buffers, pushConstants: pc, groupCountX: UInt32(width),
-        groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(topK),
+        groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
         writeBindingMask: 4)
       dispatcher.recordDispatch(kernel)
     }
@@ -198,13 +222,21 @@ import AmatsubameCore
       let gw = gate.first
       let uw = up.first
       guard (1...16).contains(topK), topK <= gate.count, topK <= up.count,
-        topkPacked.byteCount >= 8 * topK,
         input.dtype == .float32, output.dtype == .float32,
+        input.shape.rank == 2, output.shape.rank == 2,
         gw.inFeatures == uw.inFeatures, gw.outFeatures == uw.outFeatures,
-        input.shape.dimensions == [1, gw.inFeatures],
-        output.shape.dimensions == [topK, gw.outFeatures]
+        input.shape.dimensions[1] == gw.inFeatures,
+        output.shape.dimensions[1] == gw.outFeatures
       else {
         throw VulkanError.invalidDispatch(reason: "融合間接 Gate/Up の形状が不正です")
+      }
+      let seqLen = input.shape.dimensions[0]
+      let totalSlots = seqLen * topK
+      guard seqLen > 0, totalSlots <= 65535,
+        output.shape.dimensions[0] == totalSlots,
+        topkPacked.byteCount >= seqLen * 8 * topK
+      else {
+        throw VulkanError.invalidDispatch(reason: "融合間接 Gate/Up のバッチ形状が不正です")
       }
       let gKernel = try dispatcher.selectLinearKernel(
         rows: 1, outFeatures: gw.outFeatures, inFeatures: gw.inFeatures, format: gw.quantFormat,
@@ -217,10 +249,12 @@ import AmatsubameCore
           for: gKernel, rows: 1, outFeatures: uw.outFeatures, inFeatures: uw.inFeatures,
           byteOffset: uw.byteOffset, expertStride: up.stride, isIndirect: true) != nil
       {
-        let qBuf = try quantizeInputQ81(input: input, rows: 1, inDim: gw.inFeatures)
+        let qBuf = try quantizeInputQ81(input: input, rows: seqLen, inDim: gw.inFeatures)
         defer { device.releaseBuffer(qBuf) }
         let groups = (gw.outFeatures + 3) / 4
         let width = min(groups, 32768)
+        let qRowWords = (gw.inFeatures / 32) * 10
+        let packedStride: UInt32 = seqLen == 1 ? 0 : (UInt32(qRowWords) | (UInt32(topK) << 24))
         struct FusedPC {
           let rows, outFeatures, inFeatures, x, weight, y, width, stride, inputStride: UInt32
           let upWeight, upStride: UInt32
@@ -228,7 +262,7 @@ import AmatsubameCore
         let pc = FusedPC(
           rows: 1, outFeatures: UInt32(gw.outFeatures), inFeatures: UInt32(gw.inFeatures),
           x: 0, weight: UInt32(gw.byteOffset), y: UInt32(output.byteOffset / 4),
-          width: UInt32(width), stride: UInt32(gate.stride), inputStride: 0,
+          width: UInt32(width), stride: UInt32(gate.stride), inputStride: packedStride,
           upWeight: UInt32(uw.byteOffset), upStride: UInt32(up.stride))
         let pipe = try pipelines.pipeline(
           named: dp4aBase + "_gate_up_id", bindingCount: 5,
@@ -238,7 +272,7 @@ import AmatsubameCore
         }
         try pipe.dispatch(
           buffers: buffers, pushConstants: pc, groupCountX: UInt32(width),
-          groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(topK),
+          groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
           writeBindingMask: 4)
         dispatcher.recordDispatch(gKernel)
         return
@@ -259,12 +293,20 @@ import AmatsubameCore
     public func moeReduceWeightedDevice(
       accum: TensorView, expertOutputs: TensorView, topkPacked: DeviceBuffer, topK: Int
     ) throws {
-      let width = accum.shape.elementCount
-      guard (1...16).contains(topK), topkPacked.byteCount >= 8 * topK, accum.dtype == .float32,
+      guard (1...16).contains(topK), accum.dtype == .float32,
         expertOutputs.dtype == .float32, expertOutputs.byteOffset == 0,
-        expertOutputs.shape.dimensions == [topK, width]
+        expertOutputs.shape.rank == 2,
+        expertOutputs.shape.dimensions[0].isMultiple(of: topK)
       else {
         throw VulkanError.invalidDispatch(reason: "Expert 合算の形状が不正です")
+      }
+      let width = expertOutputs.shape.dimensions[1]
+      let seqLen = expertOutputs.shape.dimensions[0] / topK
+      guard seqLen > 0, width > 0,
+        accum.shape.elementCount == seqLen * width,
+        topkPacked.byteCount >= seqLen * 8 * topK
+      else {
+        throw VulkanError.invalidDispatch(reason: "Expert 合算のバッチ形状が不正です")
       }
       struct PC { let k, width, offset: UInt32 }
       let pipe = try pipelines.pipeline(
@@ -276,7 +318,9 @@ import AmatsubameCore
         buffers: buffers,
         pushConstants: PC(
           k: UInt32(topK), width: UInt32(width), offset: UInt32(accum.byteOffset / 4)),
-        groupCountX: UInt32((width + 255) / 256), writeBindingMask: 1)
+        groupCountX: UInt32((width + 255) / 256),
+        groupCountY: UInt32(seqLen),
+        writeBindingMask: 1)
     }
   }
 #endif
