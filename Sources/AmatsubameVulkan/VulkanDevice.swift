@@ -93,7 +93,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
     internal let transferQueueLock: NSLock
     private let queueLock = NSLock()
-    private let profiling = ProcessInfo.processInfo.environment["AMATSUBAME_PROFILE"] == "1"
+    private let profiling: Bool
     private let profileLock = NSLock()
     private var counters = BackendProfileCounters()
     func readProfileCounters() -> BackendProfileCounters {
@@ -161,8 +161,11 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
     public init(
       preference: VulkanDevicePreference = .automatic,
-      enableValidation: Bool? = nil
+      enableValidation: Bool? = nil,
+      enableProfiling: Bool? = nil
     ) throws {
+      self.profiling =
+        enableProfiling ?? (ProcessInfo.processInfo.environment["AMATSUBAME_PROFILE"] == "1")
       let requestedValidation =
         enableValidation
         ?? (ProcessInfo.processInfo.environment["AMATSUBAME_VULKAN_VALIDATION"] == "1")
@@ -1772,7 +1775,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
     public init(
       preference: VulkanDevicePreference = .automatic,
-      enableValidation: Bool? = nil
+      enableValidation: Bool? = nil,
+      enableProfiling: Bool? = nil
     ) throws {
       throw VulkanError.unavailableOnPlatform(
         reason: "CVulkan system library is not linked on this target platform."
