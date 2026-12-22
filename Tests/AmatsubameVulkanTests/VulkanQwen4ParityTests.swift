@@ -800,4 +800,166 @@ struct VulkanQwen4ParityTests {
     let expectedRow3 = Array(batchOut[(3 * hcWidth)..<(4 * hcWidth)])
     #expect(maxAbsError(copiedTail, expectedRow3) == 0)
   }
+
+  @Test(
+    "Subgroup レジスタ常駐 GQA と GPU FP16 KV キャッシュ（追記・リサイズ・ホスト移行・フォールバック）が CPU と一致する",
+    .enabled(if: isVulkanModelParityEnabled())
+  )
+  func testSubgroupGQAAndFP16DeviceKVCacheParity() throws {
+    let cpu = CPUBackend()
+    let gpu = try VulkanBackend(enableValidation: true)
+
+    // 1. 実モデルスケール headDim=256（Subgroup 32-lane レジスタ常駐経路）で FP32 / FP16 KV 両方を検証
+    let seqLen = 17
+    let pastLen = 35
+    let totalKVLen = pastLen + seqLen
+    let numQHeads = 16
+    let numKVHeads = 2
+    let headDim = 256
+    let scale = 1.0 / sqrtf(Float(headDim))
+
+    let qShape = try TensorShape([seqLen, numQHeads, headDim])
+    let kvPastShape = try TensorShape([pastLen, numKVHeads, headDim])
+    let kvStepShape = try TensorShape([seqLen, numKVHeads, headDim])
+    let kvFullShape = try TensorShape([totalKVLen, numKVHeads, headDim])
+
+    let qVals = (0..<qShape.elementCount).map { sin(Float($0) * 0.017) * 0.4 }
+    let kAllVals = (0..<kvFullShape.elementCount).map { cos(Float($0) * 0.013) * 0.35 }
+    let vAllVals = (0..<kvFullShape.elementCount).map { sin(Float($0) * 0.023 + 0.3) * 0.35 }
+
+    let pastCount = kvPastShape.elementCount
+    let kPastVals = Array(kAllVals[0..<pastCount])
+    let vPastVals = Array(vAllVals[0..<pastCount])
+    let kStepVals = Array(kAllVals[pastCount...])
+    let vStepVals = Array(vAllVals[pastCount...])
+
+    let cQ = try cpu.uploadFloat32(qVals, shape: qShape)
+    let cKFull = try cpu.uploadFloat32(kAllVals, shape: kvFullShape)
+    let cVFull = try cpu.uploadFloat32(vAllVals, shape: kvFullShape)
+    let cOutF32 = try cpu.allocateTensor(shape: qShape)
+    let gQ = try gpu.uploadFloat32(qVals, shape: qShape)
+    let gKPast = try gpu.uploadFloat32(kPastVals, shape: kvPastShape)
+    let gVPast = try gpu.uploadFloat32(vPastVals, shape: kvPastShape)
+    let gKStep = try gpu.uploadFloat32(kStepVals, shape: kvStepShape)
+    let gVStep = try gpu.uploadFloat32(vStepVals, shape: kvStepShape)
+    let gOutF32 = try gpu.allocateTensor(shape: qShape)
+    let gOutF16 = try gpu.allocateTensor(shape: qShape)
+    defer {
+      for v in [cQ, cKFull, cVFull, cOutF32] { cpu.release(v.buffer) }
+      for v in [gQ, gKPast, gVPast, gKStep, gVStep, gOutF32, gOutF16] { gpu.release(v.buffer) }
+    }
+
+    // FP32 CPU 参照 vs FP32 GPU Subgroup GQA
+    try cpu.causalGQAAttention(
+      q: cQ, k: cKFull, v: cVFull, pastLen: pastLen, scale: scale, output: cOutF32)
+    let f32Box = AttentionDeviceKVBox(backend: gpu, storageDType: .float32)
+    _ = try f32Box.appendKV(
+      layerIndex: 3, kStep: gKPast, vStep: gVPast, numKVHeads: numKVHeads, headDim: headDim)
+    let f32Appended = try f32Box.appendKV(
+      layerIndex: 3, kStep: gKStep, vStep: gVStep, numKVHeads: numKVHeads, headDim: headDim)
+    try gpu.causalGQAAttention(
+      q: gQ, k: f32Appended.kView, v: f32Appended.vView, pastLen: pastLen, scale: scale,
+      output: gOutF32)
+
+    let cpuOut = try cpu.downloadFloat32(cOutF32)
+    let gpuF32Out = try gpu.downloadFloat32(gOutF32)
+    #expect(maxAbsError(cpuOut, gpuF32Out) < 1e-4)
+
+    // FP16 GPU KV キャッシュ（VRAM ちょうど半分 + 数値一致）
+    let f16Box = AttentionDeviceKVBox(backend: gpu, storageDType: .float16)
+    _ = try f16Box.appendKV(
+      layerIndex: 3, kStep: gKPast, vStep: gVPast, numKVHeads: numKVHeads, headDim: headDim)
+    let f16Appended = try f16Box.appendKV(
+      layerIndex: 3, kStep: gKStep, vStep: gVStep, numKVHeads: numKVHeads, headDim: headDim)
+    #expect(f16Appended.kView.dtype == .float16)
+    #expect(f16Appended.vView.dtype == .float16)
+    #expect(f16Box.activeBytes * 2 == f32Box.activeBytes)
+
+    try gpu.causalGQAAttention(
+      q: gQ, k: f16Appended.kView, v: f16Appended.vView, pastLen: pastLen, scale: scale,
+      output: gOutF16)
+    let gpuF16Out = try gpu.downloadFloat32(gOutF16)
+    #expect(maxAbsError(cpuOut, gpuF16Out) < 2e-3)
+
+    // CPU の FP16 KV 既定実装とも厳密一致すること
+    let cpuF16Box = AttentionDeviceKVBox(backend: cpu, storageDType: .float16)
+    let cKPast = try cpu.uploadFloat32(kPastVals, shape: kvPastShape)
+    let cVPast = try cpu.uploadFloat32(vPastVals, shape: kvPastShape)
+    let cKStep = try cpu.uploadFloat32(kStepVals, shape: kvStepShape)
+    let cVStep = try cpu.uploadFloat32(vStepVals, shape: kvStepShape)
+    let cOutF16 = try cpu.allocateTensor(shape: qShape)
+    defer {
+      for v in [cKPast, cVPast, cKStep, cVStep, cOutF16] { cpu.release(v.buffer) }
+    }
+    _ = try cpuF16Box.appendKV(
+      layerIndex: 3, kStep: cKPast, vStep: cVPast, numKVHeads: numKVHeads, headDim: headDim)
+    let cpuF16Appended = try cpuF16Box.appendKV(
+      layerIndex: 3, kStep: cKStep, vStep: cVStep, numKVHeads: numKVHeads, headDim: headDim)
+    try cpu.causalGQAAttention(
+      q: cQ, k: cpuF16Appended.kView, v: cpuF16Appended.vView, pastLen: pastLen, scale: scale,
+      output: cOutF16)
+    #expect(maxAbsError(try cpu.downloadFloat32(cOutF16), gpuF16Out) < 1e-4)
+
+    // 2. FP16 KV キャッシュの容量拡張（512 超えリサイズ -> FP16->FP16 mode=2 コピー）とホスト移行検証
+    let growBox = AttentionDeviceKVBox(backend: gpu, storageDType: .float16)
+    let growDim = 32
+    let chunkLen = 300
+    let chunkShape = try TensorShape([chunkLen, 1, growDim])
+    let chunk1 = (0..<chunkShape.elementCount).map { sin(Float($0) * 0.03) * 0.5 }
+    let chunk2 = (0..<chunkShape.elementCount).map { cos(Float($0) * 0.05) * 0.5 }
+    let gChunk1 = try gpu.uploadFloat32(chunk1, shape: chunkShape)
+    let gChunk2 = try gpu.uploadFloat32(chunk2, shape: chunkShape)
+    defer {
+      gpu.release(gChunk1.buffer)
+      gpu.release(gChunk2.buffer)
+    }
+    _ = try growBox.appendKV(
+      layerIndex: 7, kStep: gChunk1, vStep: gChunk2, numKVHeads: 1, headDim: growDim)
+    let grown = try growBox.appendKV(
+      layerIndex: 7, kStep: gChunk2, vStep: gChunk1, numKVHeads: 1, headDim: growDim)
+    #expect(grown.totalLen == 600)
+
+    var hostCache = LayerKVCache(numKVHeads: 1, headDim: growDim, pageSize: 16, precision: .float16)
+    try growBox.migrateLayerToHost(layerIndex: 7, into: &hostCache)
+    #expect(hostCache.seqLen == 600)
+    let (migratedK, migratedV) = hostCache.gather(indices: [0, 299, 300, 599])
+    for i in 0..<growDim {
+      #expect(abs(migratedK[i] - chunk1[i]) < 2e-3)
+      #expect(abs(migratedK[2 * growDim + i] - chunk2[i]) < 2e-3)
+      #expect(abs(migratedV[i] - chunk2[i]) < 2e-3)
+      #expect(abs(migratedV[2 * growDim + i] - chunk1[i]) < 2e-3)
+    }
+
+    // 3. フォールバック経路（headDim=320 > 256 および奇数 headDim=65）の CPU/Vulkan パリティ検証
+    for fbDim in [320, 65] {
+      let fbSeq = 5
+      let fbPast = 7
+      let fbQShape = try TensorShape([fbSeq, 4, fbDim])
+      let fbKVShape = try TensorShape([fbPast + fbSeq, 2, fbDim])
+      let fbQVals = (0..<fbQShape.elementCount).map { sin(Float($0) * 0.031) * 0.3 }
+      let fbKVals = (0..<fbKVShape.elementCount).map { cos(Float($0) * 0.027) * 0.3 }
+      let fbVVals = (0..<fbKVShape.elementCount).map { sin(Float($0) * 0.019) * 0.3 }
+      let fbCQ = try cpu.uploadFloat32(fbQVals, shape: fbQShape)
+      let fbCK = try cpu.uploadFloat32(fbKVals, shape: fbKVShape)
+      let fbCV = try cpu.uploadFloat32(fbVVals, shape: fbKVShape)
+      let fbCOut = try cpu.allocateTensor(shape: fbQShape)
+      let fbGQ = try gpu.uploadFloat32(fbQVals, shape: fbQShape)
+      let fbGK = try gpu.uploadFloat32(fbKVals, shape: fbKVShape)
+      let fbGV = try gpu.uploadFloat32(fbVVals, shape: fbKVShape)
+      let fbGOut = try gpu.allocateTensor(shape: fbQShape)
+      defer {
+        for v in [fbCQ, fbCK, fbCV, fbCOut] { cpu.release(v.buffer) }
+        for v in [fbGQ, fbGK, fbGV, fbGOut] { gpu.release(v.buffer) }
+      }
+      let fbScale = 1.0 / sqrtf(Float(fbDim))
+      try cpu.causalGQAAttention(
+        q: fbCQ, k: fbCK, v: fbCV, pastLen: fbPast, scale: fbScale, output: fbCOut)
+      try gpu.causalGQAAttention(
+        q: fbGQ, k: fbGK, v: fbGV, pastLen: fbPast, scale: fbScale, output: fbGOut)
+      #expect(
+        maxAbsError(try cpu.downloadFloat32(fbCOut), try gpu.downloadFloat32(fbGOut)) < 1e-4,
+        "GQA fallback mismatch for headDim=\(fbDim)"
+      )
+    }
+  }
 }

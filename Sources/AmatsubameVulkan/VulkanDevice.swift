@@ -490,7 +490,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
       if usePool {
         bufferLock.lock()
-        if var bucket = freeBufferPool[allocBytes], let reused = bucket.popLast() {
+        // FIFO 順で最も古く解放されたバッファを優先再利用することで、
+        // 直前のディスパッチが参照中のバッファでの不要な WAR/WAW パイプラインバリアを回避する。
+        if var bucket = freeBufferPool[allocBytes], !bucket.isEmpty {
+          let reused = bucket.removeFirst()
           if bucket.isEmpty {
             freeBufferPool.removeValue(forKey: allocBytes)
           } else {

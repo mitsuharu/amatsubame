@@ -1,20 +1,23 @@
 #version 450
 
-// GPU 常駐 KV キャッシュ（および Indexer Key キャッシュ）へ新トークン行を追記コピーするカーネル。
-// countV == 0 のときは K 側（1 バッファ）のみコピーする。
+// GPU 常駐 KV キャッシュ（および Indexer Key / GDN / PLE 状態）へ新トークン行を追記コピーするカーネル。
+// mode:
+//   0 = FP32 -> FP32 (count = 要素数, src/dstOffset = float 要素オフセット)
+//   1 = FP32 -> FP16 packHalf2x16 (count = ペア数 = 要素数 / 2, srcOffset = float 要素, dstOffset = uint ペア)
+//   2 = FP16 -> FP16 32-bit そのままコピー (count = ペア数 = 要素数 / 2, src/dstOffset = uint ペア)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer KSrcBuf {
-  float kSrc[];
+  uint kSrc[];
 };
 layout(set = 0, binding = 1) readonly buffer VSrcBuf {
-  float vSrc[];
+  uint vSrc[];
 };
 layout(set = 0, binding = 2) writeonly buffer KDstBuf {
-  float kDst[];
+  uint kDst[];
 };
 layout(set = 0, binding = 3) writeonly buffer VDstBuf {
-  float vDst[];
+  uint vDst[];
 };
 
 layout(push_constant) uniform PushConstants {
@@ -23,15 +26,31 @@ layout(push_constant) uniform PushConstants {
   uint copyBoth; // 1 = copy K and V, 0 = copy K only
   uint srcKOffset;
   uint srcVOffset;
+  uint mode; // 0 = f32->f32, 1 = f32->f16, 2 = f16->f16
 } pc;
+
+uint packF32PairToF16(uint loBits, uint hiBits) {
+  float a = clamp(uintBitsToFloat(loBits), -65504.0, 65504.0);
+  float b = clamp(uintBitsToFloat(hiBits), -65504.0, 65504.0);
+  return packHalf2x16(vec2(a, b));
+}
 
 void main() {
   uint idx = gl_GlobalInvocationID.x;
   if (idx >= pc.count) {
     return;
   }
-  kDst[pc.dstOffset + idx] = kSrc[pc.srcKOffset + idx];
-  if (pc.copyBoth != 0u) {
-    vDst[pc.dstOffset + idx] = vSrc[pc.srcVOffset + idx];
+  if (pc.mode == 1u) {
+    uint sK = pc.srcKOffset + (idx << 1u);
+    kDst[pc.dstOffset + idx] = packF32PairToF16(kSrc[sK], kSrc[sK + 1u]);
+    if (pc.copyBoth != 0u) {
+      uint sV = pc.srcVOffset + (idx << 1u);
+      vDst[pc.dstOffset + idx] = packF32PairToF16(vSrc[sV], vSrc[sV + 1u]);
+    }
+  } else {
+    kDst[pc.dstOffset + idx] = kSrc[pc.srcKOffset + idx];
+    if (pc.copyBoth != 0u) {
+      vDst[pc.dstOffset + idx] = vSrc[pc.srcVOffset + idx];
+    }
   }
 }

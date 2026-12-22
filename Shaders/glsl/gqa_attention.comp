@@ -1,18 +1,24 @@
 #version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Flash-style Online Softmax 因果 GQA Scaled Dot-Product Attention。
-// O(T^2) スコア行列を VRAM に確保せず、1 Workgroup = (qHead, qIdx) で
-// runningMax / runningSum / outAcc を逐次更新しながら KV 全長を走査する。
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+// Flash-style Online Softmax 因果 GQA Scaled Dot-Product Attention（FP32 / FP16 KV 両対応）。
+// - 高速経路 (gl_SubgroupSize == 32 && headDim <= 256 && headDim % 2 == 0):
+//   1 Warp (32 threads) で Q/Out を完全レジスタ常駐（vec2 qReg[4] / oReg[4]）し、
+//   subgroupAdd により KV ループ内の barrier() と shared memory アクセスを完全ゼロ化する。
+// - 汎用フォールバック経路 (Lavapipe 等 / headDim > 256):
+//   shared memory リダクションで全 Vulkan 1.2 デバイスで同一バイナリが動作する。
+// - FP16 KV (kvIsF16 != 0): uint 32-bit storage buffer + unpackHalf2x16 により
+//   shaderFloat16 / 16bit_storage 非依存で帯域・VRAM を半減する。
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer QBuf {
   float qData[];
 };
 layout(set = 0, binding = 1) readonly buffer KBuf {
-  float kData[];
+  uint kU32[];
 };
 layout(set = 0, binding = 2) readonly buffer VBuf {
-  float vData[];
+  uint vU32[];
 };
 layout(set = 0, binding = 3) writeonly buffer OutBuf {
   float outData[];
@@ -26,14 +32,33 @@ layout(push_constant) uniform PushConstants {
   uint numKVHeads;
   uint headDim;
   uint qOffset;
-  uint kOffset;
+  uint kOffset; // FP32 時は float 要素オフセット、FP16 時は float16 要素オフセット（偶数）
   uint vOffset;
   uint outOffset;
   float scale;
+  uint kvIsF16; // 0 = FP32 KV, 1 = FP16 packed KV
 } pc;
 
-shared float sDot[64];
+shared float sDot[32];
 shared float outAcc[512];
+
+float loadKElement(uint elemIdx) {
+  if (pc.kvIsF16 == 0u) {
+    return uintBitsToFloat(kU32[elemIdx]);
+  }
+  uint packed = kU32[elemIdx >> 1u];
+  vec2 pair = unpackHalf2x16(packed);
+  return ((elemIdx & 1u) == 0u) ? pair.x : pair.y;
+}
+
+float loadVElement(uint elemIdx) {
+  if (pc.kvIsF16 == 0u) {
+    return uintBitsToFloat(vU32[elemIdx]);
+  }
+  uint packed = vU32[elemIdx >> 1u];
+  vec2 pair = unpackHalf2x16(packed);
+  return ((elemIdx & 1u) == 0u) ? pair.x : pair.y;
+}
 
 void main() {
   uint qHead = gl_WorkGroupID.x;
@@ -47,8 +72,104 @@ void main() {
   uint kvHead = qHead / gqaGroup;
   uint validKeyCount = min(pc.pastLen + qIdx + 1u, pc.totalKVLen);
   uint qBase = pc.qOffset + (qIdx * pc.numQHeads + qHead) * pc.headDim;
+  uint outBase = pc.outOffset + (qIdx * pc.numQHeads + qHead) * pc.headDim;
 
-  for (uint d = tid; d < pc.headDim; d += 64u) {
+  // 高速パス: 32-lane Subgroup かつ headDim <= 256（偶数）-> レジスタ常駐・バリアゼロ
+  if (gl_SubgroupSize == 32u && pc.headDim <= 256u && (pc.headDim & 1u) == 0u) {
+    uint numPairs = pc.headDim >> 1u;
+    vec2 qReg[4];
+    vec2 oReg[4];
+    for (uint i = 0u; i < 4u; ++i) {
+      uint p = tid + i * 32u;
+      if (p < numPairs) {
+        uint d = p << 1u;
+        qReg[i] = vec2(qData[qBase + d], qData[qBase + d + 1u]);
+      } else {
+        qReg[i] = vec2(0.0);
+      }
+      oReg[i] = vec2(0.0);
+    }
+
+    float runningMax = -3.402823466e+38;
+    float runningSum = 0.0;
+
+    if (pc.kvIsF16 != 0u) {
+      uint kPairOffset = pc.kOffset >> 1u;
+      uint vPairOffset = pc.vOffset >> 1u;
+      for (uint kIdx = 0u; kIdx < validKeyCount; ++kIdx) {
+        uint kvRowPair = (kIdx * pc.numKVHeads + kvHead) * numPairs;
+        uint kBaseP = kPairOffset + kvRowPair;
+        float partial = 0.0;
+        for (uint i = 0u; i < 4u; ++i) {
+          uint p = tid + i * 32u;
+          if (p < numPairs) {
+            vec2 kv = unpackHalf2x16(kU32[kBaseP + p]);
+            partial += dot(qReg[i], kv);
+          }
+        }
+        float score = subgroupAdd(partial) * pc.scale;
+        float newMax = max(runningMax, score);
+        float alpha = (kIdx == 0u) ? 0.0 : exp(runningMax - newMax);
+        float beta = exp(score - newMax);
+        runningSum = runningSum * alpha + beta;
+        runningMax = newMax;
+
+        uint vBaseP = vPairOffset + kvRowPair;
+        for (uint i = 0u; i < 4u; ++i) {
+          uint p = tid + i * 32u;
+          if (p < numPairs) {
+            vec2 vv = unpackHalf2x16(vU32[vBaseP + p]);
+            oReg[i] = oReg[i] * alpha + beta * vv;
+          }
+        }
+      }
+    } else {
+      for (uint kIdx = 0u; kIdx < validKeyCount; ++kIdx) {
+        uint kvRowBase = (kIdx * pc.numKVHeads + kvHead) * pc.headDim;
+        uint kBase = pc.kOffset + kvRowBase;
+        float partial = 0.0;
+        for (uint i = 0u; i < 4u; ++i) {
+          uint p = tid + i * 32u;
+          if (p < numPairs) {
+            uint d = p << 1u;
+            vec2 kv = vec2(uintBitsToFloat(kU32[kBase + d]), uintBitsToFloat(kU32[kBase + d + 1u]));
+            partial += dot(qReg[i], kv);
+          }
+        }
+        float score = subgroupAdd(partial) * pc.scale;
+        float newMax = max(runningMax, score);
+        float alpha = (kIdx == 0u) ? 0.0 : exp(runningMax - newMax);
+        float beta = exp(score - newMax);
+        runningSum = runningSum * alpha + beta;
+        runningMax = newMax;
+
+        uint vBase = pc.vOffset + kvRowBase;
+        for (uint i = 0u; i < 4u; ++i) {
+          uint p = tid + i * 32u;
+          if (p < numPairs) {
+            uint d = p << 1u;
+            vec2 vv = vec2(uintBitsToFloat(vU32[vBase + d]), uintBitsToFloat(vU32[vBase + d + 1u]));
+            oReg[i] = oReg[i] * alpha + beta * vv;
+          }
+        }
+      }
+    }
+
+    float invSum = (runningSum > 0.0) ? (1.0 / runningSum) : 0.0;
+    for (uint i = 0u; i < 4u; ++i) {
+      uint p = tid + i * 32u;
+      if (p < numPairs) {
+        uint d = p << 1u;
+        vec2 o = oReg[i] * invSum;
+        outData[outBase + d] = o.x;
+        outData[outBase + d + 1u] = o.y;
+      }
+    }
+    return;
+  }
+
+  // 汎用フォールバック経路（Lavapipe / headDim > 256 / 奇数 headDim）
+  for (uint d = tid; d < pc.headDim; d += 32u) {
     outAcc[d] = 0.0;
   }
   barrier();
@@ -59,13 +180,13 @@ void main() {
   for (uint kIdx = 0u; kIdx < validKeyCount; ++kIdx) {
     uint kBase = pc.kOffset + (kIdx * pc.numKVHeads + kvHead) * pc.headDim;
     float partial = 0.0;
-    for (uint d = tid; d < pc.headDim; d += 64u) {
-      partial += qData[qBase + d] * kData[kBase + d];
+    for (uint d = tid; d < pc.headDim; d += 32u) {
+      partial += qData[qBase + d] * loadKElement(kBase + d);
     }
     sDot[tid] = partial;
     barrier();
 
-    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
       if (tid < stride) {
         sDot[tid] += sDot[tid + stride];
       }
@@ -82,15 +203,14 @@ void main() {
     runningMax = newMax;
 
     uint vBase = pc.vOffset + (kIdx * pc.numKVHeads + kvHead) * pc.headDim;
-    for (uint d = tid; d < pc.headDim; d += 64u) {
-      outAcc[d] = outAcc[d] * alpha + beta * vData[vBase + d];
+    for (uint d = tid; d < pc.headDim; d += 32u) {
+      outAcc[d] = outAcc[d] * alpha + beta * loadVElement(vBase + d);
     }
     barrier();
   }
 
-  uint outBase = pc.outOffset + (qIdx * pc.numQHeads + qHead) * pc.headDim;
   float invSum = (runningSum > 0.0) ? (1.0 / runningSum) : 0.0;
-  for (uint d = tid; d < pc.headDim; d += 64u) {
+  for (uint d = tid; d < pc.headDim; d += 32u) {
     outData[outBase + d] = outAcc[d] * invSum;
   }
 }
