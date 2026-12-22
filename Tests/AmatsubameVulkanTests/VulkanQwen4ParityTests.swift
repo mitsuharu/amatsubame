@@ -519,9 +519,12 @@ struct VulkanQwen4ParityTests {
     let cpuDt = try cpu.uploadFloat32(dtBiasVals, shape: try TensorShape([numVHeads]))
     let gpuDt = try gpu.uploadFloat32(dtBiasVals, shape: try TensorShape([numVHeads]))
     defer {
-      cpu.release(cpuState.buffer); gpu.release(gpuState.buffer)
-      cpu.release(cpuALog.buffer); gpu.release(gpuALog.buffer)
-      cpu.release(cpuDt.buffer); gpu.release(gpuDt.buffer)
+      cpu.release(cpuState.buffer)
+      gpu.release(gpuState.buffer)
+      cpu.release(cpuALog.buffer)
+      gpu.release(gpuALog.buffer)
+      cpu.release(cpuDt.buffer)
+      gpu.release(gpuDt.buffer)
     }
 
     for (stepIdx, seqLen) in [4, 1].enumerated() {
@@ -540,10 +543,14 @@ struct VulkanQwen4ParityTests {
       let cOut = try cpu.allocateTensor(shape: try TensorShape([seqLen * numVHeads, headVDim]))
       let gOut = try gpu.allocateTensor(shape: try TensorShape([seqLen * numVHeads, headVDim]))
       defer {
-        cpu.release(cConv.buffer); gpu.release(gConv.buffer)
-        cpu.release(cA.buffer); gpu.release(gA.buffer)
-        cpu.release(cB.buffer); gpu.release(gB.buffer)
-        cpu.release(cOut.buffer); gpu.release(gOut.buffer)
+        cpu.release(cConv.buffer)
+        gpu.release(gConv.buffer)
+        cpu.release(cA.buffer)
+        gpu.release(gA.buffer)
+        cpu.release(cB.buffer)
+        gpu.release(gB.buffer)
+        cpu.release(cOut.buffer)
+        gpu.release(gOut.buffer)
       }
 
       try cpu.gatedDeltaNetRecurrence(
@@ -578,10 +585,14 @@ struct VulkanQwen4ParityTests {
     let cInj = try cpu.allocateTensor(shape: try TensorShape([seqLen, hcCount * hidden]))
     let gInj = try gpu.allocateTensor(shape: try TensorShape([seqLen, hcCount * hidden]))
     defer {
-      cpu.release(cRes.buffer); gpu.release(gRes.buffer)
-      cpu.release(cBlk.buffer); gpu.release(gBlk.buffer)
-      cpu.release(cW.buffer); gpu.release(gW.buffer)
-      cpu.release(cInj.buffer); gpu.release(gInj.buffer)
+      cpu.release(cRes.buffer)
+      gpu.release(gRes.buffer)
+      cpu.release(cBlk.buffer)
+      gpu.release(gBlk.buffer)
+      cpu.release(cW.buffer)
+      gpu.release(gW.buffer)
+      cpu.release(cInj.buffer)
+      gpu.release(gInj.buffer)
     }
     try cpu.hyperConnectionStreamInject(
       residual: cRes, blockOutput: cBlk, injectionWeights: cW,
@@ -599,8 +610,10 @@ struct VulkanQwen4ParityTests {
     let cSR = try cpu.allocateTensor(shape: try TensorShape([seqLen, hidden]))
     let gSR = try gpu.allocateTensor(shape: try TensorShape([seqLen, hidden]))
     defer {
-      cpu.release(cRL.buffer); gpu.release(gRL.buffer)
-      cpu.release(cSR.buffer); gpu.release(gSR.buffer)
+      cpu.release(cRL.buffer)
+      gpu.release(gRL.buffer)
+      cpu.release(cSR.buffer)
+      gpu.release(gSR.buffer)
     }
     try cpu.sigmoidScaleRows(src: cBlk, rowLogits: cRL, dst: cSR)
     try gpu.sigmoidScaleRows(src: gBlk, rowLogits: gRL, dst: gSR)
@@ -614,8 +627,10 @@ struct VulkanQwen4ParityTests {
     let cRO = try cpu.allocateTensor(shape: try TensorShape([seqLen, 2, 64]))
     let gRO = try gpu.allocateTensor(shape: try TensorShape([seqLen, 2, 64]))
     defer {
-      cpu.release(cRI.buffer); gpu.release(gRI.buffer)
-      cpu.release(cRO.buffer); gpu.release(gRO.buffer)
+      cpu.release(cRI.buffer)
+      gpu.release(gRI.buffer)
+      cpu.release(cRO.buffer)
+      gpu.release(gRO.buffer)
     }
     for pos in [[7, 8, 9], [3, 11, 2]] {
       try cpu.applyPartialRoPE(
@@ -641,10 +656,14 @@ struct VulkanQwen4ParityTests {
     let cGdnOut = try cpu.allocateTensor(shape: try TensorShape([gdnRows, gdnDim]))
     let gGdnOut = try gpu.allocateTensor(shape: try TensorShape([gdnRows, gdnDim]))
     defer {
-      cpu.release(cX.buffer); gpu.release(gX.buffer)
-      cpu.release(cZ.buffer); gpu.release(gZ.buffer)
-      cpu.release(cNW.buffer); gpu.release(gNW.buffer)
-      cpu.release(cGdnOut.buffer); gpu.release(gGdnOut.buffer)
+      cpu.release(cX.buffer)
+      gpu.release(gX.buffer)
+      cpu.release(cZ.buffer)
+      gpu.release(gZ.buffer)
+      cpu.release(cNW.buffer)
+      gpu.release(gNW.buffer)
+      cpu.release(cGdnOut.buffer)
+      gpu.release(gGdnOut.buffer)
     }
     try cpu.rmsNormSiLUMul(
       input: cX, weight: cNW, gate: cZ, eps: 1e-6, weightOffset: 0.0, output: cGdnOut)
