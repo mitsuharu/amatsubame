@@ -557,7 +557,8 @@ struct SpeculativeDecodingTests {
       backend: stage0,
       layerBackends: [2: stage1, 3: stage1]
     )
-    #expect((pipeline.outputBackend as AnyObject) === (stage1 as AnyObject))
+    let isStage1Output = (pipeline.outputBackend as AnyObject) === (stage1 as AnyObject)
+    #expect(isStage1Output)
     #expect(pipeline.mtp != nil)
 
     let prompt = [1, 5, 12, 34]
