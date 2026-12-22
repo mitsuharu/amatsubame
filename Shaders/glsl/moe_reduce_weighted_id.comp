@@ -1,0 +1,16 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) buffer Accum { float accum[]; };
+layout(set=0, binding=1) readonly buffer Experts { float outputs[]; };
+layout(set=0, binding=2) readonly buffer Selection { uint routing[]; };
+layout(push_constant) uniform Constants { uint k; uint width; uint offset; } pc;
+
+void main() {
+  uint d = gl_GlobalInvocationID.x;
+  if (d >= pc.width) return;
+  float sum = accum[pc.offset + d];
+  for (uint i = 0; i < pc.k; ++i) {
+    sum += outputs[i * pc.width + d] * uintBitsToFloat(routing[pc.k + i]);
+  }
+  accum[pc.offset + d] = sum;
+}

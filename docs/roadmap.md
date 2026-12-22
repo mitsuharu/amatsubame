@@ -151,6 +151,25 @@ Windows 実機検証および PR #39〜#49 のコードレビューで洗い出�
 
 基準は `fa82872` の `Qwen4-35B-A3B-UD-Q4_K_M`、`hybrid-warmup`、KV は FP32 です。各構成でウォームアップ 1 回を除き、同一入力の反復 3 回と異なる話題の入力 3 回を各 160 トークン生成しました。速度と時間は 6 回の平均、フォールバックは合計です。
 
+### Windows 実機比較
+
+RTX 5060 Ti 16 GB × 2、Qwen4-35B-A3B-UD-Q4_K_M、FP32 KV。Unsloth Desktop 同梱の llama.cpp は b13171 (368fbb730)、CUDA、layer 分割、fit-target 1024 MiB。デスクトップ UI の通信・描画時間は含めない。
+
+| 実装 | 枚数 | Prefill tok/s | Decode tok/s | Prefill ms | VRAM MiB | 電力 W | GPU 使用率 % |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| amatsubame Vulkan | 1 | 170.67 | 33.60 | 375 | 14495 | 91.83 | 93 |
+| amatsubame Vulkan | 2 | 164.10 | 44.30 | 390 | 10907 / 11837 | 59.53 / 63.49 | 76 / 86 |
+| Unsloth llama-server | 1 | 211.30 | 58.89 | 303.11 | — | — | — |
+| Unsloth llama-server | 2 | 602.93 | 94.42 | 106.15 | — | — | — |
+| Unsloth llama-bench | 1 | 182.88 | 53.84 | 353.46 | 14222 | 80.28 | 98 |
+| Unsloth llama-bench | 2 | 1215.88 | 94.39 | 52.85 | 10890 / 11304 | 69.57 / 82.18 | 100 / 100 |
+
+- amatsubame bench は DMA、プロファイルと logits 保存あり、ウォームアップ1回後の単回。64入力＋64生成。1枚と2枚で先頭 logits 最大絶対差0、全生成 ID 一致。2枚の Decode は約1.32倍。別の2枚の単回では36.99 tok/s と振れがある。
+- llama-server は同じ64入力 ID（1 + 17i）、greedy、キャッシュ再利用なし、64生成。初回を除く2回平均。先頭 ID は両実装とも82、2番目から amatsubame は11、llama.cpp は13。生成列が異なるため同一演算量の比較ではない。
+- llama-bench は pp64 と tg64 を別々に3回測った平均。Prefill ms は入力処理時間で、ユーザーが観測する初回応答時間とは異なる。VRAM・電力・使用率は nvidia-smi で100 msごとにロードを含めて取得した GPU 別のピーク。各ピークは同時とは限らない。
+
+### 旧方式での分析
+
 - **Decode が伸びない主因（Windows WDDM での GPU-CPU 同期バブル爆増）**:
   - 現状は 1 枚構成でも全 40 層で毎層 `moeRouterTopK` の結果を CPU へダウンロード同期するため **41 回/tok** の `vkQueueSubmit` + `vkWaitForFences` が発生しています。
   - さらに 2 枚構成では副 GPU に置いた MoE 19 層ごとに「主 GPU ダウンロード → 副 GPU アップロード → 副 GPU `moeRouterTopK` 同期 → 副 GPU ダウンロード → 主 GPU アップロード」が加わり、**約 78 回/tok** まで同期回数が増加します。

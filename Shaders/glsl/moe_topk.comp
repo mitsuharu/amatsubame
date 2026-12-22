@@ -35,10 +35,13 @@ void main() {
   uint tid = gl_LocalInvocationID.x;
   uint base = pc.logitsOffset + row * pc.numExperts;
 
-  // 1. 数値安定化のため行内最大値を求める
+  // 1. 数値安定化のため行内最大値を求める（NaN は除外し、全要素 NaN でも有限値へフォールバック）
   float localMax = -3.402823466e38;
   for (uint e = tid; e < pc.numExperts; e += 256u) {
-    localMax = max(localMax, logitsData[base + e]);
+    float v = logitsData[base + e];
+    if (!isnan(v)) {
+      localMax = max(localMax, v);
+    }
   }
   sVal[tid] = localMax;
   barrier();
@@ -58,7 +61,10 @@ void main() {
   // 2. Softmax 分母 sum(exp(x - maxVal)) を求める
   float localSum = 0.0;
   for (uint e = tid; e < pc.numExperts; e += 256u) {
-    localSum += exp(logitsData[base + e] - maxVal);
+    float v = logitsData[base + e];
+    if (!isnan(v)) {
+      localSum += exp(v - maxVal);
+    }
   }
   sVal[tid] = localSum;
   barrier();
@@ -90,7 +96,7 @@ void main() {
       }
       if (!alreadyPicked) {
         float v = logitsData[base + e];
-        if (bestIdx == 0xffffffffu || v > bestVal || (v == bestVal && e < bestIdx)) {
+        if (!isnan(v) && (bestIdx == 0xffffffffu || v > bestVal || (v == bestVal && e < bestIdx))) {
           bestVal = v;
           bestIdx = e;
         }
@@ -117,8 +123,30 @@ void main() {
     }
 
     if (tid == 0u) {
-      sPickedIdx[k] = sIdx[0];
-      sPickedProb[k] = exp(sVal[0] - maxVal) * invSum;
+      uint picked = sIdx[0];
+      if (picked == 0xffffffffu) {
+        // 全要素 NaN 等で候補が選ばれなかった場合でも、間接 GEMV が範囲外参照しないよう
+        // 未選択の有効インデックスへフォールバックし重み 0 を割り当てる。
+        uint fallback = 0u;
+        for (uint cand = 0u; cand < pc.numExperts; ++cand) {
+          bool used = false;
+          for (uint prev = 0u; prev < k; ++prev) {
+            if (sPickedIdx[prev] == cand) {
+              used = true;
+              break;
+            }
+          }
+          if (!used) {
+            fallback = cand;
+            break;
+          }
+        }
+        sPickedIdx[k] = fallback;
+        sPickedProb[k] = 0.0;
+      } else {
+        sPickedIdx[k] = picked;
+        sPickedProb[k] = exp(sVal[0] - maxVal) * invSum;
+      }
     }
     barrier();
   }

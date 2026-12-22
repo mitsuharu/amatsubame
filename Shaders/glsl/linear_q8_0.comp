@@ -24,7 +24,14 @@ layout(push_constant) uniform PushConstants {
   uint wByteOffset;
   uint yOffset;
   uint outColStride;
+#ifdef EXPERT_ID
+  uint expertStride;
+  uint inputStride;
+#endif
 } pc;
+
+#define WEIGHT_OFFSET pc.wByteOffset
+#include "linear_expert.glsl"
 
 shared float sReduce[4][32];
 
@@ -64,7 +71,7 @@ void reduceAndStore(uint subRow, uint laneId, bool validCol, uint row, uint outC
   if (gl_SubgroupSize == 32u) {
     float sum = subgroupAdd(val);
     if (validCol && laneId == 0u) {
-      yData[pc.yOffset + row * pc.outFeatures + outCol] = sum;
+      yData[OUTPUT_BASE + row * pc.outFeatures + outCol] = sum;
     }
   } else {
     sReduce[subRow][laneId] = val;
@@ -76,14 +83,14 @@ void reduceAndStore(uint subRow, uint laneId, bool validCol, uint row, uint outC
       barrier();
     }
     if (validCol && laneId == 0u) {
-      yData[pc.yOffset + row * pc.outFeatures + outCol] = sReduce[subRow][0];
+      yData[OUTPUT_BASE + row * pc.outFeatures + outCol] = sReduce[subRow][0];
     }
     barrier();
   }
 }
 
 void main() {
-  uint rowBase = gl_WorkGroupID.z * 4u;
+  uint rowBase = INPUT_ROW * 4u;
   if (rowBase >= pc.rows) {
     return;
   }
@@ -101,8 +108,8 @@ void main() {
   if (validCol) {
     uint numBlocks = pc.inFeatures >> 5u;
     uint rowWeightBytes = numBlocks * 34u;
-    uint wRowBase = pc.wByteOffset + outCol * rowWeightBytes;
-    uint xBase0 = pc.xOffset + rowBase * pc.inFeatures;
+    uint wRowBase = WEIGHT_BASE + outCol * rowWeightBytes;
+    uint xBase0 = INPUT_BASE + rowBase * pc.inFeatures;
 
     if (rCount == 1u && (wRowBase & 3u) == 0u && (numBlocks & 1u) == 0u) {
       // Decode 高速経路: 2 ブロック（68B = 17 u32）を 1 ペアとして分岐・ワープ発散ゼロで処理。

@@ -23,21 +23,28 @@ layout(push_constant) uniform PushConstants {
   uint wOffset; // float 要素オフセット (byteOffset / 4)
   uint yOffset;
   uint outColStride; // 2D グリッド展開用 (= min(outFeatures, 32768))
+#ifdef EXPERT_ID
+  uint expertStride;
+  uint inputStride;
+#endif
 } pc;
+
+#define WEIGHT_OFFSET pc.wOffset
+#include "linear_expert.glsl"
 
 shared float sWarpSums[4];
 shared float sFallback[128];
 
 void main() {
   uint outCol = gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride;
-  uint row = gl_WorkGroupID.z;
+  uint row = INPUT_ROW;
   if (outCol >= pc.outFeatures || row >= pc.rows) {
     return;
   }
 
   uint tid = gl_LocalInvocationID.x;
-  uint xBase = pc.xOffset + row * pc.inFeatures;
-  uint wBase = pc.wOffset + outCol * pc.inFeatures;
+  uint xBase = INPUT_BASE + row * pc.inFeatures;
+  uint wBase = WEIGHT_BASE + outCol * pc.inFeatures;
 
   float acc = 0.0;
   uint k4Count = pc.inFeatures >> 2u;
@@ -59,7 +66,7 @@ void main() {
     }
     barrier();
     if (tid == 0u) {
-      yData[pc.yOffset + row * pc.outFeatures + outCol] =
+      yData[OUTPUT_BASE + row * pc.outFeatures + outCol] =
         sWarpSums[0] + sWarpSums[1] + sWarpSums[2] + sWarpSums[3];
     }
   } else {
@@ -72,7 +79,7 @@ void main() {
       barrier();
     }
     if (tid == 0u) {
-      yData[pc.yOffset + row * pc.outFeatures + outCol] = sFallback[0];
+      yData[OUTPUT_BASE + row * pc.outFeatures + outCol] = sFallback[0];
     }
   }
 }

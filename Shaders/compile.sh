@@ -30,29 +30,38 @@ fi
 count=0
 for src in "${GLSL_DIR}"/*.comp; do
   [[ -e "${src}" ]] || continue
-  base="$(basename "${src}" .comp)"
-  if [[ "${CHECK_MODE}" -eq 1 ]]; then
-    target="${TMP_DIR}/${base}.spv"
-  else
-    target="${OUT_DIR}/${base}.spv"
-  fi
-
-  target_env="vulkan1.2"
-  if [[ "${base}" == *_coopmat || "${base}" == *_dp4a ]]; then
-    target_env="vulkan1.3"
-  fi
-
-  glslc --target-env="${target_env}" -O "${src}" -o "${target}"
-  spirv-val --target-env "${target_env}" "${target}"
-
-  if [[ "${CHECK_MODE}" -eq 1 ]]; then
-    committed="${OUT_DIR}/${base}.spv"
-    if [[ ! -f "${committed}" ]] || ! cmp -s "${target}" "${committed}"; then
-      echo "Error: SPIR-V out of date for ${base}.comp. Run Shaders/compile.sh." >&2
-      exit 1
+  name="$(basename "${src}" .comp)"
+  variants=("")
+  case "$name" in
+    linear_f32|linear_q4_k|linear_q5_k|linear_q6_k|linear_q8_0|linear_iq4_nl|linear_iq4_xs) variants+=("_id") ;;
+  esac
+  for suffix in "${variants[@]}"; do
+    base="$name$suffix"
+    flags=()
+    if [[ -n "$suffix" ]]; then flags+=(-DEXPERT_ID); fi
+    if [[ "${CHECK_MODE}" -eq 1 ]]; then
+      target="${TMP_DIR}/${base}.spv"
+    else
+      target="${OUT_DIR}/${base}.spv"
     fi
-  fi
-  count=$((count + 1))
+
+    target_env="vulkan1.2"
+    if [[ "${base}" == *_coopmat || "${base}" == *_dp4a ]]; then
+      target_env="vulkan1.3"
+    fi
+
+    glslc "${flags[@]}" --target-env="${target_env}" -O "${src}" -o "${target}"
+    spirv-val --target-env "${target_env}" "${target}"
+
+    if [[ "${CHECK_MODE}" -eq 1 ]]; then
+      committed="${OUT_DIR}/${base}.spv"
+      if [[ ! -f "${committed}" ]] || ! cmp -s "${target}" "${committed}"; then
+        echo "Error: SPIR-V out of date for ${base}.comp. Run Shaders/compile.sh." >&2
+        exit 1
+      fi
+    fi
+    count=$((count + 1))
+  done
 done
 
 echo "Compiled and validated ${count} SPIR-V compute shaders (baseline=vulkan1.2, coopmat=vulkan1.3)."
