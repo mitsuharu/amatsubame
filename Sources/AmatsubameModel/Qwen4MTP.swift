@@ -245,6 +245,7 @@ public struct Qwen4MTPModule: Sendable {
     lmHead: MatrixWeightView,
     cache: inout Qwen4MTPCache?,
     backend: any ComputeBackend,
+    embedBackend: (any ComputeBackend)? = nil,
     skipLogits: Bool = false,
     captureFinalHyperHidden: Bool = true
   ) throws -> MTPForwardOutput {
@@ -263,7 +264,12 @@ public struct Qwen4MTPModule: Sendable {
     // 1. 次トークン埋め込みと 4 ストリーム隠れ状態を正規化
     let rawEmbed = try backend.allocateTensor(shape: try TensorShape([seqLen, config.hiddenSize]))
     defer { backend.release(rawEmbed.buffer) }
-    try embedTokens.lookup(tokenIds: nextTokenIds, into: rawEmbed, backend: backend)
+    try embedTokens.lookup(
+      tokenIds: nextTokenIds,
+      into: rawEmbed,
+      backend: backend,
+      sourceBackend: embedBackend
+    )
 
     let normEmbed = try backend.allocateTensor(shape: rawEmbed.shape)
     defer { backend.release(normEmbed.buffer) }

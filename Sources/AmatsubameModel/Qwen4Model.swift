@@ -131,11 +131,22 @@ public enum TokenEmbeddingTable: Sendable {
   public func lookup(
     tokenIds: [Int],
     into output: TensorView,
-    backend: any ComputeBackend
+    backend: any ComputeBackend,
+    sourceBackend: (any ComputeBackend)? = nil
   ) throws {
     switch self {
     case .deviceTensor(let table):
-      try backend.embeddingLookup(table: table, tokenIds: tokenIds, output: output)
+      if let sourceBackend, (sourceBackend as AnyObject) !== (backend as AnyObject) {
+        let temp = try sourceBackend.allocateTensor(shape: output.shape)
+        defer { sourceBackend.release(temp.buffer) }
+        try sourceBackend.embeddingLookup(table: table, tokenIds: tokenIds, output: temp)
+        let host = try sourceBackend.downloadFloat32(temp)
+        try host.withUnsafeBytes { raw in
+          try backend.upload(raw, to: output.buffer, offset: output.byteOffset)
+        }
+      } else {
+        try backend.embeddingLookup(table: table, tokenIds: tokenIds, output: output)
+      }
     case .hostQuantized(
       let store,
       let tensorName,
@@ -178,6 +189,7 @@ public enum TokenEmbeddingTable: Sendable {
 public struct Qwen4Model: Sendable {
   public let config: Qwen4Config
   public let backend: any ComputeBackend
+  public let outputBackend: any ComputeBackend
   public let embedTokens: TokenEmbeddingTable
   public let layers: [Qwen4DecoderLayer]
   public let finalMixer: HyperConnection
@@ -247,6 +259,7 @@ public struct Qwen4Model: Sendable {
     self.layers = loadedLayers
 
     let outputBackend = loadedLayers.last?.backend ?? backend
+    self.outputBackend = outputBackend
     self.finalMixer = try HyperConnection(
       config: config,
       prefix: "model.language_model.hyper_connection_mixer",
@@ -268,8 +281,9 @@ public struct Qwen4Model: Sendable {
         config: config,
         mtpConfig: mtpConfig,
         from: store,
-        onto: backend,
-        moeOffloadContext: moeOffloadContext
+        onto: outputBackend,
+        moeOffloadContext: (outputBackend as AnyObject) === (backend as AnyObject)
+          ? moeOffloadContext : nil
       )
     } else {
       self.mtp = nil
@@ -384,6 +398,7 @@ public struct Qwen4Model: Sendable {
     var tGDN = 0.0
     var tAttn = 0.0
     var tMoE = 0.0
+    var tXfer = 0.0
     let t0 = profile ? BackendProfileCounters.seconds : 0.0
 
     // 1. Token Embedding + Hyper-Connections 4 ストリーム展開
@@ -405,11 +420,13 @@ public struct Qwen4Model: Sendable {
     for layer in layers {
       let backend = layer.backend
       if (owner as AnyObject) !== (backend as AnyObject) {
+        let sXfer = profile ? BackendProfileCounters.seconds : 0.0
         let next = try backend.uploadFloat32(
           owner.downloadFloat32(hiddenStates), shape: hiddenStates.shape)
         owner.release(hiddenStates.buffer)
         hiddenStates = next
         owner = backend
+        if profile { tXfer += (BackendProfileCounters.seconds - sXfer) * 1000.0 }
       }
       if let ple = layer.ple {
         let s = profile ? BackendProfileCounters.seconds : 0.0
@@ -577,6 +594,7 @@ public struct Qwen4Model: Sendable {
         + "gdn=\(String(format: "%.1f", tGDN)) "
         + "attn=\(String(format: "%.1f", tAttn)) "
         + "moe=\(String(format: "%.1f", tMoE)) "
+        + "xfer=\(String(format: "%.1f", tXfer)) "
         + "lm=\(String(format: "%.1f", tLM))\n"
       FileHandle.standardError.write(Data(msg.utf8))
       for (index, snapshot) in deviceSamples.enumerated() {
@@ -687,7 +705,7 @@ public struct Qwen4Model: Sendable {
     if let customDrafter {
       drafter = customDrafter
     } else if let mtp {
-      drafter = Qwen4MTPDrafter(mtp: mtp, backend: backend)
+      drafter = Qwen4MTPDrafter(mtp: mtp, backend: outputBackend)
     } else {
       drafter = NGramPromptDrafter()
     }
