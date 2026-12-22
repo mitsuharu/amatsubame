@@ -673,4 +673,131 @@ struct VulkanQwen4ParityTests {
       try gpu.downloadFloat32(gGdnOut), try cpu.downloadFloat32(cGdnOut))
     #expect(gdnFuseErr < 1e-5, "rmsNormSiLUMul err=\(gdnFuseErr)")
   }
+
+  @Test(
+    "GPU argmaxRows・ゼロコピー byteOffset スライス・PLE/GDN スナップショット復元が CPU と厳密一致する",
+    .enabled(if: isVulkanModelParityEnabled())
+  )
+  func testArgmaxRowsAndSpeculativeZeroCopyParity() throws {
+    let cpu = CPUBackend()
+    let gpu = try VulkanBackend(enableValidation: true)
+
+    // 1. argmaxRows: 同値最小インデックス・負値のみ・NaN 混入・大語彙（65,536）および byteOffset 検証
+    let rows = 4
+    let cols = 65_536
+    var logits = [Float](repeating: -10.0, count: rows * cols)
+    // row 0: 同値（index 1234 と 50000）→ 最小インデックス 1234 が選ばれる
+    logits[0 * cols + 1234] = 3.5
+    logits[0 * cols + 50000] = 3.5
+    // row 1: すべて負値（最大は -0.25 @ 65535）+ NaN 混入
+    logits[1 * cols + 100] = .nan
+    logits[1 * cols + 65_535] = -0.25
+    // row 2: 先頭 0 が最大
+    logits[2 * cols + 0] = 9.0
+    // row 3: すべて NaN → 0 へフォールバック
+    for c in 0..<cols {
+      logits[3 * cols + c] = .nan
+    }
+
+    let cLogits = try cpu.uploadFloat32(logits, shape: try TensorShape([rows, cols]))
+    let gLogits = try gpu.uploadFloat32(logits, shape: try TensorShape([rows, cols]))
+    defer {
+      cpu.release(cLogits.buffer)
+      gpu.release(gLogits.buffer)
+    }
+    let gpuIds = try gpu.argmaxRows(logits: gLogits)
+    let cpuIds = try cpu.argmaxRows(logits: cLogits)
+    #expect(gpuIds == [1234, 65_535, 0, 0])
+    #expect(gpuIds == cpuIds)
+
+    // 非ゼロ byteOffset スライス（row 1..2）の argmaxRows
+    let sliced = try TensorView(
+      buffer: gLogits.buffer, shape: try TensorShape([2, cols]), dtype: .float32,
+      byteOffset: 1 * cols * 4)
+    #expect(try gpu.argmaxRows(logits: sliced) == [65_535, 0])
+
+    // 2. causalConv1DSiLU / pleDilatedConv1DSiLUAdd / copyTensorSlice の非ゼロ byteOffset スライス検証
+    let seqLen = 4
+    let hcWidth = 64
+    let kernelSize = 4
+    let dilation = 2
+    let histLen = (kernelSize - 1) * dilation
+    let xData = (0..<(seqLen * hcWidth)).map { Float(sin(Double($0) * 0.13)) }
+    let rData = (0..<(seqLen * hcWidth)).map { Float(cos(Double($0) * 0.09)) * 0.5 }
+    let wData = (0..<(hcWidth * kernelSize)).map { Float(sin(Double($0) * 0.21)) * 0.2 }
+    let hInit = [Float](repeating: 0, count: hcWidth * histLen)
+
+    let gX = try gpu.uploadFloat32(xData, shape: try TensorShape([seqLen, hcWidth]))
+    let gR = try gpu.uploadFloat32(rData, shape: try TensorShape([seqLen, hcWidth]))
+    let gW = try gpu.uploadFloat32(wData, shape: try TensorShape([hcWidth, kernelSize]))
+    let gHistBatch = try gpu.uploadFloat32(hInit, shape: try TensorShape([hcWidth, histLen]))
+    let gOutBatch = try gpu.allocateTensor(shape: try TensorShape([seqLen, hcWidth]))
+    let gOutStepped = try gpu.allocateTensor(shape: try TensorShape([seqLen, hcWidth]))
+    defer {
+      gpu.release(gX.buffer)
+      gpu.release(gR.buffer)
+      gpu.release(gW.buffer)
+      gpu.release(gHistBatch.buffer)
+      gpu.release(gOutBatch.buffer)
+      gpu.release(gOutStepped.buffer)
+    }
+
+    try gpu.pleDilatedConv1DSiLUAdd(
+      input: gX, weight: gW, history: gHistBatch, residual: gR,
+      kernelSize: kernelSize, dilation: dilation, updateHistory: true, output: gOutBatch)
+
+    let pleBox = PLEDeviceStateBox(backend: gpu)
+    let initPLE = PLEState(
+      ngramSize: dilation, eosTokenId: 0, hcWidth: hcWidth, convKernelSize: kernelSize)
+    let devHist = try pleBox.getOrCreate(layerIndex: 1, initial: initPLE)
+    let rowShape = try TensorShape([1, hcWidth])
+    for t in 0..<seqLen {
+      let off = t * hcWidth * 4
+      let sx = try TensorView(buffer: gX.buffer, shape: rowShape, dtype: .float32, byteOffset: off)
+      let sr = try TensorView(buffer: gR.buffer, shape: rowShape, dtype: .float32, byteOffset: off)
+      let sy = try TensorView(
+        buffer: gOutStepped.buffer, shape: rowShape, dtype: .float32, byteOffset: off)
+      try gpu.pleDilatedConv1DSiLUAdd(
+        input: sx, weight: gW, history: devHist, residual: sr,
+        kernelSize: kernelSize, dilation: dilation, updateHistory: true, output: sy)
+      if t + 1 < seqLen {
+        try pleBox.captureSnapshot(layerIndex: 1, slotIndex: t)
+      }
+    }
+    let batchOut = try gpu.downloadFloat32(gOutBatch)
+    let steppedOut = try gpu.downloadFloat32(gOutStepped)
+    #expect(maxAbsError(batchOut, steppedOut) < 1e-5)
+    #expect(
+      maxAbsError(try gpu.downloadFloat32(gHistBatch), try gpu.downloadFloat32(devHist)) < 1e-5)
+
+    // スナップショット slot 1（2 トークン消化時点）へ GPU->GPU ロールバックし、残りの 2 トークンを再実行して一致を確認
+    #expect(try pleBox.restoreAllFromSnapshot(slotIndex: 1))
+    let gOutReplayed = try gpu.allocateTensor(shape: try TensorShape([2, hcWidth]))
+    defer { gpu.release(gOutReplayed.buffer) }
+    for t in 2..<seqLen {
+      let off = t * hcWidth * 4
+      let sx = try TensorView(buffer: gX.buffer, shape: rowShape, dtype: .float32, byteOffset: off)
+      let sr = try TensorView(buffer: gR.buffer, shape: rowShape, dtype: .float32, byteOffset: off)
+      let sy = try TensorView(
+        buffer: gOutReplayed.buffer, shape: rowShape, dtype: .float32,
+        byteOffset: (t - 2) * hcWidth * 4)
+      try gpu.pleDilatedConv1DSiLUAdd(
+        input: sx, weight: gW, history: devHist, residual: sr,
+        kernelSize: kernelSize, dilation: dilation, updateHistory: true, output: sy)
+    }
+    let replayed = try gpu.downloadFloat32(gOutReplayed)
+    let expectedTail = Array(batchOut[(2 * hcWidth)..<(4 * hcWidth)])
+    #expect(maxAbsError(replayed, expectedTail) < 1e-5)
+
+    // copyTensorSlice の非ゼロ srcK.byteOffset 検証
+    let tailSrc = try TensorView(
+      buffer: gOutBatch.buffer, shape: rowShape, dtype: .float32, byteOffset: 3 * hcWidth * 4)
+    let tailDst = try gpu.allocateTensor(shape: rowShape)
+    defer { gpu.release(tailDst.buffer) }
+    try gpu.copyTensorSlice(
+      srcK: tailSrc, srcV: nil, dstK: tailDst.buffer, dstV: nil, dstElementOffset: 0)
+    let copiedTail = try gpu.downloadFloat32(tailDst)
+    let expectedRow3 = Array(batchOut[(3 * hcWidth)..<(4 * hcWidth)])
+    #expect(maxAbsError(copiedTail, expectedRow3) == 0)
+  }
 }

@@ -261,6 +261,8 @@ public protocol ComputeBackend: Sendable {
     state: TensorView,
     output: TensorView
   ) throws
+
+  func argmaxRows(logits: TensorView) throws -> [Int]
 }
 
 extension ComputeBackend {
@@ -1098,5 +1100,35 @@ extension ComputeBackend {
     try out.withUnsafeBytes { raw in
       try upload(raw, to: output.buffer, offset: output.byteOffset)
     }
+  }
+
+  public func argmaxRows(logits: TensorView) throws -> [Int] {
+    guard logits.dtype == .float32, logits.shape.rank == 2 else {
+      throw BackendError.shapeMismatch(
+        operation: "argmaxRows",
+        expected: "[rows, cols] float32",
+        actual: "\(logits.shape) \(logits.dtype)"
+      )
+    }
+    let rows = logits.shape.dimensions[0]
+    let cols = logits.shape.dimensions[1]
+    if rows == 0 || cols == 0 { return [] }
+    let values = try downloadFloat32(logits)
+    var result: [Int] = []
+    result.reserveCapacity(rows)
+    for r in 0..<rows {
+      let base = r * cols
+      var bestIdx = 0
+      var bestVal = values[base]
+      for c in 1..<cols {
+        let v = values[base + c]
+        if v > bestVal || (bestVal.isNaN && !v.isNaN) {
+          bestVal = v
+          bestIdx = c
+        }
+      }
+      result.append(bestIdx)
+    }
+    return result
   }
 }

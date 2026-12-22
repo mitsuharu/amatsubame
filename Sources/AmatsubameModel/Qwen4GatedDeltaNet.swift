@@ -371,59 +371,62 @@ public struct Qwen4GatedDeltaNet: Sendable {
         coreView = allocatedCore
       } else {
         // 投機的デコード検証バッチ GPU 常駐経路:
-        // 各トークン位置を GPU 上で 1 ステップずつ更新し、棄却ロールバック用スナップショットも
-        // GPU->GPU コピーのみで保持する（PCIe 往復ゼロ）。
+        // 各トークン位置をゼロコピーの byteOffset スライスで GPU 上直接更新し、
+        // gatherRows / copyTensorSlice と PCIe 往復を完全に排除する。
         let allocatedCore = try backend.allocateTensor(shape: normShape)
-        let stepQKV = try backend.allocateTensor(shape: try TensorShape([1, convDim]))
-        defer { backend.release(stepQKV.buffer) }
         let stepConv = try backend.allocateTensor(shape: try TensorShape([1, convDim]))
         defer { backend.release(stepConv.buffer) }
-        let stepA = try backend.allocateTensor(shape: try TensorShape([1, numVHeads]))
-        defer { backend.release(stepA.buffer) }
-        let stepB = try backend.allocateTensor(shape: try TensorShape([1, numVHeads]))
-        defer { backend.release(stepB.buffer) }
-        let stepCore = try backend.allocateTensor(shape: try TensorShape([numVHeads, headVDim]))
-        defer { backend.release(stepCore.buffer) }
 
-        let coreRowElems = numVHeads * headVDim
-        for t in 0..<seqLen {
-          let rowIdx = [UInt32(t)]
-          try backend.gatherRows(src: qkvView, rowIndices: rowIdx, dst: stepQKV)
-          try backend.gatherRows(src: aView, rowIndices: rowIdx, dst: stepA)
-          try backend.gatherRows(src: bView, rowIndices: rowIdx, dst: stepB)
+        let qkvRowShape = try TensorShape([1, convDim])
+        let abRowShape = try TensorShape([1, numVHeads])
+        let coreRowShape = try TensorShape([numVHeads, headVDim])
+        let qkvRowBytes = convDim * 4
+        let abRowBytes = numVHeads * 4
+        let coreRowBytes = numVHeads * headVDim * 4
+        do {
+          for t in 0..<seqLen {
+            let stepQKV = try TensorView(
+              buffer: qkvView.buffer, shape: qkvRowShape, dtype: .float32,
+              byteOffset: qkvView.byteOffset + t * qkvRowBytes)
+            let stepA = try TensorView(
+              buffer: aView.buffer, shape: abRowShape, dtype: .float32,
+              byteOffset: aView.byteOffset + t * abRowBytes)
+            let stepB = try TensorView(
+              buffer: bView.buffer, shape: abRowShape, dtype: .float32,
+              byteOffset: bView.byteOffset + t * abRowBytes)
+            let stepCore = try TensorView(
+              buffer: allocatedCore.buffer, shape: coreRowShape, dtype: .float32,
+              byteOffset: allocatedCore.byteOffset + t * coreRowBytes)
 
-          try backend.causalConv1DSiLU(
-            input: stepQKV,
-            weight: conv1dWeightView,
-            history: devState.convHistory,
-            kernelSize: convKernelDim,
-            updateHistory: true,
-            output: stepConv
-          )
-          try backend.gatedDeltaNetRecurrence(
-            convOut: stepConv,
-            rawA: stepA,
-            rawB: stepB,
-            aLog: aLogView,
-            dtBias: dtBiasView,
-            numKHeads: numKHeads,
-            numVHeads: numVHeads,
-            headKDim: headKDim,
-            headVDim: headVDim,
-            tiledKeyHeads: usesTiledKeyHeads,
-            state: devState.recurrentState,
-            output: stepCore
-          )
-          try backend.copyTensorSlice(
-            srcK: stepCore,
-            srcV: nil,
-            dstK: allocatedCore.buffer,
-            dstV: nil,
-            dstElementOffset: t * coreRowElems
-          )
-          if t + 1 < seqLen {
-            try deviceStateBox.captureSnapshot(layerIndex: layerIndex, slotIndex: t)
+            try backend.causalConv1DSiLU(
+              input: stepQKV,
+              weight: conv1dWeightView,
+              history: devState.convHistory,
+              kernelSize: convKernelDim,
+              updateHistory: true,
+              output: stepConv
+            )
+            try backend.gatedDeltaNetRecurrence(
+              convOut: stepConv,
+              rawA: stepA,
+              rawB: stepB,
+              aLog: aLogView,
+              dtBias: dtBiasView,
+              numKHeads: numKHeads,
+              numVHeads: numVHeads,
+              headKDim: headKDim,
+              headVDim: headVDim,
+              tiledKeyHeads: usesTiledKeyHeads,
+              state: devState.recurrentState,
+              output: stepCore
+            )
+            if t + 1 < seqLen {
+              try deviceStateBox.captureSnapshot(layerIndex: layerIndex, slotIndex: t)
+            }
           }
+        } catch {
+          backend.release(allocatedCore.buffer)
+          throw error
         }
         coreView = allocatedCore
       }

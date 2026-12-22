@@ -21,6 +21,8 @@ layout(push_constant) uniform PushConstants {
   uint count;
   uint dstOffset;
   uint copyBoth; // 1 = copy K and V, 0 = copy K only
+  uint srcKOffset;
+  uint srcVOffset;
 } pc;
 
 void main() {
@@ -28,8 +30,8 @@ void main() {
   if (idx >= pc.count) {
     return;
   }
-  kDst[pc.dstOffset + idx] = kSrc[idx];
+  kDst[pc.dstOffset + idx] = kSrc[pc.srcKOffset + idx];
   if (pc.copyBoth != 0u) {
-    vDst[pc.dstOffset + idx] = vSrc[idx];
+    vDst[pc.dstOffset + idx] = vSrc[pc.srcVOffset + idx];
   }
 }

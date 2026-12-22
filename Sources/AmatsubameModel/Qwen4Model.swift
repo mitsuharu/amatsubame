@@ -370,6 +370,14 @@ public struct Qwen4Model: Sendable {
     return detailed.logits
   }
 
+  internal struct ForwardDetailedDeviceOutput: Sendable {
+    let logits: [Float]
+    let greedyTokenIds: [Int]
+    let finalHyperHidden: [Float]?
+    let finalHyperHiddenView: TensorView?
+    let stepSnapshots: [Qwen4StepStateSnapshot]
+  }
+
   // 投機的デコード向けに、最終 4 ストリーム隠れ状態と各トークン位置の再帰状態スナップショットを任意採取する forward。
   public func forwardDetailed(
     inputIds: [Int],
@@ -378,6 +386,31 @@ public struct Qwen4Model: Sendable {
     captureStepSnapshots: Bool,
     lastTokenOnly: Bool = false
   ) throws -> Qwen4ForwardOutput {
+    let devOut = try forwardDetailedInternal(
+      inputIds: inputIds,
+      cache: &cache,
+      captureFinalHyperHidden: captureFinalHyperHidden,
+      keepHiddenOnDevice: false,
+      captureStepSnapshots: captureStepSnapshots,
+      lastTokenOnly: lastTokenOnly,
+      greedyArgmaxOnly: false
+    )
+    return Qwen4ForwardOutput(
+      logits: devOut.logits,
+      finalHyperHidden: devOut.finalHyperHidden,
+      stepSnapshots: devOut.stepSnapshots
+    )
+  }
+
+  internal func forwardDetailedInternal(
+    inputIds: [Int],
+    cache: inout Qwen4Cache?,
+    captureFinalHyperHidden: Bool,
+    keepHiddenOnDevice: Bool,
+    captureStepSnapshots: Bool,
+    lastTokenOnly: Bool = false,
+    greedyArgmaxOnly: Bool = false
+  ) throws -> ForwardDetailedDeviceOutput {
     guard !inputIds.isEmpty else {
       throw ModelError.invalidInputShape(
         component: "Qwen4Model.forward",
@@ -422,7 +455,12 @@ public struct Qwen4Model: Sendable {
       backend: backend
     )
     var owner = backend
-    defer { owner.release(hiddenStates.buffer) }
+    var keepHidden = false
+    defer {
+      if !keepHidden {
+        owner.release(hiddenStates.buffer)
+      }
+    }
 
     // 2. N 層デコーダループ
     //    Decode（seqLen == 1）かつ 1 GPU ステージが 6 層以上ある場合、先頭 3 層目の末尾で
@@ -573,8 +611,8 @@ public struct Qwen4Model: Sendable {
       if profile { tHC += (BackendProfileCounters.seconds - sHC3) * 1000.0 }
 
       // ステージ前半（6 層以上で層 4 付近）で非同期 kick することで、
-      // GPU がスロット 0 を実行している間に残り層の CPU 記録を完全に隠蔽しアイドルバブルを防ぐ。
-      if seqLen == 1, stageTotalLayers >= 6, stageLayerPos == min(4, stageTotalLayers / 3) {
+      // Decode（seqLen == 1）および MTP 検証（seqLen <= 4）で GPU 実行と CPU 記録を重複させる。
+      if seqLen <= 4, stageTotalLayers >= 6, stageLayerPos == min(4, stageTotalLayers / 3) {
         try backend.kickPendingWork()
       }
       stageLayerPos += 1
@@ -612,9 +650,28 @@ public struct Qwen4Model: Sendable {
     defer { backend.release(logitsView.buffer) }
     try backend.linear(input: finalMix.mixedInput, weight: lmHead, output: logitsView)
 
-    let logits = try backend.downloadFloat32(logitsView)
-    let capturedHyper: [Float]? =
-      captureFinalHyperHidden ? try backend.downloadFloat32(hiddenStates) : nil
+    let logits: [Float]
+    let greedyTokenIds: [Int]
+    if greedyArgmaxOnly {
+      logits = []
+      greedyTokenIds = try backend.argmaxRows(logits: logitsView)
+    } else {
+      logits = try backend.downloadFloat32(logitsView)
+      greedyTokenIds = []
+    }
+    let capturedHyper: [Float]?
+    let capturedHyperView: TensorView?
+    if captureFinalHyperHidden && keepHiddenOnDevice {
+      keepHidden = true
+      capturedHyper = nil
+      capturedHyperView = hiddenStates
+    } else if captureFinalHyperHidden {
+      capturedHyper = try backend.downloadFloat32(hiddenStates)
+      capturedHyperView = nil
+    } else {
+      capturedHyper = nil
+      capturedHyperView = nil
+    }
     if profile {
       let tLM = (BackendProfileCounters.seconds - sLM) * 1000.0
       let total = (BackendProfileCounters.seconds - t0) * 1000.0
@@ -651,9 +708,11 @@ public struct Qwen4Model: Sendable {
         }
       }
     }
-    return Qwen4ForwardOutput(
+    return ForwardDetailedDeviceOutput(
       logits: logits,
+      greedyTokenIds: greedyTokenIds,
       finalHyperHidden: capturedHyper,
+      finalHyperHiddenView: capturedHyperView,
       stepSnapshots: snapshots
     )
   }
@@ -761,6 +820,220 @@ public struct Qwen4Model: Sendable {
 
     let hcWidth = config.hyperConnectionWidth
     let vocabSize = config.vocabSize
+    let isGreedy = parameters.temperature == 0 || parameters.topK == 1
+
+    // 公式 Qwen4MTP かつカスタムドラフター未指定時は、hiddenStates を outputBackend（GPU 1）に
+    // 常駐させたまま MTP ウォームアップ・ドラフト・検証（Greedy 時は GPU argmax で 4B/行転送）を完結させる。
+    if customDrafter == nil, let mtp {
+      var mtpDrafter = Qwen4MTPDrafter(mtp: mtp, backend: outputBackend)
+      mtpDrafter.reset()
+
+      let prefillOut = try forwardDetailedInternal(
+        inputIds: promptTokens,
+        cache: &cache,
+        captureFinalHyperHidden: true,
+        keepHiddenOnDevice: true,
+        captureStepSnapshots: false,
+        lastTokenOnly: true,
+        greedyArgmaxOnly: isGreedy
+      )
+      guard let promptHiddenView = prefillOut.finalHyperHiddenView else {
+        throw ModelError.invalidCacheState("Missing finalHyperHiddenView from prefill.")
+      }
+      var currentHyperHolder: TensorView? = nil
+      defer {
+        if let holder = currentHyperHolder {
+          outputBackend.release(holder.buffer)
+        }
+      }
+
+      var currentHyperSlice: TensorView
+      do {
+        defer { outputBackend.release(promptHiddenView.buffer) }
+        try mtpDrafter.warmUpDevice(
+          promptTokens: promptTokens,
+          promptHyperHiddenView: promptHiddenView,
+          model: self
+        )
+        // Prefill 全体の大きな hiddenStates（例: 2 MB）を即座に解放できるよう、末尾 1 行（32 KB）だけ退避する。
+        let lastRowShape = try TensorShape([1, hcWidth])
+        let lastRowSrc = try TensorView(
+          buffer: promptHiddenView.buffer,
+          shape: lastRowShape,
+          dtype: .float32,
+          byteOffset: promptHiddenView.byteOffset + (promptTokens.count - 1) * hcWidth * 4
+        )
+        let savedLast = try outputBackend.allocateTensor(shape: lastRowShape)
+        try outputBackend.copyTensorSlice(
+          srcK: lastRowSrc,
+          srcV: nil,
+          dstK: savedLast.buffer,
+          dstV: nil,
+          dstElementOffset: 0
+        )
+        currentHyperHolder = savedLast
+        currentHyperSlice = savedLast
+      }
+
+      var currentToken: Int
+      if isGreedy {
+        currentToken = prefillOut.greedyTokenIds[0]
+      } else {
+        currentToken = try TokenSampler.sample(
+          logits: prefillOut.logits,
+          parameters: parameters,
+          generator: &generator
+        )
+      }
+      generated.append(currentToken)
+      historyTokens.append(currentToken)
+      onToken?(currentToken)
+
+      var verifySteps = 1
+      var totalDrafted = 0
+      var totalAccepted = 0
+
+      if stopTokenIds.contains(currentToken) || generated.count >= maxNewTokens {
+        finalCache = cache
+        return (
+          generated,
+          SpeculativeMetrics(
+            totalGeneratedTokens: generated.count,
+            verifySteps: verifySteps,
+            draftedTokens: totalDrafted,
+            acceptedTokens: totalAccepted,
+            drafterName: mtpDrafter.name
+          )
+        )
+      }
+
+      while generated.count < maxNewTokens {
+        let remaining = maxNewTokens - generated.count
+        let draftCount = min(speculativeConfig.draftTokens, max(0, remaining - 1))
+
+        let draftSteps: [DraftStep]
+        if draftCount > 0 {
+          draftSteps = try mtpDrafter.proposeDevice(
+            currentToken: currentToken,
+            currentHyperHiddenView: currentHyperSlice,
+            count: draftCount,
+            parameters: parameters,
+            generator: &draftGenerator,
+            model: self
+          )
+        } else {
+          draftSteps = []
+        }
+
+        let k = draftSteps.count
+        var verifyBatch: [Int] = []
+        verifyBatch.reserveCapacity(k + 1)
+        verifyBatch.append(currentToken)
+        for step in draftSteps {
+          verifyBatch.append(step.tokenId)
+        }
+
+        let baseProcessed = cache?.processedTokens ?? 0
+        let verifyOut = try forwardDetailedInternal(
+          inputIds: verifyBatch,
+          cache: &cache,
+          captureFinalHyperHidden: true,
+          keepHiddenOnDevice: true,
+          captureStepSnapshots: k > 0,
+          lastTokenOnly: false,
+          greedyArgmaxOnly: isGreedy
+        )
+        guard let batchHyperView = verifyOut.finalHyperHiddenView else {
+          throw ModelError.invalidCacheState("Missing finalHyperHiddenView from verification.")
+        }
+        if let oldHolder = currentHyperHolder {
+          outputBackend.release(oldHolder.buffer)
+        }
+        currentHyperHolder = batchHyperView
+
+        let verdict: SpeculativeVerificationResult
+        if isGreedy {
+          verdict = SpeculativeVerifier.verifyGreedyTokenIds(
+            draftSteps: draftSteps,
+            targetTokenIds: verifyOut.greedyTokenIds
+          )
+        } else {
+          verdict = try SpeculativeVerifier.verify(
+            draftSteps: draftSteps,
+            targetLogits: verifyOut.logits,
+            vocabSize: vocabSize,
+            parameters: parameters,
+            generator: &generator
+          )
+        }
+
+        verifySteps += 1
+        totalDrafted += k
+        totalAccepted += verdict.acceptedDraftCount
+
+        let acceptedOffset = verdict.acceptedDraftCount
+        if k > 0 && acceptedOffset < k {
+          try cache?.rollback(
+            to: baseProcessed + acceptedOffset + 1,
+            snapshot: verifyOut.stepSnapshots[acceptedOffset],
+            snapshotIndex: acceptedOffset
+          )
+        }
+
+        let rowShape = try TensorShape([1, hcWidth])
+        let bonusHiddenView: TensorView? =
+          (acceptedOffset == k && k > 0)
+          ? try TensorView(
+            buffer: batchHyperView.buffer,
+            shape: rowShape,
+            dtype: .float32,
+            byteOffset: batchHyperView.byteOffset + (k - 1) * hcWidth * 4
+          )
+          : nil
+        let bonusToken: Int? = (acceptedOffset == k && k > 0) ? draftSteps[k - 1].tokenId : nil
+        try mtpDrafter.commitAcceptedDevice(
+          acceptedCount: acceptedOffset,
+          draftedCount: k,
+          finalAcceptedHiddenView: bonusHiddenView,
+          finalAcceptedToken: bonusToken,
+          model: self
+        )
+
+        var hitStop = false
+        for tok in verdict.emittedTokens {
+          generated.append(tok)
+          historyTokens.append(tok)
+          onToken?(tok)
+          if stopTokenIds.contains(tok) || generated.count >= maxNewTokens {
+            hitStop = true
+            break
+          }
+        }
+        if hitStop {
+          break
+        }
+
+        currentToken = verdict.emittedTokens[verdict.emittedTokens.count - 1]
+        currentHyperSlice = try TensorView(
+          buffer: batchHyperView.buffer,
+          shape: rowShape,
+          dtype: .float32,
+          byteOffset: batchHyperView.byteOffset + acceptedOffset * hcWidth * 4
+        )
+      }
+
+      finalCache = cache
+      return (
+        generated,
+        SpeculativeMetrics(
+          totalGeneratedTokens: generated.count,
+          verifySteps: verifySteps,
+          draftedTokens: totalDrafted,
+          acceptedTokens: totalAccepted,
+          drafterName: mtpDrafter.name
+        )
+      )
+    }
 
     // 1. Prefill フェーズ（最終 4 ストリーム隠れ状態も取得して MTP をウォームアップし、ロジットは末尾 1 行のみ計算する）
     let prefillOut = try forwardDetailed(

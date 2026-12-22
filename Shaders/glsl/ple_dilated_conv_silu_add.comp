@@ -27,6 +27,9 @@ layout(push_constant) uniform PushConstants {
   uint dilation;
   uint histLen;
   uint updateHistory;
+  uint xOffset;
+  uint rOffset;
+  uint yOffset;
 } pc;
 
 void main() {
@@ -50,7 +53,7 @@ void main() {
       int srcT = int(t) - int((pc.kernelSize - 1u - k) * pc.dilation);
       float val = 0.0;
       if (srcT >= 0) {
-        val = xData[uint(srcT) * pc.hcWidth + c];
+        val = xData[pc.xOffset + uint(srcT) * pc.hcWidth + c];
       } else {
         int histIdx = int(pc.histLen) + srcT;
         if (histIdx >= 0) {
@@ -60,13 +63,13 @@ void main() {
       acc += val * wData[wBase + k];
     }
     uint idx = t * pc.hcWidth + c;
-    yData[idx] = resData[idx] + acc / (1.0 + exp(-acc));
+    yData[pc.yOffset + idx] = resData[pc.rOffset + idx] + acc / (1.0 + exp(-acc));
   }
 
   if (pc.updateHistory != 0u && pc.histLen > 0u) {
     if (pc.seqLen >= pc.histLen) {
       for (uint i = 0u; i < pc.histLen; ++i) {
-        histData[hBase + i] = xData[(pc.seqLen - pc.histLen + i) * pc.hcWidth + c];
+        histData[hBase + i] = xData[pc.xOffset + (pc.seqLen - pc.histLen + i) * pc.hcWidth + c];
       }
     } else {
       uint shift = pc.seqLen;
@@ -74,7 +77,7 @@ void main() {
         histData[hBase + i] = prevHist[i + shift];
       }
       for (uint i = 0u; i < shift; ++i) {
-        histData[hBase + (pc.histLen - shift) + i] = xData[i * pc.hcWidth + c];
+        histData[hBase + (pc.histLen - shift) + i] = xData[pc.xOffset + i * pc.hcWidth + c];
       }
     }
   }

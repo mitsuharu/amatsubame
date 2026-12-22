@@ -1147,6 +1147,8 @@ import Foundation
         let tiledKeyHeads: UInt32
         let rawAOffset: UInt32
         let rawBOffset: UInt32
+        let convOffset: UInt32
+        let outOffset: UInt32
       }
       let pipe = try pipelines.pipeline(
         named: "gated_deltanet_step",
@@ -1162,7 +1164,9 @@ import Foundation
         qScale: 1.0 / sqrtf(Float(headKDim)),
         tiledKeyHeads: tiledKeyHeads ? 1 : 0,
         rawAOffset: UInt32(rawA.byteOffset / 4),
-        rawBOffset: UInt32(rawB.byteOffset / 4)
+        rawBOffset: UInt32(rawB.byteOffset / 4),
+        convOffset: UInt32(convOut.byteOffset / 4),
+        outOffset: UInt32(output.byteOffset / 4)
       )
       try pipe.dispatch(
         buffers: [
@@ -1240,6 +1244,8 @@ import Foundation
         let kernelSize: UInt32
         let histLen: UInt32
         let updateHistory: UInt32
+        let xOffset: UInt32
+        let yOffset: UInt32
       }
       let pipe = try pipelines.pipeline(
         named: "causal_conv1d_silu",
@@ -1251,7 +1257,9 @@ import Foundation
         convDim: UInt32(convDim),
         kernelSize: UInt32(kernelSize),
         histLen: UInt32(histLen),
-        updateHistory: updateHistory ? 1 : 0
+        updateHistory: updateHistory ? 1 : 0,
+        xOffset: UInt32(input.byteOffset / 4),
+        yOffset: UInt32(output.byteOffset / 4)
       )
       try pipe.dispatch(
         buffers: [xAlloc.buffer, wAlloc.buffer, hAlloc.buffer, yAlloc.buffer],
@@ -1324,6 +1332,8 @@ import Foundation
         let count: UInt32
         let dstOffset: UInt32
         let copyBoth: UInt32
+        let srcKOffset: UInt32
+        let srcVOffset: UInt32
       }
       let pipe = try pipelines.pipeline(
         named: "kv_cache_append",
@@ -1333,7 +1343,9 @@ import Foundation
       let pc = CopyPC(
         count: UInt32(count),
         dstOffset: UInt32(dstElementOffset),
-        copyBoth: copyBoth ? 1 : 0
+        copyBoth: copyBoth ? 1 : 0,
+        srcKOffset: UInt32(srcK.byteOffset / 4),
+        srcVOffset: UInt32((srcV?.byteOffset ?? 0) / 4)
       )
       try pipe.dispatch(
         buffers: [kSrcAlloc.buffer, vSrcBuf, kDstAlloc.buffer, vDstBuf],
@@ -1884,8 +1896,9 @@ import Foundation
         history.shape.dimensions == [hcWidth, histLen],
         residual.shape.dimensions == [seqLen, hcWidth],
         output.shape.dimensions == [seqLen, hcWidth],
-        input.byteOffset == 0, weight.byteOffset == 0,
-        history.byteOffset == 0, residual.byteOffset == 0, output.byteOffset == 0
+        input.byteOffset.isMultiple(of: 4), weight.byteOffset == 0,
+        history.byteOffset == 0, residual.byteOffset.isMultiple(of: 4),
+        output.byteOffset.isMultiple(of: 4)
       else {
         throw VulkanError.invalidDispatch(
           reason: "pleDilatedConv1DSiLUAdd の形状またはオフセットが不正です"
@@ -1905,6 +1918,9 @@ import Foundation
         let dilation: UInt32
         let histLen: UInt32
         let updateHistory: UInt32
+        let xOffset: UInt32
+        let rOffset: UInt32
+        let yOffset: UInt32
       }
       let pipe = try pipelines.pipeline(
         named: "ple_dilated_conv_silu_add",
@@ -1917,7 +1933,10 @@ import Foundation
         kernelSize: UInt32(kernelSize),
         dilation: UInt32(dilation),
         histLen: UInt32(histLen),
-        updateHistory: updateHistory ? 1 : 0
+        updateHistory: updateHistory ? 1 : 0,
+        xOffset: UInt32(input.byteOffset / 4),
+        rOffset: UInt32(residual.byteOffset / 4),
+        yOffset: UInt32(output.byteOffset / 4)
       )
       // binding 2 (history) と binding 4 (output) の両方へ書き込むため writeBindingMask を両方立てる。
       try pipe.dispatch(
@@ -1926,6 +1945,47 @@ import Foundation
         groupCountX: UInt32((hcWidth + 255) / 256),
         writeBindingMask: (1 << 2) | (1 << 4)
       )
+    }
+
+    public func argmaxRows(logits: TensorView) throws -> [Int] {
+      try requireFloat32(logits, operation: "argmaxRows.logits")
+      guard logits.shape.rank == 2, logits.byteOffset.isMultiple(of: 4) else {
+        throw VulkanError.invalidDispatch(reason: "argmaxRows の形状またはオフセットが不正です")
+      }
+      let rows = logits.shape.dimensions[0]
+      let cols = logits.shape.dimensions[1]
+      if rows == 0 || cols == 0 { return [] }
+
+      let outBuf = try device.allocateBuffer(bytes: rows * 4, usage: .storage)
+      defer { device.releaseBuffer(outBuf) }
+
+      let lAlloc = try device.lookupAllocation(for: logits.buffer)
+      let oAlloc = try device.lookupAllocation(for: outBuf)
+      struct ArgmaxPC {
+        let rows: UInt32
+        let cols: UInt32
+        let logitsOffset: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "argmax_rows",
+        bindingCount: 2,
+        pushConstantSize: MemoryLayout<ArgmaxPC>.size
+      )
+      try pipe.dispatch(
+        buffers: [lAlloc.buffer, oAlloc.buffer],
+        pushConstants: ArgmaxPC(
+          rows: UInt32(rows),
+          cols: UInt32(cols),
+          logitsOffset: UInt32(logits.byteOffset / 4)
+        ),
+        groupCountX: UInt32(rows),
+        writeBindingMask: (1 << 1)
+      )
+      var rawIds = [UInt32](repeating: 0, count: rows)
+      try rawIds.withUnsafeMutableBytes { dst in
+        try device.download(from: outBuf, offset: 0, into: dst)
+      }
+      return rawIds.map(Int.init)
     }
 
     // MARK: - 内部ヘルパ
