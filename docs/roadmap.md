@@ -188,19 +188,22 @@ RTX 5060 Ti 16 GB × 2、Qwen4-35B-A3B-UD-Q4_K_M、FP32 KV。Unsloth Desktop 同
 | PR #58（Step 3） | 164.10 tok/s (390 ms) | 44.30 tok/s (22.57 ms) | ~20.6 ms/tok (48.5 tok/s) | 7 waits (6 + 1) | 全 7 形式の GPU 完結 `mul_mat_id` |
 | PR #59 | 166.3 tok/s (385 ms) | 46.15 tok/s (21.67 ms) | ~19.6 ms/tok (51.0 tok/s) | 2 waits (1 + 1) | GPU `expandStreams` / PLE |
 | PR #60 | 179.7 tok/s (356 ms) | 46.09 tok/s (21.70 ms) | ~20.3 ms/tok (49.3 tok/s) | 2 waits (1 + 1) | 5 形式 `dp4a` + 融合 Gate/Up/SiLU + GPU タイムスタンプ |
-| **PR #61（現在 `main`）** | **220.44 tok/s (290.34 ms)** | **59.19 tok/s (16.90 ms)** | **15.7–15.8 ms/tok (63.5 tok/s)** | **2 waits (1 + 1)** | GDN128 レジスタ化・融合 4 カーネル・`VK_KHR_push_descriptor`・`kickPendingWork()` |
+| PR #61 | 220.44 tok/s (290.34 ms) | 59.19 tok/s (16.90 ms) | 15.7–15.8 ms/tok (63.5 tok/s) | 2 waits (1 + 1) | GDN128 レジスタ化・融合 4 カーネル・`VK_KHR_push_descriptor`・`kickPendingWork()` |
+| PR #63 | 257.77 tok/s (248.29 ms) / `seq=256`: 253.11 tok/s | 59.55 tok/s (16.79 ms) | — | 2 waits (1 + 1) | Prefill/Multi-Token 一括間接 MoE・Q8_0 shuffle・バッチ内 `.storage` 再利用（`docs/learn/39`） |
+| PR #64 | 343.84 tok/s (186.13 ms) / `seq=256`: 354.74 tok/s | 59.76 tok/s (16.73 ms) | — | 2 waits (1 + 1) | MoE 4 行エキスパートグルーピングタイリング（`moe_group_tiles`、`docs/learn/40`） |
+| PR #65 | 344.78 tok/s (185.63 ms) / Spec: 317.43 tok/s | 59.63 tok/s / **Spec (`draft=3`): 75.02 tok/s** | — | 2 waits (1 + 1) | マルチ GPU MTP GPU 完結・`argmax_rows`・PLE GPU スナップショット・GDN ゼロコピー（`docs/learn/41`） |
+| PR #66 | 431.17 tok/s (148.44 ms) / `seq=256`: 514.65 tok/s | 59.80 tok/s (peak 60.00) | — | 2 waits (1 + 1) | `VK_KHR_cooperative_matrix` 64×64×32 Q8_0/BF16 Prefill GEMM + SM 占有率ゲート（`docs/learn/42`） |
+| **PR #67（現在 `main`）** | **438.94 tok/s (`f16`: 443.78) / `seq=256`: 535.39 tok/s (peak 538.25)** | **65.69 tok/s (`f16` peak: 65.99 tok/s)** | **15.15–15.22 ms/tok** | **2 waits (1 + 1)** | Subgroup レジスタ常駐 Flash GQA（3.3×）・GPU FP16 KV キャッシュ（KV VRAM 半減）・FIFO プール＆MoE 4 独立射影並列化（`docs/learn/43`） |
 
-**次期 Vulkan 高速化ロードマップ（`AMATSUBAME_GPU_TIMING=1` 実測ボトルネック起点・ROI 順）**
+**次期 Vulkan 高速化ロードマップ（PR #67 時点の実測ボトルネック起点・ROI 順）**
 
-> PR #61 実測（Decode 定常 `15.7 ms` = GPU 実時間 `13.85 ms` + ホスト/同期 `1.85 ms`、Prefill `290 ms`）の内訳から、残差の大部分は次の 5 施策で回収できます。各項目を「1 PR = 1 概念」で順次実装・実測します。
+> PR #62 で策定した 5 施策のうち 4 施策（Prefill 一括間接・グルーピング MoE、マルチ GPU MTP GPU 完結、CoopMat Q8_0/BF16、Subgroup GQA + GPU FP16 KV + バリア削減）を PR #63〜#67 で実装完了し、2× RTX 5060 Ti で Prefill `seq=64` が `220.44 → 443.78 tok/s`（**+101%**）、`seq=256` が `253.11 → 535.39 tok/s`（**+112%**）、通常 Decode が `59.19 → 65.69 tok/s`（**+11.0%**）、投機 Decode が `75.02 tok/s`（実モデル標準プロンプト）まで到達しました。残る主要ボトルネック（`seq=256` の 64% を占める MoE グループ化 K-Quant `241 ms`、および Decode の `Q8_0` 帯域・ホスト記録 `~1.3 ms`）に対する次期候補を以下に整理します。
 
-| 順序 | 次期 PR 候補 | 対象・ボトルネック根拠（2× RTX 5060 Ti 実測） | 目標効果 | 推奨モデル |
+| 順序 | 次期 PR 候補 | 対象・ボトルネック根拠（2× RTX 5060 Ti PR #67 実測） | 目標効果 | 推奨モデル |
 | --- | --- | --- | --- | --- |
-| **1** | **Decode `Q8_0` 低効率シェイプ最適化 & MoE `Q8_1` 直接出力・`down + reduce` 融合** | `linear_q8_0[8192x256]`（`2.18 ms` / 帯域効率 18%）と `[2048x4096]`（`2.33 ms` / 34%）の専用カーネル・`Q8_1` 融合化。さらに `_gate_up_id` からの `Q8_1` 直接出力で `down_proj` 前 `quantize_q8_1` 40 回を削除し、`down + reduce` を融合 | Decode 定常 **63.5 → 75–82 tok/s**（1 枚構成にも有効） | **Neon** |
-| **2** | **Prefill / Multi-Token MoE 一括間接ディスパッチ（Grouped `mul_mat_id`）** | `seq=64` の Prefill MoE で 256 エキスパート個別ループにより 15,000 回超の小ディスパッチ（`quantize_q8_1` 4,349 回 = `48 ms`、小スライス GEMV `>110 ms`）が発生。1 層 3 ディスパッチの一括間接経路（同一エキスパートグルーピング対応）へ統合し、MTP 検証（`seq=2..4`）の GPU 完結基盤も兼ねる | Prefill **220 → 450–550+ tok/s** | **Neon** |
-| **3** | **マルチ GPU MTP（Multi-Token Prediction）投機的デコードの GPU 完結統合** | 上記 2 のマルチトークン GPU `mul_mat_id` 上で `mtp.*` 層による 2〜4 トークン先読み＋一括検証を GPU ゼロコピー統合（2 waits 維持） | 実効 Decode **100–130+ tok/s**（`llama.cpp` 単発超え） | **Neon** |
-| **4** | **`VK_KHR_cooperative_matrix`（Tensor Core）量子化 GEMM** | Prefill 密射影 `linear_q8_0_dp4a`（`92 ms`）・`linear_bf16_f16`（`26.5 ms`）を共有メモリタイル展開＋`16×16×16` MMA で処理（`M >= 16`） | Prefill **600–900+ tok/s** | **Neon** |
-| **5** | **GPU 0/1 先行コマンド記録・細粒度 RAW バリア・GPU KV キャッシュ FP16 圧縮** | GPU 0 実行中の GPU 1 先行記録でホスト記録待ち（`~0.9 ms`）を隠蔽し、バッファ単位 RAW バリアで Shared/Routed Expert を重複実行。併せて GPU KV を FP16/Q8_0 圧縮＆Split-K FlashDecoding 化 | Decode **+5–10%** & 長文 Attention 帯域/VRAM 半減 | **Neon** |
+| **1** | **Decode `Q8_0` 低効率シェイプ最適化 & MoE `Q8_1` 直接出力・`down + reduce` 融合** | Decode GPU 実時間 `14.2 ms` のうち `linear_q8_0[2048x4096]`（`2.86 ms`）と `[8192x256]`（`2.38 ms`）が最大。専用 GEMV カーネル・`_gate_up_id` からの `Q8_1` 直接出力・`down + reduce` 融合で 40 回の `quantize_q8_1` と中間メモリ帯域を削減 | 通常 Decode **65.7 → 75–82 tok/s**（1 枚構成にも有効） | **Neon** |
+| **2** | **Grouped MoE K-Quant の `VK_KHR_cooperative_matrix` 化（`Q4_K`/`Q5_K`/`IQ4_XS`）** | `seq=256` Prefill GPU 時間 `378 ms` のうち **64%（`241 ms`）** を MoE グループ化 `dp4a` が占有。同一エキスパート 16 行以上の大タイルを共有メモリ展開＋Tensor Core MMA へ移行 | `seq=256` Prefill **535 → 750–900+ tok/s**（`llama-server` CUDA `603 tok/s` 超え） | **Neon** |
+| **3** | **GPU 0 実行中の GPU 1 先行コマンド記録 & Split-K FlashDecoding** | Decode 時のホスト記録・同期残差（`~1.2 ms`）を GPU 0 実行中の GPU 1 事前コマンド記録で隠蔽し、超長文（`seq >= 4096`）Attention 向けに Split-K 並列リダクションを追加 | Decode **+5–8%** & 超長文 Decode Attention 並列化 | **Neon** |
 
 > **引き続き優先度 C / 将来検討とする項目**:
 > - **GPU 間 P2P 直接転送（Vulkan External Memory）**: 連続層分割後の Decode で GPU 間を跨ぐデータは 1 トークンあたり 32 KB × 1 回のみ（ホスト Pinned 経由でも 10 µs 未満）であり、Windows GeForce WDDM 上での複雑性に対して効果が小さいため保留。
