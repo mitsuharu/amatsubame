@@ -378,30 +378,57 @@ public struct Qwen4SparseMoE: Sendable {
     let accumView = try backend.allocateTensor(shape: hiddenStates.shape)
     try backend.sigmoidScaleRows(src: sOut, rowLogits: sGateRaw, dst: accumView)
 
-    // GPU 上で Softmax + Top-K + 重み正規化を完結し、ハイブリッド CPU フォールバック有効時は
-    // hiddenStates（8 KB/トークン）も同じ 1 回の GPU フラッシュで同時取得して追加フラッシュをゼロにする。
+    // GPU 上で Softmax + Top-K + 射影 + 重み付き合算を完結させ、
+    // Decode（seqLen == 1）・MTP 検証（seqLen = 2..4）・Prefill（seqLen >= 2）すべてで
+    // 毎層の CPU Top-K 同期と 256 エキスパート個別ディスパッチ爆発を撤廃する。
     let kCount = min(numExpertsPerTok, numExperts)
-    if seqLen == 1, (1...16).contains(kCount), let indirect,
+    if seqLen >= 1, (1...16).contains(kCount), let indirect,
       let gpu = backend as? any IndirectMoEBackend
     {
       do {
-        let packed = try gpu.allocate(bytes: 8 * kCount, usage: .storage)
-        defer { gpu.release(packed) }
-        try gpu.moeRouterTopKDevice(
-          logits: routerLogits, topK: kCount, normalizeWeights: normTopKProb, outPacked: packed)
-        let shape = try TensorShape([kCount, moeIntermediateSize])
-        let act = try gpu.allocateTensor(shape: shape)
-        defer { gpu.release(act.buffer) }
-        let out = try gpu.allocateTensor(shape: TensorShape([kCount, hiddenSize]))
-        defer { gpu.release(out.buffer) }
-        try gpu.linearIndirectGateUpSiLU(
-          input: hiddenStates, gate: indirect.gate, up: indirect.up, topkPacked: packed,
-          topK: kCount, output: act)
-        try gpu.linearIndirectExperts(
-          input: act, perSlotInput: true, matrix: indirect.down, topkPacked: packed, topK: kCount,
-          output: out)
-        try gpu.moeReduceWeightedDevice(
-          accum: accumView, expertOutputs: out, topkPacked: packed, topK: kCount)
+        // 長大プロンプトでも中間バッファ（[chunk * topK, hiddenSize]）の VRAM を約 16 MiB 以内に保つ。
+        let maxChunkTokens = max(1, min(256, 65535 / kCount))
+        var startToken = 0
+        while startToken < seqLen {
+          let chunkLen = min(maxChunkTokens, seqLen - startToken)
+          let totalSlots = chunkLen * kCount
+          let chunkLogits = try TensorView(
+            buffer: routerLogits.buffer,
+            shape: try TensorShape([chunkLen, numExperts]),
+            dtype: .float32,
+            byteOffset: routerLogits.byteOffset + startToken * numExperts * 4
+          )
+          let chunkHidden = try TensorView(
+            buffer: hiddenStates.buffer,
+            shape: try TensorShape([chunkLen, hiddenSize]),
+            dtype: .float32,
+            byteOffset: hiddenStates.byteOffset + startToken * hiddenSize * 4
+          )
+          let chunkAccum = try TensorView(
+            buffer: accumView.buffer,
+            shape: try TensorShape([chunkLen, hiddenSize]),
+            dtype: .float32,
+            byteOffset: accumView.byteOffset + startToken * hiddenSize * 4
+          )
+          let packed = try gpu.allocate(bytes: chunkLen * 8 * kCount, usage: .storage)
+          defer { gpu.release(packed) }
+          try gpu.moeRouterTopKDevice(
+            logits: chunkLogits, topK: kCount, normalizeWeights: normTopKProb, outPacked: packed)
+          let act = try gpu.allocateTensor(
+            shape: try TensorShape([totalSlots, moeIntermediateSize]))
+          defer { gpu.release(act.buffer) }
+          let out = try gpu.allocateTensor(shape: try TensorShape([totalSlots, hiddenSize]))
+          defer { gpu.release(out.buffer) }
+          try gpu.linearIndirectGateUpSiLU(
+            input: chunkHidden, gate: indirect.gate, up: indirect.up, topkPacked: packed,
+            topK: kCount, output: act)
+          try gpu.linearIndirectExperts(
+            input: act, perSlotInput: true, matrix: indirect.down, topkPacked: packed,
+            topK: kCount, output: out)
+          try gpu.moeReduceWeightedDevice(
+            accum: chunkAccum, expertOutputs: out, topkPacked: packed, topK: kCount)
+          startToken += chunkLen
+        }
         return accumView
       } catch {
         backend.release(accumView.buffer)

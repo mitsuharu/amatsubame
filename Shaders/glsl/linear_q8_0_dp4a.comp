@@ -1,5 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_EXT_integer_dot_product : enable
 
 // GGML Q8_0（32 要素 = 34B）× 量子化入力 Q8_1（10 u32/ブロック）ハードウェア dp4a（dotPacked4x8EXT）カーネル。
@@ -117,6 +118,8 @@ void main() {
     uint xRowWords = numBlocks * 10u;
     uint xBase0 = DP4A_X_BASE + rowBase * xRowWords;
     uint totalPairLanes = (numBlocks >> 1u) << 3u;
+    uint pairBaseLane = laneId & ~7u;
+    uint nextLane = min(laneId + 1u, pairBaseLane + 7u);
 
     if (rCount == 1u) {
       for (uint lane = laneId; lane < totalPairLanes; lane += 32u) {
@@ -132,26 +135,52 @@ void main() {
         float dx1 = uintBitsToFloat(xQ8[xBlk1]);
         int x1 = int(xQ8[xBlk1 + 2u + qIdx]);
 
-        float d0 = unpackHalf2x16(wU32[pairWord]).x;
-        uint u0 = wU32[pairWord + qIdx];
-        uint u1 = wU32[pairWord + qIdx + 1u];
-        int w0 = int((u0 >> 16u) | (u1 << 16u));
-
-        float d1 = unpackHalf2x16(wU32[pairWord + 8u] >> 16u).x;
-        int w1 = int(wU32[pairWord + 9u + qIdx]);
+        float d0, d1;
+        int w0, w1;
+        if (gl_SubgroupSize == 32u) {
+          uint u0 = wU32[pairWord + qIdx];
+          uint w8 = wU32[pairWord + 8u];
+          uint u2 = wU32[pairWord + 9u + qIdx];
+          d0 = unpackHalf2x16(subgroupShuffle(u0, pairBaseLane)).x;
+          uint nextU0 = subgroupShuffle(u0, nextLane);
+          uint u1 = (qIdx == 7u) ? w8 : nextU0;
+          w0 = int((u0 >> 16u) | (u1 << 16u));
+          d1 = unpackHalf2x16(w8 >> 16u).x;
+          w1 = int(u2);
+        } else {
+          d0 = unpackHalf2x16(wU32[pairWord]).x;
+          uint u0 = wU32[pairWord + qIdx];
+          uint u1 = wU32[pairWord + qIdx + 1u];
+          w0 = int((u0 >> 16u) | (u1 << 16u));
+          d1 = unpackHalf2x16(wU32[pairWord + 8u] >> 16u).x;
+          w1 = int(wU32[pairWord + 9u + qIdx]);
+        }
 
         acc0 += (d0 * dx0) * float(dotPacked4x8EXT(w0, x0))
               + (d1 * dx1) * float(dotPacked4x8EXT(w1, x1));
 
 #ifdef FUSED_GATE_UP
         uint pairWordU = wUpRowWord + pairIdx * 17u;
-        float d0U = unpackHalf2x16(wUpU32[pairWordU]).x;
-        uint u0U = wUpU32[pairWordU + qIdx];
-        uint u1U = wUpU32[pairWordU + qIdx + 1u];
-        int w0U = int((u0U >> 16u) | (u1U << 16u));
-
-        float d1U = unpackHalf2x16(wUpU32[pairWordU + 8u] >> 16u).x;
-        int w1U = int(wUpU32[pairWordU + 9u + qIdx]);
+        float d0U, d1U;
+        int w0U, w1U;
+        if (gl_SubgroupSize == 32u) {
+          uint u0U = wUpU32[pairWordU + qIdx];
+          uint w8U = wUpU32[pairWordU + 8u];
+          uint u2U = wUpU32[pairWordU + 9u + qIdx];
+          d0U = unpackHalf2x16(subgroupShuffle(u0U, pairBaseLane)).x;
+          uint nextU0U = subgroupShuffle(u0U, nextLane);
+          uint u1U = (qIdx == 7u) ? w8U : nextU0U;
+          w0U = int((u0U >> 16u) | (u1U << 16u));
+          d1U = unpackHalf2x16(w8U >> 16u).x;
+          w1U = int(u2U);
+        } else {
+          d0U = unpackHalf2x16(wUpU32[pairWordU]).x;
+          uint u0U = wUpU32[pairWordU + qIdx];
+          uint u1U = wUpU32[pairWordU + qIdx + 1u];
+          w0U = int((u0U >> 16u) | (u1U << 16u));
+          d1U = unpackHalf2x16(wUpU32[pairWordU + 8u] >> 16u).x;
+          w1U = int(wUpU32[pairWordU + 9u + qIdx]);
+        }
 
         accUp0 += (d0U * dx0) * float(dotPacked4x8EXT(w0U, x0))
                 + (d1U * dx1) * float(dotPacked4x8EXT(w1U, x1));
@@ -163,13 +192,26 @@ void main() {
         uint qIdx = lane & 7u;
         uint pairWord = wRowWord + pairIdx * 17u;
 
-        float d0 = unpackHalf2x16(wU32[pairWord]).x;
-        uint u0 = wU32[pairWord + qIdx];
-        uint u1 = wU32[pairWord + qIdx + 1u];
-        int w0 = int((u0 >> 16u) | (u1 << 16u));
-
-        float d1 = unpackHalf2x16(wU32[pairWord + 8u] >> 16u).x;
-        int w1 = int(wU32[pairWord + 9u + qIdx]);
+        float d0, d1;
+        int w0, w1;
+        if (gl_SubgroupSize == 32u) {
+          uint u0 = wU32[pairWord + qIdx];
+          uint w8 = wU32[pairWord + 8u];
+          uint u2 = wU32[pairWord + 9u + qIdx];
+          d0 = unpackHalf2x16(subgroupShuffle(u0, pairBaseLane)).x;
+          uint nextU0 = subgroupShuffle(u0, nextLane);
+          uint u1 = (qIdx == 7u) ? w8 : nextU0;
+          w0 = int((u0 >> 16u) | (u1 << 16u));
+          d1 = unpackHalf2x16(w8 >> 16u).x;
+          w1 = int(u2);
+        } else {
+          d0 = unpackHalf2x16(wU32[pairWord]).x;
+          uint u0 = wU32[pairWord + qIdx];
+          uint u1 = wU32[pairWord + qIdx + 1u];
+          w0 = int((u0 >> 16u) | (u1 << 16u));
+          d1 = unpackHalf2x16(wU32[pairWord + 8u] >> 16u).x;
+          w1 = int(wU32[pairWord + 9u + qIdx]);
+        }
 
         uint pairOff = pairIdx * 20u;
         uint xBlk0 = xBase0 + pairOff;

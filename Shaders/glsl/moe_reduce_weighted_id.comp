@@ -7,10 +7,14 @@ layout(push_constant) uniform Constants { uint k; uint width; uint offset; } pc;
 
 void main() {
   uint d = gl_GlobalInvocationID.x;
+  uint t = gl_WorkGroupID.y;
   if (d >= pc.width) return;
-  float sum = accum[pc.offset + d];
+  uint outIdx = pc.offset + t * pc.width + d;
+  float sum = accum[outIdx];
+  uint rBase = t * (2u * pc.k) + pc.k;
+  uint slotBase = t * pc.k;
   for (uint i = 0; i < pc.k; ++i) {
-    sum += outputs[i * pc.width + d] * uintBitsToFloat(routing[pc.k + i]);
+    sum += outputs[(slotBase + i) * pc.width + d] * uintBitsToFloat(routing[rBase + i]);
   }
-  accum[pc.offset + d] = sum;
+  accum[outIdx] = sum;
 }

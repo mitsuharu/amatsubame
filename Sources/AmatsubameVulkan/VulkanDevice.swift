@@ -92,6 +92,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     private var slotInFlight: [Bool] = [false, false]
     private var slotEpochs: [UInt64] = [1, 1]
     private var slotPendingReleases: [[BufferAllocation]] = [[], []]
+    // 各バッチスロットが参照した VkBuffer を追跡し、非飛行中スロット限定の安全なバッチ内再利用を許可する。
+    private var slotTouchedBuffers: [Set<UInt>] = [[], []]
     private var batchCommandBuffer: VkCommandBuffer { batchCommandBuffers[activeBatchSlot] }
     private var hasAnyInFlight: Bool { slotInFlight[0] || slotInFlight[1] }
 
@@ -140,7 +142,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     private var freeBufferPool: [Int: [PooledRawBuffer]] = [:]
     private var pooledByteCount: Int = 0
     private let maxPoolableBufferBytes: Int = 64 * 1024 * 1024
-    private let maxTotalPoolBytes: Int = 256 * 1024 * 1024
+    // 16 GB VRAM GPU で WDDM システム RAM 追い出しを起こさないよう、待機プール総量を 64 MiB に抑える。
+    private let maxTotalPoolBytes: Int = 64 * 1024 * 1024
 
     // コマンドバッファのバッチ記録状態（queueLock 保護下）。
     private var batchActive: Bool = false
@@ -595,7 +598,33 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       if let alloc = removed {
         queueLock.lock()
         if batchActive {
-          // 未フラッシュのコマンドバッファが参照中の可能性があるため、フラッシュ完了後に返却・破棄する。
+          let otherSlot = 1 - activeBatchSlot
+          let key = UInt(bitPattern: alloc.buffer)
+          let usedByOtherInFlight =
+            slotInFlight[otherSlot] && slotTouchedBuffers[otherSlot].contains(key)
+          // 同一コマンドバッファ内でのみ使われた .storage スクラッチは、次回利用時に
+          // dirtyReadBuffers / dirtyWriteBuffers による WAR/WAW バリアが自動挿入されるため
+          // 即座にプールへ返却し、20 層バッチ実行時のピーク VRAM 膨張を防ぐ。
+          if alloc.usage == .storage, !usedByOtherInFlight,
+            isPoolable(usage: alloc.usage, allocatedBytes: alloc.allocatedByteCount)
+          {
+            bufferLock.lock()
+            if pooledByteCount + alloc.allocatedByteCount <= maxTotalPoolBytes {
+              let pooled = PooledRawBuffer(
+                buffer: alloc.buffer,
+                memory: alloc.memory,
+                allocatedByteCount: alloc.allocatedByteCount,
+                isHostVisible: alloc.isHostVisible
+              )
+              freeBufferPool[alloc.allocatedByteCount, default: []].append(pooled)
+              pooledByteCount += alloc.allocatedByteCount
+              bufferLock.unlock()
+              queueLock.unlock()
+              return
+            }
+            bufferLock.unlock()
+          }
+          // プール上限超過や他スロット飛行中の場合は、フラッシュ完了後に返却・破棄する。
           slotPendingReleases[activeBatchSlot].append(alloc)
           queueLock.unlock()
         } else if slotInFlight[1 - activeBatchSlot] {
@@ -759,6 +788,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         )
         vkCmdCopyBuffer(batchCommandBuffer, stagingBuf, alloc.buffer, 1, &region)
         dirtyWriteBuffers.insert(dstKey)
+        slotTouchedBuffers[activeBatchSlot].insert(dstKey)
         uploadStagingCursor = ((uploadStagingCursor + 15) & ~15) + data.count
         batchCommandCount += 1
       } else {
@@ -994,6 +1024,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       }
       let toRelease = slotPendingReleases[slot]
       slotPendingReleases[slot].removeAll(keepingCapacity: true)
+      slotTouchedBuffers[slot].removeAll(keepingCapacity: true)
       for alloc in toRelease {
         recycleOrDestroyAllocation(alloc)
       }
@@ -1128,6 +1159,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       var needsBarrier = false
       for (idx, buf) in buffers.enumerated() {
         let key = UInt(bitPattern: buf)
+        slotTouchedBuffers[activeBatchSlot].insert(key)
         let isWrite = (writeMask & (1 << UInt32(idx))) != 0
         if isWrite {
           if dirtyWriteBuffers.contains(key) || dirtyReadBuffers.contains(key) {
@@ -1169,6 +1201,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
       for (idx, buf) in buffers.enumerated() {
         let key = UInt(bitPattern: buf)
+        slotTouchedBuffers[activeBatchSlot].insert(key)
         let isWrite = (writeMask & (1 << UInt32(idx))) != 0
         if isWrite {
           dirtyWriteBuffers.insert(key)
