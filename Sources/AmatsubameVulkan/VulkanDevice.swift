@@ -139,7 +139,31 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       let allocatedByteCount: Int
       let isHostVisible: Bool
     }
-    private var freeBufferPool: [Int: [PooledRawBuffer]] = [:]
+    // O(1) FIFO 返却・再利用リング（Array.removeFirst の O(N) シフトと CoW コピーを排除）。
+    private struct PooledBufferBucket {
+      var items: [PooledRawBuffer] = []
+      var head: Int = 0
+      var isEmpty: Bool { head >= items.count }
+
+      mutating func append(_ item: PooledRawBuffer) {
+        items.append(item)
+      }
+
+      mutating func popFirst() -> PooledRawBuffer? {
+        guard head < items.count else { return nil }
+        let item = items[head]
+        head += 1
+        if head >= items.count {
+          items.removeAll(keepingCapacity: true)
+          head = 0
+        } else if head >= 16 && head * 2 >= items.count {
+          items.removeFirst(head)
+          head = 0
+        }
+        return item
+      }
+    }
+    private var freeBufferPool: [Int: PooledBufferBucket] = [:]
     private var pooledByteCount: Int = 0
     private let maxPoolableBufferBytes: Int = 64 * 1024 * 1024
     // 16 GB VRAM GPU で WDDM システム RAM 追い出しを起こさないよう、待機プール総量を 64 MiB に抑える。
@@ -151,8 +175,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     // 40 層単一 GPU 構成（約 1,400 コマンド）でも途中強制フラッシュを起こさない上限にする。
     private let maxBatchCommands: Int = 2048
     // RAW / WAW / WAR ハザード追跡により、互いに独立なディスパッチ間の不要な GPU パイプライン停止を省く。
-    private var dirtyReadBuffers: Set<UInt> = []
-    private var dirtyWriteBuffers: Set<UInt> = []
+    // バリア間の未同期バッファ数は通常 1〜8 個と極小なため、SipHash を伴う Set<UInt> ではなく
+    // 連続配列の線形走査で毎ディスパッチのハッシュ計算コストを排除する。
+    private var dirtyReadBuffers: [UInt] = []
+    private var dirtyWriteBuffers: [UInt] = []
     // バッチ内に未同期の vkCmdCopyBuffer 書き込みがあるかを追跡する。
     // Blackwell（RTX 5060 Ti）等では Copy Engine からの転送と Compute Shader を確実に同期するため
     // Transfer 介在時のみ ALL_COMMANDS + MEMORY_WRITE/READ バリアを発行し、純粋 Compute 間は軽量バリアを保つ。
@@ -397,6 +423,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       self.cmdPushDescriptorSetKHR = resolvedPushDescFn
       self.timestampPeriodNs = Double(physProps.limits.timestampPeriod)
       self.timestampQueryPool = rawQueryPool
+      self.dirtyReadBuffers.reserveCapacity(32)
+      self.dirtyWriteBuffers.reserveCapacity(32)
+      self.slotTouchedBuffers[0].reserveCapacity(64)
+      self.slotTouchedBuffers[1].reserveCapacity(64)
     }
 
     deinit {
@@ -432,7 +462,9 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       bufferLock.lock()
       let remaining = Array(allocations.values)
       allocations.removeAll()
-      let pooledAll = freeBufferPool.values.flatMap { $0 }
+      let pooledAll = freeBufferPool.values.flatMap { bucket in
+        bucket.head < bucket.items.count ? Array(bucket.items[bucket.head...]) : []
+      }
       freeBufferPool.removeAll()
       pooledByteCount = 0
       bufferLock.unlock()
@@ -494,15 +526,9 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
       if usePool {
         bufferLock.lock()
-        // FIFO 順で最も古く解放されたバッファを優先再利用することで、
+        // FIFO 順で最も古く解放されたバッファを O(1) で優先再利用することで、
         // 直前のディスパッチが参照中のバッファでの不要な WAR/WAW パイプラインバリアを回避する。
-        if var bucket = freeBufferPool[allocBytes], !bucket.isEmpty {
-          let reused = bucket.removeFirst()
-          if bucket.isEmpty {
-            freeBufferPool.removeValue(forKey: allocBytes)
-          } else {
-            freeBufferPool[allocBytes] = bucket
-          }
+        if let reused = freeBufferPool[allocBytes]?.popFirst() {
           pooledByteCount -= reused.allocatedByteCount
           let id = nextBufferId
           nextBufferId &+= 1
@@ -585,7 +611,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
             allocatedByteCount: alloc.allocatedByteCount,
             isHostVisible: alloc.isHostVisible
           )
-          freeBufferPool[alloc.allocatedByteCount, default: []].append(pooled)
+          freeBufferPool[alloc.allocatedByteCount, default: PooledBufferBucket()].append(pooled)
           pooledByteCount += alloc.allocatedByteCount
           bufferLock.unlock()
           return
@@ -598,52 +624,70 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
     public func releaseBuffer(_ buffer: DeviceBuffer) {
       guard buffer.backendTag == Self.backendTag else { return }
+      // ロック順序を常に queueLock -> bufferLock で統一し、releaseBuffer あたりのロック獲得を最小化する。
+      queueLock.lock()
       bufferLock.lock()
-      let removed = allocations.removeValue(forKey: buffer.id)
-      bufferLock.unlock()
-
-      if let alloc = removed {
-        queueLock.lock()
-        if batchActive {
-          let otherSlot = 1 - activeBatchSlot
-          let key = UInt(bitPattern: alloc.buffer)
-          let usedByOtherInFlight =
-            slotInFlight[otherSlot] && slotTouchedBuffers[otherSlot].contains(key)
-          // 同一コマンドバッファ内でのみ使われた .storage スクラッチは、次回利用時に
-          // dirtyReadBuffers / dirtyWriteBuffers による WAR/WAW バリアが自動挿入されるため
-          // 即座にプールへ返却し、20 層バッチ実行時のピーク VRAM 膨張を防ぐ。
-          if alloc.usage == .storage, !usedByOtherInFlight,
-            isPoolable(usage: alloc.usage, allocatedBytes: alloc.allocatedByteCount)
-          {
-            bufferLock.lock()
-            if pooledByteCount + alloc.allocatedByteCount <= maxTotalPoolBytes {
-              let pooled = PooledRawBuffer(
-                buffer: alloc.buffer,
-                memory: alloc.memory,
-                allocatedByteCount: alloc.allocatedByteCount,
-                isHostVisible: alloc.isHostVisible
-              )
-              freeBufferPool[alloc.allocatedByteCount, default: []].append(pooled)
-              pooledByteCount += alloc.allocatedByteCount
-              bufferLock.unlock()
-              queueLock.unlock()
-              return
-            }
-            bufferLock.unlock()
-          }
-          // プール上限超過や他スロット飛行中の場合は、フラッシュ完了後に返却・破棄する。
-          slotPendingReleases[activeBatchSlot].append(alloc)
+      guard let alloc = allocations.removeValue(forKey: buffer.id) else {
+        bufferLock.unlock()
+        queueLock.unlock()
+        return
+      }
+      if batchActive {
+        let otherSlot = 1 - activeBatchSlot
+        let key = UInt(bitPattern: alloc.buffer)
+        let usedByOtherInFlight =
+          slotInFlight[otherSlot] && slotTouchedBuffers[otherSlot].contains(key)
+        // 同一コマンドバッファ内でのみ使われた .storage スクラッチは、次回利用時に
+        // dirtyReadBuffers / dirtyWriteBuffers による WAR/WAW バリアが自動挿入されるため
+        // 即座にプールへ返却し、20 層バッチ実行時のピーク VRAM 膨張を防ぐ。
+        if alloc.usage == .storage, !usedByOtherInFlight,
+          isPoolable(usage: alloc.usage, allocatedBytes: alloc.allocatedByteCount),
+          pooledByteCount + alloc.allocatedByteCount <= maxTotalPoolBytes
+        {
+          let pooled = PooledRawBuffer(
+            buffer: alloc.buffer,
+            memory: alloc.memory,
+            allocatedByteCount: alloc.allocatedByteCount,
+            isHostVisible: alloc.isHostVisible
+          )
+          freeBufferPool[alloc.allocatedByteCount, default: PooledBufferBucket()].append(pooled)
+          pooledByteCount += alloc.allocatedByteCount
+          bufferLock.unlock()
           queueLock.unlock()
-        } else if slotInFlight[1 - activeBatchSlot] {
-          slotPendingReleases[1 - activeBatchSlot].append(alloc)
-          queueLock.unlock()
-        } else if slotInFlight[activeBatchSlot] {
-          slotPendingReleases[activeBatchSlot].append(alloc)
-          queueLock.unlock()
-        } else {
-          queueLock.unlock()
-          recycleOrDestroyAllocation(alloc)
+          return
         }
+        bufferLock.unlock()
+        // プール上限超過や他スロット飛行中の場合は、フラッシュ完了後に返却・破棄する。
+        slotPendingReleases[activeBatchSlot].append(alloc)
+        queueLock.unlock()
+      } else if slotInFlight[1 - activeBatchSlot] {
+        bufferLock.unlock()
+        slotPendingReleases[1 - activeBatchSlot].append(alloc)
+        queueLock.unlock()
+      } else if slotInFlight[activeBatchSlot] {
+        bufferLock.unlock()
+        slotPendingReleases[activeBatchSlot].append(alloc)
+        queueLock.unlock()
+      } else {
+        if isPoolable(usage: alloc.usage, allocatedBytes: alloc.allocatedByteCount),
+          pooledByteCount + alloc.allocatedByteCount <= maxTotalPoolBytes
+        {
+          let pooled = PooledRawBuffer(
+            buffer: alloc.buffer,
+            memory: alloc.memory,
+            allocatedByteCount: alloc.allocatedByteCount,
+            isHostVisible: alloc.isHostVisible
+          )
+          freeBufferPool[alloc.allocatedByteCount, default: PooledBufferBucket()].append(pooled)
+          pooledByteCount += alloc.allocatedByteCount
+          bufferLock.unlock()
+          queueLock.unlock()
+          return
+        }
+        bufferLock.unlock()
+        queueLock.unlock()
+        vkDestroyBuffer(device, alloc.buffer, nil)
+        vkFreeMemory(device, alloc.memory, nil)
       }
     }
 
@@ -795,7 +839,9 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
           size: VkDeviceSize(data.count)
         )
         vkCmdCopyBuffer(batchCommandBuffer, stagingBuf, alloc.buffer, 1, &region)
-        dirtyWriteBuffers.insert(dstKey)
+        if !dirtyWriteBuffers.contains(dstKey) {
+          dirtyWriteBuffers.append(dstKey)
+        }
         hasPendingTransferWrite = true
         slotTouchedBuffers[activeBatchSlot].insert(dstKey)
         uploadStagingCursor = ((uploadStagingCursor + 15) & ~15) + data.count
@@ -962,6 +1008,81 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         throw VulkanError.invalidBufferHandle(id: buffer.id)
       }
       return alloc
+    }
+
+    internal func lookupBuffers(
+      _ b0: DeviceBuffer,
+      _ b1: DeviceBuffer
+    ) throws -> (VkBuffer, VkBuffer) {
+      guard b0.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b0.id)
+      }
+      guard b1.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b1.id)
+      }
+      bufferLock.lock()
+      let a0 = allocations[b0.id]
+      let a1 = allocations[b1.id]
+      bufferLock.unlock()
+      guard let a0 else { throw VulkanError.invalidBufferHandle(id: b0.id) }
+      guard let a1 else { throw VulkanError.invalidBufferHandle(id: b1.id) }
+      return (a0.buffer, a1.buffer)
+    }
+
+    internal func lookupBuffers(
+      _ b0: DeviceBuffer,
+      _ b1: DeviceBuffer,
+      _ b2: DeviceBuffer
+    ) throws -> (VkBuffer, VkBuffer, VkBuffer) {
+      guard b0.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b0.id)
+      }
+      guard b1.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b1.id)
+      }
+      guard b2.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b2.id)
+      }
+      bufferLock.lock()
+      let a0 = allocations[b0.id]
+      let a1 = allocations[b1.id]
+      let a2 = allocations[b2.id]
+      bufferLock.unlock()
+      guard let a0 else { throw VulkanError.invalidBufferHandle(id: b0.id) }
+      guard let a1 else { throw VulkanError.invalidBufferHandle(id: b1.id) }
+      guard let a2 else { throw VulkanError.invalidBufferHandle(id: b2.id) }
+      return (a0.buffer, a1.buffer, a2.buffer)
+    }
+
+    internal func lookupBuffers(
+      _ b0: DeviceBuffer,
+      _ b1: DeviceBuffer,
+      _ b2: DeviceBuffer,
+      _ b3: DeviceBuffer
+    ) throws -> (VkBuffer, VkBuffer, VkBuffer, VkBuffer) {
+      guard b0.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b0.id)
+      }
+      guard b1.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b1.id)
+      }
+      guard b2.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b2.id)
+      }
+      guard b3.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b3.id)
+      }
+      bufferLock.lock()
+      let a0 = allocations[b0.id]
+      let a1 = allocations[b1.id]
+      let a2 = allocations[b2.id]
+      let a3 = allocations[b3.id]
+      bufferLock.unlock()
+      guard let a0 else { throw VulkanError.invalidBufferHandle(id: b0.id) }
+      guard let a1 else { throw VulkanError.invalidBufferHandle(id: b1.id) }
+      guard let a2 else { throw VulkanError.invalidBufferHandle(id: b2.id) }
+      guard let a3 else { throw VulkanError.invalidBufferHandle(id: b3.id) }
+      return (a0.buffer, a1.buffer, a2.buffer, a3.buffer)
     }
 
     // MARK: - バッチコマンド記録・フラッシュ（queueLock 保護）
@@ -1157,6 +1278,129 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       try flushBatchLocked()
     }
 
+    // VK_KHR_push_descriptor 利用時のゼロヒープ確保バッチディスパッチ高速経路。
+    // [VkBuffer] 配列やクロージャのヒープ確保を完全に排除し、毎トークン約 800 回の CPU 記録時間を短縮する。
+    internal func recordBatchedPushDispatch(
+      label: String,
+      pipeline: VkPipeline,
+      pipelineLayout: VkPipelineLayout,
+      buffers: UnsafeBufferPointer<VkBuffer>,
+      writeMask: UInt32,
+      pushConstants: UnsafeRawPointer?,
+      pushConstantSize: Int,
+      groupCountX: UInt32,
+      groupCountY: UInt32,
+      groupCountZ: UInt32
+    ) throws {
+      guard let pushDescFn = cmdPushDescriptorSetKHR else {
+        throw VulkanError.invalidDispatch(reason: "VK_KHR_push_descriptor is unavailable.")
+      }
+      queueLock.lock()
+      defer { queueLock.unlock() }
+
+      if batchCommandCount >= maxBatchCommands {
+        try flushBatchLocked()
+      }
+      try ensureBatchOpenLocked()
+
+      let count = buffers.count
+      var needsBarrier = false
+      if !dirtyWriteBuffers.isEmpty || !dirtyReadBuffers.isEmpty {
+        for idx in 0..<count {
+          let key = UInt(bitPattern: buffers[idx])
+          let isWrite = (writeMask & (1 << UInt32(idx))) != 0
+          if isWrite {
+            if dirtyWriteBuffers.contains(key) || dirtyReadBuffers.contains(key) {
+              needsBarrier = true
+              break
+            }
+          } else {
+            if dirtyWriteBuffers.contains(key) {
+              needsBarrier = true
+              break
+            }
+          }
+        }
+      }
+      if needsBarrier {
+        insertFullPipelineBarrier(
+          cmd: batchCommandBuffer, includeTransfer: hasPendingTransferWrite)
+        dirtyReadBuffers.removeAll(keepingCapacity: true)
+        dirtyWriteBuffers.removeAll(keepingCapacity: true)
+        hasPendingTransferWrite = false
+      }
+
+      let cmd = batchCommandBuffer
+      var timingQueryEnd: UInt32? = nil
+      if let qp = timestampQueryPool, !label.isEmpty,
+        slotTimingEntries[activeBatchSlot].count * 2 + 2 <= Self.queriesPerSlot
+      {
+        insertFullPipelineBarrier(cmd: cmd)
+        let qStart = UInt32(
+          activeBatchSlot * Self.queriesPerSlot + slotTimingEntries[activeBatchSlot].count * 2)
+        let qEnd = qStart + 1
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, qStart)
+        slotTimingEntries[activeBatchSlot].append((label, qStart, qEnd))
+        timingQueryEnd = qEnd
+      }
+
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline)
+      withUnsafeTemporaryAllocation(of: VkDescriptorBufferInfo.self, capacity: count) { infoBuf in
+        withUnsafeTemporaryAllocation(of: VkWriteDescriptorSet.self, capacity: count) { writeBuf in
+          for idx in 0..<count {
+            infoBuf[idx] = VkDescriptorBufferInfo(
+              buffer: buffers[idx],
+              offset: 0,
+              range: UInt64.max
+            )
+            var w = VkWriteDescriptorSet()
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+            w.dstBinding = UInt32(idx)
+            w.descriptorCount = 1
+            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+            w.pBufferInfo = UnsafePointer(infoBuf.baseAddress!.advanced(by: idx))
+            writeBuf[idx] = w
+          }
+          pushDescFn(
+            cmd,
+            VK_PIPELINE_BIND_POINT_COMPUTE,
+            pipelineLayout,
+            0,
+            UInt32(count),
+            writeBuf.baseAddress
+          )
+        }
+      }
+      if pushConstantSize > 0, let pcPtr = pushConstants {
+        vkCmdPushConstants(
+          cmd,
+          pipelineLayout,
+          VkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT.rawValue),
+          0,
+          UInt32(pushConstantSize),
+          pcPtr
+        )
+      }
+      vkCmdDispatch(cmd, groupCountX, groupCountY, groupCountZ)
+
+      if let qp = timestampQueryPool, let qEnd = timingQueryEnd {
+        insertFullPipelineBarrier(cmd: cmd)
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, qEnd)
+      }
+
+      for idx in 0..<count {
+        let key = UInt(bitPattern: buffers[idx])
+        slotTouchedBuffers[activeBatchSlot].insert(key)
+        let isWrite = (writeMask & (1 << UInt32(idx))) != 0
+        if isWrite {
+          if !dirtyWriteBuffers.contains(key) { dirtyWriteBuffers.append(key) }
+        } else {
+          if !dirtyReadBuffers.contains(key) { dirtyReadBuffers.append(key) }
+        }
+      }
+      batchCommandCount += 1
+    }
+
     // パイプラインのディスクリプタリングとコマンド記録を単一の queueLock 下で原子的かつバッチ実行する。
     internal func recordBatchedCompute(
       label: String = "",
@@ -1178,19 +1422,20 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       try ensureBatchOpenLocked()
 
       var needsBarrier = false
-      for (idx, buf) in buffers.enumerated() {
-        let key = UInt(bitPattern: buf)
-        slotTouchedBuffers[activeBatchSlot].insert(key)
-        let isWrite = (writeMask & (1 << UInt32(idx))) != 0
-        if isWrite {
-          if dirtyWriteBuffers.contains(key) || dirtyReadBuffers.contains(key) {
-            needsBarrier = true
-            break
-          }
-        } else {
-          if dirtyWriteBuffers.contains(key) {
-            needsBarrier = true
-            break
+      if !dirtyWriteBuffers.isEmpty || !dirtyReadBuffers.isEmpty {
+        for (idx, buf) in buffers.enumerated() {
+          let key = UInt(bitPattern: buf)
+          let isWrite = (writeMask & (1 << UInt32(idx))) != 0
+          if isWrite {
+            if dirtyWriteBuffers.contains(key) || dirtyReadBuffers.contains(key) {
+              needsBarrier = true
+              break
+            }
+          } else {
+            if dirtyWriteBuffers.contains(key) {
+              needsBarrier = true
+              break
+            }
           }
         }
       }
@@ -1227,9 +1472,9 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         slotTouchedBuffers[activeBatchSlot].insert(key)
         let isWrite = (writeMask & (1 << UInt32(idx))) != 0
         if isWrite {
-          dirtyWriteBuffers.insert(key)
+          if !dirtyWriteBuffers.contains(key) { dirtyWriteBuffers.append(key) }
         } else {
-          dirtyReadBuffers.insert(key)
+          if !dirtyReadBuffers.contains(key) { dirtyReadBuffers.append(key) }
         }
       }
       batchCommandCount += 1

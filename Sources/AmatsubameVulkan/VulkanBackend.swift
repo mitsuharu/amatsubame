@@ -153,9 +153,7 @@ import Foundation
       let totalGroups = numRows * groupsPerRow
       if totalGroups == 0 { return }
 
-      let xAlloc = try device.lookupAllocation(for: input.buffer)
-      let wAlloc = try device.lookupAllocation(for: weight.buffer)
-      let yAlloc = try device.lookupAllocation(for: output.buffer)
+      let (xBuf, wBuf, yBuf) = try device.lookupBuffers(input.buffer, weight.buffer, output.buffer)
 
       struct RMSNormPC {
         let numRows: UInt32
@@ -185,8 +183,10 @@ import Foundation
         eps: eps,
         weightOffset: weightOffset
       )
-      try pipe.dispatch(
-        buffers: [xAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+      try pipe.dispatch3(
+        xBuf,
+        wBuf,
+        yBuf,
         pushConstants: pc,
         groupCountX: UInt32(totalGroups)
       )
@@ -228,9 +228,7 @@ import Foundation
       let outFeatures = weight.outFeatures
       if rows == 0 || outFeatures == 0 { return }
 
-      let xAlloc = try device.lookupAllocation(for: input.buffer)
-      let wAlloc = try device.lookupAllocation(for: weight.buffer)
-      let yAlloc = try device.lookupAllocation(for: output.buffer)
+      let (xBuf, wBuf, yBuf) = try device.lookupBuffers(input.buffer, weight.buffer, output.buffer)
 
       let selectedKernel = try dispatcher.selectLinearKernel(
         rows: rows,
@@ -271,8 +269,10 @@ import Foundation
           yOffset: UInt32(output.byteOffset / 4),
           outColStride: UInt32(outColStride)
         )
-        try pipe.dispatch(
-          buffers: [xAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+        try pipe.dispatch3(
+          xBuf,
+          wBuf,
+          yBuf,
           pushConstants: pc,
           groupCountX: groupsX,
           groupCountY: groupsY,
@@ -301,8 +301,10 @@ import Foundation
           wHalfOffset: UInt32(weight.byteOffset / 2),
           yOffset: UInt32(output.byteOffset / 4)
         )
-        try pipe.dispatch(
-          buffers: [xAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+        try pipe.dispatch3(
+          xBuf,
+          wBuf,
+          yBuf,
           pushConstants: pc,
           groupCountX: UInt32(outFeatures / 16),
           groupCountY: UInt32(rows / 16),
@@ -331,8 +333,10 @@ import Foundation
           wByteOffset: UInt32(weight.byteOffset),
           yOffset: UInt32(output.byteOffset / 4)
         )
-        try pipe.dispatch(
-          buffers: [xAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+        try pipe.dispatch3(
+          xBuf,
+          wBuf,
+          yBuf,
           pushConstants: pc,
           groupCountX: UInt32((outFeatures + 63) / 64),
           groupCountY: UInt32((rows + 63) / 64),
@@ -368,8 +372,10 @@ import Foundation
           outColStride: UInt32(outColStride),
           dtypeMode: mode
         )
-        try pipe.dispatch(
-          buffers: [xAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+        try pipe.dispatch3(
+          xBuf,
+          wBuf,
+          yBuf,
           pushConstants: pc,
           groupCountX: groupsX,
           groupCountY: groupsY,
@@ -418,16 +424,20 @@ import Foundation
             yOffset: UInt32(output.byteOffset / 4),
             outColStride: UInt32(tiledColStride)
           )
-          try pipe.dispatch(
-            buffers: [qAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+          try pipe.dispatch3(
+            qAlloc.buffer,
+            wBuf,
+            yBuf,
             pushConstants: pc,
             groupCountX: tiledGroupsX,
             groupCountY: tiledGroupsY,
             groupCountZ: tiledGroupsZ
           )
         } else if selectedKernel == .baselineQ80, rows == 1, outFeatures <= 512 {
+          let useVec4 = input.byteOffset.isMultiple(of: 16)
+          let pipeName = useVec4 ? "linear_q8_0_vec1_vec4" : "linear_q8_0_vec1"
           let pipe = try pipelines.pipeline(
-            named: "linear_q8_0_vec1",
+            named: pipeName,
             bindingCount: 3,
             pushConstantSize: MemoryLayout<LinearQuantPC>.size
           )
@@ -440,14 +450,56 @@ import Foundation
             yOffset: UInt32(output.byteOffset / 4),
             outColStride: UInt32(outColStride)
           )
-          try pipe.dispatch(
-            buffers: [xAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+          try pipe.dispatch3(
+            xBuf,
+            wBuf,
+            yBuf,
             pushConstants: pc,
             groupCountX: groupsX,
             groupCountY: groupsY,
             groupCountZ: 1,
             timingLabel: device.isGPUTimingEnabled
-              ? "linear_q8_0_vec1[\(outFeatures)x\(inDim)]" : nil
+              ? "\(pipeName)[\(outFeatures)x\(inDim)]" : nil
+          )
+        } else if selectedKernel == .baselineQ80,
+          rows == 1,
+          outFeatures >= 1024,
+          outFeatures <= 4096,
+          inDim.isMultiple(of: 64),
+          weight.byteOffset.isMultiple(of: 4),
+          input.byteOffset.isMultiple(of: 16),
+          device.capabilities.subgroupSize == 32
+        {
+          // outFeatures = 1024..4096（例: [2048x4096]）では 8 出力列/WG（256 WG）の 2 列/ワープ経路で
+          // RTX 5060 Ti（36 SM × 12 WG = 432 WG/wave）の端数ウェーブを解消し、入力 x 再利用と 2 列並列ロードを行う。
+          let colGroups = (outFeatures + 7) / 8
+          let tiledColStride = min(colGroups, 32768)
+          let tiledGroupsX = UInt32(tiledColStride)
+          let tiledGroupsY = UInt32((colGroups + tiledColStride - 1) / tiledColStride)
+          let pipe = try pipelines.pipeline(
+            named: "linear_q8_0_2col_vec4",
+            bindingCount: 3,
+            pushConstantSize: MemoryLayout<LinearQuantPC>.size
+          )
+          let pc = LinearQuantPC(
+            rows: 1,
+            outFeatures: UInt32(outFeatures),
+            inFeatures: UInt32(inDim),
+            xOffset: UInt32(input.byteOffset / 4),
+            wByteOffset: UInt32(weight.byteOffset),
+            yOffset: UInt32(output.byteOffset / 4),
+            outColStride: UInt32(tiledColStride)
+          )
+          try pipe.dispatch3(
+            xBuf,
+            wBuf,
+            yBuf,
+            pushConstants: pc,
+            groupCountX: tiledGroupsX,
+            groupCountY: tiledGroupsY,
+            groupCountZ: 1,
+            timingLabel: device.isGPUTimingEnabled
+              ? "linear_q8_0_2col_vec4[\(outFeatures)x\(inDim)]" : nil
           )
         } else {
           // 4 出力列 × 最大 4 入力行を 1 ワークグループ（32×4 スレッド + Subgroup リダクション）で処理する。
@@ -456,8 +508,11 @@ import Foundation
           let tiledGroupsX = UInt32(tiledColStride)
           let tiledGroupsY = UInt32((colGroups + tiledColStride - 1) / tiledColStride)
           let tiledGroupsZ = UInt32((rows + 3) / 4)
+          let pipeName =
+            (selectedKernel == .baselineQ80 && input.byteOffset.isMultiple(of: 16))
+            ? "linear_q8_0_vec4" : selectedKernel.rawValue
           let pipe = try pipelines.pipeline(
-            named: selectedKernel.rawValue,
+            named: pipeName,
             bindingCount: 3,
             pushConstantSize: MemoryLayout<LinearQuantPC>.size
           )
@@ -470,14 +525,16 @@ import Foundation
             yOffset: UInt32(output.byteOffset / 4),
             outColStride: UInt32(tiledColStride)
           )
-          try pipe.dispatch(
-            buffers: [xAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+          try pipe.dispatch3(
+            xBuf,
+            wBuf,
+            yBuf,
             pushConstants: pc,
             groupCountX: tiledGroupsX,
             groupCountY: tiledGroupsY,
             groupCountZ: tiledGroupsZ,
             timingLabel: device.isGPUTimingEnabled
-              ? "\(selectedKernel.rawValue)[\(outFeatures)x\(inDim)]" : nil
+              ? "\(pipeName)[\(outFeatures)x\(inDim)]" : nil
           )
         }
 
@@ -505,8 +562,10 @@ import Foundation
           yOffset: UInt32(output.byteOffset / 4),
           outColStride: UInt32(outColStride)
         )
-        try pipe.dispatch(
-          buffers: [xAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+        try pipe.dispatch3(
+          xBuf,
+          wBuf,
+          yBuf,
           pushConstants: pc,
           groupCountX: groupsX,
           groupCountY: groupsY,
@@ -534,8 +593,8 @@ import Foundation
         if let scaleBuf = weight.scaleBuffer {
           scaleVkBuf = try device.lookupAllocation(for: scaleBuf).buffer
         } else {
-          // スケール未使用時は xAlloc をダミーバインドして descriptor 整合性を保つ。
-          scaleVkBuf = xAlloc.buffer
+          // スケール未使用時は xBuf をダミーバインドして descriptor 整合性を保つ。
+          scaleVkBuf = xBuf
         }
         let pipe = try pipelines.pipeline(
           named: selectedKernel.rawValue,
@@ -556,8 +615,11 @@ import Foundation
           scaleCols: UInt32(scaleCols),
           hasScale: hasScale
         )
-        try pipe.dispatch(
-          buffers: [xAlloc.buffer, wAlloc.buffer, scaleVkBuf, yAlloc.buffer],
+        try pipe.dispatch4(
+          xBuf,
+          wBuf,
+          scaleVkBuf,
+          yBuf,
           pushConstants: pc,
           groupCountX: groupsX,
           groupCountY: groupsY,
@@ -946,11 +1008,121 @@ import Foundation
         normedOffset: UInt32(normed.byteOffset / 4),
         yOffset: UInt32(output.byteOffset / 4)
       )
-      try pipe.dispatch(
-        buffers: [lAlloc.buffer, nAlloc.buffer, yAlloc.buffer],
+      try pipe.dispatch3(
+        lAlloc.buffer,
+        nAlloc.buffer,
+        yAlloc.buffer,
         pushConstants: pc,
         groupCountX: UInt32((hiddenSize + 255) / 256),
         groupCountY: UInt32(seqLen)
+      )
+    }
+
+    public func hyperConnectionUpSigmoidMulMean(
+      downAct: TensorView,
+      upWeight: MatrixWeightView,
+      normed: TensorView,
+      hcCount: Int,
+      output: TensorView
+    ) throws {
+      try requireFloat32(downAct, operation: "hyperConnectionUpSigmoidMulMean.downAct")
+      try requireFloat32(normed, operation: "hyperConnectionUpSigmoidMulMean.normed")
+      try requireFloat32(output, operation: "hyperConnectionUpSigmoidMulMean.output")
+      guard downAct.shape.rank == 2, normed.shape.rank == 2, output.shape.rank == 2 else {
+        throw BackendError.shapeMismatch(
+          operation: "hyperConnectionUpSigmoidMulMean",
+          expected: "rank-2 tensors",
+          actual: "downAct=\(downAct.shape), normed=\(normed.shape), out=\(output.shape)"
+        )
+      }
+      let seqLen = output.shape.dimensions[0]
+      let hiddenSize = output.shape.dimensions[1]
+      let inDim = downAct.shape.dimensions[1]
+      let hcWidth = hcCount * hiddenSize
+      guard hcCount > 0,
+        downAct.shape.dimensions == [seqLen, inDim],
+        normed.shape.dimensions == [seqLen, hcWidth],
+        upWeight.outFeatures == hcWidth,
+        upWeight.inFeatures == inDim
+      else {
+        throw BackendError.shapeMismatch(
+          operation: "hyperConnectionUpSigmoidMulMean",
+          expected:
+            "downAct=[\(seqLen), \(inDim)], up=[\(hcWidth), \(inDim)], normed=[\(seqLen), \(hcWidth)]",
+          actual:
+            "downAct=\(downAct.shape), up=[\(upWeight.outFeatures), \(upWeight.inFeatures)], normed=\(normed.shape)"
+        )
+      }
+      if seqLen == 0 || hiddenSize == 0 { return }
+
+      // Decode / MTP 検証（seqLen <= 4）の Q8_0 重みでは up 射影と sigmoid * normed 平均を
+      // 共有メモリゼロ・barrier ゼロの 1 カーネルへ融合し、81 回の upRaw 確保・バリア・ディスパッチを撤廃する。
+      // Prefill（seqLen >= 16）では Cooperative Matrix Tensor Core 経路の方が高速なため通常経路へ委ねる。
+      if seqLen <= 4,
+        upWeight.quantFormat == .ggmlQ80,
+        device.capabilities.subgroupSize == 32,
+        inDim >= 64,
+        inDim.isMultiple(of: 64),
+        upWeight.byteOffset.isMultiple(of: 4),
+        downAct.byteOffset.isMultiple(of: 16),
+        normed.byteOffset.isMultiple(of: 4),
+        output.byteOffset.isMultiple(of: 4)
+      {
+        let (xBuf, wBuf, nBuf, yBuf) = try device.lookupBuffers(
+          downAct.buffer,
+          upWeight.buffer,
+          normed.buffer,
+          output.buffer
+        )
+        struct HCUpSigmoidPC {
+          let seqLen: UInt32
+          let hcCount: UInt32
+          let hiddenSize: UInt32
+          let inFeatures: UInt32
+          let xVec4Offset: UInt32
+          let wByteOffset: UInt32
+          let normedOffset: UInt32
+          let yOffset: UInt32
+        }
+        let pipe = try pipelines.pipeline(
+          named: "hc_up_sigmoid_mul_mean_q8_0",
+          bindingCount: 4,
+          pushConstantSize: MemoryLayout<HCUpSigmoidPC>.size
+        )
+        let pc = HCUpSigmoidPC(
+          seqLen: UInt32(seqLen),
+          hcCount: UInt32(hcCount),
+          hiddenSize: UInt32(hiddenSize),
+          inFeatures: UInt32(inDim),
+          xVec4Offset: UInt32(downAct.byteOffset / 16),
+          wByteOffset: UInt32(upWeight.byteOffset),
+          normedOffset: UInt32(normed.byteOffset / 4),
+          yOffset: UInt32(output.byteOffset / 4)
+        )
+        try pipe.dispatch4(
+          xBuf,
+          wBuf,
+          nBuf,
+          yBuf,
+          pushConstants: pc,
+          groupCountX: UInt32((hiddenSize + 3) / 4),
+          groupCountY: UInt32(seqLen),
+          writeBindingMask: (1 << 3),
+          timingLabel: device.isGPUTimingEnabled
+            ? "hc_up_sigmoid_mul_mean_q8_0[\(hcWidth)x\(inDim)]" : nil
+        )
+        dispatcher.recordDispatch(.baselineQ80)
+        return
+      }
+
+      let upRaw = try allocateTensor(shape: normed.shape)
+      defer { release(upRaw.buffer) }
+      try linear(input: downAct, weight: upWeight, output: upRaw)
+      try hyperConnectionSigmoidMulMean(
+        logits: upRaw,
+        normed: normed,
+        hcCount: hcCount,
+        output: output
       )
     }
 
@@ -2048,28 +2220,88 @@ import Foundation
       let outBuf = try device.allocateBuffer(bytes: rows * 4, usage: .storage)
       defer { device.releaseBuffer(outBuf) }
 
-      let lAlloc = try device.lookupAllocation(for: logits.buffer)
-      let oAlloc = try device.lookupAllocation(for: outBuf)
-      struct ArgmaxPC {
-        let rows: UInt32
-        let cols: UInt32
-        let logitsOffset: UInt32
+      if cols >= 4096 {
+        // 大規模語彙（248,320 等）は 128 Workgroup × 256 スレッドで並列走査する 2 段リダクションで
+        // 単一 Workgroup 走査（~300 us）を ~10 us へ短縮する。
+        let numBlocks = min(128, (cols + 255) / 256)
+        let partialBytes = rows * numBlocks * 4
+        let partialValBuf = try device.allocateBuffer(bytes: partialBytes, usage: .storage)
+        defer { device.releaseBuffer(partialValBuf) }
+        let partialIdxBuf = try device.allocateBuffer(bytes: partialBytes, usage: .storage)
+        defer { device.releaseBuffer(partialIdxBuf) }
+
+        let (lBuf, pvBuf, piBuf, oBuf) = try device.lookupBuffers(
+          logits.buffer, partialValBuf, partialIdxBuf, outBuf
+        )
+        struct ArgmaxStage1PC {
+          let rows: UInt32
+          let cols: UInt32
+          let logitsOffset: UInt32
+          let numBlocks: UInt32
+        }
+        struct ArgmaxStage2PC {
+          let rows: UInt32
+          let numBlocks: UInt32
+        }
+        let stage1Pipe = try pipelines.pipeline(
+          named: "argmax_rows_stage1",
+          bindingCount: 3,
+          pushConstantSize: MemoryLayout<ArgmaxStage1PC>.size
+        )
+        try stage1Pipe.dispatch3(
+          lBuf,
+          pvBuf,
+          piBuf,
+          pushConstants: ArgmaxStage1PC(
+            rows: UInt32(rows),
+            cols: UInt32(cols),
+            logitsOffset: UInt32(logits.byteOffset / 4),
+            numBlocks: UInt32(numBlocks)
+          ),
+          groupCountX: UInt32(numBlocks),
+          groupCountY: UInt32(rows),
+          writeBindingMask: (1 << 1) | (1 << 2)
+        )
+        let stage2Pipe = try pipelines.pipeline(
+          named: "argmax_rows_stage2",
+          bindingCount: 3,
+          pushConstantSize: MemoryLayout<ArgmaxStage2PC>.size
+        )
+        try stage2Pipe.dispatch3(
+          pvBuf,
+          piBuf,
+          oBuf,
+          pushConstants: ArgmaxStage2PC(
+            rows: UInt32(rows),
+            numBlocks: UInt32(numBlocks)
+          ),
+          groupCountX: UInt32(rows),
+          writeBindingMask: (1 << 2)
+        )
+      } else {
+        let (lBuf, oBuf) = try device.lookupBuffers(logits.buffer, outBuf)
+        struct ArgmaxPC {
+          let rows: UInt32
+          let cols: UInt32
+          let logitsOffset: UInt32
+        }
+        let pipe = try pipelines.pipeline(
+          named: "argmax_rows",
+          bindingCount: 2,
+          pushConstantSize: MemoryLayout<ArgmaxPC>.size
+        )
+        try pipe.dispatch2(
+          lBuf,
+          oBuf,
+          pushConstants: ArgmaxPC(
+            rows: UInt32(rows),
+            cols: UInt32(cols),
+            logitsOffset: UInt32(logits.byteOffset / 4)
+          ),
+          groupCountX: UInt32(rows),
+          writeBindingMask: (1 << 1)
+        )
       }
-      let pipe = try pipelines.pipeline(
-        named: "argmax_rows",
-        bindingCount: 2,
-        pushConstantSize: MemoryLayout<ArgmaxPC>.size
-      )
-      try pipe.dispatch(
-        buffers: [lAlloc.buffer, oAlloc.buffer],
-        pushConstants: ArgmaxPC(
-          rows: UInt32(rows),
-          cols: UInt32(cols),
-          logitsOffset: UInt32(logits.byteOffset / 4)
-        ),
-        groupCountX: UInt32(rows),
-        writeBindingMask: (1 << 1)
-      )
       var rawIds = [UInt32](repeating: 0, count: rows)
       try rawIds.withUnsafeMutableBytes { dst in
         try device.download(from: outBuf, offset: 0, into: dst)
@@ -2091,8 +2323,7 @@ import Foundation
       let count = input.shape.elementCount
       if count == 0 { return }
 
-      let xAlloc = try device.lookupAllocation(for: input.buffer)
-      let yAlloc = try device.lookupAllocation(for: output.buffer)
+      let (xBuf, yBuf) = try device.lookupBuffers(input.buffer, output.buffer)
 
       struct UnaryPC {
         let count: UInt32
@@ -2115,8 +2346,9 @@ import Foundation
         scale: scale,
         postScale: postScale
       )
-      try pipe.dispatch(
-        buffers: [xAlloc.buffer, yAlloc.buffer],
+      try pipe.dispatch2(
+        xBuf,
+        yBuf,
         pushConstants: pc,
         groupCountX: UInt32((count + 255) / 256)
       )
@@ -2135,9 +2367,7 @@ import Foundation
       let count = lhs.shape.elementCount
       if count == 0 { return }
 
-      let aAlloc = try device.lookupAllocation(for: lhs.buffer)
-      let bAlloc = try device.lookupAllocation(for: rhs.buffer)
-      let yAlloc = try device.lookupAllocation(for: output.buffer)
+      let (aBuf, bBuf, yBuf) = try device.lookupBuffers(lhs.buffer, rhs.buffer, output.buffer)
 
       struct BinaryPC {
         let count: UInt32
@@ -2160,8 +2390,10 @@ import Foundation
         yOffset: UInt32(output.byteOffset / 4),
         alpha: alpha
       )
-      try pipe.dispatch(
-        buffers: [aAlloc.buffer, bAlloc.buffer, yAlloc.buffer],
+      try pipe.dispatch3(
+        aBuf,
+        bBuf,
+        yBuf,
         pushConstants: pc,
         groupCountX: UInt32((count + 255) / 256)
       )

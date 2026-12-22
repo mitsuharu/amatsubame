@@ -1,0 +1,77 @@
+#version 450
+
+// 2 段階並列 Argmax 第 1 段:
+// 大規模語彙（248,320 等）の各行を numBlocks 個の Workgroup（各 256 スレッド）で並列走査し、
+// ブロックごとの (maxVal, maxIdx) を中間バッファへ書き出す。
+// 同値時は最小インデックスを採用し、NaN はスキップする（TokenSampler.argmax と厳密一致）。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer LogitsBuf {
+  float logits[];
+};
+
+layout(set = 0, binding = 1) writeonly buffer PartialValBuf {
+  float partialVals[];
+};
+
+layout(set = 0, binding = 2) writeonly buffer PartialIdxBuf {
+  uint partialIdxs[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint cols;
+  uint logitsOffset;
+  uint numBlocks;
+} pc;
+
+shared float sVal[256];
+shared uint sIdx[256];
+
+void main() {
+  uint blockIdx = gl_WorkGroupID.x;
+  uint row = gl_WorkGroupID.y;
+  if (row >= pc.rows || blockIdx >= pc.numBlocks || pc.cols == 0u) {
+    return;
+  }
+  uint tid = gl_LocalInvocationID.x;
+  uint stride = pc.numBlocks * 256u;
+  uint rowBase = pc.logitsOffset + row * pc.cols;
+
+  float bestVal = uintBitsToFloat(0xFF800000u);
+  uint bestIdx = 0xFFFFFFFFu;
+  for (uint c = blockIdx * 256u + tid; c < pc.cols; c += stride) {
+    float v = logits[rowBase + c];
+    if (v == v) {
+      if (bestIdx == 0xFFFFFFFFu || v > bestVal || (v == bestVal && c < bestIdx)) {
+        bestVal = v;
+        bestIdx = c;
+      }
+    }
+  }
+  sVal[tid] = bestVal;
+  sIdx[tid] = bestIdx;
+  barrier();
+
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) {
+      uint otherIdx = sIdx[tid + s];
+      if (otherIdx != 0xFFFFFFFFu) {
+        float otherVal = sVal[tid + s];
+        uint curIdx = sIdx[tid];
+        float curVal = sVal[tid];
+        if (curIdx == 0xFFFFFFFFu || otherVal > curVal || (otherVal == curVal && otherIdx < curIdx)) {
+          sVal[tid] = otherVal;
+          sIdx[tid] = otherIdx;
+        }
+      }
+    }
+    barrier();
+  }
+
+  if (tid == 0u) {
+    uint outPos = row * pc.numBlocks + blockIdx;
+    partialVals[outPos] = sVal[0];
+    partialIdxs[outPos] = sIdx[0];
+  }
+}

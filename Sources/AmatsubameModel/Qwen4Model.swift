@@ -195,6 +195,7 @@ public struct Qwen4Model: Sendable {
   public let finalMixer: HyperConnection
   public let lmHead: MatrixWeightView
   public let mtp: Qwen4MTPModule?
+  private let kickAfterLayer: [Bool]
 
   public init(
     config: Qwen4Config,
@@ -257,6 +258,28 @@ public struct Qwen4Model: Sendable {
       )
     }
     self.layers = loadedLayers
+    // 各連続 GPU ステージの早期 kick 位置を初期化時に前計算し、推論ループ内の毎層走査を省く。
+    // 先頭 2 層完了時点で GPU へ非同期投入することで、残り層の CPU コマンド記録を GPU 実行と最大限重複させる。
+    var kickFlags = [Bool](repeating: false, count: loadedLayers.count)
+    var stageStart = 0
+    while stageStart < loadedLayers.count {
+      let stageBackend = loadedLayers[stageStart].backend as AnyObject
+      var stageEnd = stageStart + 1
+      while stageEnd < loadedLayers.count,
+        (loadedLayers[stageEnd].backend as AnyObject) === stageBackend
+      {
+        stageEnd += 1
+      }
+      let stageLen = stageEnd - stageStart
+      if stageLen >= 6 {
+        // 先頭 5 層（~1.4 ms GPU 実行）を先行投入し、残りの CPU コマンド記録（~1.2 ms）が完了するまで
+        // GPU が枯渇しないようインターバッチバブルを防ぐ。
+        let kickOffset = min(4, stageLen / 3)
+        kickFlags[stageStart + kickOffset] = true
+      }
+      stageStart = stageEnd
+    }
+    self.kickAfterLayer = kickFlags
 
     let outputBackend = loadedLayers.last?.backend ?? backend
     self.outputBackend = outputBackend
@@ -465,9 +488,8 @@ public struct Qwen4Model: Sendable {
     }
 
     // 2. N 層デコーダループ
-    //    Decode（seqLen == 1）かつ 1 GPU ステージが 6 層以上ある場合、先頭 3 層目の末尾で
-    //    非同期 kickPendingWork() を 1 回だけ発行し、残り層の CPU コマンド記録を GPU 実行と重複させる。
-    var stageLayerPos = 0
+    //    Decode（seqLen == 1）および MTP 検証（seqLen <= 4）では、初期化時に前計算した
+    //    ステージ前半位置で非同期 kickPendingWork() を発行し、残り層の CPU 記録と GPU 実行を重複させる。
     for (idx, layer) in layers.enumerated() {
       let backend = layer.backend
       if (owner as AnyObject) !== (backend as AnyObject) {
@@ -477,16 +499,8 @@ public struct Qwen4Model: Sendable {
         owner.release(hiddenStates.buffer)
         hiddenStates = next
         owner = backend
-        stageLayerPos = 0
         if profile { tXfer += (BackendProfileCounters.seconds - sXfer) * 1000.0 }
       }
-      var remainingInStage = 0
-      var j = idx
-      while j < layers.count, (layers[j].backend as AnyObject) === (backend as AnyObject) {
-        remainingInStage += 1
-        j += 1
-      }
-      let stageTotalLayers = stageLayerPos + remainingInStage
       if let ple = layer.ple {
         let s = profile ? BackendProfileCounters.seconds : 0.0
         var pleState = cache?.pleStates[layer.layerIndex]
@@ -612,12 +626,9 @@ public struct Qwen4Model: Sendable {
       hiddenStates = afterMLP
       if profile { tHC += (BackendProfileCounters.seconds - sHC3) * 1000.0 }
 
-      // ステージ前半（6 層以上で層 4 付近）で非同期 kick することで、
-      // Decode（seqLen == 1）および MTP 検証（seqLen <= 4）で GPU 実行と CPU 記録を重複させる。
-      if seqLen <= 4, stageTotalLayers >= 6, stageLayerPos == min(4, stageTotalLayers / 3) {
+      if seqLen <= 4, kickAfterLayer[idx] {
         try backend.kickPendingWork()
       }
-      stageLayerPos += 1
     }
 
     cache?.recordProcessed(tokens: seqLen)
@@ -733,6 +744,27 @@ public struct Qwen4Model: Sendable {
     return detailed.logits
   }
 
+  // Greedy 推論向けに最終トークンの argmax を GPU 上で完結させ、
+  // 248,320 語彙（約 970 KB）の全ロジット転送と CPU 走査を 4 バイト転送へ削減する。
+  public func forwardLastTokenGreedy(
+    inputIds: [Int],
+    cache: inout Qwen4Cache?
+  ) throws -> Int {
+    let detailed = try forwardDetailedInternal(
+      inputIds: inputIds,
+      cache: &cache,
+      captureFinalHyperHidden: false,
+      keepHiddenOnDevice: false,
+      captureStepSnapshots: false,
+      lastTokenOnly: true,
+      greedyArgmaxOnly: true
+    )
+    guard let tokenId = detailed.greedyTokenIds.first else {
+      throw ModelError.invalidSamplingParameter("forwardLastTokenGreedy returned no token id.")
+    }
+    return tokenId
+  }
+
   // Prefill -> Decode の自己回帰生成ループ。生成した新規トークン ID 列を返す。
   public func generate(
     promptTokens: [Int],
@@ -747,9 +779,23 @@ public struct Qwen4Model: Sendable {
     try parameters.validate()
 
     var cache: Qwen4Cache? = makeCache(kvPrecision: kvPrecision, kvPageSize: kvPageSize)
-    var generator = SeededGenerator(seed: parameters.seed)
     var generated: [Int] = []
     generated.reserveCapacity(maxNewTokens)
+
+    if parameters.temperature == 0 || parameters.topK == 1 {
+      var nextToken = try forwardLastTokenGreedy(inputIds: promptTokens, cache: &cache)
+      for step in 0..<maxNewTokens {
+        generated.append(nextToken)
+        onToken?(nextToken)
+        if stopTokenIds.contains(nextToken) || step + 1 == maxNewTokens {
+          break
+        }
+        nextToken = try forwardLastTokenGreedy(inputIds: [nextToken], cache: &cache)
+      }
+      return generated
+    }
+
+    var generator = SeededGenerator(seed: parameters.seed)
 
     // Prefill フェーズ
     var logits = try forwardLastTokenLogits(inputIds: promptTokens, cache: &cache)

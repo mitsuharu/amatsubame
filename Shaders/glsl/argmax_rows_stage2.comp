@@ -1,0 +1,71 @@
+#version 450
+
+// 2 段階並列 Argmax 第 2 段:
+// 第 1 段が書き出した numBlocks 個（<= 256）のブロック最大値を 1 Workgroup で最終集約し、
+// 各行の決定論的 argmax インデックス（4 バイト/行）を出力する。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer PartialValBuf {
+  float partialVals[];
+};
+
+layout(set = 0, binding = 1) readonly buffer PartialIdxBuf {
+  uint partialIdxs[];
+};
+
+layout(set = 0, binding = 2) writeonly buffer OutIdsBuf {
+  uint outIds[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint numBlocks;
+} pc;
+
+shared float sVal[256];
+shared uint sIdx[256];
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= pc.rows) {
+    return;
+  }
+  uint tid = gl_LocalInvocationID.x;
+  uint rowBase = row * pc.numBlocks;
+
+  float bestVal = uintBitsToFloat(0xFF800000u);
+  uint bestIdx = 0xFFFFFFFFu;
+  for (uint b = tid; b < pc.numBlocks; b += 256u) {
+    uint idx = partialIdxs[rowBase + b];
+    if (idx != 0xFFFFFFFFu) {
+      float v = partialVals[rowBase + b];
+      if (bestIdx == 0xFFFFFFFFu || v > bestVal || (v == bestVal && idx < bestIdx)) {
+        bestVal = v;
+        bestIdx = idx;
+      }
+    }
+  }
+  sVal[tid] = bestVal;
+  sIdx[tid] = bestIdx;
+  barrier();
+
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) {
+      uint otherIdx = sIdx[tid + s];
+      if (otherIdx != 0xFFFFFFFFu) {
+        float otherVal = sVal[tid + s];
+        uint curIdx = sIdx[tid];
+        float curVal = sVal[tid];
+        if (curIdx == 0xFFFFFFFFu || otherVal > curVal || (otherVal == curVal && otherIdx < curIdx)) {
+          sVal[tid] = otherVal;
+          sIdx[tid] = otherIdx;
+        }
+      }
+    }
+    barrier();
+  }
+
+  if (tid == 0u) {
+    outIds[row] = (sIdx[0] == 0xFFFFFFFFu) ? 0u : sIdx[0];
+  }
+}

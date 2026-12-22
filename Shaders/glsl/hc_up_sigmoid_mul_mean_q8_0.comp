@@ -1,0 +1,146 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Hyper-Connections 融合カーネル:
+//   up[t, s, d] = dot(downAct[t, :], W_up[s * hiddenSize + d, :])   (W_up は GGML Q8_0)
+//   y[t, d]     = mean_{s=0..<hcCount}(sigmoid(up[t, s, d]) * normed[t, s * hiddenSize + d])
+//
+// 1 ワープ（32 レーン）で 1 出力次元 d の全 hcCount ストリームを連続計算することで:
+// - 中間 upRaw バッファ（[seqLen, 8192] = 32 KB × 81 回/tok）の確保・書込・再読込を完全撤廃
+// - linear_q8_0 と hc_sigmoid_mul_reduce 間の 81 回のディスパッチ・フルパイプラインバリアを撤廃
+// - inFeatures == 256（Qwen4-35B-A3B の hcLowrank）時は vec4 128-bit ロードした入力 x0/x1 を
+//   低レジスタ圧のままレジスタ常駐で全ストリームへ再利用（共有メモリ 0・barrier() 0 で最大 SM 占有率）
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  vec4 xData4[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) readonly buffer NormedBuf {
+  float normedData[];
+};
+layout(set = 0, binding = 3) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint hcCount;
+  uint hiddenSize;
+  uint inFeatures;
+  uint xVec4Offset;
+  uint wByteOffset;
+  uint normedOffset;
+  uint yOffset;
+} pc;
+
+vec4 unpackI8x4(uint word) {
+  int iw = int(word);
+  return vec4(
+    float(bitfieldExtract(iw, 0, 8)),
+    float(bitfieldExtract(iw, 8, 8)),
+    float(bitfieldExtract(iw, 16, 8)),
+    float(bitfieldExtract(iw, 24, 8))
+  );
+}
+
+void main() {
+  uint t = gl_WorkGroupID.y;
+  if (t >= pc.seqLen) {
+    return;
+  }
+  uint laneId = gl_LocalInvocationID.x;
+  uint subRow = gl_LocalInvocationID.y;
+  uint d = gl_WorkGroupID.x * 4u + subRow;
+  if (d >= pc.hiddenSize) {
+    return;
+  }
+
+  uint numPairs = pc.inFeatures >> 6u;
+  uint rowWords = numPairs * 17u;
+  uint wBaseWord = pc.wByteOffset >> 2u;
+  uint xVecBase = pc.xVec4Offset + t * (pc.inFeatures >> 2u);
+  uint normedBase = pc.normedOffset + t * (pc.hcCount * pc.hiddenSize) + d;
+  uint pairBaseLane = laneId & ~7u;
+  uint nextLane = min(laneId + 1u, pairBaseLane + 7u);
+
+  float streamSum = 0.0;
+
+  if (pc.inFeatures == 256u) {
+    uint pairIdx = laneId >> 3u;
+    uint qIdx = laneId & 7u;
+    uint xPairVec = xVecBase + (pairIdx << 4u) + qIdx;
+    vec4 x0 = xData4[xPairVec];
+    vec4 x1 = xData4[xPairVec + 8u];
+
+    uint pairOffsetWords = pairIdx * 17u;
+    uint rowWord = wBaseWord + d * rowWords + pairOffsetWords;
+    uint streamWordStride = pc.hiddenSize * rowWords;
+
+    for (uint s = 0u; s < pc.hcCount; ++s) {
+      uint u0 = wU32[rowWord + qIdx];
+      uint w8 = wU32[rowWord + 8u];
+      uint u2 = wU32[rowWord + 9u + qIdx];
+
+      float d0 = unpackHalf2x16(subgroupShuffle(u0, pairBaseLane)).x;
+      uint nextU0 = subgroupShuffle(u0, nextLane);
+      uint u1 = (qIdx == 7u) ? w8 : nextU0;
+      vec4 w0 = unpackI8x4((u0 >> 16u) | (u1 << 16u));
+
+      float d1 = unpackHalf2x16(w8 >> 16u).x;
+      vec4 w1 = unpackI8x4(u2);
+
+      float partial = d0 * dot(x0, w0) + d1 * dot(x1, w1);
+      float u = subgroupAdd(partial);
+      if (laneId == 0u) {
+        float sig = 1.0 / (1.0 + exp(-u));
+        streamSum += sig * normedData[normedBase + s * pc.hiddenSize];
+      }
+      rowWord += streamWordStride;
+    }
+  } else {
+    uint totalPairLanes = numPairs << 3u;
+    uint streamWordStride = pc.hiddenSize * rowWords;
+    uint rowBaseWord = wBaseWord + d * rowWords;
+
+    for (uint s = 0u; s < pc.hcCount; ++s) {
+      float acc = 0.0;
+      for (uint lane = laneId; lane < totalPairLanes; lane += 32u) {
+        uint pairIdx = lane >> 3u;
+        uint qIdx = lane & 7u;
+        uint pairWord = rowBaseWord + pairIdx * 17u;
+
+        uint u0 = wU32[pairWord + qIdx];
+        uint w8 = wU32[pairWord + 8u];
+        uint u2 = wU32[pairWord + 9u + qIdx];
+
+        float d0 = unpackHalf2x16(subgroupShuffle(u0, pairBaseLane)).x;
+        uint nextU0 = subgroupShuffle(u0, nextLane);
+        uint u1 = (qIdx == 7u) ? w8 : nextU0;
+        vec4 w0 = unpackI8x4((u0 >> 16u) | (u1 << 16u));
+
+        float d1 = unpackHalf2x16(w8 >> 16u).x;
+        vec4 w1 = unpackI8x4(u2);
+
+        uint xPairVec = xVecBase + (pairIdx << 4u) + qIdx;
+        vec4 x0 = xData4[xPairVec];
+        vec4 x1 = xData4[xPairVec + 8u];
+
+        acc += d0 * dot(x0, w0) + d1 * dot(x1, w1);
+      }
+      float u = subgroupAdd(acc);
+      if (laneId == 0u) {
+        float sig = 1.0 / (1.0 + exp(-u));
+        streamSum += sig * normedData[normedBase + s * pc.hiddenSize];
+      }
+      rowBaseWord += streamWordStride;
+    }
+  }
+
+  if (laneId == 0u) {
+    yData[pc.yOffset + t * pc.hiddenSize + d] = streamSum / float(pc.hcCount);
+  }
+}

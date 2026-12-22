@@ -265,16 +265,13 @@ public struct HyperConnection: Sendable {
       rawLogitsMode = false
     }
 
-    // 4. up 射影 -> 融合 sigmoid(upRaw) * normed ストリーム平均（3 カーネルを 1 パス化）
-    let upRaw = try backend.allocateTensor(shape: hyperInput.shape)
-    defer { backend.release(upRaw.buffer) }
+    // 4. up 射影 + sigmoid * normed ストリーム平均（Decode/MTP の Q8_0 時は 1 カーネルへ完全融合）
     do {
-      try backend.linear(input: downAct, weight: inputMixWeightUp, output: upRaw)
-
       let mixedInput = try backend.allocateTensor(shape: try TensorShape([seqLen, hiddenSize]))
       do {
-        try backend.hyperConnectionSigmoidMulMean(
-          logits: upRaw,
+        try backend.hyperConnectionUpSigmoidMulMean(
+          downAct: downAct,
+          upWeight: inputMixWeightUp,
           normed: normed,
           hcCount: hcCount,
           output: mixedInput

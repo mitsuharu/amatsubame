@@ -27,7 +27,25 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
   public let cooperativeMatrixTile16Enabled: Bool
 
   private let lock = NSLock()
-  private var counts: [SelectedLinearKernel: UInt64] = [:]
+  private var counts: [UInt64] = Array(repeating: 0, count: SelectedLinearKernel.allCases.count)
+
+  private static func kernelIndex(_ kernel: SelectedLinearKernel) -> Int {
+    switch kernel {
+    case .baselineF32: return 0
+    case .baselineHalf: return 1
+    case .baselineQ80: return 2
+    case .baselineIQ4NL: return 3
+    case .baselineIQ4XS: return 4
+    case .baselineQ4K: return 5
+    case .baselineQ5K: return 6
+    case .baselineQ6K: return 7
+    case .cooperativeMatrixF16: return 8
+    case .cooperativeMatrixQ80: return 9
+    case .cooperativeMatrixBF16: return 10
+    case .fp8Block128: return 11
+    case .nativeFP4Reserved: return 12
+    }
+  }
 
   public init(
     capabilities: DeviceCapabilities,
@@ -120,14 +138,23 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
   }
 
   public func recordDispatch(_ kernel: SelectedLinearKernel) {
+    let idx = Self.kernelIndex(kernel)
     lock.lock()
-    counts[kernel, default: 0] += 1
+    counts[idx] &+= 1
     lock.unlock()
   }
 
   public func dispatchStats() -> [SelectedLinearKernel: UInt64] {
     lock.lock()
-    defer { lock.unlock() }
-    return counts
+    let snapshot = counts
+    lock.unlock()
+    var result: [SelectedLinearKernel: UInt64] = [:]
+    for kernel in SelectedLinearKernel.allCases {
+      let c = snapshot[Self.kernelIndex(kernel)]
+      if c > 0 {
+        result[kernel] = c
+      }
+    }
+    return result
   }
 }
