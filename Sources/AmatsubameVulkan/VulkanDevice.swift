@@ -98,7 +98,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     internal let transferQueueLock: NSLock
     private let queueLock = NSLock()
     private let profiling: Bool
-    private let gpuTimingEnabled = ProcessInfo.processInfo.environment["AMATSUBAME_GPU_TIMING"] == "1"
+    private let gpuTimingEnabled =
+      ProcessInfo.processInfo.environment["AMATSUBAME_GPU_TIMING"] == "1"
     private let timestampQueryPool: VkQueryPool?
     private static let queriesPerSlot: Int = 2048
     private var slotTimingEntries: [[(name: String, qStart: UInt32, qEnd: UInt32)]] = [[], []]

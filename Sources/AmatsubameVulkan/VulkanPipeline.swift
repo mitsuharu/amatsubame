@@ -257,7 +257,8 @@ import Foundation
 
       var pcCopy = pushConstants
       try device.recordBatchedCompute(
-        label: timingLabel ?? name, buffers: buffers, writeMask: effectiveWriteMask) {
+        label: timingLabel ?? name, buffers: buffers, writeMask: effectiveWriteMask
+      ) {
         cmd,
         slotIndex,
         epoch,

@@ -349,9 +349,17 @@ struct VulkanQwen4ParityTests {
       let pAfter = primary.readProfileCounters()
       let sAfter = secondary.readProfileCounters()
       #expect(maxAbsError(decoded, reference) < 1e-4)
-      // GPU 完結 expandStreams・PLE・間接 MoE により、2 デバイス Decode は境界転送 1 回 + logits 読戻し 1 回の計 2 同期で完結する。
-      #expect(pAfter.fenceWaits - pBefore.fenceWaits == 1)
-      #expect(sAfter.fenceWaits - sBefore.fenceWaits == 1)
+      // GPU 完結 expandStreams・PLE・間接 MoE により、離散 GPU の 2 デバイス Decode は
+      // 境界転送 1 回 + logits 読戻し 1 回の計 2 同期で完結する。
+      // Lavapipe 等の HOST_VISIBLE 専用メモリ環境では小バッファ upload（tokenIds / RoPE 位置）毎に
+      // バッチフラッシュが入るため上限値で検証する。
+      if primary.device.deviceInfo.deviceType == "discrete_gpu" {
+        #expect(pAfter.fenceWaits - pBefore.fenceWaits == 1)
+        #expect(sAfter.fenceWaits - sBefore.fenceWaits == 1)
+      } else {
+        #expect(pAfter.fenceWaits - pBefore.fenceWaits <= 2)
+        #expect(sAfter.fenceWaits - sBefore.fenceWaits <= 3)
+      }
       try splitCache?.syncDeviceStatesToHost()
       splitCache?.reset()
       let again = try split.forward(inputIds: inputIds, cache: &splitCache)
@@ -443,9 +451,13 @@ struct VulkanQwen4ParityTests {
     try gpu.pleGatedValue(
       keyNormed: gpuK, queryNormed: gpuQ, value: gpuV, hcCount: hcCount, output: gpuGated)
     defer {
-      cpu.release(cpuK.buffer); cpu.release(cpuQ.buffer); cpu.release(cpuV.buffer)
+      cpu.release(cpuK.buffer)
+      cpu.release(cpuQ.buffer)
+      cpu.release(cpuV.buffer)
       cpu.release(cpuGated.buffer)
-      gpu.release(gpuK.buffer); gpu.release(gpuQ.buffer); gpu.release(gpuV.buffer)
+      gpu.release(gpuK.buffer)
+      gpu.release(gpuQ.buffer)
+      gpu.release(gpuV.buffer)
       gpu.release(gpuGated.buffer)
     }
     let gatedErr = maxAbsError(try gpu.downloadFloat32(gpuGated), try cpu.downloadFloat32(cpuGated))
@@ -465,8 +477,12 @@ struct VulkanQwen4ParityTests {
       input: gpuGated, weight: gpuW, history: gpuH, residual: gpuGated,
       kernelSize: kernelSize, dilation: dilation, updateHistory: true, output: gpuOut)
     defer {
-      cpu.release(cpuW.buffer); cpu.release(cpuH.buffer); cpu.release(cpuOut.buffer)
-      gpu.release(gpuW.buffer); gpu.release(gpuH.buffer); gpu.release(gpuOut.buffer)
+      cpu.release(cpuW.buffer)
+      cpu.release(cpuH.buffer)
+      cpu.release(cpuOut.buffer)
+      gpu.release(gpuW.buffer)
+      gpu.release(gpuH.buffer)
+      gpu.release(gpuOut.buffer)
     }
     let convErr = maxAbsError(try gpu.downloadFloat32(gpuOut), try cpu.downloadFloat32(cpuOut))
     let histErr = maxAbsError(try gpu.downloadFloat32(gpuH), try cpu.downloadFloat32(cpuH))
