@@ -9,8 +9,29 @@ import Foundation
   import ucrt
 #endif
 
+public struct BackendProfileCounters: Sendable, Equatable {
+  // Windows の systemUptime は短いフェンス待ちを測るには分解能が不足する。
+  #if os(Windows)
+    private static let origin = ContinuousClock.now
+    public static var seconds: Double {
+      let elapsed = origin.duration(to: .now).components
+      return Double(elapsed.seconds) + Double(elapsed.attoseconds) * 1e-18
+    }
+  #else
+    public static var seconds: Double { ProcessInfo.processInfo.systemUptime }
+  #endif
+  public var queueSubmits: UInt64 = 0
+  public var fenceWaits: UInt64 = 0
+  public var fenceWaitMs: Double = 0
+  public var hostUploadBytes: UInt64 = 0
+  public var hostDownloadBytes: UInt64 = 0
+  public var transferMs: Double = 0
+  public init() {}
+}
+
 // CPUBackend・VulkanBackend・将来の MetalBackend が共通で実装する演算抽象化プロトコル。
 public protocol ComputeBackend: Sendable {
+  func readProfileCounters() -> BackendProfileCounters
   var capabilities: DeviceCapabilities { get }
 
   func allocate(bytes: Int, usage: BufferUsage) throws -> DeviceBuffer
@@ -195,6 +216,7 @@ public protocol ComputeBackend: Sendable {
 }
 
 extension ComputeBackend {
+  public func readProfileCounters() -> BackendProfileCounters { .init() }
   public func kickPendingWork() throws {
     // 既定実装は同期バックエンド（CPUBackend 等）向けの no-op。
   }

@@ -93,6 +93,20 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
     internal let transferQueueLock: NSLock
     private let queueLock = NSLock()
+    private let profiling: Bool
+    private let profileLock = NSLock()
+    private var counters = BackendProfileCounters()
+    func readProfileCounters() -> BackendProfileCounters {
+      profileLock.withLock { counters }
+    }
+    private func recordTransfer(_ start: Double, upload: Int = 0, download: Int = 0) {
+      let elapsed = (BackendProfileCounters.seconds - start) * 1000
+      profileLock.withLock {
+        counters.transferMs += elapsed
+        counters.hostUploadBytes += UInt64(upload)
+        counters.hostDownloadBytes += UInt64(download)
+      }
+    }
     private let bufferLock = NSLock()
     private var nextBufferId: UInt64 = 1
     private var allocations: [UInt64: BufferAllocation] = [:]
@@ -147,8 +161,11 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
     public init(
       preference: VulkanDevicePreference = .automatic,
-      enableValidation: Bool? = nil
+      enableValidation: Bool? = nil,
+      enableProfiling: Bool? = nil
     ) throws {
+      self.profiling =
+        enableProfiling ?? (ProcessInfo.processInfo.environment["AMATSUBAME_PROFILE"] == "1")
       let requestedValidation =
         enableValidation
         ?? (ProcessInfo.processInfo.environment["AMATSUBAME_VULKAN_VALIDATION"] == "1")
@@ -643,6 +660,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         )
       }
       if data.isEmpty { return }
+      let transferStart = profiling ? BackendProfileCounters.seconds : 0
+      defer { if profiling { recordTransfer(transferStart, upload: data.count) } }
 
       if alloc.isHostVisible {
         queueLock.lock()
@@ -728,6 +747,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         )
       }
       if dest.isEmpty { return }
+      let transferStart = profiling ? BackendProfileCounters.seconds : 0
+      defer { if profiling { recordTransfer(transferStart, download: dest.count) } }
 
       if alloc.isHostVisible {
         queueLock.lock()
@@ -782,6 +803,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       let alignedFirst = (firstDest.count + 15) & ~15
       let totalNeeded = alignedFirst + secondDest.count
       if totalNeeded == 0 { return }
+      let transferStart = profiling ? BackendProfileCounters.seconds : 0
+      defer {
+        if profiling { recordTransfer(transferStart, download: firstDest.count + secondDest.count) }
+      }
 
       queueLock.lock()
       defer { queueLock.unlock() }
@@ -877,7 +902,15 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     private func waitSlotLocked(_ slot: Int) throws {
       guard slotInFlight[slot] else { return }
       var fenceOpt: VkFence? = submitFences[slot]
+      let waitStart = profiling ? BackendProfileCounters.seconds : 0
       let waitRes = vkWaitForFences(device, 1, &fenceOpt, VkBool32(VK_TRUE), UInt64.max)
+      if profiling {
+        let elapsed = (BackendProfileCounters.seconds - waitStart) * 1000
+        profileLock.withLock {
+          counters.fenceWaits += 1
+          counters.fenceWaitMs += elapsed
+        }
+      }
       slotInFlight[slot] = false
       let toRelease = slotPendingReleases[slot]
       slotPendingReleases[slot].removeAll(keepingCapacity: true)
@@ -946,6 +979,9 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         submitInfo.commandBufferCount = 1
         submitInfo.pCommandBuffers = cmdPtr
         return vkQueueSubmit(computeQueue, 1, &submitInfo, submitFences[slot])
+      }
+      if profiling && submitRes == VK_SUCCESS {
+        profileLock.withLock { counters.queueSubmits += 1 }
       }
       guard submitRes == VK_SUCCESS else {
         throw VulkanError.vkCallFailed(function: "vkQueueSubmit", code: submitRes.rawValue)
@@ -1098,11 +1134,22 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         submitInfo.pCommandBuffers = cmdPtr
         return vkQueueSubmit(computeQueue, 1, &submitInfo, submitFences[0])
       }
+      if profiling && submitRes == VK_SUCCESS {
+        profileLock.withLock { counters.queueSubmits += 1 }
+      }
       guard submitRes == VK_SUCCESS else {
         throw VulkanError.vkCallFailed(function: "vkQueueSubmit", code: submitRes.rawValue)
       }
 
+      let waitStart = profiling ? BackendProfileCounters.seconds : 0
       let waitRes = vkWaitForFences(device, 1, &fenceOpt, VkBool32(VK_TRUE), UInt64.max)
+      if profiling {
+        let elapsed = (BackendProfileCounters.seconds - waitStart) * 1000
+        profileLock.withLock {
+          counters.fenceWaits += 1
+          counters.fenceWaitMs += elapsed
+        }
+      }
       guard waitRes == VK_SUCCESS else {
         throw VulkanError.vkCallFailed(function: "vkWaitForFences", code: waitRes.rawValue)
       }
@@ -1728,7 +1775,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
     public init(
       preference: VulkanDevicePreference = .automatic,
-      enableValidation: Bool? = nil
+      enableValidation: Bool? = nil,
+      enableProfiling: Bool? = nil
     ) throws {
       throw VulkanError.unavailableOnPlatform(
         reason: "CVulkan system library is not linked on this target platform."

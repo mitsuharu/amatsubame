@@ -172,7 +172,7 @@ public enum ModelBenchmark {
     let remainingDecode = max(0, config.decodeTokens - 1)
 
     if config.speculative {
-      let prefillStart = ProcessInfo.processInfo.systemUptime
+      let prefillStart = BackendProfileCounters.seconds
       var firstTokenTime: Double?
       let result = try model.generateSpeculative(
         promptTokens: config.promptTokens,
@@ -184,11 +184,11 @@ public enum ModelBenchmark {
         finalCache: &cache,
         onToken: { _ in
           if firstTokenTime == nil {
-            firstTokenTime = ProcessInfo.processInfo.systemUptime
+            firstTokenTime = BackendProfileCounters.seconds
           }
         }
       )
-      let endTime = ProcessInfo.processInfo.systemUptime
+      let endTime = BackendProfileCounters.seconds
       let pivot = firstTokenTime ?? endTime
       ttftMs = max(0, (pivot - prefillStart) * 1000.0)
       decodeMs = max(0, (endTime - pivot) * 1000.0)
@@ -203,7 +203,7 @@ public enum ModelBenchmark {
       generated.reserveCapacity(config.decodeTokens)
 
       // 1. Prefill（TTFT）計測（最終トークン位置のロジットのみ計算する）
-      let prefillStart = ProcessInfo.processInfo.systemUptime
+      let prefillStart = BackendProfileCounters.seconds
       let firstLogits = try model.forwardLastTokenLogits(
         inputIds: config.promptTokens,
         cache: &cache
@@ -213,11 +213,11 @@ public enum ModelBenchmark {
         parameters: .greedy,
         generator: &rng
       )
-      ttftMs = max(0, (ProcessInfo.processInfo.systemUptime - prefillStart) * 1000.0)
+      ttftMs = max(0, (BackendProfileCounters.seconds - prefillStart) * 1000.0)
       generated.append(currentToken)
 
       // 2. Decode ループ計測（残りの decodeTokens - 1 トークン）
-      let decodeStart = ProcessInfo.processInfo.systemUptime
+      let decodeStart = BackendProfileCounters.seconds
       for _ in 0..<remainingDecode {
         let stepLogits = try model.forwardLastTokenLogits(inputIds: [currentToken], cache: &cache)
         currentToken = try TokenSampler.sample(
@@ -227,7 +227,7 @@ public enum ModelBenchmark {
         )
         generated.append(currentToken)
       }
-      decodeMs = max(0, (ProcessInfo.processInfo.systemUptime - decodeStart) * 1000.0)
+      decodeMs = max(0, (BackendProfileCounters.seconds - decodeStart) * 1000.0)
     }
 
     let prefillTPS = ttftMs > 0 ? (Double(config.promptTokens.count) / (ttftMs / 1000.0)) : 0

@@ -11,6 +11,37 @@ private func isVulkanTestEnabled() -> Bool {
 
 @Suite("Vulkan Device, Capabilities & Buffer Transfer Tests")
 struct VulkanDeviceTests {
+  @Test("プロファイル有効時だけ転送したバイト数と同期回数を記録する", .enabled(if: isVulkanTestEnabled()))
+  func profileTransfers() throws {
+    let enabledGPU = try VulkanBackend(enableProfiling: true)
+    let beforeEnabled = enabledGPU.readProfileCounters()
+    let t1 = try enabledGPU.uploadFloat32([1, 2], shape: TensorShape([2]))
+    defer { enabledGPU.release(t1.buffer) }
+    let out1 = try enabledGPU.allocateTensor(shape: TensorShape([2]))
+    defer { enabledGPU.release(out1.buffer) }
+    // Lavapipe など HOST_VISIBLE 専用メモリ環境でも Compute 実行を挟んで submit / fence 待ちを発生させる。
+    try enabledGPU.elementwiseScale(input: t1, scale: 2.0, output: out1)
+    let values1 = try enabledGPU.downloadFloat32(out1)
+    #expect(values1 == [2, 4])
+    let afterEnabled = enabledGPU.readProfileCounters()
+    #expect(afterEnabled.hostUploadBytes - beforeEnabled.hostUploadBytes == 8)
+    #expect(afterEnabled.hostDownloadBytes - beforeEnabled.hostDownloadBytes == 8)
+    #expect(afterEnabled.queueSubmits >= beforeEnabled.queueSubmits + 1)
+    #expect(afterEnabled.fenceWaits >= beforeEnabled.fenceWaits + 1)
+
+    let disabledGPU = try VulkanBackend(enableProfiling: false)
+    let beforeDisabled = disabledGPU.readProfileCounters()
+    let t2 = try disabledGPU.uploadFloat32([3, 4], shape: TensorShape([2]))
+    defer { disabledGPU.release(t2.buffer) }
+    let out2 = try disabledGPU.allocateTensor(shape: TensorShape([2]))
+    defer { disabledGPU.release(out2.buffer) }
+    try disabledGPU.elementwiseScale(input: t2, scale: 2.0, output: out2)
+    let values2 = try disabledGPU.downloadFloat32(out2)
+    #expect(values2 == [6, 8])
+    let afterDisabled = disabledGPU.readProfileCounters()
+    #expect(afterDisabled == beforeDisabled)
+  }
+
   @Test("VulkanError provides readable diagnostic descriptions on all platforms")
   func testVulkanErrorDescriptions() {
     let err = VulkanError.vkCallFailed(function: "vkCreateInstance", code: -9)

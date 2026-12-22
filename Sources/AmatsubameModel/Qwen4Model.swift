@@ -9,7 +9,7 @@ public enum Qwen4AttentionBlock: Sendable {
 }
 
 public struct Qwen4DecoderLayer: Sendable {
-  private let secondary: (any ComputeBackend)?
+  fileprivate let secondary: (any ComputeBackend)?
   public let layerIndex: Int
   public let ple: Qwen4PLELayer?
   public let attnHyperConnection: HyperConnection
@@ -355,12 +355,21 @@ public struct Qwen4Model: Sendable {
       : []
 
     let profile = Self.profileEnabled
+    let phase = (cache?.processedTokens ?? 0) == 0 ? "prefill" : "decode"
+    var deviceSamples: [(any ComputeBackend, BackendProfileCounters)] = []
+    if profile {
+      for gpu in [backend] + layers.compactMap(\.secondary) {
+        if !deviceSamples.contains(where: { ($0.0 as AnyObject) === (gpu as AnyObject) }) {
+          deviceSamples.append((gpu, gpu.readProfileCounters()))
+        }
+      }
+    }
     var tPLE = 0.0
     var tHC = 0.0
     var tGDN = 0.0
     var tAttn = 0.0
     var tMoE = 0.0
-    let t0 = profile ? ProcessInfo.processInfo.systemUptime : 0.0
+    let t0 = profile ? BackendProfileCounters.seconds : 0.0
 
     // 1. Token Embedding + Hyper-Connections 4 ストリーム展開
     let embeds = try backend.allocateTensor(
@@ -379,7 +388,7 @@ public struct Qwen4Model: Sendable {
     // 2. N 層デコーダループ
     for layer in layers {
       if let ple = layer.ple {
-        let s = profile ? ProcessInfo.processInfo.systemUptime : 0.0
+        let s = profile ? BackendProfileCounters.seconds : 0.0
         var pleState = cache?.pleStates[layer.layerIndex]
         var pleCheckpoints: [PLEState]? = captureStepSnapshots ? [] : nil
         let pleOut = try ple.forward(
@@ -403,23 +412,23 @@ public struct Qwen4Model: Sendable {
         try backend.elementwiseAdd(lhs: hiddenStates, rhs: pleOut, output: nextHidden)
         backend.release(hiddenStates.buffer)
         hiddenStates = nextHidden
-        if profile { tPLE += (ProcessInfo.processInfo.systemUptime - s) * 1000.0 }
+        if profile { tPLE += (BackendProfileCounters.seconds - s) * 1000.0 }
       }
 
       // Attention サブブロック
-      let sHC1 = profile ? ProcessInfo.processInfo.systemUptime : 0.0
+      let sHC1 = profile ? BackendProfileCounters.seconds : 0.0
       let attnMix = try layer.attnHyperConnection.mix(
         hyperInput: hiddenStates,
         backend: backend
       )
-      if profile { tHC += (ProcessInfo.processInfo.systemUptime - sHC1) * 1000.0 }
+      if profile { tHC += (BackendProfileCounters.seconds - sHC1) * 1000.0 }
       defer {
         backend.release(attnMix.mixedInput.buffer)
         if let w = attnMix.injectionWeights { backend.release(w.buffer) }
       }
 
       let attnOut: TensorView
-      let sAttn = profile ? ProcessInfo.processInfo.systemUptime : 0.0
+      let sAttn = profile ? BackendProfileCounters.seconds : 0.0
       switch layer.attention {
       case .linear(let deltaNet):
         var deltaState = cache?.deltaNetStates[layer.layerIndex]
@@ -439,7 +448,7 @@ public struct Qwen4Model: Sendable {
             snapshots[t].deltaNetStates[layer.layerIndex] = deltaCheckpoints[t]
           }
         }
-        if profile { tGDN += (ProcessInfo.processInfo.systemUptime - sAttn) * 1000.0 }
+        if profile { tGDN += (BackendProfileCounters.seconds - sAttn) * 1000.0 }
       case .full(let sparseAttn):
         var kvCache = cache?.kvCaches[layer.layerIndex]
         attnOut = try sparseAttn.forward(
@@ -451,14 +460,14 @@ public struct Qwen4Model: Sendable {
         if let updated = kvCache {
           cache?.kvCaches[layer.layerIndex] = updated
         }
-        if profile { tAttn += (ProcessInfo.processInfo.systemUptime - sAttn) * 1000.0 }
+        if profile { tAttn += (BackendProfileCounters.seconds - sAttn) * 1000.0 }
       }
       defer { backend.release(attnOut.buffer) }
 
       guard let attnInject = attnMix.injectionWeights else {
         throw ModelError.invalidCacheState("Missing attn injection weights.")
       }
-      let sHC2 = profile ? ProcessInfo.processInfo.systemUptime : 0.0
+      let sHC2 = profile ? BackendProfileCounters.seconds : 0.0
       let afterAttn = try layer.attnHyperConnection.combine(
         hyperInput: hiddenStates,
         blockOutput: attnOut,
@@ -473,21 +482,21 @@ public struct Qwen4Model: Sendable {
         hyperInput: hiddenStates,
         backend: backend
       )
-      if profile { tHC += (ProcessInfo.processInfo.systemUptime - sHC2) * 1000.0 }
+      if profile { tHC += (BackendProfileCounters.seconds - sHC2) * 1000.0 }
       defer {
         backend.release(mlpMix.mixedInput.buffer)
         if let w = mlpMix.injectionWeights { backend.release(w.buffer) }
       }
 
-      let sMoE = profile ? ProcessInfo.processInfo.systemUptime : 0.0
+      let sMoE = profile ? BackendProfileCounters.seconds : 0.0
       let mlpOut = try layer.forwardMoE(mlpMix.mixedInput, primary: backend)
-      if profile { tMoE += (ProcessInfo.processInfo.systemUptime - sMoE) * 1000.0 }
+      if profile { tMoE += (BackendProfileCounters.seconds - sMoE) * 1000.0 }
       defer { backend.release(mlpOut.buffer) }
 
       guard let mlpInject = mlpMix.injectionWeights else {
         throw ModelError.invalidCacheState("Missing mlp injection weights.")
       }
-      let sHC3 = profile ? ProcessInfo.processInfo.systemUptime : 0.0
+      let sHC3 = profile ? BackendProfileCounters.seconds : 0.0
       let afterMLP = try layer.mlpHyperConnection.combine(
         hyperInput: hiddenStates,
         blockOutput: mlpOut,
@@ -496,7 +505,7 @@ public struct Qwen4Model: Sendable {
       )
       backend.release(hiddenStates.buffer)
       hiddenStates = afterMLP
-      if profile { tHC += (ProcessInfo.processInfo.systemUptime - sHC3) * 1000.0 }
+      if profile { tHC += (BackendProfileCounters.seconds - sHC3) * 1000.0 }
     }
 
     cache?.recordProcessed(tokens: seqLen)
@@ -520,7 +529,7 @@ public struct Qwen4Model: Sendable {
       logitRows = seqLen
     }
 
-    let sLM = profile ? ProcessInfo.processInfo.systemUptime : 0.0
+    let sLM = profile ? BackendProfileCounters.seconds : 0.0
     let finalMix = try finalMixer.mix(hyperInput: finalInput, backend: backend)
     defer { backend.release(finalMix.mixedInput.buffer) }
 
@@ -534,8 +543,8 @@ public struct Qwen4Model: Sendable {
     let capturedHyper: [Float]? =
       captureFinalHyperHidden ? try backend.downloadFloat32(hiddenStates) : nil
     if profile {
-      let tLM = (ProcessInfo.processInfo.systemUptime - sLM) * 1000.0
-      let total = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
+      let tLM = (BackendProfileCounters.seconds - sLM) * 1000.0
+      let total = (BackendProfileCounters.seconds - t0) * 1000.0
       let msg =
         "[profile seq=\(seqLen)] total=\(String(format: "%.1f", total))ms "
         + "ple=\(String(format: "%.1f", tPLE)) "
@@ -545,6 +554,18 @@ public struct Qwen4Model: Sendable {
         + "moe=\(String(format: "%.1f", tMoE)) "
         + "lm=\(String(format: "%.1f", tLM))\n"
       FileHandle.standardError.write(Data(msg.utf8))
+      for (index, snapshot) in deviceSamples.enumerated() {
+        let (gpu, old) = snapshot
+        let now = gpu.readProfileCounters()
+        let line =
+          "[profile phase=\(phase) gpu=\(index) seq=\(seqLen)] submits=\(now.queueSubmits - old.queueSubmits) waits=\(now.fenceWaits - old.fenceWaits) "
+          + String(
+            format: "waitMs=%.3f xferMs=%.3f uploadKB=%.3f downloadKB=%.3f\n",
+            now.fenceWaitMs - old.fenceWaitMs, now.transferMs - old.transferMs,
+            Double(now.hostUploadBytes - old.hostUploadBytes) / 1024,
+            Double(now.hostDownloadBytes - old.hostDownloadBytes) / 1024)
+        FileHandle.standardError.write(Data(line.utf8))
+      }
     }
     return Qwen4ForwardOutput(
       logits: logits,
