@@ -218,7 +218,8 @@ import Foundation
       groupCountX: UInt32,
       groupCountY: UInt32 = 1,
       groupCountZ: UInt32 = 1,
-      writeBindingMask: UInt32? = nil
+      writeBindingMask: UInt32? = nil,
+      timingLabel: String? = nil
     ) throws {
       guard buffers.count == bindingCount else {
         throw VulkanError.invalidDispatch(
@@ -234,7 +235,8 @@ import Foundation
         writeBindingMask ?? (bindingCount > 0 ? (1 << UInt32(bindingCount - 1)) : 0)
 
       var pcCopy = pushConstants
-      try device.recordBatchedCompute(buffers: buffers, writeMask: effectiveWriteMask) {
+      try device.recordBatchedCompute(
+        label: timingLabel ?? name, buffers: buffers, writeMask: effectiveWriteMask) {
         cmd,
         slotIndex,
         epoch,

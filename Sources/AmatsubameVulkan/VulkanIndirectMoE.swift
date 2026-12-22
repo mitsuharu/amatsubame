@@ -47,6 +47,80 @@ import AmatsubameCore
       )
     }
 
+    internal func dp4aLinearKernelName(
+      for kernel: SelectedLinearKernel,
+      rows: Int,
+      outFeatures: Int,
+      inFeatures: Int,
+      byteOffset: Int,
+      expertStride: Int = 0,
+      isIndirect: Bool = false
+    ) -> String? {
+      guard device.integerDotProduct4x8Enabled, inFeatures >= 256 else { return nil }
+      // 非間接経路では 1〜3 行の極小バッチで毎回 quantize_q8_1 + フルバリアを挟むと
+      // オーバーヘッドが上回るため、Prefill/Verify の rows >= 4 と間接 MoE に限定して dp4a を使う。
+      guard isIndirect || rows >= 4 else { return nil }
+      let minOut = isIndirect ? 512 : 64
+      guard outFeatures >= minOut else { return nil }
+      switch kernel {
+      case .baselineQ80:
+        guard inFeatures % 64 == 0, byteOffset % 4 == 0, expertStride % 4 == 0 else { return nil }
+        return "linear_q8_0_dp4a"
+      case .baselineQ4K:
+        guard inFeatures % 256 == 0, byteOffset % 4 == 0, expertStride % 4 == 0 else { return nil }
+        return "linear_q4_k_dp4a"
+      case .baselineQ5K:
+        guard inFeatures % 256 == 0, byteOffset % 4 == 0, expertStride % 4 == 0 else { return nil }
+        return "linear_q5_k_dp4a"
+      case .baselineQ6K:
+        guard inFeatures % 256 == 0 else { return nil }
+        return "linear_q6_k_dp4a"
+      case .baselineIQ4XS:
+        guard inFeatures % 256 == 0, byteOffset % 4 == 0, expertStride % 4 == 0 else { return nil }
+        return "linear_iq4_xs_dp4a"
+      default:
+        return nil
+      }
+    }
+
+    internal func quantizeInputQ81(
+      input: TensorView,
+      rows: Int,
+      inDim: Int
+    ) throws -> DeviceBuffer {
+      let numBlocks = inDim / 32
+      let qBytes = rows * numBlocks * 40
+      let qBuf = try device.allocateBuffer(bytes: qBytes, usage: .storage)
+      do {
+        let xAlloc = try device.lookupAllocation(for: input.buffer)
+        let qAlloc = try device.lookupAllocation(for: qBuf)
+        struct QuantQ81PC {
+          let rows: UInt32
+          let inFeatures: UInt32
+          let xOffset: UInt32
+        }
+        let qPipe = try pipelines.pipeline(
+          named: "quantize_q8_1",
+          bindingCount: 2,
+          pushConstantSize: MemoryLayout<QuantQ81PC>.size
+        )
+        try qPipe.dispatch(
+          buffers: [xAlloc.buffer, qAlloc.buffer],
+          pushConstants: QuantQ81PC(
+            rows: UInt32(rows),
+            inFeatures: UInt32(inDim),
+            xOffset: UInt32(input.byteOffset / 4)
+          ),
+          groupCountX: UInt32(numBlocks),
+          groupCountY: UInt32(rows)
+        )
+        return qBuf
+      } catch {
+        device.releaseBuffer(qBuf)
+        throw error
+      }
+    }
+
     public func linearIndirectExperts(
       input: TensorView, perSlotInput: Bool, matrix: ExpertMatrix, topkPacked: DeviceBuffer,
       topK: Int, output: TensorView
@@ -62,6 +136,36 @@ import AmatsubameCore
       let kernel = try dispatcher.selectLinearKernel(
         rows: 1, outFeatures: w.outFeatures, inFeatures: w.inFeatures, format: w.quantFormat,
         byteOffset: w.byteOffset)
+      if let dp4aBase = dp4aLinearKernelName(
+        for: kernel, rows: 1, outFeatures: w.outFeatures, inFeatures: w.inFeatures,
+        byteOffset: w.byteOffset, expertStride: matrix.stride, isIndirect: true)
+      {
+        let inputRows = perSlotInput ? topK : 1
+        let qBuf = try quantizeInputQ81(input: input, rows: inputRows, inDim: w.inFeatures)
+        defer { device.releaseBuffer(qBuf) }
+        let groups = (w.outFeatures + 3) / 4
+        let width = min(groups, 32768)
+        let qRowWords = (w.inFeatures / 32) * 10
+        struct PC {
+          let rows, outFeatures, inFeatures, x, weight, y, width, stride, inputStride: UInt32
+        }
+        let pc = PC(
+          rows: 1, outFeatures: UInt32(w.outFeatures), inFeatures: UInt32(w.inFeatures),
+          x: 0, weight: UInt32(w.byteOffset), y: UInt32(output.byteOffset / 4),
+          width: UInt32(width), stride: UInt32(matrix.stride),
+          inputStride: perSlotInput ? UInt32(qRowWords) : 0)
+        let pipe = try pipelines.pipeline(
+          named: dp4aBase + "_id", bindingCount: 4, pushConstantSize: MemoryLayout<PC>.size)
+        let buffers = try [qBuf, w.buffer, output.buffer, topkPacked].map {
+          try device.lookupAllocation(for: $0).buffer
+        }
+        try pipe.dispatch(
+          buffers: buffers, pushConstants: pc, groupCountX: UInt32(width),
+          groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(topK),
+          writeBindingMask: 4)
+        dispatcher.recordDispatch(kernel)
+        return
+      }
       let unit = kernel == .baselineF32 ? 4 : 1
       let tile = kernel == .baselineF32 || kernel == .baselineIQ4NL ? 1 : 4
       let groups = (w.outFeatures + tile - 1) / tile
@@ -85,6 +189,71 @@ import AmatsubameCore
         groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(topK),
         writeBindingMask: 4)
       dispatcher.recordDispatch(kernel)
+    }
+
+    public func linearIndirectGateUpSiLU(
+      input: TensorView, gate: ExpertMatrix, up: ExpertMatrix, topkPacked: DeviceBuffer,
+      topK: Int, output: TensorView
+    ) throws {
+      let gw = gate.first
+      let uw = up.first
+      guard (1...16).contains(topK), topK <= gate.count, topK <= up.count,
+        topkPacked.byteCount >= 8 * topK,
+        input.dtype == .float32, output.dtype == .float32,
+        gw.inFeatures == uw.inFeatures, gw.outFeatures == uw.outFeatures,
+        input.shape.dimensions == [1, gw.inFeatures],
+        output.shape.dimensions == [topK, gw.outFeatures]
+      else {
+        throw VulkanError.invalidDispatch(reason: "融合間接 Gate/Up の形状が不正です")
+      }
+      let gKernel = try dispatcher.selectLinearKernel(
+        rows: 1, outFeatures: gw.outFeatures, inFeatures: gw.inFeatures, format: gw.quantFormat,
+        byteOffset: gw.byteOffset)
+      if gw.quantFormat == uw.quantFormat,
+        let dp4aBase = dp4aLinearKernelName(
+          for: gKernel, rows: 1, outFeatures: gw.outFeatures, inFeatures: gw.inFeatures,
+          byteOffset: gw.byteOffset, expertStride: gate.stride, isIndirect: true),
+        dp4aLinearKernelName(
+          for: gKernel, rows: 1, outFeatures: uw.outFeatures, inFeatures: uw.inFeatures,
+          byteOffset: uw.byteOffset, expertStride: up.stride, isIndirect: true) != nil
+      {
+        let qBuf = try quantizeInputQ81(input: input, rows: 1, inDim: gw.inFeatures)
+        defer { device.releaseBuffer(qBuf) }
+        let groups = (gw.outFeatures + 3) / 4
+        let width = min(groups, 32768)
+        struct FusedPC {
+          let rows, outFeatures, inFeatures, x, weight, y, width, stride, inputStride: UInt32
+          let upWeight, upStride: UInt32
+        }
+        let pc = FusedPC(
+          rows: 1, outFeatures: UInt32(gw.outFeatures), inFeatures: UInt32(gw.inFeatures),
+          x: 0, weight: UInt32(gw.byteOffset), y: UInt32(output.byteOffset / 4),
+          width: UInt32(width), stride: UInt32(gate.stride), inputStride: 0,
+          upWeight: UInt32(uw.byteOffset), upStride: UInt32(up.stride))
+        let pipe = try pipelines.pipeline(
+          named: dp4aBase + "_gate_up_id", bindingCount: 5,
+          pushConstantSize: MemoryLayout<FusedPC>.size)
+        let buffers = try [qBuf, gw.buffer, output.buffer, topkPacked, uw.buffer].map {
+          try device.lookupAllocation(for: $0).buffer
+        }
+        try pipe.dispatch(
+          buffers: buffers, pushConstants: pc, groupCountX: UInt32(width),
+          groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(topK),
+          writeBindingMask: 4)
+        dispatcher.recordDispatch(gKernel)
+        return
+      }
+      let gBuf = try allocateTensor(shape: output.shape)
+      defer { release(gBuf.buffer) }
+      let uBuf = try allocateTensor(shape: output.shape)
+      defer { release(uBuf.buffer) }
+      try linearIndirectExperts(
+        input: input, perSlotInput: false, matrix: gate, topkPacked: topkPacked,
+        topK: topK, output: gBuf)
+      try linearIndirectExperts(
+        input: input, perSlotInput: false, matrix: up, topkPacked: topkPacked,
+        topK: topK, output: uBuf)
+      try siluMul(gate: gBuf, up: uBuf, output: output)
     }
 
     public func moeReduceWeightedDevice(

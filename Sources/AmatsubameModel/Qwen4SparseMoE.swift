@@ -393,21 +393,13 @@ public struct Qwen4SparseMoE: Sendable {
         try gpu.moeRouterTopKDevice(
           logits: routerLogits, topK: kCount, normalizeWeights: normTopKProb, outPacked: packed)
         let shape = try TensorShape([kCount, moeIntermediateSize])
-        let gate = try gpu.allocateTensor(shape: shape)
-        defer { gpu.release(gate.buffer) }
-        let up = try gpu.allocateTensor(shape: shape)
-        defer { gpu.release(up.buffer) }
         let act = try gpu.allocateTensor(shape: shape)
         defer { gpu.release(act.buffer) }
         let out = try gpu.allocateTensor(shape: TensorShape([kCount, hiddenSize]))
         defer { gpu.release(out.buffer) }
-        try gpu.linearIndirectExperts(
-          input: hiddenStates, perSlotInput: false, matrix: indirect.gate, topkPacked: packed,
-          topK: kCount, output: gate)
-        try gpu.linearIndirectExperts(
-          input: hiddenStates, perSlotInput: false, matrix: indirect.up, topkPacked: packed,
-          topK: kCount, output: up)
-        try gpu.siluMul(gate: gate, up: up, output: act)
+        try gpu.linearIndirectGateUpSiLU(
+          input: hiddenStates, gate: indirect.gate, up: indirect.up, topkPacked: packed,
+          topK: kCount, output: act)
         try gpu.linearIndirectExperts(
           input: act, perSlotInput: true, matrix: indirect.down, topkPacked: packed, topK: kCount,
           output: out)

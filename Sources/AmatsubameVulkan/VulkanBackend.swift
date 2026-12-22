@@ -13,6 +13,9 @@ import Foundation
 #if canImport(CVulkan)
   extension VulkanBackend {
     public func readProfileCounters() -> BackendProfileCounters { device.readProfileCounters() }
+    public func consumeGPUTimingSummary() -> [(name: String, calls: UInt64, ms: Double)] {
+      device.consumeGPUTimingSummary()
+    }
   }
   import CVulkan
 
@@ -351,45 +354,18 @@ import Foundation
           let yOffset: UInt32
           let outColStride: UInt32
         }
-        // Q8_0 かつ Prefill/Verify（rows >= 2）かつハードウェア dp4a 対応時:
-        // 複数行タイル化が ALU 律速になる領域で入力を Q8_0 量子化して dotPacked4x8EXT（IDP4A.S8.S8）で実行する。
-        // Decode（rows == 1）は帯域律速のため量子化ディスパッチ・バリア追加を避け FP32 活性のペア展開経路を使う。
-        let useQ80Dp4a =
-          selectedKernel == .baselineQ80
-          && rows >= 2
-          && device.integerDotProduct4x8Enabled
-          && outFeatures >= 64
-          && inDim >= 256
-          && (inDim % 64 == 0)
-          && (weight.byteOffset % 4 == 0)
+        let dp4aKernelName = dp4aLinearKernelName(
+          for: selectedKernel,
+          rows: rows,
+          outFeatures: outFeatures,
+          inFeatures: inDim,
+          byteOffset: weight.byteOffset
+        )
 
-        if useQ80Dp4a {
-          let numBlocks = inDim / 32
-          let qBytes = rows * numBlocks * 36
-          let qBuf = try device.allocateBuffer(bytes: qBytes, usage: .storage)
+        if let dp4aName = dp4aKernelName {
+          let qBuf = try quantizeInputQ81(input: input, rows: rows, inDim: inDim)
           defer { device.releaseBuffer(qBuf) }
           let qAlloc = try device.lookupAllocation(for: qBuf)
-
-          struct QuantQ80PC {
-            let rows: UInt32
-            let inFeatures: UInt32
-            let xOffset: UInt32
-          }
-          let qPipe = try pipelines.pipeline(
-            named: "quantize_q8_0",
-            bindingCount: 2,
-            pushConstantSize: MemoryLayout<QuantQ80PC>.size
-          )
-          try qPipe.dispatch(
-            buffers: [xAlloc.buffer, qAlloc.buffer],
-            pushConstants: QuantQ80PC(
-              rows: UInt32(rows),
-              inFeatures: UInt32(inDim),
-              xOffset: UInt32(input.byteOffset / 4)
-            ),
-            groupCountX: UInt32(numBlocks),
-            groupCountY: UInt32(rows)
-          )
 
           let colGroups = (outFeatures + 3) / 4
           let tiledColStride = min(colGroups, 32768)
@@ -397,7 +373,7 @@ import Foundation
           let tiledGroupsY = UInt32((colGroups + tiledColStride - 1) / tiledColStride)
           let tiledGroupsZ = UInt32((rows + 3) / 4)
           let pipe = try pipelines.pipeline(
-            named: "linear_q8_0_dp4a",
+            named: dp4aName,
             bindingCount: 3,
             pushConstantSize: MemoryLayout<LinearQuantPC>.size
           )
@@ -437,7 +413,9 @@ import Foundation
             pushConstants: pc,
             groupCountX: groupsX,
             groupCountY: groupsY,
-            groupCountZ: 1
+            groupCountZ: 1,
+            timingLabel: device.isGPUTimingEnabled
+              ? "linear_q8_0_vec1[\(outFeatures)x\(inDim)]" : nil
           )
         } else {
           // 4 出力列 × 最大 4 入力行を 1 ワークグループ（32×4 スレッド + Subgroup リダクション）で処理する。
@@ -465,7 +443,9 @@ import Foundation
             pushConstants: pc,
             groupCountX: tiledGroupsX,
             groupCountY: tiledGroupsY,
-            groupCountZ: tiledGroupsZ
+            groupCountZ: tiledGroupsZ,
+            timingLabel: device.isGPUTimingEnabled
+              ? "\(selectedKernel.rawValue)[\(outFeatures)x\(inDim)]" : nil
           )
         }
 

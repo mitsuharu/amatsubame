@@ -71,6 +71,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     public let validationEnabled: Bool
     public let cooperativeMatrixF16F32Tile16Enabled: Bool
     public let integerDotProduct4x8Enabled: Bool
+    internal let timestampPeriodNs: Double
+    internal var isGPUTimingEnabled: Bool { timestampQueryPool != nil }
 
     internal let instance: VkInstance
     internal let physicalDevice: VkPhysicalDevice
@@ -94,10 +96,23 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     internal let transferQueueLock: NSLock
     private let queueLock = NSLock()
     private let profiling: Bool
+    private let gpuTimingEnabled = ProcessInfo.processInfo.environment["AMATSUBAME_GPU_TIMING"] == "1"
+    private let timestampQueryPool: VkQueryPool?
+    private static let queriesPerSlot: Int = 2048
+    private var slotTimingEntries: [[(name: String, qStart: UInt32, qEnd: UInt32)]] = [[], []]
+    private var gpuTimingTotals: [String: (calls: UInt64, ms: Double)] = [:]
     private let profileLock = NSLock()
     private var counters = BackendProfileCounters()
     func readProfileCounters() -> BackendProfileCounters {
       profileLock.withLock { counters }
+    }
+    func consumeGPUTimingSummary() -> [(name: String, calls: UInt64, ms: Double)] {
+      profileLock.withLock {
+        let sorted = gpuTimingTotals.map { ($0.key, $0.value.calls, $0.value.ms) }
+          .sorted { $0.2 > $1.2 }
+        gpuTimingTotals.removeAll(keepingCapacity: true)
+        return sorted
+      }
     }
     private func recordTransfer(_ start: Double, upload: Int = 0, download: Int = 0) {
       let elapsed = (BackendProfileCounters.seconds - start) * 1000
@@ -321,6 +336,19 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         )
       }
 
+      var rawQueryPool: VkQueryPool? = nil
+      if ProcessInfo.processInfo.environment["AMATSUBAME_GPU_TIMING"] == "1" {
+        var qpInfo = VkQueryPoolCreateInfo()
+        qpInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
+        qpInfo.queryType = VK_QUERY_TYPE_TIMESTAMP
+        qpInfo.queryCount = UInt32(Self.queriesPerSlot * 2)
+        if vkCreateQueryPool(createdDevice, &qpInfo, nil, &rawQueryPool) != VK_SUCCESS {
+          rawQueryPool = nil
+        }
+      }
+      var physProps = VkPhysicalDeviceProperties()
+      vkGetPhysicalDeviceProperties(selected.physicalDevice, &physProps)
+
       self.instance = createdInstance
       self.physicalDevice = selected.physicalDevice
       self.device = createdDevice
@@ -339,6 +367,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       self.validationEnabled = shouldEnableValidation
       self.cooperativeMatrixF16F32Tile16Enabled = supportsCoopMatTile16
       self.integerDotProduct4x8Enabled = supportsIntDot4x8
+      self.timestampPeriodNs = Double(physProps.limits.timestampPeriod)
+      self.timestampQueryPool = rawQueryPool
     }
 
     deinit {
@@ -394,6 +424,9 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       }
       for fence in submitFences {
         vkDestroyFence(device, fence, nil)
+      }
+      if let qp = timestampQueryPool {
+        vkDestroyQueryPool(device, qp, nil)
       }
       vkDestroyCommandPool(device, transferCommandPool, nil)
       vkDestroyCommandPool(device, commandPool, nil)
@@ -912,6 +945,32 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         }
       }
       slotInFlight[slot] = false
+      if let qp = timestampQueryPool, !slotTimingEntries[slot].isEmpty, waitRes == VK_SUCCESS {
+        let entries = slotTimingEntries[slot]
+        slotTimingEntries[slot].removeAll(keepingCapacity: true)
+        let firstQ = UInt32(slot * Self.queriesPerSlot)
+        let queryCount = UInt32(entries.count * 2)
+        var results = [UInt64](repeating: 0, count: Int(queryCount))
+        let qRes = results.withUnsafeMutableBytes { raw in
+          vkGetQueryPoolResults(
+            device, qp, firstQ, queryCount, raw.count, raw.baseAddress,
+            VkDeviceSize(MemoryLayout<UInt64>.stride),
+            VkQueryResultFlags(VK_QUERY_RESULT_64_BIT.rawValue | VK_QUERY_RESULT_WAIT_BIT.rawValue)
+          )
+        }
+        if qRes == VK_SUCCESS {
+          let nsToMs = timestampPeriodNs * 1e-6
+          profileLock.withLock {
+            for (idx, entry) in entries.enumerated() {
+              let t0 = results[idx * 2]
+              let t1 = results[idx * 2 + 1]
+              let ms = t1 >= t0 ? Double(t1 - t0) * nsToMs : 0
+              let prev = gpuTimingTotals[entry.name] ?? (0, 0)
+              gpuTimingTotals[entry.name] = (prev.calls + 1, prev.ms + ms)
+            }
+          }
+        }
+      }
       let toRelease = slotPendingReleases[slot]
       slotPendingReleases[slot].removeAll(keepingCapacity: true)
       for alloc in toRelease {
@@ -946,6 +1005,11 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       uploadStagingCursor = 0
       dirtyReadBuffers.removeAll(keepingCapacity: true)
       dirtyWriteBuffers.removeAll(keepingCapacity: true)
+      if let qp = timestampQueryPool {
+        slotTimingEntries[activeBatchSlot].removeAll(keepingCapacity: true)
+        vkCmdResetQueryPool(
+          cmd, qp, UInt32(activeBatchSlot * Self.queriesPerSlot), UInt32(Self.queriesPerSlot))
+      }
       // 前スロットが GPU で飛行中の場合、先頭にバリアを置いてサブミッション間 RAW/WAW 整合性を保証する。
       if slotInFlight[1 - activeBatchSlot] {
         insertFullPipelineBarrier(cmd: cmd)
@@ -1022,6 +1086,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
     // パイプラインのディスクリプタリングとコマンド記録を単一の queueLock 下で原子的かつバッチ実行する。
     internal func recordBatchedCompute(
+      label: String = "",
       buffers: [VkBuffer],
       writeMask: UInt32,
       _ record: (VkCommandBuffer, Int, UInt64, () throws -> (Int, UInt64)) throws -> Void
@@ -1061,7 +1126,25 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         dirtyWriteBuffers.removeAll(keepingCapacity: true)
       }
 
+      var timingQueryEnd: UInt32? = nil
+      if let qp = timestampQueryPool, !label.isEmpty,
+        slotTimingEntries[activeBatchSlot].count * 2 + 2 <= Self.queriesPerSlot
+      {
+        insertFullPipelineBarrier(cmd: batchCommandBuffer)
+        let qStart = UInt32(
+          activeBatchSlot * Self.queriesPerSlot + slotTimingEntries[activeBatchSlot].count * 2)
+        let qEnd = qStart + 1
+        vkCmdWriteTimestamp(batchCommandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, qStart)
+        slotTimingEntries[activeBatchSlot].append((label, qStart, qEnd))
+        timingQueryEnd = qEnd
+      }
+
       try record(batchCommandBuffer, activeBatchSlot, slotEpochs[activeBatchSlot], flushCallback)
+
+      if let qp = timestampQueryPool, let qEnd = timingQueryEnd {
+        insertFullPipelineBarrier(cmd: batchCommandBuffer)
+        vkCmdWriteTimestamp(batchCommandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, qEnd)
+      }
 
       for (idx, buf) in buffers.enumerated() {
         let key = UInt(bitPattern: buf)

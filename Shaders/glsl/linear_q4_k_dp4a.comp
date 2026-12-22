@@ -1,0 +1,257 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_integer_dot_product : enable
+
+// GGML Q4_K（256 要素 = 144B = 36 u32）× Q8_1（10 u32/32要素）ハードウェア dp4a カーネル。
+// 整数→FP32 変換を完全排除し、Q8_1 の事前計算済み s = d * sum(q) で min 項も 1 乗算化する。
+// -DEXPERT_ID で Top-K 間接参照、-DFUSED_GATE_UP で gate + up + SiLU-Mul 融合に対応する。
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QuantInputBuf {
+  uint xQ8[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint outFeatures;
+  uint inFeatures;
+  uint xBlockOffset;
+  uint wByteOffset;
+  uint yOffset;
+  uint outColStride;
+#ifdef EXPERT_ID
+  uint expertStride;
+  uint inputStride;
+#endif
+#ifdef FUSED_GATE_UP
+  uint upByteOffset;
+  uint upExpertStride;
+#endif
+} pc;
+
+#include "linear_expert_dp4a.glsl"
+
+shared float sReduce[4][32];
+#ifdef FUSED_GATE_UP
+shared float sReduceUp[4][32];
+#endif
+
+void decodeScaleMinK4(uint s0, uint s1, uint s2, uint subPair,
+                      out uint sc1, out uint m1, out uint sc2, out uint m2) {
+  if (subPair == 0u) {
+    sc1 = s0 & 63u;
+    m1 = s1 & 63u;
+    sc2 = (s0 >> 8u) & 63u;
+    m2 = (s1 >> 8u) & 63u;
+  } else if (subPair == 1u) {
+    sc1 = (s0 >> 16u) & 63u;
+    m1 = (s1 >> 16u) & 63u;
+    sc2 = (s0 >> 24u) & 63u;
+    m2 = (s1 >> 24u) & 63u;
+  } else if (subPair == 2u) {
+    uint p4 = s2 & 0xFFu;
+    uint p5 = (s2 >> 8u) & 0xFFu;
+    sc1 = (p4 & 0x0Fu) | (((s0 & 0xFFu) >> 6u) << 4u);
+    m1 = (p4 >> 4u) | (((s1 & 0xFFu) >> 6u) << 4u);
+    sc2 = (p5 & 0x0Fu) | ((((s0 >> 8u) & 0xFFu) >> 6u) << 4u);
+    m2 = (p5 >> 4u) | ((((s1 >> 8u) & 0xFFu) >> 6u) << 4u);
+  } else {
+    uint p6 = (s2 >> 16u) & 0xFFu;
+    uint p7 = (s2 >> 24u) & 0xFFu;
+    sc1 = (p6 & 0x0Fu) | ((((s0 >> 16u) & 0xFFu) >> 6u) << 4u);
+    m1 = (p6 >> 4u) | ((((s1 >> 16u) & 0xFFu) >> 6u) << 4u);
+    sc2 = (p7 & 0x0Fu) | (((s0 >> 24u) >> 6u) << 4u);
+    m2 = (p7 >> 4u) | (((s1 >> 24u) >> 6u) << 4u);
+  }
+}
+
+void reduceAndStore(uint subRow, uint laneId, bool validCol, uint row, uint outCol,
+                    float val
+#ifdef FUSED_GATE_UP
+                    , float valUp
+#endif
+) {
+  if (gl_SubgroupSize == 32u) {
+    float sum = subgroupAdd(val);
+#ifdef FUSED_GATE_UP
+    float sumUp = subgroupAdd(valUp);
+    if (validCol && laneId == 0u) {
+      yData[DP4A_Y_BASE + row * pc.outFeatures + outCol] = (sum / (1.0 + exp(-sum))) * sumUp;
+    }
+#else
+    if (validCol && laneId == 0u) {
+      yData[DP4A_Y_BASE + row * pc.outFeatures + outCol] = sum;
+    }
+#endif
+  } else {
+    sReduce[subRow][laneId] = val;
+#ifdef FUSED_GATE_UP
+    sReduceUp[subRow][laneId] = valUp;
+#endif
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+      if (laneId < stride) {
+        sReduce[subRow][laneId] += sReduce[subRow][laneId + stride];
+#ifdef FUSED_GATE_UP
+        sReduceUp[subRow][laneId] += sReduceUp[subRow][laneId + stride];
+#endif
+      }
+      barrier();
+    }
+    if (validCol && laneId == 0u) {
+      float sum = sReduce[subRow][0];
+#ifdef FUSED_GATE_UP
+      float sumUp = sReduceUp[subRow][0];
+      yData[DP4A_Y_BASE + row * pc.outFeatures + outCol] = (sum / (1.0 + exp(-sum))) * sumUp;
+#else
+      yData[DP4A_Y_BASE + row * pc.outFeatures + outCol] = sum;
+#endif
+    }
+    barrier();
+  }
+}
+
+void main() {
+  uint rowBase = DP4A_INPUT_ROW * 4u;
+  if (rowBase >= pc.rows) {
+    return;
+  }
+  uint rCount = min(4u, pc.rows - rowBase);
+  uint laneId = gl_LocalInvocationID.x;
+  uint subRow = gl_LocalInvocationID.y;
+  uint outCol = (gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride) * 4u + subRow;
+  bool validCol = outCol < pc.outFeatures;
+
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+  float acc2 = 0.0;
+  float acc3 = 0.0;
+#ifdef FUSED_GATE_UP
+  float accUp0 = 0.0;
+#endif
+
+  if (validCol) {
+    uint numBlocks = pc.inFeatures >> 8u;
+    uint rowWeightWords = numBlocks * 36u;
+    uint wRowWord = (DP4A_W_BASE >> 2u) + outCol * rowWeightWords;
+#ifdef FUSED_GATE_UP
+    uint wUpRowWord = (DP4A_WUP_BASE >> 2u) + outCol * rowWeightWords;
+#endif
+    uint subPair = laneId >> 3u;
+    uint lWord = laneId & 7u;
+    uint qOff = 4u + (subPair << 3u) + lWord;
+    uint xRowWords = (pc.inFeatures >> 5u) * 10u;
+    uint xBase0 = DP4A_X_BASE + rowBase * xRowWords;
+
+    if (rCount == 1u) {
+      for (uint b = 0u; b < numBlocks; ++b) {
+        uint xBlkLo = xBase0 + (b * 8u + subPair * 2u) * 10u;
+        uint xBlkHi = xBlkLo + 10u;
+        float dxLo = uintBitsToFloat(xQ8[xBlkLo]);
+        int xLo = int(xQ8[xBlkLo + 2u + lWord]);
+        float dxHi = uintBitsToFloat(xQ8[xBlkHi]);
+        int xHi = int(xQ8[xBlkHi + 2u + lWord]);
+        float sxLo = (lWord == 0u) ? uintBitsToFloat(xQ8[xBlkLo + 1u]) : 0.0;
+        float sxHi = (lWord == 0u) ? uintBitsToFloat(xQ8[xBlkHi + 1u]) : 0.0;
+
+        uint bWord = wRowWord + b * 36u;
+        vec2 dm = unpackHalf2x16(wU32[bWord]);
+        uint sc1, m1Raw, sc2, m2Raw;
+        decodeScaleMinK4(wU32[bWord + 1u], wU32[bWord + 2u], wU32[bWord + 3u],
+                         subPair, sc1, m1Raw, sc2, m2Raw);
+        uint qWord = wU32[bWord + qOff];
+        int qLo = int(qWord & 0x0F0F0F0Fu);
+        int qHi = int((qWord >> 4u) & 0x0F0F0F0Fu);
+        acc0 += (dm.x * float(sc1) * dxLo) * float(dotPacked4x8EXT(qLo, xLo))
+              + (dm.x * float(sc2) * dxHi) * float(dotPacked4x8EXT(qHi, xHi));
+        if (lWord == 0u) {
+          acc0 -= dm.y * (float(m1Raw) * sxLo + float(m2Raw) * sxHi);
+        }
+
+#ifdef FUSED_GATE_UP
+        uint uWord = wUpRowWord + b * 36u;
+        vec2 dmU = unpackHalf2x16(wUpU32[uWord]);
+        uint sc1U, m1U, sc2U, m2U;
+        decodeScaleMinK4(wUpU32[uWord + 1u], wUpU32[uWord + 2u], wUpU32[uWord + 3u],
+                         subPair, sc1U, m1U, sc2U, m2U);
+        uint qWordU = wUpU32[uWord + qOff];
+        int qLoU = int(qWordU & 0x0F0F0F0Fu);
+        int qHiU = int((qWordU >> 4u) & 0x0F0F0F0Fu);
+        accUp0 += (dmU.x * float(sc1U) * dxLo) * float(dotPacked4x8EXT(qLoU, xLo))
+                + (dmU.x * float(sc2U) * dxHi) * float(dotPacked4x8EXT(qHiU, xHi));
+        if (lWord == 0u) {
+          accUp0 -= dmU.y * (float(m1U) * sxLo + float(m2U) * sxHi);
+        }
+#endif
+      }
+    } else {
+      for (uint b = 0u; b < numBlocks; ++b) {
+        uint bWord = wRowWord + b * 36u;
+        vec2 dm = unpackHalf2x16(wU32[bWord]);
+        uint sc1, m1Raw, sc2, m2Raw;
+        decodeScaleMinK4(wU32[bWord + 1u], wU32[bWord + 2u], wU32[bWord + 3u],
+                         subPair, sc1, m1Raw, sc2, m2Raw);
+        float d1 = dm.x * float(sc1);
+        float m1 = dm.y * float(m1Raw);
+        float d2 = dm.x * float(sc2);
+        float m2 = dm.y * float(m2Raw);
+        uint qWord = wU32[bWord + qOff];
+        int qLo = int(qWord & 0x0F0F0F0Fu);
+        int qHi = int((qWord >> 4u) & 0x0F0F0F0Fu);
+
+        uint blkOff = (b * 8u + subPair * 2u) * 10u;
+        uint xBlk0 = xBase0 + blkOff;
+        acc0 += (d1 * uintBitsToFloat(xQ8[xBlk0])) * float(dotPacked4x8EXT(qLo, int(xQ8[xBlk0 + 2u + lWord])))
+              + (d2 * uintBitsToFloat(xQ8[xBlk0 + 10u])) * float(dotPacked4x8EXT(qHi, int(xQ8[xBlk0 + 12u + lWord])));
+        if (lWord == 0u) {
+          acc0 -= m1 * uintBitsToFloat(xQ8[xBlk0 + 1u]) + m2 * uintBitsToFloat(xQ8[xBlk0 + 11u]);
+        }
+        if (rCount > 1u) {
+          uint xBlk1 = xBlk0 + xRowWords;
+          acc1 += (d1 * uintBitsToFloat(xQ8[xBlk1])) * float(dotPacked4x8EXT(qLo, int(xQ8[xBlk1 + 2u + lWord])))
+                + (d2 * uintBitsToFloat(xQ8[xBlk1 + 10u])) * float(dotPacked4x8EXT(qHi, int(xQ8[xBlk1 + 12u + lWord])));
+          if (lWord == 0u) {
+            acc1 -= m1 * uintBitsToFloat(xQ8[xBlk1 + 1u]) + m2 * uintBitsToFloat(xQ8[xBlk1 + 11u]);
+          }
+        }
+        if (rCount > 2u) {
+          uint xBlk2 = xBlk0 + xRowWords * 2u;
+          acc2 += (d1 * uintBitsToFloat(xQ8[xBlk2])) * float(dotPacked4x8EXT(qLo, int(xQ8[xBlk2 + 2u + lWord])))
+                + (d2 * uintBitsToFloat(xQ8[xBlk2 + 10u])) * float(dotPacked4x8EXT(qHi, int(xQ8[xBlk2 + 12u + lWord])));
+          if (lWord == 0u) {
+            acc2 -= m1 * uintBitsToFloat(xQ8[xBlk2 + 1u]) + m2 * uintBitsToFloat(xQ8[xBlk2 + 11u]);
+          }
+        }
+        if (rCount > 3u) {
+          uint xBlk3 = xBlk0 + xRowWords * 3u;
+          acc3 += (d1 * uintBitsToFloat(xQ8[xBlk3])) * float(dotPacked4x8EXT(qLo, int(xQ8[xBlk3 + 2u + lWord])))
+                + (d2 * uintBitsToFloat(xQ8[xBlk3 + 10u])) * float(dotPacked4x8EXT(qHi, int(xQ8[xBlk3 + 12u + lWord])));
+          if (lWord == 0u) {
+            acc3 -= m1 * uintBitsToFloat(xQ8[xBlk3 + 1u]) + m2 * uintBitsToFloat(xQ8[xBlk3 + 11u]);
+          }
+        }
+      }
+    }
+  }
+
+#ifdef FUSED_GATE_UP
+  reduceAndStore(subRow, laneId, validCol, rowBase + 0u, outCol, acc0, accUp0);
+#else
+  reduceAndStore(subRow, laneId, validCol, rowBase + 0u, outCol, acc0);
+  if (rCount > 1u) {
+    reduceAndStore(subRow, laneId, validCol, rowBase + 1u, outCol, acc1);
+  }
+  if (rCount > 2u) {
+    reduceAndStore(subRow, laneId, validCol, rowBase + 2u, outCol, acc2);
+  }
+  if (rCount > 3u) {
+    reduceAndStore(subRow, laneId, validCol, rowBase + 3u, outCol, acc3);
+  }
+#endif
+}
