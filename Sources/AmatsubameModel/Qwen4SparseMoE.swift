@@ -373,13 +373,10 @@ public struct Qwen4SparseMoE: Sendable {
     let sGateScalarShape = try TensorShape([seqLen, 1])
     let sGateRaw = try backend.allocateTensor(shape: sGateScalarShape)
     defer { backend.release(sGateRaw.buffer) }
-    let sGateSig = try backend.allocateTensor(shape: sGateScalarShape)
-    defer { backend.release(sGateSig.buffer) }
     try backend.linear(input: hiddenStates, weight: sharedExpertGate, output: sGateRaw)
-    try backend.sigmoid(input: sGateRaw, output: sGateSig)
 
     let accumView = try backend.allocateTensor(shape: hiddenStates.shape)
-    try backend.scaleRows(src: sOut, rowWeights: sGateSig, dst: accumView)
+    try backend.sigmoidScaleRows(src: sOut, rowLogits: sGateRaw, dst: accumView)
 
     // GPU 上で Softmax + Top-K + 重み正規化を完結し、ハイブリッド CPU フォールバック有効時は
     // hiddenStates（8 KB/トークン）も同じ 1 回の GPU フラッシュで同時取得して追加フラッシュをゼロにする。

@@ -1,5 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 
 // GGML Q8_0（32 要素 = 34 バイト）小 outFeatures（<= 512）Decode（rows == 1）向け高占有率カーネル。
 // 1 Workgroup（128 スレッド = 4 ワープ）で 1 出力列を並列リダクションすることで、
@@ -77,26 +78,57 @@ void main() {
   if ((wRowBase & 3u) == 0u && (numBlocks & 1u) == 0u) {
     uint wRowWord = wRowBase >> 2u;
     uint totalPairLanes = (numBlocks >> 1u) << 3u;
-    for (uint lane = tid; lane < totalPairLanes; lane += 128u) {
-      uint pairIdx = lane >> 3u;
-      uint qIdx = lane & 7u;
-      uint iBase = qIdx << 2u;
-      uint pairWord = wRowWord + pairIdx * 17u;
+    if (gl_SubgroupSize == 32u) {
+      uint warpLane = tid & 31u;
+      uint pairBaseLane = warpLane & ~7u;
+      uint nextLane = min(warpLane + 1u, pairBaseLane + 7u);
+      for (uint lane = tid; lane < totalPairLanes; lane += 128u) {
+        uint pairIdx = lane >> 3u;
+        uint qIdx = lane & 7u;
+        uint iBase = qIdx << 2u;
+        uint pairWord = wRowWord + pairIdx * 17u;
 
-      float d0 = unpackHalf2x16(wU32[pairWord]).x;
-      uint u0 = wU32[pairWord + qIdx];
-      uint u1 = wU32[pairWord + qIdx + 1u];
-      vec4 w0 = unpackI8x4((u0 >> 16u) | (u1 << 16u));
+        uint u0 = wU32[pairWord + qIdx];
+        uint w8 = wU32[pairWord + 8u];
+        uint u2 = wU32[pairWord + 9u + qIdx];
 
-      float d1 = unpackHalf2x16(wU32[pairWord + 8u] >> 16u).x;
-      vec4 w1 = unpackI8x4(wU32[pairWord + 9u + qIdx]);
+        float d0 = unpackHalf2x16(subgroupShuffle(u0, pairBaseLane)).x;
+        uint nextU0 = subgroupShuffle(u0, nextLane);
+        uint u1 = (qIdx == 7u) ? w8 : nextU0;
+        vec4 w0 = unpackI8x4((u0 >> 16u) | (u1 << 16u));
 
-      uint xOff0 = xBase0 + (pairIdx << 6u) + iBase;
-      vec4 x0 = vec4(xData[xOff0], xData[xOff0 + 1u], xData[xOff0 + 2u], xData[xOff0 + 3u]);
-      uint xOff1 = xOff0 + 32u;
-      vec4 x1 = vec4(xData[xOff1], xData[xOff1 + 1u], xData[xOff1 + 2u], xData[xOff1 + 3u]);
+        float d1 = unpackHalf2x16(w8 >> 16u).x;
+        vec4 w1 = unpackI8x4(u2);
 
-      acc += d0 * dot(x0, w0) + d1 * dot(x1, w1);
+        uint xOff0 = xBase0 + (pairIdx << 6u) + iBase;
+        vec4 x0 = vec4(xData[xOff0], xData[xOff0 + 1u], xData[xOff0 + 2u], xData[xOff0 + 3u]);
+        uint xOff1 = xOff0 + 32u;
+        vec4 x1 = vec4(xData[xOff1], xData[xOff1 + 1u], xData[xOff1 + 2u], xData[xOff1 + 3u]);
+
+        acc += d0 * dot(x0, w0) + d1 * dot(x1, w1);
+      }
+    } else {
+      for (uint lane = tid; lane < totalPairLanes; lane += 128u) {
+        uint pairIdx = lane >> 3u;
+        uint qIdx = lane & 7u;
+        uint iBase = qIdx << 2u;
+        uint pairWord = wRowWord + pairIdx * 17u;
+
+        float d0 = unpackHalf2x16(wU32[pairWord]).x;
+        uint u0 = wU32[pairWord + qIdx];
+        uint u1 = wU32[pairWord + qIdx + 1u];
+        vec4 w0 = unpackI8x4((u0 >> 16u) | (u1 << 16u));
+
+        float d1 = unpackHalf2x16(wU32[pairWord + 8u] >> 16u).x;
+        vec4 w1 = unpackI8x4(wU32[pairWord + 9u + qIdx]);
+
+        uint xOff0 = xBase0 + (pairIdx << 6u) + iBase;
+        vec4 x0 = vec4(xData[xOff0], xData[xOff0 + 1u], xData[xOff0 + 2u], xData[xOff0 + 3u]);
+        uint xOff1 = xOff0 + 32u;
+        vec4 x1 = vec4(xData[xOff1], xData[xOff1 + 1u], xData[xOff1 + 2u], xData[xOff1 + 3u]);
+
+        acc += d0 * dot(x0, w0) + d1 * dot(x1, w1);
+      }
     }
   } else {
     uint totalLanes = numBlocks << 3u;

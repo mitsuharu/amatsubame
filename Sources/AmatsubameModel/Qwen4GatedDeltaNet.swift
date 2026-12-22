@@ -566,17 +566,6 @@ public struct Qwen4GatedDeltaNet: Sendable {
     defer { backend.release(coreView.buffer) }
 
     // 4. Qwen4RMSNormGated（weightOffset = 0.0）* gate_act(z) -> out_proj
-    let normedView = try backend.allocateTensor(shape: normShape)
-    defer { backend.release(normedView.buffer) }
-    try backend.rmsNorm(
-      input: coreView,
-      weight: normWeight,
-      eps: rmsNormEps,
-      weightOffset: 0.0,
-      groupSize: nil,
-      output: normedView
-    )
-
     let zReshaped = try TensorView(
       buffer: zView.buffer,
       shape: normShape,
@@ -586,13 +575,30 @@ public struct Qwen4GatedDeltaNet: Sendable {
     let gatedView = try backend.allocateTensor(shape: normShape)
     defer { backend.release(gatedView.buffer) }
     if outputGateType == "sigmoid" {
+      let normedView = try backend.allocateTensor(shape: normShape)
+      defer { backend.release(normedView.buffer) }
+      try backend.rmsNorm(
+        input: coreView,
+        weight: normWeight,
+        eps: rmsNormEps,
+        weightOffset: 0.0,
+        groupSize: nil,
+        output: normedView
+      )
       let zActView = try backend.allocateTensor(shape: normShape)
       defer { backend.release(zActView.buffer) }
       try backend.sigmoid(input: zReshaped, output: zActView)
       try backend.elementwiseMul(lhs: normedView, rhs: zActView, output: gatedView)
     } else {
-      // silu(z) * normed を 1 パス融合（層あたり 1 ディスパッチ・1 フルバリア削減）
-      try backend.siluMul(gate: zReshaped, up: normedView, output: gatedView)
+      // RMSNorm(core) * SiLU(z) を 1 パス融合（層あたり 1 ディスパッチ・1 バリア・中間バッファを削減）
+      try backend.rmsNormSiLUMul(
+        input: coreView,
+        weight: normWeight,
+        gate: zReshaped,
+        eps: rmsNormEps,
+        weightOffset: 0.0,
+        output: gatedView
+      )
     }
 
     let flatGated = try TensorView(

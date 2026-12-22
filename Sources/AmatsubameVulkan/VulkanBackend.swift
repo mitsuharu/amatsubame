@@ -704,17 +704,36 @@ import Foundation
       }
       if seqLen == 0 || numHeads == 0 { return }
 
-      let pos32 = positions.map { Int32($0) }
-      // .storage を使用してバッファプールと永続ステージングリングを経由し、RoPE 毎の GPU 同期フラッシュをゼロにする。
-      let posBuf = try allocate(bytes: pos32.count * MemoryLayout<Int32>.stride, usage: .storage)
-      defer { release(posBuf) }
-      try pos32.withUnsafeBytes { raw in
-        try upload(raw, to: posBuf, offset: 0)
+      var isContiguous = true
+      let posBase = Int32(positions[0])
+      for i in 1..<seqLen {
+        if positions[i] != positions[0] + i {
+          isContiguous = false
+          break
+        }
       }
 
       let xAlloc = try device.lookupAllocation(for: tensor.buffer)
-      let pAlloc = try device.lookupAllocation(for: posBuf)
       let yAlloc = try device.lookupAllocation(for: output.buffer)
+      let posBuf: DeviceBuffer?
+      let posVkBuf: VkBuffer
+      if isContiguous {
+        // 連番位置（Decode・通常 Prefill の 100%）は PushConstant で渡し、バッファ確保・転送をゼロにする。
+        posBuf = nil
+        posVkBuf = xAlloc.buffer
+      } else {
+        let pos32 = positions.map { Int32($0) }
+        let allocated = try allocate(
+          bytes: pos32.count * MemoryLayout<Int32>.stride, usage: .storage)
+        posBuf = allocated
+        try pos32.withUnsafeBytes { raw in
+          try upload(raw, to: allocated, offset: 0)
+        }
+        posVkBuf = try device.lookupAllocation(for: allocated).buffer
+      }
+      defer {
+        if let posBuf { release(posBuf) }
+      }
 
       struct RoPEPC {
         let seqLen: UInt32
@@ -724,6 +743,8 @@ import Foundation
         let xOffset: UInt32
         let yOffset: UInt32
         let logRopeTheta: Float
+        let posBase: Int32
+        let useContiguousPos: UInt32
       }
       let pipe = try pipelines.pipeline(
         named: "partial_rope",
@@ -737,11 +758,13 @@ import Foundation
         rotaryDim: UInt32(rotaryDim),
         xOffset: UInt32(tensor.byteOffset / 4),
         yOffset: UInt32(output.byteOffset / 4),
-        logRopeTheta: Float(log(ropeTheta))
+        logRopeTheta: Float(log(ropeTheta)),
+        posBase: posBase,
+        useContiguousPos: isContiguous ? 1 : 0
       )
       let groupsX = UInt32((headDim + 63) / 64)
       try pipe.dispatch(
-        buffers: [xAlloc.buffer, pAlloc.buffer, yAlloc.buffer],
+        buffers: [xAlloc.buffer, posVkBuf, yAlloc.buffer],
         pushConstants: pc,
         groupCountX: groupsX,
         groupCountY: UInt32(numHeads),
@@ -946,6 +969,24 @@ import Foundation
       injectionWeights: TensorView,
       output: TensorView
     ) throws {
+      try hyperConnectionStreamInject(
+        residual: residual,
+        blockOutput: blockOutput,
+        injectionWeights: injectionWeights,
+        preScale: 1.0,
+        postScale: 0.0,
+        output: output
+      )
+    }
+
+    public func hyperConnectionStreamInject(
+      residual: TensorView,
+      blockOutput: TensorView,
+      injectionWeights: TensorView,
+      preScale: Float,
+      postScale: Float,
+      output: TensorView
+    ) throws {
       try requireMatchingFloat32(residual, output, operation: "hyperConnectionStreamInject")
       try requireFloat32(blockOutput, operation: "hyperConnectionStreamInject.block")
       try requireFloat32(injectionWeights, operation: "hyperConnectionStreamInject.weights")
@@ -968,6 +1009,8 @@ import Foundation
         let blockOffset: UInt32
         let weightOffset: UInt32
         let outOffset: UInt32
+        let preScale: Float
+        let postScale: Float
       }
       let pipe = try pipelines.pipeline(
         named: "hc_stream_inject",
@@ -981,7 +1024,9 @@ import Foundation
         resOffset: UInt32(residual.byteOffset / 4),
         blockOffset: UInt32(blockOutput.byteOffset / 4),
         weightOffset: UInt32(injectionWeights.byteOffset / 4),
-        outOffset: UInt32(output.byteOffset / 4)
+        outOffset: UInt32(output.byteOffset / 4),
+        preScale: preScale,
+        postScale: postScale
       )
       try pipe.dispatch(
         buffers: [rAlloc.buffer, bAlloc.buffer, wAlloc.buffer, oAlloc.buffer],
@@ -1131,6 +1176,7 @@ import Foundation
         ],
         pushConstants: pc,
         groupCountX: UInt32(numVHeads),
+        groupCountY: UInt32((headVDim + 31) / 32),
         writeBindingMask: (1 << 5) | (1 << 6)
       )
     }
@@ -1451,6 +1497,105 @@ import Foundation
         pushConstants: pc,
         groupCountX: UInt32((rowWidth + 255) / 256),
         groupCountY: UInt32(numRows),
+        writeBindingMask: (1 << 3)
+      )
+    }
+
+    public func sigmoidScaleRows(
+      src: TensorView,
+      rowLogits: TensorView,
+      dst: TensorView
+    ) throws {
+      try requireMatchingFloat32(src, dst, operation: "sigmoidScaleRows.tensor")
+      try requireFloat32(rowLogits, operation: "sigmoidScaleRows.logits")
+      let numRows = src.shape.dimensions[0]
+      let rowWidth = src.shape.dimensions[src.shape.rank - 1]
+      if numRows == 0 || rowWidth == 0 { return }
+
+      let srcAlloc = try device.lookupAllocation(for: src.buffer)
+      let wAlloc = try device.lookupAllocation(for: rowLogits.buffer)
+      let dstAlloc = try device.lookupAllocation(for: dst.buffer)
+
+      struct GatherScatterPC {
+        let numRows: UInt32
+        let rowWidth: UInt32
+        let op: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "gather_scatter_rows",
+        bindingCount: 4,
+        pushConstantSize: MemoryLayout<GatherScatterPC>.size
+      )
+      let pc = GatherScatterPC(numRows: UInt32(numRows), rowWidth: UInt32(rowWidth), op: 3)
+      try pipe.dispatch(
+        buffers: [srcAlloc.buffer, srcAlloc.buffer, wAlloc.buffer, dstAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32((rowWidth + 255) / 256),
+        groupCountY: UInt32(numRows),
+        writeBindingMask: (1 << 3)
+      )
+    }
+
+    public func rmsNormSiLUMul(
+      input: TensorView,
+      weight: TensorView,
+      gate: TensorView,
+      eps: Float,
+      weightOffset: Float,
+      output: TensorView
+    ) throws {
+      try requireMatchingFloat32(input, output, operation: "rmsNormSiLUMul")
+      try requireMatchingFloat32(input, gate, operation: "rmsNormSiLUMul.gate")
+      guard !input.shape.dimensions.isEmpty else { return }
+      let rowWidth = input.shape.dimensions[input.shape.rank - 1]
+      let numRows = input.shape.elementCount / max(rowWidth, 1)
+      if numRows == 0 || rowWidth == 0 { return }
+
+      let wDtypeMode: UInt32
+      switch weight.dtype {
+      case .float32: wDtypeMode = 0
+      case .bfloat16: wDtypeMode = 1
+      case .float16: wDtypeMode = 2
+      default:
+        throw BackendError.unsupportedDType(operation: "rmsNormSiLUMul.weight", dtype: weight.dtype)
+      }
+
+      let xAlloc = try device.lookupAllocation(for: input.buffer)
+      let wAlloc = try device.lookupAllocation(for: weight.buffer)
+      let zAlloc = try device.lookupAllocation(for: gate.buffer)
+      let yAlloc = try device.lookupAllocation(for: output.buffer)
+
+      struct GDNNormSiLUPC {
+        let numRows: UInt32
+        let rowWidth: UInt32
+        let xOffset: UInt32
+        let wByteOffset: UInt32
+        let zOffset: UInt32
+        let yOffset: UInt32
+        let wDtypeMode: UInt32
+        let eps: Float
+        let weightOffset: Float
+      }
+      let pipe = try pipelines.pipeline(
+        named: "gdn_rmsnorm_silu_mul",
+        bindingCount: 4,
+        pushConstantSize: MemoryLayout<GDNNormSiLUPC>.size
+      )
+      let pc = GDNNormSiLUPC(
+        numRows: UInt32(numRows),
+        rowWidth: UInt32(rowWidth),
+        xOffset: UInt32(input.byteOffset / 4),
+        wByteOffset: UInt32(weight.byteOffset),
+        zOffset: UInt32(gate.byteOffset / 4),
+        yOffset: UInt32(output.byteOffset / 4),
+        wDtypeMode: wDtypeMode,
+        eps: eps,
+        weightOffset: weightOffset
+      )
+      try pipe.dispatch(
+        buffers: [xAlloc.buffer, wAlloc.buffer, zAlloc.buffer, yAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32(numRows),
         writeBindingMask: (1 << 3)
       )
     }

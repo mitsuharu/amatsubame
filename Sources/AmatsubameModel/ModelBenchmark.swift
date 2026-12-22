@@ -155,13 +155,14 @@ public enum ModelBenchmark {
       throw ModelError.invalidSamplingParameter("Benchmark promptTokens must not be empty.")
     }
 
-    // ウォームアップ（SPIR-V パイプライン生成・キャッシュ初期化を本計測から分離）
+    // ウォームアップ（Prefill + Decode 双方の SPIR-V パイプライン生成・キャッシュ初期化を本計測から分離）
     for _ in 0..<config.warmupRuns {
       var warmupCache: Qwen4Cache? = model.makeCache(
         kvPrecision: config.kvPrecision,
         kvPageSize: config.kvPageSize
       )
       _ = try model.forwardLastTokenLogits(inputIds: config.promptTokens, cache: &warmupCache)
+      _ = try model.forwardLastTokenLogits(inputIds: [config.promptTokens[0]], cache: &warmupCache)
     }
 
     var cache: Qwen4Cache?
