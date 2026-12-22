@@ -153,6 +153,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     // RAW / WAW / WAR ハザード追跡により、互いに独立なディスパッチ間の不要な GPU パイプライン停止を省く。
     private var dirtyReadBuffers: Set<UInt> = []
     private var dirtyWriteBuffers: Set<UInt> = []
+    // バッチ内に未同期の vkCmdCopyBuffer 書き込みがあるかを追跡する。
+    // Blackwell（RTX 5060 Ti）等では Copy Engine からの転送と Compute Shader を確実に同期するため
+    // Transfer 介在時のみ ALL_COMMANDS + MEMORY_WRITE/READ バリアを発行し、純粋 Compute 間は軽量バリアを保つ。
+    private var hasPendingTransferWrite: Bool = false
 
     // 永続マップ済み（Persistently Mapped）転送用ステージングバッファ（queueLock 保護下）。
     private var uploadStagingBuffer: VkBuffer?
@@ -780,9 +784,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         }
         let dstKey = UInt(bitPattern: alloc.buffer)
         if dirtyWriteBuffers.contains(dstKey) || dirtyReadBuffers.contains(dstKey) {
-          insertFullPipelineBarrier(cmd: batchCommandBuffer)
+          insertFullPipelineBarrier(cmd: batchCommandBuffer, includeTransfer: true)
           dirtyReadBuffers.removeAll(keepingCapacity: true)
           dirtyWriteBuffers.removeAll(keepingCapacity: true)
+          hasPendingTransferWrite = false
         }
         var region = VkBufferCopy(
           srcOffset: VkDeviceSize(startOffset),
@@ -791,6 +796,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         )
         vkCmdCopyBuffer(batchCommandBuffer, stagingBuf, alloc.buffer, 1, &region)
         dirtyWriteBuffers.insert(dstKey)
+        hasPendingTransferWrite = true
         slotTouchedBuffers[activeBatchSlot].insert(dstKey)
         uploadStagingCursor = ((uploadStagingCursor + 15) & ~15) + data.count
         batchCommandCount += 1
@@ -854,9 +860,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         try ensureBatchOpenLocked()
         let srcKey = UInt(bitPattern: alloc.buffer)
         if dirtyWriteBuffers.contains(srcKey) {
-          insertFullPipelineBarrier(cmd: batchCommandBuffer)
+          insertFullPipelineBarrier(cmd: batchCommandBuffer, includeTransfer: true)
           dirtyReadBuffers.removeAll(keepingCapacity: true)
           dirtyWriteBuffers.removeAll(keepingCapacity: true)
+          hasPendingTransferWrite = false
         }
         var region = VkBufferCopy(
           srcOffset: VkDeviceSize(offset),
@@ -905,9 +912,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       let key1 = UInt(bitPattern: alloc1.buffer)
       let key2 = UInt(bitPattern: alloc2.buffer)
       if dirtyWriteBuffers.contains(key1) || dirtyWriteBuffers.contains(key2) {
-        insertFullPipelineBarrier(cmd: batchCommandBuffer)
+        insertFullPipelineBarrier(cmd: batchCommandBuffer, includeTransfer: true)
         dirtyReadBuffers.removeAll(keepingCapacity: true)
         dirtyWriteBuffers.removeAll(keepingCapacity: true)
+        hasPendingTransferWrite = false
       }
       if firstDest.count > 0 {
         var r1 = VkBufferCopy(
@@ -958,24 +966,32 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
     // MARK: - バッチコマンド記録・フラッシュ（queueLock 保護）
 
-    private func insertFullPipelineBarrier(cmd: VkCommandBuffer) {
+    private func insertFullPipelineBarrier(cmd: VkCommandBuffer, includeTransfer: Bool = false) {
       var barrier = VkMemoryBarrier()
       barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER
-      barrier.srcAccessMask = VkAccessFlags(
-        VK_ACCESS_SHADER_WRITE_BIT.rawValue | VK_ACCESS_TRANSFER_WRITE_BIT.rawValue
-      )
-      barrier.dstAccessMask = VkAccessFlags(
-        VK_ACCESS_SHADER_READ_BIT.rawValue | VK_ACCESS_SHADER_WRITE_BIT.rawValue
-          | VK_ACCESS_TRANSFER_READ_BIT.rawValue | VK_ACCESS_TRANSFER_WRITE_BIT.rawValue
-      )
+      let srcStage: VkPipelineStageFlags
+      let dstStage: VkPipelineStageFlags
+      if includeTransfer {
+        // vkCmdCopyBuffer（Transfer/Copy Engine）と Compute Shader 間のメモリ可視性を
+        // Blackwell 等の実機ドライバでも取りこぼさないよう ALL_COMMANDS + MEMORY バリアで確実に同期する。
+        barrier.srcAccessMask = VkAccessFlags(VK_ACCESS_MEMORY_WRITE_BIT.rawValue)
+        barrier.dstAccessMask = VkAccessFlags(
+          VK_ACCESS_MEMORY_READ_BIT.rawValue | VK_ACCESS_MEMORY_WRITE_BIT.rawValue
+        )
+        srcStage = VkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT.rawValue)
+        dstStage = VkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT.rawValue)
+      } else {
+        barrier.srcAccessMask = VkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT.rawValue)
+        barrier.dstAccessMask = VkAccessFlags(
+          VK_ACCESS_SHADER_READ_BIT.rawValue | VK_ACCESS_SHADER_WRITE_BIT.rawValue
+        )
+        srcStage = VkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT.rawValue)
+        dstStage = VkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT.rawValue)
+      }
       vkCmdPipelineBarrier(
         cmd,
-        VkPipelineStageFlags(
-          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT.rawValue | VK_PIPELINE_STAGE_TRANSFER_BIT.rawValue
-        ),
-        VkPipelineStageFlags(
-          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT.rawValue | VK_PIPELINE_STAGE_TRANSFER_BIT.rawValue
-        ),
+        srcStage,
+        dstStage,
         0,
         1,
         &barrier,
@@ -1060,6 +1076,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       uploadStagingCursor = 0
       dirtyReadBuffers.removeAll(keepingCapacity: true)
       dirtyWriteBuffers.removeAll(keepingCapacity: true)
+      hasPendingTransferWrite = false
       if let qp = timestampQueryPool {
         slotTimingEntries[activeBatchSlot].removeAll(keepingCapacity: true)
         vkCmdResetQueryPool(
@@ -1067,7 +1084,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       }
       // 前スロットが GPU で飛行中の場合、先頭にバリアを置いてサブミッション間 RAW/WAW 整合性を保証する。
       if slotInFlight[1 - activeBatchSlot] {
-        insertFullPipelineBarrier(cmd: cmd)
+        insertFullPipelineBarrier(cmd: cmd, includeTransfer: true)
       }
     }
 
@@ -1081,6 +1098,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       uploadStagingCursor = 0
       dirtyReadBuffers.removeAll(keepingCapacity: true)
       dirtyWriteBuffers.removeAll(keepingCapacity: true)
+      hasPendingTransferWrite = false
       guard endRes == VK_SUCCESS else {
         throw VulkanError.vkCallFailed(function: "vkEndCommandBuffer", code: endRes.rawValue)
       }
@@ -1177,9 +1195,11 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         }
       }
       if needsBarrier {
-        insertFullPipelineBarrier(cmd: batchCommandBuffer)
+        insertFullPipelineBarrier(
+          cmd: batchCommandBuffer, includeTransfer: hasPendingTransferWrite)
         dirtyReadBuffers.removeAll(keepingCapacity: true)
         dirtyWriteBuffers.removeAll(keepingCapacity: true)
+        hasPendingTransferWrite = false
       }
 
       var timingQueryEnd: UInt32? = nil

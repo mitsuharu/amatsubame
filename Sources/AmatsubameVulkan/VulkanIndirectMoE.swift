@@ -122,6 +122,74 @@ import AmatsubameCore
       }
     }
 
+    private func coopMatMoEKQuantBaseName(
+      for format: QuantFormat,
+      inFeatures: Int,
+      byteOffset: Int,
+      expertStride: Int
+    ) -> String? {
+      guard device.cooperativeMatrixF16F32Tile16Enabled,
+        device.capabilities.subgroupSize == 32,
+        inFeatures >= 256, inFeatures.isMultiple(of: 256)
+      else { return nil }
+      switch format {
+      case .ggmlQ4K:
+        guard byteOffset.isMultiple(of: 4), expertStride.isMultiple(of: 4) else { return nil }
+        return "linear_q4_k_moe"
+      case .ggmlQ5K:
+        guard byteOffset.isMultiple(of: 4), expertStride.isMultiple(of: 4) else { return nil }
+        return "linear_q5_k_moe"
+      case .ggmlQ6K:
+        return "linear_q6_k_moe"
+      case .ggmlIQ4XS:
+        guard byteOffset.isMultiple(of: 4), expertStride.isMultiple(of: 4) else { return nil }
+        return "linear_iq4_xs_moe"
+      default:
+        return nil
+      }
+    }
+
+    private func groupMoETiles16(
+      topkPacked: DeviceBuffer,
+      seqLen: Int,
+      topK: Int,
+      numExperts: Int
+    ) throws -> (tilesBuf: DeviceBuffer, maxTiles: Int) {
+      let totalSlots = seqLen * topK
+      // 各アクティブ Expert が最大 1 回の端数タイル（+15/16）しか生まないため、
+      // 総タイル数は数学的に min(totalSlots, floor((totalSlots + 15 * numExperts) / 16)) を超えない。
+      let maxTiles = min(totalSlots, (totalSlots + 15 * numExperts) / 16)
+      let tilesBuf = try device.allocateBuffer(bytes: (maxTiles + 1) * 80, usage: .storage)
+      do {
+        let packedAlloc = try device.lookupAllocation(for: topkPacked)
+        let tilesAlloc = try device.lookupAllocation(for: tilesBuf)
+        struct GroupPC {
+          let seqLen: UInt32
+          let topK: UInt32
+          let numExperts: UInt32
+        }
+        let pipe = try pipelines.pipeline(
+          named: "moe_group_tiles_16",
+          bindingCount: 2,
+          pushConstantSize: MemoryLayout<GroupPC>.size
+        )
+        try pipe.dispatch(
+          buffers: [packedAlloc.buffer, tilesAlloc.buffer],
+          pushConstants: GroupPC(
+            seqLen: UInt32(seqLen),
+            topK: UInt32(topK),
+            numExperts: UInt32(numExperts)
+          ),
+          groupCountX: 1,
+          writeBindingMask: (1 << 1)
+        )
+        return (tilesBuf, maxTiles)
+      } catch {
+        device.releaseBuffer(tilesBuf)
+        throw error
+      }
+    }
+
     private func groupMoETiles(
       topkPacked: DeviceBuffer,
       seqLen: Int,
@@ -189,6 +257,41 @@ import AmatsubameCore
       let kernel = try dispatcher.selectLinearKernel(
         rows: 1, outFeatures: w.outFeatures, inFeatures: w.inFeatures, format: w.quantFormat,
         byteOffset: w.byteOffset)
+      // Prefill（seqLen >= 16）では最大 16 行/Expert の CoopMat 16x64x32 K-Quant カーネルで
+      // 重み展開を最大 16 行共有し、quantize_q8_1 ディスパッチ・バリアも排除する。
+      if seqLen >= 16, matrix.count <= 256, totalSlots <= 2048,
+        let coopBase = coopMatMoEKQuantBaseName(
+          for: w.quantFormat, inFeatures: w.inFeatures,
+          byteOffset: w.byteOffset, expertStride: matrix.stride)
+      {
+        let (tilesBuf, maxTiles) = try groupMoETiles16(
+          topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: matrix.count)
+        defer { device.releaseBuffer(tilesBuf) }
+        struct CoopPC {
+          let outFeatures, inFeatures, xOffset, wByteOffset: UInt32
+          let yOffset, expertStride, inputFlags: UInt32
+        }
+        let flags: UInt32 = UInt32(topK) | (perSlotInput ? 0x8000_0000 : 0)
+        let pc = CoopPC(
+          outFeatures: UInt32(w.outFeatures), inFeatures: UInt32(w.inFeatures),
+          xOffset: UInt32(input.byteOffset / 4), wByteOffset: UInt32(w.byteOffset),
+          yOffset: UInt32(output.byteOffset / 4), expertStride: UInt32(matrix.stride),
+          inputFlags: flags)
+        let pipe = try pipelines.pipeline(
+          named: coopBase + "_coopmat", bindingCount: 4,
+          pushConstantSize: MemoryLayout<CoopPC>.size)
+        let buffers = try [input.buffer, w.buffer, output.buffer, tilesBuf].map {
+          try device.lookupAllocation(for: $0).buffer
+        }
+        try pipe.dispatch(
+          buffers: buffers, pushConstants: pc,
+          groupCountX: UInt32((w.outFeatures + 63) / 64),
+          groupCountY: 1,
+          groupCountZ: UInt32(maxTiles),
+          writeBindingMask: 4)
+        dispatcher.recordDispatch(kernel)
+        return
+      }
       if let dp4aBase = dp4aLinearKernelName(
         for: kernel, rows: 1, outFeatures: w.outFeatures, inFeatures: w.inFeatures,
         byteOffset: w.byteOffset, expertStride: matrix.stride, isIndirect: true)
@@ -300,6 +403,44 @@ import AmatsubameCore
       let gKernel = try dispatcher.selectLinearKernel(
         rows: 1, outFeatures: gw.outFeatures, inFeatures: gw.inFeatures, format: gw.quantFormat,
         byteOffset: gw.byteOffset)
+      if seqLen >= 16, gate.count <= 256, totalSlots <= 2048,
+        gw.quantFormat == uw.quantFormat,
+        let coopBase = coopMatMoEKQuantBaseName(
+          for: gw.quantFormat, inFeatures: gw.inFeatures,
+          byteOffset: gw.byteOffset, expertStride: gate.stride),
+        coopMatMoEKQuantBaseName(
+          for: uw.quantFormat, inFeatures: uw.inFeatures,
+          byteOffset: uw.byteOffset, expertStride: up.stride) != nil
+      {
+        let (tilesBuf, maxTiles) = try groupMoETiles16(
+          topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: gate.count)
+        defer { device.releaseBuffer(tilesBuf) }
+        struct CoopFusedPC {
+          let outFeatures, inFeatures, xOffset, wByteOffset: UInt32
+          let yOffset, expertStride, inputFlags: UInt32
+          let upByteOffset, upExpertStride: UInt32
+        }
+        let pc = CoopFusedPC(
+          outFeatures: UInt32(gw.outFeatures), inFeatures: UInt32(gw.inFeatures),
+          xOffset: UInt32(input.byteOffset / 4), wByteOffset: UInt32(gw.byteOffset),
+          yOffset: UInt32(output.byteOffset / 4), expertStride: UInt32(gate.stride),
+          inputFlags: UInt32(topK),
+          upByteOffset: UInt32(uw.byteOffset), upExpertStride: UInt32(up.stride))
+        let pipe = try pipelines.pipeline(
+          named: coopBase + "_gate_up_coopmat", bindingCount: 5,
+          pushConstantSize: MemoryLayout<CoopFusedPC>.size)
+        let buffers = try [input.buffer, gw.buffer, output.buffer, tilesBuf, uw.buffer].map {
+          try device.lookupAllocation(for: $0).buffer
+        }
+        try pipe.dispatch(
+          buffers: buffers, pushConstants: pc,
+          groupCountX: UInt32((gw.outFeatures + 63) / 64),
+          groupCountY: 1,
+          groupCountZ: UInt32(maxTiles),
+          writeBindingMask: 4)
+        dispatcher.recordDispatch(gKernel)
+        return
+      }
       if gw.quantFormat == uw.quantFormat,
         let dp4aBase = dp4aLinearKernelName(
           for: gKernel, rows: 1, outFeatures: gw.outFeatures, inFeatures: gw.inFeatures,
