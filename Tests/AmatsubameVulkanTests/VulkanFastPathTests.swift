@@ -830,4 +830,201 @@ struct VulkanFastPathTests {
       #expect((stats[.baselineHalf] ?? 0) >= 2)
     }
   }
+
+  @Test(
+    "PR #71 Decode kernels (fused HC Up+SigmoidMulMean, 2-col Q8_0 vec4, and 2-stage parallel argmaxRows) match CPUBackend on aligned and boundary shapes"
+  )
+  func decodeFusedHC2ColQ80AndParallelArgmaxParity() throws {
+    guard ProcessInfo.processInfo.environment["AMATSUBAME_RUN_VULKAN_TESTS"] == "1" else {
+      return
+    }
+    let cpu = CPUBackend()
+    let gpu = try VulkanBackend()
+
+    // 1. 融合 HC Up + SigmoidMulMean (Q8_0): Qwen4-35B-A3B 標準形状 (in=256, hc=4)・MTP (seq=3)・
+    //    非4倍数 hiddenSize・一般 inFeatures (128)・非16バイト整列 byteOffset フォールバックを網羅検証。
+    struct HCCase {
+      let seqLen: Int
+      let hcCount: Int
+      let hiddenSize: Int
+      let inFeatures: Int
+      let xByteOffset: Int
+      let wByteOffset: Int
+    }
+    let hcCases: [HCCase] = [
+      HCCase(
+        seqLen: 1, hcCount: 4, hiddenSize: 64, inFeatures: 256, xByteOffset: 0, wByteOffset: 0),
+      HCCase(
+        seqLen: 3, hcCount: 4, hiddenSize: 67, inFeatures: 256, xByteOffset: 16, wByteOffset: 4),
+      HCCase(
+        seqLen: 2, hcCount: 4, hiddenSize: 32, inFeatures: 128, xByteOffset: 0, wByteOffset: 0),
+      HCCase(
+        seqLen: 1, hcCount: 4, hiddenSize: 40, inFeatures: 256, xByteOffset: 4, wByteOffset: 0),
+    ]
+    for c in hcCases {
+      let hcWidth = c.hcCount * c.hiddenSize
+      let blocksPerRow = c.inFeatures / 32
+      let wRowBytes = blocksPerRow * 34
+      var wBytes = [UInt8](repeating: 0xAA, count: c.wByteOffset + hcWidth * wRowBytes)
+      for r in 0..<hcWidth {
+        for b in 0..<blocksPerRow {
+          let base = c.wByteOffset + r * wRowBytes + b * 34
+          let scale = Float16Bits(0.025 + Float((r + b) % 7) * 0.008).bitPattern
+          wBytes[base] = UInt8(scale & 0xFF)
+          wBytes[base + 1] = UInt8(scale >> 8)
+          for i in 0..<32 {
+            let q = Int8(((r * 13 + b * 7 + i * 5) % 21) - 10)
+            wBytes[base + 2 + i] = UInt8(bitPattern: q)
+          }
+        }
+      }
+      let padFloats = c.xByteOffset / 4
+      let xVals: [Float] = (0..<(c.seqLen * c.inFeatures)).map { i in
+        sin(Float(i) * 0.053) * 0.6
+      }
+      let paddedX = [Float](repeating: -999.0, count: padFloats) + xVals
+      let normedVals: [Float] = (0..<(c.seqLen * hcWidth)).map { i in
+        cos(Float(i) * 0.041) * 0.8
+      }
+
+      let xShape = try TensorShape([c.seqLen, c.inFeatures])
+      let nShape = try TensorShape([c.seqLen, hcWidth])
+      let yShape = try TensorShape([c.seqLen, c.hiddenSize])
+
+      let cpuXRaw = try cpu.uploadFloat32(paddedX, shape: try TensorShape([paddedX.count]))
+      let gpuXRaw = try gpu.uploadFloat32(paddedX, shape: try TensorShape([paddedX.count]))
+      let cpuX = try TensorView(
+        buffer: cpuXRaw.buffer, shape: xShape, dtype: .float32, byteOffset: c.xByteOffset)
+      let gpuX = try TensorView(
+        buffer: gpuXRaw.buffer, shape: xShape, dtype: .float32, byteOffset: c.xByteOffset)
+      let cpuN = try cpu.uploadFloat32(normedVals, shape: nShape)
+      let gpuN = try gpu.uploadFloat32(normedVals, shape: nShape)
+      let cpuY = try cpu.allocateTensor(shape: yShape)
+      let gpuY = try gpu.allocateTensor(shape: yShape)
+      let cpuWBuf = try cpu.allocate(bytes: wBytes.count, usage: .weights)
+      let gpuWBuf = try gpu.allocate(bytes: wBytes.count, usage: .weights)
+      defer {
+        cpu.release(cpuXRaw.buffer)
+        gpu.release(gpuXRaw.buffer)
+        cpu.release(cpuN.buffer)
+        gpu.release(gpuN.buffer)
+        cpu.release(cpuY.buffer)
+        gpu.release(gpuY.buffer)
+        cpu.release(cpuWBuf)
+        gpu.release(gpuWBuf)
+      }
+      try wBytes.withUnsafeBytes { raw in
+        try cpu.upload(raw, to: cpuWBuf, offset: 0)
+        try gpu.upload(raw, to: gpuWBuf, offset: 0)
+      }
+      let cpuW = try MatrixWeightView(
+        buffer: cpuWBuf, outFeatures: hcWidth, inFeatures: c.inFeatures, quantFormat: .ggmlQ80,
+        byteOffset: c.wByteOffset)
+      let gpuW = try MatrixWeightView(
+        buffer: gpuWBuf, outFeatures: hcWidth, inFeatures: c.inFeatures, quantFormat: .ggmlQ80,
+        byteOffset: c.wByteOffset)
+
+      try cpu.hyperConnectionUpSigmoidMulMean(
+        downAct: cpuX, upWeight: cpuW, normed: cpuN, hcCount: c.hcCount, output: cpuY)
+      try gpu.hyperConnectionUpSigmoidMulMean(
+        downAct: gpuX, upWeight: gpuW, normed: gpuN, hcCount: c.hcCount, output: gpuY)
+
+      let cpuOut = try cpu.downloadFloat32(cpuY)
+      let gpuOut = try gpu.downloadFloat32(gpuY)
+      let err = maxAbsDiff(cpuOut, gpuOut)
+      #expect(
+        err < 1e-3,
+        "Fused HC Up+SigmoidMulMean mismatch (seq=\(c.seqLen), H=\(c.hiddenSize), in=\(c.inFeatures), xOff=\(c.xByteOffset)): err=\(err)"
+      )
+    }
+
+    // 2. 2-col/warp Q8_0 vec4 Decode カーネル (outFeatures = 1024..4096) の偶数・奇数境界形状を検証。
+    let q80Cases: [(outFeatures: Int, inFeatures: Int)] = [
+      (2048, 256),
+      (1029, 128),
+    ]
+    for c in q80Cases {
+      let blocksPerRow = c.inFeatures / 32
+      let wRowBytes = blocksPerRow * 34
+      var wBytes = [UInt8](repeating: 0, count: c.outFeatures * wRowBytes)
+      for r in 0..<c.outFeatures {
+        for b in 0..<blocksPerRow {
+          let base = r * wRowBytes + b * 34
+          let scale = Float16Bits(0.02 + Float((r * 3 + b) % 9) * 0.006).bitPattern
+          wBytes[base] = UInt8(scale & 0xFF)
+          wBytes[base + 1] = UInt8(scale >> 8)
+          for i in 0..<32 {
+            let q = Int8(((r * 11 + b * 5 + i * 3) % 23) - 11)
+            wBytes[base + 2 + i] = UInt8(bitPattern: q)
+          }
+        }
+      }
+      let xVals: [Float] = (0..<c.inFeatures).map { i in cos(Float(i) * 0.071) * 0.5 }
+      let xShape = try TensorShape([1, c.inFeatures])
+      let yShape = try TensorShape([1, c.outFeatures])
+      let cpuX = try cpu.uploadFloat32(xVals, shape: xShape)
+      let gpuX = try gpu.uploadFloat32(xVals, shape: xShape)
+      let cpuY = try cpu.allocateTensor(shape: yShape)
+      let gpuY = try gpu.allocateTensor(shape: yShape)
+      let cpuWBuf = try cpu.allocate(bytes: wBytes.count, usage: .weights)
+      let gpuWBuf = try gpu.allocate(bytes: wBytes.count, usage: .weights)
+      defer {
+        cpu.release(cpuX.buffer)
+        gpu.release(gpuX.buffer)
+        cpu.release(cpuY.buffer)
+        gpu.release(gpuY.buffer)
+        cpu.release(cpuWBuf)
+        gpu.release(gpuWBuf)
+      }
+      try wBytes.withUnsafeBytes { raw in
+        try cpu.upload(raw, to: cpuWBuf, offset: 0)
+        try gpu.upload(raw, to: gpuWBuf, offset: 0)
+      }
+      let cpuW = try MatrixWeightView(
+        buffer: cpuWBuf, outFeatures: c.outFeatures, inFeatures: c.inFeatures,
+        quantFormat: .ggmlQ80)
+      let gpuW = try MatrixWeightView(
+        buffer: gpuWBuf, outFeatures: c.outFeatures, inFeatures: c.inFeatures,
+        quantFormat: .ggmlQ80)
+
+      try cpu.linear(input: cpuX, weight: cpuW, output: cpuY)
+      try gpu.linear(input: gpuX, weight: gpuW, output: gpuY)
+
+      let cpuOut = try cpu.downloadFloat32(cpuY)
+      let gpuOut = try gpu.downloadFloat32(gpuY)
+      let err = maxAbsDiff(cpuOut, gpuOut)
+      #expect(
+        err < 1e-3,
+        "2-col Q8_0 vec4 Decode mismatch (out=\(c.outFeatures), in=\(c.inFeatures)): err=\(err)"
+      )
+    }
+
+    // 3. 2 段階並列 GPU argmaxRows (cols >= 4096): 同値最小インデックス・NaN・全負数・端インデックスを検証。
+    let rows = 3
+    let cols = 65537
+    var logits = [Float](repeating: -50.0, count: rows * cols)
+    // 行 0: 同値最大が複数（最小インデックス 12345 を選ぶこと）+ NaN 混入
+    logits[0 * cols + 100] = .nan
+    logits[0 * cols + 12345] = 42.5
+    logits[0 * cols + 60000] = 42.5
+    logits[0 * cols + 65536] = .nan
+    // 行 1: すべて負数で末尾インデックスが最大
+    for c in 0..<cols {
+      logits[1 * cols + c] = -100.0 - Float(cols - 1 - c) * 0.001
+    }
+    // 行 2: 先頭インデックス 0 が最大
+    logits[2 * cols + 0] = 0.0
+
+    let logitsShape = try TensorShape([rows, cols])
+    let cpuLogits = try cpu.uploadFloat32(logits, shape: logitsShape)
+    let gpuLogits = try gpu.uploadFloat32(logits, shape: logitsShape)
+    defer {
+      cpu.release(cpuLogits.buffer)
+      gpu.release(gpuLogits.buffer)
+    }
+    let cpuIds = try cpu.argmaxRows(logits: cpuLogits)
+    let gpuIds = try gpu.argmaxRows(logits: gpuLogits)
+    #expect(cpuIds == [12345, cols - 1, 0])
+    #expect(gpuIds == cpuIds)
+  }
 }

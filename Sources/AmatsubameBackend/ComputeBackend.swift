@@ -185,6 +185,14 @@ public protocol ComputeBackend: Sendable {
     output: TensorView
   ) throws
 
+  func hyperConnectionUpSigmoidMulMean(
+    downAct: TensorView,
+    upWeight: MatrixWeightView,
+    normed: TensorView,
+    hcCount: Int,
+    output: TensorView
+  ) throws
+
   func hyperConnectionStreamMean(
     weighted: TensorView,
     hcCount: Int,
@@ -701,6 +709,24 @@ extension ComputeBackend {
     try out.withUnsafeBytes { raw in
       try upload(raw, to: output.buffer, offset: output.byteOffset)
     }
+  }
+
+  public func hyperConnectionUpSigmoidMulMean(
+    downAct: TensorView,
+    upWeight: MatrixWeightView,
+    normed: TensorView,
+    hcCount: Int,
+    output: TensorView
+  ) throws {
+    let upRaw = try allocateTensor(shape: normed.shape)
+    defer { release(upRaw.buffer) }
+    try linear(input: downAct, weight: upWeight, output: upRaw)
+    try hyperConnectionSigmoidMulMean(
+      logits: upRaw,
+      normed: normed,
+      hcCount: hcCount,
+      output: output
+    )
   }
 
   public func moeReduceWeighted(

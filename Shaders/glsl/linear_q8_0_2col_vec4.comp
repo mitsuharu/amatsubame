@@ -1,0 +1,111 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// GGML Q8_0 Decode（rows == 1）中規模 outFeatures（1024..4096、例: out_proj [2048x4096]）向け
+// 2 出力列/ワープ（8 出力列/Workgroup）・vec4 128-bit 入力ロード・共有メモリ 0 / barrier 0 GEMV。
+// outFeatures=2048 で 512 WG（36 SM × 12 WG = 432 WG を超えて 80 WG の端数ウェーブが発生）を
+// 256 WG（単一ウェーブ・端数ゼロ）へ収めつつ、入力 x0/x1 の再利用と 2 列並列ロードで帯域を引き出す。
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  vec4 xData4[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint outFeatures;
+  uint inFeatures;
+  uint xOffset;
+  uint wByteOffset;
+  uint yOffset;
+  uint outColStride;
+} pc;
+
+vec4 unpackI8x4(uint word) {
+  int iw = int(word);
+  return vec4(
+    float(bitfieldExtract(iw, 0, 8)),
+    float(bitfieldExtract(iw, 8, 8)),
+    float(bitfieldExtract(iw, 16, 8)),
+    float(bitfieldExtract(iw, 24, 8))
+  );
+}
+
+void main() {
+  uint laneId = gl_LocalInvocationID.x;
+  uint subRow = gl_LocalInvocationID.y;
+  uint col0 = (gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride) * 8u + subRow * 2u;
+  if (col0 >= pc.outFeatures) {
+    return;
+  }
+  uint col1 = col0 + 1u;
+  bool hasCol1 = col1 < pc.outFeatures;
+
+  uint numPairs = pc.inFeatures >> 6u;
+  uint rowWords = numPairs * 17u;
+  uint wBaseWord = pc.wByteOffset >> 2u;
+  uint wRowWord0 = wBaseWord + col0 * rowWords;
+  uint wRowWord1 = wRowWord0 + (hasCol1 ? rowWords : 0u);
+  uint xVecBase = pc.xOffset >> 2u;
+
+  uint totalPairLanes = numPairs << 3u;
+  uint pairBaseLane = laneId & ~7u;
+  uint nextLane = min(laneId + 1u, pairBaseLane + 7u);
+
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+
+  for (uint lane = laneId; lane < totalPairLanes; lane += 32u) {
+    uint pairIdx = lane >> 3u;
+    uint qIdx = lane & 7u;
+    uint pairOff = pairIdx * 17u;
+
+    uint xPairVec = xVecBase + (pairIdx << 4u) + qIdx;
+    vec4 x0 = xData4[xPairVec];
+    vec4 x1 = xData4[xPairVec + 8u];
+
+    uint pw0 = wRowWord0 + pairOff;
+    uint pw1 = wRowWord1 + pairOff;
+
+    uint u0_0 = wU32[pw0 + qIdx];
+    uint w8_0 = wU32[pw0 + 8u];
+    uint u2_0 = wU32[pw0 + 9u + qIdx];
+
+    uint u0_1 = wU32[pw1 + qIdx];
+    uint w8_1 = wU32[pw1 + 8u];
+    uint u2_1 = wU32[pw1 + 9u + qIdx];
+
+    float d0_0 = unpackHalf2x16(subgroupShuffle(u0_0, pairBaseLane)).x;
+    uint nextU0_0 = subgroupShuffle(u0_0, nextLane);
+    uint u1_0 = (qIdx == 7u) ? w8_0 : nextU0_0;
+    vec4 w0_0 = unpackI8x4((u0_0 >> 16u) | (u1_0 << 16u));
+    float d1_0 = unpackHalf2x16(w8_0 >> 16u).x;
+    vec4 w1_0 = unpackI8x4(u2_0);
+
+    float d0_1 = unpackHalf2x16(subgroupShuffle(u0_1, pairBaseLane)).x;
+    uint nextU0_1 = subgroupShuffle(u0_1, nextLane);
+    uint u1_1 = (qIdx == 7u) ? w8_1 : nextU0_1;
+    vec4 w0_1 = unpackI8x4((u0_1 >> 16u) | (u1_1 << 16u));
+    float d1_1 = unpackHalf2x16(w8_1 >> 16u).x;
+    vec4 w1_1 = unpackI8x4(u2_1);
+
+    acc0 += d0_0 * dot(x0, w0_0) + d1_0 * dot(x1, w1_0);
+    acc1 += d0_1 * dot(x0, w0_1) + d1_1 * dot(x1, w1_1);
+  }
+
+  float sum0 = subgroupAdd(acc0);
+  float sum1 = subgroupAdd(acc1);
+  if (laneId == 0u) {
+    yData[pc.yOffset + col0] = sum0;
+    if (hasCol1) {
+      yData[pc.yOffset + col1] = sum1;
+    }
+  }
+}

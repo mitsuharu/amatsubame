@@ -256,6 +256,25 @@ import Foundation
         writeBindingMask ?? (bindingCount > 0 ? (1 << UInt32(bindingCount - 1)) : 0)
 
       var pcCopy = pushConstants
+      if usesPushDescriptors {
+        try buffers.withUnsafeBufferPointer { bufPtr in
+          try withUnsafeBytes(of: &pcCopy) { rawPC in
+            try device.recordBatchedPushDispatch(
+              label: timingLabel ?? name,
+              pipeline: pipeline,
+              pipelineLayout: pipelineLayout,
+              buffers: bufPtr,
+              writeMask: effectiveWriteMask,
+              pushConstants: rawPC.baseAddress,
+              pushConstantSize: pushConstantSize,
+              groupCountX: groupCountX,
+              groupCountY: groupCountY,
+              groupCountZ: groupCountZ
+            )
+          }
+        }
+        return
+      }
       try device.recordBatchedCompute(
         label: timingLabel ?? name, buffers: buffers, writeMask: effectiveWriteMask
       ) {
@@ -367,6 +386,159 @@ import Foundation
         }
         vkCmdDispatch(cmd, groupCountX, groupCountY, groupCountZ)
       }
+    }
+
+    func dispatch2<PC>(
+      _ b0: VkBuffer,
+      _ b1: VkBuffer,
+      pushConstants: PC,
+      groupCountX: UInt32,
+      groupCountY: UInt32 = 1,
+      groupCountZ: UInt32 = 1,
+      writeBindingMask: UInt32? = nil,
+      timingLabel: String? = nil
+    ) throws {
+      if usesPushDescriptors {
+        guard bindingCount == 2 else {
+          throw VulkanError.invalidDispatch(
+            reason: "Pipeline '\(name)' expects \(bindingCount) buffers, got 2.")
+        }
+        guard groupCountX > 0, groupCountY > 0, groupCountZ > 0 else { return }
+        let effectiveWriteMask = writeBindingMask ?? (1 << 1)
+        var pair = (b0, b1)
+        var pcCopy = pushConstants
+        try withUnsafePointer(to: &pair) { pairPtr in
+          let rawBufs = UnsafeBufferPointer(
+            start: UnsafeRawPointer(pairPtr).assumingMemoryBound(to: VkBuffer.self), count: 2)
+          try withUnsafeBytes(of: &pcCopy) { rawPC in
+            try device.recordBatchedPushDispatch(
+              label: timingLabel ?? name,
+              pipeline: pipeline,
+              pipelineLayout: pipelineLayout,
+              buffers: rawBufs,
+              writeMask: effectiveWriteMask,
+              pushConstants: rawPC.baseAddress,
+              pushConstantSize: pushConstantSize,
+              groupCountX: groupCountX,
+              groupCountY: groupCountY,
+              groupCountZ: groupCountZ
+            )
+          }
+        }
+        return
+      }
+      try dispatch(
+        buffers: [b0, b1],
+        pushConstants: pushConstants,
+        groupCountX: groupCountX,
+        groupCountY: groupCountY,
+        groupCountZ: groupCountZ,
+        writeBindingMask: writeBindingMask,
+        timingLabel: timingLabel
+      )
+    }
+
+    func dispatch3<PC>(
+      _ b0: VkBuffer,
+      _ b1: VkBuffer,
+      _ b2: VkBuffer,
+      pushConstants: PC,
+      groupCountX: UInt32,
+      groupCountY: UInt32 = 1,
+      groupCountZ: UInt32 = 1,
+      writeBindingMask: UInt32? = nil,
+      timingLabel: String? = nil
+    ) throws {
+      if usesPushDescriptors {
+        guard bindingCount == 3 else {
+          throw VulkanError.invalidDispatch(
+            reason: "Pipeline '\(name)' expects \(bindingCount) buffers, got 3.")
+        }
+        guard groupCountX > 0, groupCountY > 0, groupCountZ > 0 else { return }
+        let effectiveWriteMask = writeBindingMask ?? (1 << 2)
+        var triple = (b0, b1, b2)
+        var pcCopy = pushConstants
+        try withUnsafePointer(to: &triple) { triplePtr in
+          let rawBufs = UnsafeBufferPointer(
+            start: UnsafeRawPointer(triplePtr).assumingMemoryBound(to: VkBuffer.self), count: 3)
+          try withUnsafeBytes(of: &pcCopy) { rawPC in
+            try device.recordBatchedPushDispatch(
+              label: timingLabel ?? name,
+              pipeline: pipeline,
+              pipelineLayout: pipelineLayout,
+              buffers: rawBufs,
+              writeMask: effectiveWriteMask,
+              pushConstants: rawPC.baseAddress,
+              pushConstantSize: pushConstantSize,
+              groupCountX: groupCountX,
+              groupCountY: groupCountY,
+              groupCountZ: groupCountZ
+            )
+          }
+        }
+        return
+      }
+      try dispatch(
+        buffers: [b0, b1, b2],
+        pushConstants: pushConstants,
+        groupCountX: groupCountX,
+        groupCountY: groupCountY,
+        groupCountZ: groupCountZ,
+        writeBindingMask: writeBindingMask,
+        timingLabel: timingLabel
+      )
+    }
+
+    func dispatch4<PC>(
+      _ b0: VkBuffer,
+      _ b1: VkBuffer,
+      _ b2: VkBuffer,
+      _ b3: VkBuffer,
+      pushConstants: PC,
+      groupCountX: UInt32,
+      groupCountY: UInt32 = 1,
+      groupCountZ: UInt32 = 1,
+      writeBindingMask: UInt32? = nil,
+      timingLabel: String? = nil
+    ) throws {
+      if usesPushDescriptors {
+        guard bindingCount == 4 else {
+          throw VulkanError.invalidDispatch(
+            reason: "Pipeline '\(name)' expects \(bindingCount) buffers, got 4.")
+        }
+        guard groupCountX > 0, groupCountY > 0, groupCountZ > 0 else { return }
+        let effectiveWriteMask = writeBindingMask ?? (1 << 3)
+        var quad = (b0, b1, b2, b3)
+        var pcCopy = pushConstants
+        try withUnsafePointer(to: &quad) { quadPtr in
+          let rawBufs = UnsafeBufferPointer(
+            start: UnsafeRawPointer(quadPtr).assumingMemoryBound(to: VkBuffer.self), count: 4)
+          try withUnsafeBytes(of: &pcCopy) { rawPC in
+            try device.recordBatchedPushDispatch(
+              label: timingLabel ?? name,
+              pipeline: pipeline,
+              pipelineLayout: pipelineLayout,
+              buffers: rawBufs,
+              writeMask: effectiveWriteMask,
+              pushConstants: rawPC.baseAddress,
+              pushConstantSize: pushConstantSize,
+              groupCountX: groupCountX,
+              groupCountY: groupCountY,
+              groupCountZ: groupCountZ
+            )
+          }
+        }
+        return
+      }
+      try dispatch(
+        buffers: [b0, b1, b2, b3],
+        pushConstants: pushConstants,
+        groupCountX: groupCountX,
+        groupCountY: groupCountY,
+        groupCountZ: groupCountZ,
+        writeBindingMask: writeBindingMask,
+        timingLabel: timingLabel
+      )
     }
   }
 

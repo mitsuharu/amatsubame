@@ -117,4 +117,42 @@ struct BenchmarkTests {
     let decoded = try JSONDecoder().decode(BenchmarkReport.self, from: jsonData)
     #expect(decoded == report)
   }
+
+  @Test(
+    "forwardLastTokenGreedy matches forwardLastTokenLogits + TokenSampler.argmax across Prefill and Decode"
+  )
+  func testForwardLastTokenGreedyMatchesLogitsArgmax() throws {
+    let fixtureURL = try #require(
+      Bundle.module.url(forResource: "tiny-qwen4", withExtension: nil, subdirectory: "Fixtures")
+    )
+    let configData = try Data(contentsOf: fixtureURL.appendingPathComponent("config.json"))
+    let config = try Qwen4Config.decode(from: configData)
+    let store = try SafetensorsWeightStore(
+      url: fixtureURL.appendingPathComponent("model.safetensors")
+    )
+    let cpu = CPUBackend()
+    let model = try Qwen4Model(config: config, from: store, backend: cpu)
+
+    let prompt = [1, 17, 42, 7, 128]
+    var logitsCache: Qwen4Cache? = model.makeCache()
+    var greedyCache: Qwen4Cache? = model.makeCache()
+
+    var expectedTokens: [Int] = []
+    var actualTokens: [Int] = []
+
+    var logitsTok = TokenSampler.argmax(
+      try model.forwardLastTokenLogits(inputIds: prompt, cache: &logitsCache))
+    var greedyTok = try model.forwardLastTokenGreedy(inputIds: prompt, cache: &greedyCache)
+    expectedTokens.append(logitsTok)
+    actualTokens.append(greedyTok)
+
+    for _ in 0..<4 {
+      logitsTok = TokenSampler.argmax(
+        try model.forwardLastTokenLogits(inputIds: [logitsTok], cache: &logitsCache))
+      greedyTok = try model.forwardLastTokenGreedy(inputIds: [greedyTok], cache: &greedyCache)
+      expectedTokens.append(logitsTok)
+      actualTokens.append(greedyTok)
+    }
+    #expect(actualTokens == expectedTokens)
+  }
 }

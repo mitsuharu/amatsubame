@@ -194,15 +194,16 @@ RTX 5060 Ti 16 GB × 2、Qwen4-35B-A3B-UD-Q4_K_M、FP32 KV。Unsloth Desktop 同
 | PR #65 | 344.78 tok/s (185.63 ms) / Spec: 317.43 tok/s | 59.63 tok/s / **Spec (`draft=3`): 75.02 tok/s** | — | 2 waits (1 + 1) | マルチ GPU MTP GPU 完結・`argmax_rows`・PLE GPU スナップショット・GDN ゼロコピー（`docs/learn/41`） |
 | PR #66 | 431.17 tok/s (148.44 ms) / `seq=256`: 514.65 tok/s | 59.80 tok/s (peak 60.00) | — | 2 waits (1 + 1) | `VK_KHR_cooperative_matrix` 64×64×32 Q8_0/BF16 Prefill GEMM + SM 占有率ゲート（`docs/learn/42`） |
 | PR #67 | 438.94 tok/s (`f16`: 443.78) / `seq=256`: 535.39 tok/s (peak 538.25) | 65.69 tok/s (`f16` peak: 65.99 tok/s) | 15.15–15.22 ms/tok | 2 waits (1 + 1) | Subgroup レジスタ常駐 Flash GQA（3.3×）・GPU FP16 KV キャッシュ（KV VRAM 半減）・FIFO プール＆MoE 4 独立射影並列化（`docs/learn/43`） |
-| **PR #70（現在 `main`）** | **481.54 tok/s (`f16` peak: 487.18) / `seq=256`: 753.20 tok/s (peak 757.27)** | **64.00–65.29 tok/s / Spec (`draft=3`): 77.63 tok/s (peak 77.74)** | **12.86 ms/tok (Spec) / 15.32 ms/tok** | **2 waits (1 + 1)** | `VK_KHR_cooperative_matrix` 16×64×32 グループ化 MoE K-Quant Prefill（`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`・二重 `sB` 融合・レジスタ LUT）・Blackwell Transfer→Compute バリア修正（`docs/learn/44`） |
+| PR #70 | **481.54 tok/s (`f16` peak: 487.18) / `seq=256`: 753.20 tok/s (peak 757.27)** | 64.00–65.29 tok/s / Spec (`draft=3`): 77.63 tok/s (peak 77.74) | 12.86 ms/tok (Spec) / 15.32 ms/tok | 2 waits (1 + 1) | `VK_KHR_cooperative_matrix` 16×64×32 グループ化 MoE K-Quant Prefill（`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`・二重 `sB` 融合・レジスタ LUT）・Blackwell Transfer→Compute バリア修正（`docs/learn/44`） |
+| **PR #71（現在 `main`）** | 385.33 tok/s / `seq=256`: 562.86 tok/s *(GPU 1 1522 MHz 制約下)* | **57.70 tok/s** *(同条件 PR #70 `50.96` 比 **+13.2% / -2.29 ms/tok**)* / **Spec (`draft=3`): 87.85 tok/s** | **11.38 ms/tok (Spec) / GPU 0 `6.65 → 5.78 ms` (-13.1%)** | **2 waits (1 + 1)** | 融合 HC `Up+SigmoidMulMean`・`vec4` & 2-col/warp `Q8_0`・2 段並列 GPU `argmaxRows`＋`forwardLastTokenGreedy`（`970 KB → 4 B`）・ゼロ確保 push-descriptor 記録（`docs/learn/45`） |
 
-**次期 Vulkan 高速化ロードマップ（PR #70 時点の実測ボトルネック起点・ROI 順）**
+**次期 Vulkan 高速化ロードマップ（PR #71 時点の実測ボトルネック起点・ROI 順）**
 
-> PR #70 で Grouped MoE K-Quant（`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`）の 16×64×32 `VK_KHR_cooperative_matrix` 化を完了し、2× RTX 5060 Ti で Prefill `seq=256` が **`535.39 → 753.20 tok/s`（peak `757.27 tok/s`、+40.7%）** と `llama-server` CUDA（`602.9 tok/s`）を **+25.6% 上回る**水準に到達しました（`seq=64` も `481.54 tok/s` / `f16` peak `487.18 tok/s`、MTP 投機 Decode は **`77.63 tok/s`** / peak **`77.74 tok/s`**）。残る主要ボトルネックに対する次期候補を以下に整理します。
+> PR #71 で Decode 特化の融合 HC `Up+SigmoidMulMean`、`vec4` 128-bit & 2-col/warp `Q8_0`、2 段並列 GPU `argmaxRows`＋`forwardLastTokenGreedy`、ゼロ確保 push-descriptor ホスト記録を実装し、2× RTX 5060 Ti で同一条件 A/B **`+13.2%`（`-2.29 ms/tok`）**、GPU 0 合計 **`6.65 → 5.78 ms`（-13.1%）**、MTP 投機 Decode **`87.85 tok/s`（`11.38 ms/tok`、`llama.cpp` CUDA 単発の 93.1%）** へ到達しました。残る主要ボトルネックに対する次期候補を以下に整理します。
 
-| 順序 | 次期 PR 候補 | 対象・ボトルネック根拠（2× RTX 5060 Ti PR #70 実測） | 目標効果 | 推奨モデル |
+| 順序 | 次期 PR 候補 | 対象・ボトルネック根拠（2× RTX 5060 Ti PR #71 実測） | 目標効果 | 推奨モデル |
 | --- | --- | --- | --- | --- |
-| **1** | **GPU 0 実行中の GPU 1 先行コマンド記録・`bench` GPU `argmaxRows`・ゼロ共有メモリ `vec4` Q8_0 GEMV** | Decode `15.3 ms/tok` のうち `waitMs` 合計は `11.8 ms`、残る `~3.5 ms/tok` はホスト記録・970 KB logits ダウンロード・GPU 間バブル。さらに `linear_q8_0` の `vec4` 128-bit ロード化（共有メモリ・`barrier()` なし）で `[2048×4096]` と `[8192×256]` を底上げ | 通常 Decode **65 → 75–82 tok/s**、Spec **77.7 → 85+ tok/s** | **Neon** |
+| **1** | **Decode MoE `gate_up_id` 直接 Q8_1 出力 & GPU 0 実行中の GPU 1 並列先行記録** | Decode GPU 0 内の MoE 間接 GEMV（`1.52 ms`）で `gate_up_id → down_id` 間に 40 回の `quantize_q8_1` ディスパッチ＋バリアが発生。また GPU 0 の完了待ち中に GPU 1 コマンドバッファを先行記録すればホスト記録オーバーラップをさらに拡大可能 | 通常 Decode 追加 `-1.0〜1.5 ms/tok` | **Neon** |
 | **2** | **CoopMat 32×64×32 化 & Split-K FlashDecoding（超長文 `seq >= 4096`）** | `seq=256` の MoE CoopMat（`186.7 ms`）のうち `Q4_K`/`IQ4_XS` Gate+Up は 16 行タイルの上限でまだ 2 タイル分割が発生。人気 Expert の 32 行タイル化と、超長文 Decode Attention 向け Split-K 並列リダクションを追加 | `seq=256+` Prefill **753 → 850+ tok/s** & 超長文 Decode Attention 並列化 | **Neon** |
 
 > **引き続き優先度 C / 将来検討とする項目**:

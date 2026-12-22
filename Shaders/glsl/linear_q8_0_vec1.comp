@@ -8,9 +8,21 @@
 // RTX 4070 の全 46 SM を完全に飽和させる。
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef VEC4_INPUT
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  vec4 xData4[];
+};
+vec4 loadX4(uint floatOff) {
+  return xData4[floatOff >> 2u];
+}
+#else
 layout(set = 0, binding = 0) readonly buffer InputBuf {
   float xData[];
 };
+vec4 loadX4(uint floatOff) {
+  return vec4(xData[floatOff], xData[floatOff + 1u], xData[floatOff + 2u], xData[floatOff + 3u]);
+}
+#endif
 layout(set = 0, binding = 1) readonly buffer WeightBuf {
   uint wU32[];
 };
@@ -101,9 +113,8 @@ void main() {
         vec4 w1 = unpackI8x4(u2);
 
         uint xOff0 = xBase0 + (pairIdx << 6u) + iBase;
-        vec4 x0 = vec4(xData[xOff0], xData[xOff0 + 1u], xData[xOff0 + 2u], xData[xOff0 + 3u]);
-        uint xOff1 = xOff0 + 32u;
-        vec4 x1 = vec4(xData[xOff1], xData[xOff1 + 1u], xData[xOff1 + 2u], xData[xOff1 + 3u]);
+        vec4 x0 = loadX4(xOff0);
+        vec4 x1 = loadX4(xOff0 + 32u);
 
         acc += d0 * dot(x0, w0) + d1 * dot(x1, w1);
       }
@@ -123,9 +134,8 @@ void main() {
         vec4 w1 = unpackI8x4(wU32[pairWord + 9u + qIdx]);
 
         uint xOff0 = xBase0 + (pairIdx << 6u) + iBase;
-        vec4 x0 = vec4(xData[xOff0], xData[xOff0 + 1u], xData[xOff0 + 2u], xData[xOff0 + 3u]);
-        uint xOff1 = xOff0 + 32u;
-        vec4 x1 = vec4(xData[xOff1], xData[xOff1 + 1u], xData[xOff1 + 2u], xData[xOff1 + 3u]);
+        vec4 x0 = loadX4(xOff0);
+        vec4 x1 = loadX4(xOff0 + 32u);
 
         acc += d0 * dot(x0, w0) + d1 * dot(x1, w1);
       }
@@ -139,7 +149,7 @@ void main() {
       float d = unpackHalf2x16(readU16LE(blockBase)).x;
       vec4 wv = unpackI8x4(readU32LE(blockBase + 2u + iBase));
       uint xOff0 = xBase0 + (b << 5u) + iBase;
-      vec4 xv = vec4(xData[xOff0], xData[xOff0 + 1u], xData[xOff0 + 2u], xData[xOff0 + 3u]);
+      vec4 xv = loadX4(xOff0);
       acc += d * dot(xv, wv);
     }
   }

@@ -161,8 +161,8 @@ public enum ModelBenchmark {
         kvPrecision: config.kvPrecision,
         kvPageSize: config.kvPageSize
       )
-      _ = try model.forwardLastTokenLogits(inputIds: config.promptTokens, cache: &warmupCache)
-      _ = try model.forwardLastTokenLogits(inputIds: [config.promptTokens[0]], cache: &warmupCache)
+      _ = try model.forwardLastTokenGreedy(inputIds: config.promptTokens, cache: &warmupCache)
+      _ = try model.forwardLastTokenGreedy(inputIds: [config.promptTokens[0]], cache: &warmupCache)
     }
 
     var cache: Qwen4Cache?
@@ -200,19 +200,13 @@ public enum ModelBenchmark {
         kvPrecision: config.kvPrecision,
         kvPageSize: config.kvPageSize
       )
-      var rng = SeededGenerator(seed: 42)
       generated.reserveCapacity(config.decodeTokens)
 
-      // 1. Prefill（TTFT）計測（最終トークン位置のロジットのみ計算する）
+      // 1. Prefill（TTFT）計測（最終トークン位置の Greedy argmax を GPU 上で完結させる）
       let prefillStart = BackendProfileCounters.seconds
-      let firstLogits = try model.forwardLastTokenLogits(
+      var currentToken = try model.forwardLastTokenGreedy(
         inputIds: config.promptTokens,
         cache: &cache
-      )
-      var currentToken = try TokenSampler.sample(
-        logits: firstLogits,
-        parameters: .greedy,
-        generator: &rng
       )
       ttftMs = max(0, (BackendProfileCounters.seconds - prefillStart) * 1000.0)
       generated.append(currentToken)
@@ -220,12 +214,7 @@ public enum ModelBenchmark {
       // 2. Decode ループ計測（残りの decodeTokens - 1 トークン）
       let decodeStart = BackendProfileCounters.seconds
       for _ in 0..<remainingDecode {
-        let stepLogits = try model.forwardLastTokenLogits(inputIds: [currentToken], cache: &cache)
-        currentToken = try TokenSampler.sample(
-          logits: stepLogits,
-          parameters: .greedy,
-          generator: &rng
-        )
+        currentToken = try model.forwardLastTokenGreedy(inputIds: [currentToken], cache: &cache)
         generated.append(currentToken)
       }
       decodeMs = max(0, (BackendProfileCounters.seconds - decodeStart) * 1000.0)
