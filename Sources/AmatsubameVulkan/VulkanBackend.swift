@@ -309,6 +309,38 @@ import Foundation
           groupCountZ: 1
         )
 
+      case .cooperativeMatrixQ80, .cooperativeMatrixBF16:
+        struct CoopMatBytePC {
+          let rows: UInt32
+          let outFeatures: UInt32
+          let inFeatures: UInt32
+          let xOffset: UInt32
+          let wByteOffset: UInt32
+          let yOffset: UInt32
+        }
+        let pipe = try pipelines.pipeline(
+          named: selectedKernel.rawValue,
+          bindingCount: 3,
+          pushConstantSize: MemoryLayout<CoopMatBytePC>.size
+        )
+        let pc = CoopMatBytePC(
+          rows: UInt32(rows),
+          outFeatures: UInt32(outFeatures),
+          inFeatures: UInt32(inDim),
+          xOffset: UInt32(input.byteOffset / 4),
+          wByteOffset: UInt32(weight.byteOffset),
+          yOffset: UInt32(output.byteOffset / 4)
+        )
+        try pipe.dispatch(
+          buffers: [xAlloc.buffer, wAlloc.buffer, yAlloc.buffer],
+          pushConstants: pc,
+          groupCountX: UInt32((outFeatures + 63) / 64),
+          groupCountY: UInt32((rows + 63) / 64),
+          groupCountZ: 1,
+          timingLabel: device.isGPUTimingEnabled
+            ? "\(selectedKernel.rawValue)[\(outFeatures)x\(inDim)]" : nil
+        )
+
       case .baselineHalf:
         struct LinearHalfPC {
           let rows: UInt32

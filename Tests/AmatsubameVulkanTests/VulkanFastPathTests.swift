@@ -76,6 +76,87 @@ struct VulkanFastPathTests {
         byteOffset: 0
       ) == .baselineHalf
     )
+    // Q8_0 Prefill (rows >= 16, tileCount >= 32, inFeatures % 32 == 0, byteOffset % 2 == 0) -> Cooperative Matrix Q8_0 経路
+    #expect(
+      try rtxDispatcher.selectLinearKernel(
+        rows: 65,
+        outFeatures: 973,
+        inFeatures: 96,
+        format: .ggmlQ80,
+        byteOffset: 34
+      ) == .cooperativeMatrixQ80
+    )
+    // Q8_0 低占有率形状 (tileCount < 32) または Decode (rows < 16) -> Baseline Q8_0 経路（dp4a へ委譲）
+    #expect(
+      try rtxDispatcher.selectLinearKernel(
+        rows: 64,
+        outFeatures: 256,
+        inFeatures: 8192,
+        format: .ggmlQ80,
+        byteOffset: 0
+      ) == .baselineQ80
+    )
+    #expect(
+      try rtxDispatcher.selectLinearKernel(
+        rows: 15,
+        outFeatures: 2048,
+        inFeatures: 128,
+        format: .ggmlQ80,
+        byteOffset: 0
+      ) == .baselineQ80
+    )
+    // BF16 Prefill (rows >= 16, inFeatures % 2 == 0, byteOffset % 4 == 0) -> Cooperative Matrix BF16 経路
+    #expect(
+      try rtxDispatcher.selectLinearKernel(
+        rows: 19,
+        outFeatures: 77,
+        inFeatures: 70,
+        format: .none(.bfloat16),
+        byteOffset: 8
+      ) == .cooperativeMatrixBF16
+    )
+    // BF16 byteOffset 非4倍数または Decode -> Baseline Half 経路
+    #expect(
+      try rtxDispatcher.selectLinearKernel(
+        rows: 32,
+        outFeatures: 64,
+        inFeatures: 128,
+        format: .none(.bfloat16),
+        byteOffset: 2
+      ) == .baselineHalf
+    )
+    #expect(
+      try rtxDispatcher.selectLinearKernel(
+        rows: 4,
+        outFeatures: 64,
+        inFeatures: 128,
+        format: .none(.bfloat16),
+        byteOffset: 0
+      ) == .baselineHalf
+    )
+    // Cooperative Matrix 無効時（Lavapipe 等）は Q8_0 / BF16 とも Baseline へフォールバック
+    let fallbackDispatcher = VulkanKernelDispatcher(
+      capabilities: rtx4070Caps,
+      cooperativeMatrixTile16Enabled: false
+    )
+    #expect(
+      try fallbackDispatcher.selectLinearKernel(
+        rows: 64,
+        outFeatures: 128,
+        inFeatures: 256,
+        format: .ggmlQ80,
+        byteOffset: 0
+      ) == .baselineQ80
+    )
+    #expect(
+      try fallbackDispatcher.selectLinearKernel(
+        rows: 64,
+        outFeatures: 128,
+        inFeatures: 256,
+        format: .none(.bfloat16),
+        byteOffset: 0
+      ) == .baselineHalf
+    )
     // FP8 Block-128 -> FP8 経路
     #expect(
       try rtxDispatcher.selectLinearKernel(
@@ -581,5 +662,172 @@ struct VulkanFastPathTests {
 
     #expect(maxAbsDiff(try cpu.downloadFloat32(cGDNOut), try gpu.downloadFloat32(gGDNOut)) < 1e-4)
     #expect(maxAbsDiff(try cpu.downloadFloat32(cState), try gpu.downloadFloat32(gState)) < 1e-4)
+  }
+
+  @Test(
+    "Vulkan Cooperative Matrix Q8_0 and BF16 64x64x32 GEMM match CPUBackend on aligned and boundary shapes",
+    .enabled(if: isVulkanFastPathEnabled())
+  )
+  func testCooperativeMatrixQ80AndBF16PrefillGEMMParity() throws {
+    let cpu = CPUBackend()
+    let gpu = try VulkanBackend(enableValidation: true)
+
+    // 1. Q8_0: tileCount >= 32 の 64 倍数整列形状と非64倍数・奇数ブロック・byteOffset%4==2 の境界形状を両方検証
+    let q80Cases: [(rows: Int, outFeatures: Int, inFeatures: Int, byteOffset: Int)] = [
+      (64, 2048, 256, 0),
+      (65, 973, 96, 34),
+    ]
+    for c in q80Cases {
+      let rowBytes = try QuantFormat.ggmlQ80.byteCount(forElementCount: c.inFeatures)
+      var rawBytes = [UInt8](repeating: 0xAA, count: c.byteOffset + c.outFeatures * rowBytes)
+      for o in 0..<c.outFeatures {
+        for blk in 0..<(c.inFeatures / 32) {
+          let scaleVal = Float16Bits(0.03125 + Float((o + blk) % 5) * 0.015625).bitPattern
+          let base = c.byteOffset + o * rowBytes + blk * 34
+          rawBytes[base] = UInt8(scaleVal & 0xFF)
+          rawBytes[base + 1] = UInt8(scaleVal >> 8)
+          for k in 0..<32 {
+            let signedVal = Int8(((o * 11 + blk * 17 + k * 7) % 121) - 60)
+            rawBytes[base + 2 + k] = UInt8(bitPattern: signedVal)
+          }
+        }
+      }
+
+      let xVals: [Float] = (0..<(c.rows * c.inFeatures)).map { i in
+        sin(Float(i) * 0.043) * 0.5
+      }
+      let xShape = try TensorShape([c.rows, c.inFeatures])
+      let yShape = try TensorShape([c.rows, c.outFeatures])
+
+      let cpuX = try cpu.uploadFloat32(xVals, shape: xShape)
+      let gpuX = try gpu.uploadFloat32(xVals, shape: xShape)
+      let cpuY = try cpu.allocateTensor(shape: yShape)
+      let gpuY = try gpu.allocateTensor(shape: yShape)
+      let cpuWBuf = try cpu.allocate(bytes: rawBytes.count, usage: .weights)
+      let gpuWBuf = try gpu.allocate(bytes: rawBytes.count, usage: .weights)
+      defer {
+        cpu.release(cpuX.buffer)
+        gpu.release(gpuX.buffer)
+        cpu.release(cpuY.buffer)
+        gpu.release(gpuY.buffer)
+        cpu.release(cpuWBuf)
+        gpu.release(gpuWBuf)
+      }
+
+      try rawBytes.withUnsafeBytes { raw in
+        try cpu.upload(raw, to: cpuWBuf, offset: 0)
+        try gpu.upload(raw, to: gpuWBuf, offset: 0)
+      }
+
+      let cpuW = try MatrixWeightView(
+        buffer: cpuWBuf,
+        outFeatures: c.outFeatures,
+        inFeatures: c.inFeatures,
+        quantFormat: .ggmlQ80,
+        byteOffset: c.byteOffset
+      )
+      let gpuW = try MatrixWeightView(
+        buffer: gpuWBuf,
+        outFeatures: c.outFeatures,
+        inFeatures: c.inFeatures,
+        quantFormat: .ggmlQ80,
+        byteOffset: c.byteOffset
+      )
+
+      try cpu.linear(input: cpuX, weight: cpuW, output: cpuY)
+      try gpu.linear(input: gpuX, weight: gpuW, output: gpuY)
+
+      let cpuOut = try cpu.downloadFloat32(cpuY)
+      let gpuOut = try gpu.downloadFloat32(gpuY)
+      let err = maxAbsDiff(cpuOut, gpuOut)
+      let maxMag = max(cpuOut.map { abs($0) }.max() ?? 1.0, 1.0)
+      let tol = max(Float(2e-3), maxMag * Float(2e-3))
+      #expect(
+        err < tol,
+        "Q8_0 CoopMat mismatch (rows=\(c.rows), out=\(c.outFeatures), in=\(c.inFeatures), off=\(c.byteOffset)): err=\(err), tol=\(tol)"
+      )
+    }
+
+    // 2. BF16: 64 倍数整列形状と非64倍数・非32倍数 K・非ゼロ byteOffset の境界形状を検証
+    let bf16Cases: [(rows: Int, outFeatures: Int, inFeatures: Int, byteOffset: Int)] = [
+      (64, 128, 256, 0),
+      (19, 77, 70, 8),
+    ]
+    for c in bf16Cases {
+      var rawBytes = [UInt8](
+        repeating: 0x55,
+        count: c.byteOffset + c.outFeatures * c.inFeatures * 2
+      )
+      for idx in 0..<(c.outFeatures * c.inFeatures) {
+        let v = cos(Float(idx) * 0.037) * 0.45
+        let bf16Bits = UInt16(truncatingIfNeeded: v.bitPattern >> 16)
+        let pos = c.byteOffset + idx * 2
+        rawBytes[pos] = UInt8(bf16Bits & 0xFF)
+        rawBytes[pos + 1] = UInt8(bf16Bits >> 8)
+      }
+
+      let xVals: [Float] = (0..<(c.rows * c.inFeatures)).map { i in
+        sin(Float(i) * 0.061) * 0.5
+      }
+      let xShape = try TensorShape([c.rows, c.inFeatures])
+      let yShape = try TensorShape([c.rows, c.outFeatures])
+
+      let cpuX = try cpu.uploadFloat32(xVals, shape: xShape)
+      let gpuX = try gpu.uploadFloat32(xVals, shape: xShape)
+      let cpuY = try cpu.allocateTensor(shape: yShape)
+      let gpuY = try gpu.allocateTensor(shape: yShape)
+      let cpuWBuf = try cpu.allocate(bytes: rawBytes.count, usage: .weights)
+      let gpuWBuf = try gpu.allocate(bytes: rawBytes.count, usage: .weights)
+      defer {
+        cpu.release(cpuX.buffer)
+        gpu.release(gpuX.buffer)
+        cpu.release(cpuY.buffer)
+        gpu.release(gpuY.buffer)
+        cpu.release(cpuWBuf)
+        gpu.release(gpuWBuf)
+      }
+
+      try rawBytes.withUnsafeBytes { raw in
+        try cpu.upload(raw, to: cpuWBuf, offset: 0)
+        try gpu.upload(raw, to: gpuWBuf, offset: 0)
+      }
+
+      let cpuW = try MatrixWeightView(
+        buffer: cpuWBuf,
+        outFeatures: c.outFeatures,
+        inFeatures: c.inFeatures,
+        quantFormat: .none(.bfloat16),
+        byteOffset: c.byteOffset
+      )
+      let gpuW = try MatrixWeightView(
+        buffer: gpuWBuf,
+        outFeatures: c.outFeatures,
+        inFeatures: c.inFeatures,
+        quantFormat: .none(.bfloat16),
+        byteOffset: c.byteOffset
+      )
+
+      try cpu.linear(input: cpuX, weight: cpuW, output: cpuY)
+      try gpu.linear(input: gpuX, weight: gpuW, output: gpuY)
+
+      let cpuOut = try cpu.downloadFloat32(cpuY)
+      let gpuOut = try gpu.downloadFloat32(gpuY)
+      let err = maxAbsDiff(cpuOut, gpuOut)
+      let maxMag = max(cpuOut.map { abs($0) }.max() ?? 1.0, 1.0)
+      let tol = max(Float(2e-3), maxMag * Float(1e-3))
+      #expect(
+        err < tol,
+        "BF16 CoopMat mismatch (rows=\(c.rows), out=\(c.outFeatures), in=\(c.inFeatures), off=\(c.byteOffset)): err=\(err), tol=\(tol)"
+      )
+    }
+
+    let stats = gpu.dispatcher.dispatchStats()
+    if gpu.device.cooperativeMatrixF16F32Tile16Enabled {
+      #expect((stats[.cooperativeMatrixQ80] ?? 0) >= 2)
+      #expect((stats[.cooperativeMatrixBF16] ?? 0) >= 2)
+    } else {
+      #expect((stats[.baselineQ80] ?? 0) >= 2)
+      #expect((stats[.baselineHalf] ?? 0) >= 2)
+    }
   }
 }

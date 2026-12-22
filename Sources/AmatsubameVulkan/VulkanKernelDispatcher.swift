@@ -12,8 +12,10 @@ public enum SelectedLinearKernel: String, Sendable, Hashable, CaseIterable {
   case baselineQ4K = "linear_q4_k"
   case baselineQ5K = "linear_q5_k"
   case baselineQ6K = "linear_q6_k"
-  // Tier 1: VK_KHR_cooperative_matrix（RTX 4070 Tensor Core 16x16x16 FP16 -> FP32 GEMM）
+  // Tier 1: VK_KHR_cooperative_matrix（Tensor Core 16x16x16 FP16 -> FP32 GEMM）
   case cooperativeMatrixF16 = "linear_f16_coopmat"
+  case cooperativeMatrixQ80 = "linear_q8_0_coopmat"
+  case cooperativeMatrixBF16 = "linear_bf16_coopmat"
   // Tier 2: FP8 E4M3 128x128 ブロック量子化カーネル
   case fp8Block128 = "linear_fp8_block128"
   // Tier 3: 将来のネイティブ FP4（Blackwell 世代等）向け拡張予約スロット
@@ -48,6 +50,15 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
       return .baselineF32
 
     case .none(.bfloat16):
+      // Prefill GEMM かつ Cooperative Matrix 有効時は 4-warp 64x64x32 Tensor Core 経路を選択する。
+      if cooperativeMatrixTile16Enabled,
+        rows >= 16,
+        inFeatures >= 2,
+        inFeatures % 2 == 0,
+        byteOffset % 4 == 0
+      {
+        return .cooperativeMatrixBF16
+      }
       return .baselineHalf
 
     case .none(.float16):
@@ -64,6 +75,20 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
       return .baselineHalf
 
     case .ggmlQ80:
+      // Prefill GEMM（rows >= 16）では quantize_q8_1 + dp4a を回避し、
+      // Q8_0 ブロックを共有メモリ上で FP16 展開して Tensor Core へ流す方が高スループットかつ高精度。
+      // ただし 64x64 タイルで WG 数が極端に少ない形状（例: [256x8192] の 4 WG 等）は
+      // SM 占有率が下がるため、十分な並列度（32 タイル以上）を確保できる形状に限定する。
+      let tileCount = ((rows + 63) / 64) * ((outFeatures + 63) / 64)
+      if cooperativeMatrixTile16Enabled,
+        rows >= 16,
+        tileCount >= 32,
+        inFeatures >= 32,
+        inFeatures % 32 == 0,
+        byteOffset % 2 == 0
+      {
+        return .cooperativeMatrixQ80
+      }
       return .baselineQ80
 
     case .ggmlIQ4NL:
