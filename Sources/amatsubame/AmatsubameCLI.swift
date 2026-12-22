@@ -426,7 +426,7 @@ struct AmatsubameCLI {
       throw WeightsError.noWeightsFound(path: "<missing model path>")
     }
 
-    let loadStart = ProcessInfo.processInfo.systemUptime
+    let loadStart = BackendProfileCounters.seconds
     let cliPlacementSettings: EngineLoadSettings? =
       cliGPUPlacement
       ? EngineLoadSettings(backend: backendName, gpuUUIDs: cliGPUUUIDs)
@@ -440,7 +440,7 @@ struct AmatsubameCLI {
       offloadSlabs: offloadSlabs,
       missStrategyName: missStrategyName
     )
-    let loadMs = max(0, (ProcessInfo.processInfo.systemUptime - loadStart) * 1000.0)
+    let loadMs = max(0, (BackendProfileCounters.seconds - loadStart) * 1000.0)
 
     let vocab = loaded.config.vocabSize
     let promptTokens = (0..<promptTokenCount).map { i in (i * 17 + 1) % vocab }
