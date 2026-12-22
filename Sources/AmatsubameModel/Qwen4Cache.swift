@@ -462,6 +462,76 @@ public struct Qwen4StepStateSnapshot: Sendable {
   }
 }
 
+// GPU バックエンド上で Layer 1 PLE の dilated conv1d 履歴を VRAM 常駐させ、
+// 毎トークンのホスト往復・フェンス同期をゼロにするホルダ。
+public final class PLEDeviceStateBox: @unchecked Sendable {
+  private let backend: any ComputeBackend
+  private let lock = NSLock()
+  private var convHistories: [Int: TensorView] = [:]
+
+  public init(backend: any ComputeBackend) {
+    self.backend = backend
+  }
+
+  deinit {
+    clear()
+  }
+
+  public func getOrCreate(layerIndex: Int, initial: PLEState) throws -> TensorView {
+    lock.lock()
+    if let existing = convHistories[layerIndex] {
+      lock.unlock()
+      return existing
+    }
+    lock.unlock()
+
+    let histLen = max(1, initial.convHistoryLength)
+    let shape = try TensorShape([initial.hcWidth, histLen])
+    let data =
+      initial.convHistoryLength > 0
+      ? initial.convHistory
+      : [Float](repeating: 0, count: initial.hcWidth)
+    let uploaded = try backend.uploadFloat32(data, shape: shape)
+
+    lock.lock()
+    if let existing = convHistories[layerIndex] {
+      lock.unlock()
+      backend.release(uploaded.buffer)
+      return existing
+    }
+    convHistories[layerIndex] = uploaded
+    lock.unlock()
+    return uploaded
+  }
+
+  public func syncLayerToHost(layerIndex: Int, into state: inout PLEState) throws {
+    lock.lock()
+    let existing = convHistories[layerIndex]
+    lock.unlock()
+    guard let existing, state.convHistoryLength > 0 else { return }
+    state.convHistory = try backend.downloadFloat32(existing)
+  }
+
+  public func invalidateLayer(_ layerIndex: Int) {
+    lock.lock()
+    let removed = convHistories.removeValue(forKey: layerIndex)
+    lock.unlock()
+    if let removed {
+      backend.release(removed.buffer)
+    }
+  }
+
+  public func clear() {
+    lock.lock()
+    let all = Array(convHistories.values)
+    convHistories.removeAll()
+    lock.unlock()
+    for view in all {
+      backend.release(view.buffer)
+    }
+  }
+}
+
 // Qwen4 全体の推論状態キャッシュ（full_attention の KV、linear_attention の SSM、Layer 1 PLE）。
 public struct Qwen4Cache: Sendable {
   public var kvCaches: [Int: LayerKVCache]
@@ -469,8 +539,10 @@ public struct Qwen4Cache: Sendable {
   public var pleStates: [Int: PLEState]
   public let deltaNetDeviceStatesByLayer: [Int: DeltaNetDeviceStateBox]
   public let attentionDeviceKVByLayer: [Int: AttentionDeviceKVBox]
+  public let pleDeviceStatesByLayer: [Int: PLEDeviceStateBox]
   private let uniqueDeltaNetBoxes: [DeltaNetDeviceStateBox]
   private let uniqueAttentionKVBoxes: [AttentionDeviceKVBox]
+  private let uniquePLEBoxes: [PLEDeviceStateBox]
   public private(set) var processedTokens: Int
 
   public init(
@@ -479,7 +551,9 @@ public struct Qwen4Cache: Sendable {
     pleStates: [Int: PLEState],
     deltaNetDeviceStates: DeltaNetDeviceStateBox? = nil,
     attentionDeviceKV: AttentionDeviceKVBox? = nil,
-    states: [Int: DeltaNetDeviceStateBox] = [:], kv: [Int: AttentionDeviceKVBox] = [:]
+    states: [Int: DeltaNetDeviceStateBox] = [:],
+    kv: [Int: AttentionDeviceKVBox] = [:],
+    ple: [Int: PLEDeviceStateBox] = [:]
   ) {
     self.kvCaches = kvCaches
     self.deltaNetStates = deltaNetStates
@@ -488,11 +562,15 @@ public struct Qwen4Cache: Sendable {
       deltaNetDeviceStates.map { box in deltaNetStates.mapValues { _ in box } } ?? states
     attentionDeviceKVByLayer =
       attentionDeviceKV.map { box in kvCaches.mapValues { _ in box } } ?? kv
+    pleDeviceStatesByLayer = ple
     uniqueDeltaNetBoxes = Dictionary(
       grouping: deltaNetDeviceStatesByLayer.values, by: ObjectIdentifier.init
     ).values.compactMap(\.first)
     uniqueAttentionKVBoxes = Dictionary(
       grouping: attentionDeviceKVByLayer.values, by: ObjectIdentifier.init
+    ).values.compactMap(\.first)
+    uniquePLEBoxes = Dictionary(
+      grouping: pleDeviceStatesByLayer.values, by: ObjectIdentifier.init
     ).values.compactMap(\.first)
     self.processedTokens = 0
   }
@@ -504,6 +582,12 @@ public struct Qwen4Cache: Sendable {
           try box.syncLayerToHost(layerIndex: key, into: &hostState)
           deltaNetStates[key] = hostState
         }
+      }
+    }
+    for key in pleStates.keys {
+      if let box = pleDeviceStatesByLayer[key], var hostState = pleStates[key] {
+        try box.syncLayerToHost(layerIndex: key, into: &hostState)
+        pleStates[key] = hostState
       }
     }
   }
@@ -554,6 +638,7 @@ public struct Qwen4Cache: Sendable {
       for box in uniqueDeltaNetBoxes { box.clear() }
     }
     self.pleStates = snapshot.pleStates
+    for box in uniquePLEBoxes { box.clear() }
     self.processedTokens = newProcessedTokens
   }
 
@@ -569,6 +654,7 @@ public struct Qwen4Cache: Sendable {
     for key in pleStates.keys {
       pleStates[key]?.reset()
     }
+    for box in uniquePLEBoxes { box.clear() }
     processedTokens = 0
   }
 }

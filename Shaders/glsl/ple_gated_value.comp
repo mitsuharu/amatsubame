@@ -1,0 +1,74 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Qwen4 PLE ストリーム別ゲート適用カーネル:
+// 1 Workgroup = (stream, t) を担当し、dot(keyNormed, queryNormed) / sqrt(H) の signed_sqrt -> sigmoid で
+// value[t, d] をスケーリングして gatedValue[t, stream, d] へ書き出す。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer KeyBuf {
+  float kData[];
+};
+layout(set = 0, binding = 1) readonly buffer QueryBuf {
+  float qData[];
+};
+layout(set = 0, binding = 2) readonly buffer ValueBuf {
+  float vData[];
+};
+layout(set = 0, binding = 3) writeonly buffer OutBuf {
+  float outData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint hcCount;
+  uint hiddenSize;
+  uint kOffset;
+  uint qOffset;
+  uint vOffset;
+  uint outOffset;
+  float invSqrtH;
+} pc;
+
+shared float sReduce[256];
+shared float sSigGate;
+
+void main() {
+  uint stream = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  if (stream >= pc.hcCount || t >= pc.seqLen) {
+    return;
+  }
+
+  uint tid = gl_LocalInvocationID.x;
+  uint base = (t * pc.hcCount + stream) * pc.hiddenSize;
+  float partial = 0.0;
+  for (uint d = tid; d < pc.hiddenSize; d += 256u) {
+    partial += kData[pc.kOffset + base + d] * qData[pc.qOffset + base + d];
+  }
+  sReduce[tid] = partial;
+  barrier();
+
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      sReduce[tid] += sReduce[tid + stride];
+    }
+    barrier();
+  }
+
+  if (tid == 0u) {
+    float rawGate = sReduce[0] * pc.invSqrtH;
+    float absClamped = max(abs(rawGate), 1e-6);
+    float signVal = (rawGate > 0.0) ? 1.0 : ((rawGate < 0.0) ? -1.0 : 0.0);
+    float shaped = sqrt(absClamped) * signVal;
+    sSigGate = 1.0 / (1.0 + exp(-shaped));
+  }
+  barrier();
+
+  float sigGate = sSigGate;
+  uint vBase = pc.vOffset + t * pc.hiddenSize;
+  uint outBase = pc.outOffset + base;
+  for (uint d = tid; d < pc.hiddenSize; d += 256u) {
+    outData[outBase + d] = sigGate * vData[vBase + d];
+  }
+}

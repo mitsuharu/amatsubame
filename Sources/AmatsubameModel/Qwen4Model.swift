@@ -323,8 +323,10 @@ public struct Qwen4Model: Sendable {
 
     var stateBoxes: [ObjectIdentifier: DeltaNetDeviceStateBox] = [:]
     var kvBoxes: [ObjectIdentifier: AttentionDeviceKVBox] = [:]
+    var pleBoxes: [ObjectIdentifier: PLEDeviceStateBox] = [:]
     var states: [Int: DeltaNetDeviceStateBox] = [:]
     var kv: [Int: AttentionDeviceKVBox] = [:]
+    var pleDevice: [Int: PLEDeviceStateBox] = [:]
     for layer in layers where layer.backend.capabilities.vramBytes > 0 {
       let key = ObjectIdentifier(layer.backend as AnyObject)
       switch layer.attention {
@@ -337,6 +339,11 @@ public struct Qwen4Model: Sendable {
         kvBoxes[key] = box
         kv[layer.layerIndex] = box
       }
+      if layer.ple != nil {
+        let box = pleBoxes[key] ?? PLEDeviceStateBox(backend: layer.backend)
+        pleBoxes[key] = box
+        pleDevice[layer.layerIndex] = box
+      }
     }
 
     return Qwen4Cache(
@@ -344,7 +351,8 @@ public struct Qwen4Model: Sendable {
       deltaNetStates: deltaStates,
       pleStates: pleStates,
       states: states,
-      kv: kv
+      kv: kv,
+      ple: pleDevice
     )
   }
 
@@ -437,6 +445,7 @@ public struct Qwen4Model: Sendable {
           inputIds: inputIds,
           state: &pleState,
           stepCheckpoints: &pleCheckpoints,
+          deviceStateBox: cache?.pleDeviceStatesByLayer[layer.layerIndex],
           backend: backend
         )
         defer { backend.release(pleOut.buffer) }

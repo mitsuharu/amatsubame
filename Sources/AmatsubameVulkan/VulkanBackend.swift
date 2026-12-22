@@ -1603,6 +1603,206 @@ import Foundation
       )
     }
 
+    public func hyperConnectionExpandStreams(
+      embeddings: TensorView,
+      hcCount: Int,
+      output: TensorView
+    ) throws {
+      try requireFloat32(embeddings, operation: "hyperConnectionExpandStreams.embeddings")
+      try requireFloat32(output, operation: "hyperConnectionExpandStreams.output")
+      guard embeddings.shape.rank == 2, hcCount > 0 else {
+        throw BackendError.shapeMismatch(
+          operation: "hyperConnectionExpandStreams",
+          expected: "[seqLen, hiddenSize] with hcCount > 0",
+          actual: "\(embeddings.shape), hcCount=\(hcCount)"
+        )
+      }
+      let seqLen = embeddings.shape.dimensions[0]
+      let hiddenSize = embeddings.shape.dimensions[1]
+      let total = seqLen * hcCount * hiddenSize
+      guard output.shape.dimensions == [seqLen, hcCount * hiddenSize] else {
+        throw BackendError.shapeMismatch(
+          operation: "hyperConnectionExpandStreams.output",
+          expected: "[\(seqLen), \(hcCount * hiddenSize)]",
+          actual: "\(output.shape)"
+        )
+      }
+      if total == 0 { return }
+
+      let xAlloc = try device.lookupAllocation(for: embeddings.buffer)
+      let yAlloc = try device.lookupAllocation(for: output.buffer)
+      struct ExpandPC {
+        let seqLen: UInt32
+        let hcCount: UInt32
+        let hiddenSize: UInt32
+        let xOffset: UInt32
+        let yOffset: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "hc_expand_streams",
+        bindingCount: 2,
+        pushConstantSize: MemoryLayout<ExpandPC>.size
+      )
+      let pc = ExpandPC(
+        seqLen: UInt32(seqLen),
+        hcCount: UInt32(hcCount),
+        hiddenSize: UInt32(hiddenSize),
+        xOffset: UInt32(embeddings.byteOffset / 4),
+        yOffset: UInt32(output.byteOffset / 4)
+      )
+      try pipe.dispatch(
+        buffers: [xAlloc.buffer, yAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32((total + 255) / 256),
+        writeBindingMask: (1 << 1)
+      )
+    }
+
+    public func pleGatedValue(
+      keyNormed: TensorView,
+      queryNormed: TensorView,
+      value: TensorView,
+      hcCount: Int,
+      output: TensorView
+    ) throws {
+      try requireFloat32(keyNormed, operation: "pleGatedValue.keyNormed")
+      try requireFloat32(queryNormed, operation: "pleGatedValue.queryNormed")
+      try requireFloat32(value, operation: "pleGatedValue.value")
+      try requireFloat32(output, operation: "pleGatedValue.output")
+      guard value.shape.rank == 2, hcCount > 0 else {
+        throw BackendError.shapeMismatch(
+          operation: "pleGatedValue",
+          expected: "[seqLen, hiddenSize]",
+          actual: "\(value.shape)"
+        )
+      }
+      let seqLen = value.shape.dimensions[0]
+      let hiddenSize = value.shape.dimensions[1]
+      let hcWidth = hcCount * hiddenSize
+      guard keyNormed.shape.dimensions == [seqLen, hcWidth],
+        queryNormed.shape.dimensions == [seqLen, hcWidth],
+        output.shape.dimensions == [seqLen, hcWidth]
+      else {
+        throw BackendError.shapeMismatch(
+          operation: "pleGatedValue",
+          expected: "[\(seqLen), \(hcWidth)]",
+          actual: "k=\(keyNormed.shape), q=\(queryNormed.shape), out=\(output.shape)"
+        )
+      }
+      if seqLen == 0 || hiddenSize == 0 { return }
+
+      let kAlloc = try device.lookupAllocation(for: keyNormed.buffer)
+      let qAlloc = try device.lookupAllocation(for: queryNormed.buffer)
+      let vAlloc = try device.lookupAllocation(for: value.buffer)
+      let oAlloc = try device.lookupAllocation(for: output.buffer)
+      struct PLEGatedPC {
+        let seqLen: UInt32
+        let hcCount: UInt32
+        let hiddenSize: UInt32
+        let kOffset: UInt32
+        let qOffset: UInt32
+        let vOffset: UInt32
+        let outOffset: UInt32
+        let invSqrtH: Float
+      }
+      let pipe = try pipelines.pipeline(
+        named: "ple_gated_value",
+        bindingCount: 4,
+        pushConstantSize: MemoryLayout<PLEGatedPC>.size
+      )
+      let pc = PLEGatedPC(
+        seqLen: UInt32(seqLen),
+        hcCount: UInt32(hcCount),
+        hiddenSize: UInt32(hiddenSize),
+        kOffset: UInt32(keyNormed.byteOffset / 4),
+        qOffset: UInt32(queryNormed.byteOffset / 4),
+        vOffset: UInt32(value.byteOffset / 4),
+        outOffset: UInt32(output.byteOffset / 4),
+        invSqrtH: 1.0 / sqrtf(Float(hiddenSize))
+      )
+      try pipe.dispatch(
+        buffers: [kAlloc.buffer, qAlloc.buffer, vAlloc.buffer, oAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32(hcCount),
+        groupCountY: UInt32(seqLen),
+        writeBindingMask: (1 << 3)
+      )
+    }
+
+    public func pleDilatedConv1DSiLUAdd(
+      input: TensorView,
+      weight: TensorView,
+      history: TensorView,
+      residual: TensorView,
+      kernelSize: Int,
+      dilation: Int,
+      updateHistory: Bool,
+      output: TensorView
+    ) throws {
+      try requireFloat32(input, operation: "pleDilatedConv1DSiLUAdd.input")
+      try requireFloat32(weight, operation: "pleDilatedConv1DSiLUAdd.weight")
+      try requireFloat32(history, operation: "pleDilatedConv1DSiLUAdd.history")
+      try requireFloat32(residual, operation: "pleDilatedConv1DSiLUAdd.residual")
+      try requireFloat32(output, operation: "pleDilatedConv1DSiLUAdd.output")
+      guard input.shape.rank == 2, history.shape.rank == 2 else {
+        throw BackendError.shapeMismatch(
+          operation: "pleDilatedConv1DSiLUAdd",
+          expected: "rank-2 tensors",
+          actual: "input=\(input.shape), history=\(history.shape)"
+        )
+      }
+      let seqLen = input.shape.dimensions[0]
+      let hcWidth = input.shape.dimensions[1]
+      let histLen = history.shape.dimensions[1]
+      guard histLen <= 32,
+        weight.shape.dimensions == [hcWidth, kernelSize],
+        history.shape.dimensions == [hcWidth, histLen],
+        residual.shape.dimensions == [seqLen, hcWidth],
+        output.shape.dimensions == [seqLen, hcWidth],
+        input.byteOffset == 0, weight.byteOffset == 0,
+        history.byteOffset == 0, residual.byteOffset == 0, output.byteOffset == 0
+      else {
+        throw VulkanError.invalidDispatch(
+          reason: "pleDilatedConv1DSiLUAdd の形状またはオフセットが不正です"
+        )
+      }
+      if seqLen == 0 || hcWidth == 0 { return }
+
+      let xAlloc = try device.lookupAllocation(for: input.buffer)
+      let wAlloc = try device.lookupAllocation(for: weight.buffer)
+      let hAlloc = try device.lookupAllocation(for: history.buffer)
+      let rAlloc = try device.lookupAllocation(for: residual.buffer)
+      let yAlloc = try device.lookupAllocation(for: output.buffer)
+      struct PLEConvPC {
+        let seqLen: UInt32
+        let hcWidth: UInt32
+        let kernelSize: UInt32
+        let dilation: UInt32
+        let histLen: UInt32
+        let updateHistory: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "ple_dilated_conv_silu_add",
+        bindingCount: 5,
+        pushConstantSize: MemoryLayout<PLEConvPC>.size
+      )
+      let pc = PLEConvPC(
+        seqLen: UInt32(seqLen),
+        hcWidth: UInt32(hcWidth),
+        kernelSize: UInt32(kernelSize),
+        dilation: UInt32(dilation),
+        histLen: UInt32(histLen),
+        updateHistory: updateHistory ? 1 : 0
+      )
+      // binding 2 (history) と binding 4 (output) の両方へ書き込むため writeBindingMask を両方立てる。
+      try pipe.dispatch(
+        buffers: [xAlloc.buffer, wAlloc.buffer, hAlloc.buffer, rAlloc.buffer, yAlloc.buffer],
+        pushConstants: pc,
+        groupCountX: UInt32((hcWidth + 255) / 256),
+        writeBindingMask: (1 << 2) | (1 << 4)
+      )
+    }
+
     // MARK: - 内部ヘルパ
 
     private func dispatchUnary(

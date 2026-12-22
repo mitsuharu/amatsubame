@@ -328,9 +328,12 @@ struct VulkanQwen4ParityTests {
         ProcessInfo.processInfo.environment["AMATSUBAME_TEST_GPU_UUIDS"]?.split(separator: ",").map(
           String.init) ?? []
       try #require(pair.isEmpty || (pair.count == 2 && pair[0] != pair[1]))
-      let primary = try VulkanBackend(preference: pair.isEmpty ? .automatic : .deviceUUID(pair[0]))
+      let primary = try VulkanBackend(
+        preference: pair.isEmpty ? .automatic : .deviceUUID(pair[0]),
+        enableProfiling: true)
       let secondary = try VulkanBackend(
-        preference: pair.isEmpty ? .automatic : .deviceUUID(pair[1]))
+        preference: pair.isEmpty ? .automatic : .deviceUUID(pair[1]),
+        enableProfiling: true)
       let split = try Qwen4Model(
         config: config, from: modelStore, backend: primary,
         layerBackends: [2: secondary, 3: secondary])
@@ -340,8 +343,23 @@ struct VulkanQwen4ParityTests {
       var referenceCache: Qwen4Cache? = gpuModel.makeCache()
       _ = try gpuModel.forward(inputIds: inputIds, cache: &referenceCache)
       let reference = try gpuModel.forward(inputIds: [goldenNextToken], cache: &referenceCache)
+      let pBefore = primary.readProfileCounters()
+      let sBefore = secondary.readProfileCounters()
       let decoded = try split.forward(inputIds: [goldenNextToken], cache: &splitCache)
+      let pAfter = primary.readProfileCounters()
+      let sAfter = secondary.readProfileCounters()
       #expect(maxAbsError(decoded, reference) < 1e-4)
+      // GPU 完結 expandStreams・PLE・間接 MoE により、離散 GPU の 2 デバイス Decode は
+      // 境界転送 1 回 + logits 読戻し 1 回の計 2 同期で完結する。
+      // Lavapipe 等の HOST_VISIBLE 専用メモリ環境では小バッファ upload（tokenIds / RoPE 位置）毎に
+      // バッチフラッシュが入るため上限値で検証する。
+      if primary.device.deviceInfo.deviceType == "discrete_gpu" {
+        #expect(pAfter.fenceWaits - pBefore.fenceWaits == 1)
+        #expect(sAfter.fenceWaits - sBefore.fenceWaits == 1)
+      } else {
+        #expect(pAfter.fenceWaits - pBefore.fenceWaits <= 2)
+        #expect(sAfter.fenceWaits - sBefore.fenceWaits <= 3)
+      }
       try splitCache?.syncDeviceStatesToHost()
       splitCache?.reset()
       let again = try split.forward(inputIds: inputIds, cache: &splitCache)
