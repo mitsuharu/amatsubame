@@ -211,11 +211,13 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
   }
 
   private let backend: any ComputeBackend
+  public let storageDType: DType
   private let lock = NSLock()
   private var layers: [Int: LayerDeviceKV] = [:]
 
-  public init(backend: any ComputeBackend) {
+  public init(backend: any ComputeBackend, storageDType: DType = .float32) {
     self.backend = backend
+    self.storageDType = (storageDType == .float16) ? .float16 : .float32
   }
 
   deinit {
@@ -237,9 +239,10 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
   public var activeBytes: Int {
     lock.lock()
     defer { lock.unlock() }
+    let elemBytes = (storageDType == .float16) ? 2 : 4
     var total = 0
     for entry in layers.values {
-      total += entry.seqLen * entry.kvRowDim * 4 * 2
+      total += entry.seqLen * entry.kvRowDim * elemBytes * 2
       if entry.indexerKBuffer != nil {
         total += entry.indexerSeqLen * entry.indexerRowDim * 4
       }
@@ -261,9 +264,10 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
     var entry = layers[layerIndex]
     lock.unlock()
 
+    let elemBytes = (storageDType == .float16) ? 2 : 4
     if entry == nil {
       let cap = max(512, seqLen)
-      let bytes = cap * kvRowDim * 4
+      let bytes = cap * kvRowDim * elemBytes
       let kBuf = try backend.allocate(bytes: bytes, usage: .state)
       let vBuf: DeviceBuffer
       do {
@@ -290,7 +294,7 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
     let needed = current.seqLen + seqLen
     if needed > current.capacity {
       let newCap = max(current.capacity * 2, needed)
-      let newBytes = newCap * kvRowDim * 4
+      let newBytes = newCap * kvRowDim * elemBytes
       let newK = try backend.allocate(bytes: newBytes, usage: .state)
       let newV: DeviceBuffer
       do {
@@ -301,14 +305,15 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
       }
       if current.seqLen > 0 {
         let oldShape = try TensorShape([current.seqLen, numKVHeads, headDim])
-        let oldKView = try TensorView(buffer: current.kBuffer, shape: oldShape, dtype: .float32)
-        let oldVView = try TensorView(buffer: current.vBuffer, shape: oldShape, dtype: .float32)
+        let oldKView = try TensorView(buffer: current.kBuffer, shape: oldShape, dtype: storageDType)
+        let oldVView = try TensorView(buffer: current.vBuffer, shape: oldShape, dtype: storageDType)
         try backend.copyTensorSlice(
           srcK: oldKView,
           srcV: oldVView,
           dstK: newK,
           dstV: newV,
-          dstElementOffset: 0
+          dstElementOffset: 0,
+          dstDType: storageDType
         )
       }
       backend.release(current.kBuffer)
@@ -323,7 +328,8 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
       srcV: vStep,
       dstK: current.kBuffer,
       dstV: current.vBuffer,
-      dstElementOffset: current.seqLen * kvRowDim
+      dstElementOffset: current.seqLen * kvRowDim,
+      dstDType: storageDType
     )
     current.seqLen = needed
 
@@ -332,8 +338,8 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
     lock.unlock()
 
     let fullShape = try TensorShape([needed, numKVHeads, headDim])
-    let kView = try TensorView(buffer: current.kBuffer, shape: fullShape, dtype: .float32)
-    let vView = try TensorView(buffer: current.vBuffer, shape: fullShape, dtype: .float32)
+    let kView = try TensorView(buffer: current.kBuffer, shape: fullShape, dtype: storageDType)
+    let vView = try TensorView(buffer: current.vBuffer, shape: fullShape, dtype: storageDType)
     return (kView, vView, needed)
   }
 
@@ -404,10 +410,25 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
     }
     if entry.seqLen > 0 {
       let fullShape = try TensorShape([entry.seqLen, entry.numKVHeads, entry.headDim])
-      let kView = try TensorView(buffer: entry.kBuffer, shape: fullShape, dtype: .float32)
-      let vView = try TensorView(buffer: entry.vBuffer, shape: fullShape, dtype: .float32)
-      let kHost = try backend.downloadFloat32(kView)
-      let vHost = try backend.downloadFloat32(vView)
+      let kHost: [Float]
+      let vHost: [Float]
+      if storageDType == .float16 {
+        var kBits = [UInt16](repeating: 0, count: fullShape.elementCount)
+        var vBits = [UInt16](repeating: 0, count: fullShape.elementCount)
+        try kBits.withUnsafeMutableBytes {
+          try backend.download(from: entry.kBuffer, offset: 0, into: $0)
+        }
+        try vBits.withUnsafeMutableBytes {
+          try backend.download(from: entry.vBuffer, offset: 0, into: $0)
+        }
+        kHost = kBits.map { Float16Bits(bitPattern: $0).floatValue }
+        vHost = vBits.map { Float16Bits(bitPattern: $0).floatValue }
+      } else {
+        let kView = try TensorView(buffer: entry.kBuffer, shape: fullShape, dtype: .float32)
+        let vView = try TensorView(buffer: entry.vBuffer, shape: fullShape, dtype: .float32)
+        kHost = try backend.downloadFloat32(kView)
+        vHost = try backend.downloadFloat32(vView)
+      }
       try hostCache.append(keys: kHost, values: vHost, tokenCount: entry.seqLen)
     }
     if let idxBuf = entry.indexerKBuffer, entry.indexerSeqLen > 0, hostCache.indexerKeyCache != nil

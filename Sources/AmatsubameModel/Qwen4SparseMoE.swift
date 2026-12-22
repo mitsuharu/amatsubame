@@ -347,9 +347,8 @@ public struct Qwen4SparseMoE: Sendable {
     }
     let seqLen = hiddenStates.shape.dimensions[0]
 
-    // 1. Router Logits + Shared Expert + Shared Gate + 初期累算（sOut * sGateSig）を
-    //    すべて GPU バッチへ先に投入し、Top-K 結果（64 バイト/トークン）だけを 1 回ダウンロードする。
-    //    これにより 1 層あたりの GPU フラッシュ回数を 2 回 -> 1 回へ半減する。
+    // 1. hiddenStates のみを読み込む 4 つの完全独立な線形射影（routerGate / sharedGate / sharedUp /
+    //    sharedExpertGate）を連続投入することで、中間パイプラインバリアなしで GPU 並列実行させる。
     let routerShape = try TensorShape([seqLen, numExperts])
     let routerLogits = try backend.allocateTensor(shape: routerShape)
     defer { backend.release(routerLogits.buffer) }
@@ -360,20 +359,21 @@ public struct Qwen4SparseMoE: Sendable {
     defer { backend.release(sGate.buffer) }
     let sUp = try backend.allocateTensor(shape: sharedInterShape)
     defer { backend.release(sUp.buffer) }
+    let sGateScalarShape = try TensorShape([seqLen, 1])
+    let sGateRaw = try backend.allocateTensor(shape: sGateScalarShape)
+    defer { backend.release(sGateRaw.buffer) }
+
+    try backend.linear(input: hiddenStates, weight: sharedGateProj, output: sGate)
+    try backend.linear(input: hiddenStates, weight: sharedUpProj, output: sUp)
+    try backend.linear(input: hiddenStates, weight: sharedExpertGate, output: sGateRaw)
+
     let sAct = try backend.allocateTensor(shape: sharedInterShape)
     defer { backend.release(sAct.buffer) }
     let sOut = try backend.allocateTensor(shape: hiddenStates.shape)
     defer { backend.release(sOut.buffer) }
 
-    try backend.linear(input: hiddenStates, weight: sharedGateProj, output: sGate)
-    try backend.linear(input: hiddenStates, weight: sharedUpProj, output: sUp)
     try backend.siluMul(gate: sGate, up: sUp, output: sAct)
     try backend.linear(input: sAct, weight: sharedDownProj, output: sOut)
-
-    let sGateScalarShape = try TensorShape([seqLen, 1])
-    let sGateRaw = try backend.allocateTensor(shape: sGateScalarShape)
-    defer { backend.release(sGateRaw.buffer) }
-    try backend.linear(input: hiddenStates, weight: sharedExpertGate, output: sGateRaw)
 
     let accumView = try backend.allocateTensor(shape: hiddenStates.shape)
     try backend.sigmoidScaleRows(src: sOut, rowLogits: sGateRaw, dst: accumView)

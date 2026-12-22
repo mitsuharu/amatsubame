@@ -96,7 +96,8 @@ public protocol ComputeBackend: Sendable {
     srcV: TensorView?,
     dstK: DeviceBuffer,
     dstV: DeviceBuffer?,
-    dstElementOffset: Int
+    dstElementOffset: Int,
+    dstDType: DType
   ) throws
   func gatherRows(
     src: TensorView,
@@ -369,11 +370,48 @@ extension ComputeBackend {
     dstV: DeviceBuffer?,
     dstElementOffset: Int
   ) throws {
-    let kVals = try downloadFloat32(srcK)
-    try kVals.withUnsafeBytes { try upload($0, to: dstK, offset: dstElementOffset * 4) }
+    try copyTensorSlice(
+      srcK: srcK,
+      srcV: srcV,
+      dstK: dstK,
+      dstV: dstV,
+      dstElementOffset: dstElementOffset,
+      dstDType: .float32
+    )
+  }
+
+  public func copyTensorSlice(
+    srcK: TensorView,
+    srcV: TensorView?,
+    dstK: DeviceBuffer,
+    dstV: DeviceBuffer?,
+    dstElementOffset: Int,
+    dstDType: DType
+  ) throws {
+    func copyOne(src: TensorView, dst: DeviceBuffer) throws {
+      switch (src.dtype, dstDType) {
+      case (.float32, .float32):
+        let vals = try downloadFloat32(src)
+        try vals.withUnsafeBytes { try upload($0, to: dst, offset: dstElementOffset * 4) }
+      case (.float32, .float16):
+        let vals = try downloadFloat32(src)
+        let f16Bits: [UInt16] = vals.map {
+          Float16Bits(min(max($0, -65504.0), 65504.0)).bitPattern
+        }
+        try f16Bits.withUnsafeBytes { try upload($0, to: dst, offset: dstElementOffset * 2) }
+      case (.float16, .float16):
+        var raw = [UInt16](repeating: 0, count: src.shape.elementCount)
+        try raw.withUnsafeMutableBytes {
+          try download(from: src.buffer, offset: src.byteOffset, into: $0)
+        }
+        try raw.withUnsafeBytes { try upload($0, to: dst, offset: dstElementOffset * 2) }
+      default:
+        throw BackendError.unsupportedDType(operation: "copyTensorSlice", dtype: dstDType)
+      }
+    }
+    try copyOne(src: srcK, dst: dstK)
     if let srcV, let dstV {
-      let vVals = try downloadFloat32(srcV)
-      try vVals.withUnsafeBytes { try upload($0, to: dstV, offset: dstElementOffset * 4) }
+      try copyOne(src: srcV, dst: dstV)
     }
   }
 
@@ -807,9 +845,24 @@ extension ComputeBackend {
     let numKVHeads = k.shape.dimensions[1]
     let gqaGroup = numHeads / numKVHeads
 
+    func downloadKVAsFloat32(_ view: TensorView) throws -> [Float] {
+      switch view.dtype {
+      case .float32:
+        return try downloadFloat32(view)
+      case .float16:
+        var bits = [UInt16](repeating: 0, count: view.shape.elementCount)
+        try bits.withUnsafeMutableBytes {
+          try download(from: view.buffer, offset: view.byteOffset, into: $0)
+        }
+        return bits.map { Float16Bits(bitPattern: $0).floatValue }
+      default:
+        throw BackendError.unsupportedDType(operation: "causalGQAAttention", dtype: view.dtype)
+      }
+    }
+
     let qVals = try downloadFloat32(q)
-    let kVals = try downloadFloat32(k)
-    let vVals = try downloadFloat32(v)
+    let kVals = try downloadKVAsFloat32(k)
+    let vVals = try downloadKVAsFloat32(v)
     var attnOut = [Float](repeating: 0, count: seqLen * numHeads * headDim)
 
     for qIdx in 0..<seqLen {

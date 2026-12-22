@@ -1077,9 +1077,11 @@ import Foundation
       output: TensorView
     ) throws {
       try requireFloat32(q, operation: "causalGQAAttention.q")
-      try requireFloat32(k, operation: "causalGQAAttention.k")
-      try requireFloat32(v, operation: "causalGQAAttention.v")
       try requireFloat32(output, operation: "causalGQAAttention.output")
+      guard k.dtype == v.dtype, k.dtype == .float32 || k.dtype == .float16 else {
+        throw BackendError.unsupportedDType(operation: "causalGQAAttention.kv", dtype: k.dtype)
+      }
+      let kvIsF16 = (k.dtype == .float16)
       let seqLen = q.shape.dimensions[0]
       let numQHeads = q.shape.dimensions[1]
       let headDim = q.shape.dimensions[2]
@@ -1090,6 +1092,14 @@ import Foundation
         throw VulkanError.invalidDispatch(
           reason: "causalGQAAttention headDim \(headDim) exceeds shared memory limit 512."
         )
+      }
+      if kvIsF16 {
+        guard headDim % 2 == 0, k.byteOffset % 4 == 0, v.byteOffset % 4 == 0 else {
+          throw VulkanError.invalidDispatch(
+            reason:
+              "causalGQAAttention FP16 KV requires even headDim and 4-byte aligned offsets (headDim=\(headDim), kOff=\(k.byteOffset), vOff=\(v.byteOffset))."
+          )
+        }
       }
 
       let qAlloc = try device.lookupAllocation(for: q.buffer)
@@ -1109,12 +1119,14 @@ import Foundation
         let vOffset: UInt32
         let outOffset: UInt32
         let scale: Float
+        let kvIsF16: UInt32
       }
       let pipe = try pipelines.pipeline(
         named: "gqa_attention",
         bindingCount: 4,
         pushConstantSize: MemoryLayout<GQAAttnPC>.size
       )
+      let kvElemBytes = kvIsF16 ? 2 : 4
       let pc = GQAAttnPC(
         seqLen: UInt32(seqLen),
         totalKVLen: UInt32(totalKVLen),
@@ -1123,10 +1135,11 @@ import Foundation
         numKVHeads: UInt32(numKVHeads),
         headDim: UInt32(headDim),
         qOffset: UInt32(q.byteOffset / 4),
-        kOffset: UInt32(k.byteOffset / 4),
-        vOffset: UInt32(v.byteOffset / 4),
+        kOffset: UInt32(k.byteOffset / kvElemBytes),
+        vOffset: UInt32(v.byteOffset / kvElemBytes),
         outOffset: UInt32(output.byteOffset / 4),
-        scale: scale
+        scale: scale,
+        kvIsF16: kvIsF16 ? 1 : 0
       )
       try pipe.dispatch(
         buffers: [qAlloc.buffer, kAlloc.buffer, vAlloc.buffer, oAlloc.buffer],
@@ -1340,11 +1353,51 @@ import Foundation
       srcV: TensorView?,
       dstK: DeviceBuffer,
       dstV: DeviceBuffer?,
-      dstElementOffset: Int
+      dstElementOffset: Int,
+      dstDType: DType
     ) throws {
-      try requireFloat32(srcK, operation: "copyTensorSlice.srcK")
-      let count = srcK.shape.elementCount
-      if count == 0 { return }
+      let mode: UInt32
+      let dispatchCount: Int
+      let pcDstOffset: UInt32
+      let pcSrcKOffset: UInt32
+      let pcSrcVOffset: UInt32
+      let elemCount = srcK.shape.elementCount
+      if elemCount == 0 { return }
+
+      switch (srcK.dtype, dstDType) {
+      case (.float32, .float32):
+        mode = 0
+        dispatchCount = elemCount
+        pcDstOffset = UInt32(dstElementOffset)
+        pcSrcKOffset = UInt32(srcK.byteOffset / 4)
+        pcSrcVOffset = UInt32((srcV?.byteOffset ?? 0) / 4)
+      case (.float32, .float16):
+        guard elemCount % 2 == 0, dstElementOffset % 2 == 0 else {
+          throw VulkanError.invalidDispatch(
+            reason:
+              "copyTensorSlice FP32->FP16 requires even element count and offset (count=\(elemCount), dstOffset=\(dstElementOffset))."
+          )
+        }
+        mode = 1
+        dispatchCount = elemCount / 2
+        pcDstOffset = UInt32(dstElementOffset / 2)
+        pcSrcKOffset = UInt32(srcK.byteOffset / 4)
+        pcSrcVOffset = UInt32((srcV?.byteOffset ?? 0) / 4)
+      case (.float16, .float16):
+        guard elemCount % 2 == 0, dstElementOffset % 2 == 0, srcK.byteOffset % 4 == 0 else {
+          throw VulkanError.invalidDispatch(
+            reason:
+              "copyTensorSlice FP16->FP16 requires even element count/offset and 4-byte aligned srcOffset."
+          )
+        }
+        mode = 2
+        dispatchCount = elemCount / 2
+        pcDstOffset = UInt32(dstElementOffset / 2)
+        pcSrcKOffset = UInt32(srcK.byteOffset / 4)
+        pcSrcVOffset = UInt32((srcV?.byteOffset ?? 0) / 4)
+      default:
+        throw BackendError.unsupportedDType(operation: "copyTensorSlice", dtype: dstDType)
+      }
 
       let kSrcAlloc = try device.lookupAllocation(for: srcK.buffer)
       let kDstAlloc = try device.lookupAllocation(for: dstK)
@@ -1352,7 +1405,9 @@ import Foundation
       let vSrcBuf: VkBuffer
       let vDstBuf: VkBuffer
       if let srcV, let dstV {
-        try requireFloat32(srcV, operation: "copyTensorSlice.srcV")
+        guard srcV.dtype == srcK.dtype else {
+          throw BackendError.unsupportedDType(operation: "copyTensorSlice.srcV", dtype: srcV.dtype)
+        }
         vSrcBuf = try device.lookupAllocation(for: srcV.buffer).buffer
         vDstBuf = try device.lookupAllocation(for: dstV).buffer
       } else {
@@ -1366,6 +1421,7 @@ import Foundation
         let copyBoth: UInt32
         let srcKOffset: UInt32
         let srcVOffset: UInt32
+        let mode: UInt32
       }
       let pipe = try pipelines.pipeline(
         named: "kv_cache_append",
@@ -1373,16 +1429,17 @@ import Foundation
         pushConstantSize: MemoryLayout<CopyPC>.size
       )
       let pc = CopyPC(
-        count: UInt32(count),
-        dstOffset: UInt32(dstElementOffset),
+        count: UInt32(dispatchCount),
+        dstOffset: pcDstOffset,
         copyBoth: copyBoth ? 1 : 0,
-        srcKOffset: UInt32(srcK.byteOffset / 4),
-        srcVOffset: UInt32((srcV?.byteOffset ?? 0) / 4)
+        srcKOffset: pcSrcKOffset,
+        srcVOffset: pcSrcVOffset,
+        mode: mode
       )
       try pipe.dispatch(
         buffers: [kSrcAlloc.buffer, vSrcBuf, kDstAlloc.buffer, vDstBuf],
         pushConstants: pc,
-        groupCountX: UInt32((count + 255) / 256),
+        groupCountX: UInt32((dispatchCount + 255) / 256),
         writeBindingMask: copyBoth ? ((1 << 2) | (1 << 3)) : (1 << 2)
       )
     }

@@ -216,12 +216,16 @@ public struct Qwen4MTPModule: Sendable {
     )
   }
 
-  public func makeCache(backend: (any ComputeBackend)? = nil) -> Qwen4MTPCache {
+  public func makeCache(
+    backend: (any ComputeBackend)? = nil,
+    kvPrecision: KVStoragePrecision = .float32
+  ) -> Qwen4MTPCache {
     var kvCaches: [Int: LayerKVCache] = [:]
     for layer in layers {
       kvCaches[layer.layerIndex] = LayerKVCache(
         numKVHeads: config.numKeyValueHeads,
         headDim: config.headDim,
+        precision: kvPrecision,
         indexerKVHeads: layer.selfAttention.indexer?.numKVHeads,
         indexerHeadDim: layer.selfAttention.indexer?.headDim,
         indexerCompressRatio: layer.selfAttention.indexer?.compressRatio
@@ -229,7 +233,10 @@ public struct Qwen4MTPModule: Sendable {
     }
     let deviceKV: AttentionDeviceKVBox? =
       if let backend, backend.capabilities.vramBytes > 0 {
-        AttentionDeviceKVBox(backend: backend)
+        AttentionDeviceKVBox(
+          backend: backend,
+          storageDType: (kvPrecision == .float16) ? .float16 : .float32
+        )
       } else {
         nil
       }
