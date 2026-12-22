@@ -1,7 +1,15 @@
 import AmatsubameModel
 
 // Studio の GPU 番号と Vulkan の列挙順は異なるため、保存・照合には UUID を使う。
+public struct GPULayerStage: Sendable {
+  public let gpu: GPUHardwareMetrics
+  public let layers: Range<Int>
+  public let usesOffload: Bool
+}
+
 public struct GPUPlacement: Sendable {
+  public let stages: [GPULayerStage]
+  public var fullyResident: Bool { !stages.contains(where: \.usesOffload) }
   public let primary: GPUHardwareMetrics
   public let primaryBudget: UInt64
   public let secondaryLayers: [(gpu: GPUHardwareMetrics, layers: Range<Int>)]
@@ -55,23 +63,47 @@ public struct GPUPlacement: Sendable {
     }.sorted { free($0) > free($1) }
     guard let first = candidates.first else { return nil }
     primary = first
-    // 既存の主 GPU 用予約量を維持し、副 GPU は共有 Expert と作業領域を除外する。
+    let count = max(0, layerCount)
     let available = free(first)
     primaryBudget = available > 4_500_000_000 ? available - 4_500_000_000 : available / 3
-    var remaining = max(0, layerCount)
-    var assignments: [(GPUHardwareMetrics, Range<Int>)] = []
-    if expertBytes > primaryBudget, maxLayerBytes > 0 {
-      let target = Int(min(UInt64(remaining), primaryBudget / maxLayerBytes))
-      for gpu in candidates.dropFirst() where remaining > target {
-        let bytes = free(gpu)
-        guard bytes > 1_500_000_000 else { continue }
-        let capacity = (bytes - 1_500_000_000) / maxLayerBytes
-        let count = Int(min(UInt64(remaining - target), capacity))
-        guard count > 0 else { continue }
-        assignments.append((gpu, (remaining - count)..<remaining))
-        remaining -= count
+    // 各デバイスに KV・作業領域・最終射影用の余裕を残す。
+    let reserve: UInt64 = 3 * 1024 * 1024 * 1024
+    let perLayer = maxLayerBytes.addingReportingOverflow(55_000_000)
+    func capacity(_ gpu: GPUHardwareMetrics) -> Int {
+      let bytes = free(gpu)
+      guard bytes > reserve, !perLayer.overflow else { return 0 }
+      return Int(min(UInt64(count), (bytes - reserve) / perLayer.partialValue))
+    }
+    var plan: [GPULayerStage] = []
+    if count > 2 && maxLayerBytes > 0 && expertBytes > primaryBudget && candidates.count > 1 {
+      var remaining = count
+      var budget = candidates.reduce(0) { $0 + capacity($1) }
+      for (index, gpu) in candidates.enumerated() where remaining > 0 {
+        let slots = capacity(gpu)
+        let minimum = index == 0 ? 2 : 0
+        let allocation: Int
+        if budget < remaining || slots < minimum {
+          allocation = max(minimum, remaining - (budget - slots))
+        } else {
+          allocation = max(
+            minimum, min(slots, Int((Double(remaining) * Double(slots) / Double(budget)).rounded()))
+          )
+        }
+        budget -= slots
+        if allocation == 0 { continue }
+        let start = count - remaining
+        plan.append(
+          GPULayerStage(
+            gpu: gpu, layers: start..<(start + allocation), usesOffload: allocation > slots))
+        remaining -= allocation
       }
     }
-    secondaryLayers = assignments
+    if plan.isEmpty {
+      plan = [
+        GPULayerStage(gpu: first, layers: 0..<count, usesOffload: expertBytes > primaryBudget)
+      ]
+    }
+    stages = plan
+    secondaryLayers = plan.dropFirst().map { ($0.gpu, $0.layers) }
   }
 }

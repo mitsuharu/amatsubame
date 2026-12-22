@@ -1079,13 +1079,13 @@ struct AmatsubameCLI {
         guard let uuid = device.uuid, let number = device.index else { continue }
         let worker = try VulkanBackend(preference: .deviceUUID(uuid))
         for layer in layers { secondary[layer] = worker }
-        gpuLabels.append("GPU \(number) (MoE \(layers.count) 層)")
+        gpuLabels.append("GPU \(number) (\(layers.lowerBound)..<\(layers.upperBound) 層)")
       }
     }
     var resolvedSlabCount = offloadSlabs
     // 実モデル（例: 20 GB MoE）を 12 GB VRAM GPU で動かす際、--offload-slabs 未指定でも
     // VRAM 超過を防いで自動的に安全スラブ数を計算する。
-    if resolvedSlabCount == nil,
+    if resolvedSlabCount == nil, placement?.fullyResident != true,
       expertMetrics.maxSlabBytes > 0,
       backend.capabilities.vramBytes > 0,
       expertMetrics.totalExpertBytes
@@ -1141,7 +1141,7 @@ struct AmatsubameCLI {
       config: config,
       from: store,
       backend: backend,
-      secondaryMoEBackends: secondary,
+      layerBackends: secondary,
       moeOffloadContext: offloadContext
     )
     return LoadedModel(
