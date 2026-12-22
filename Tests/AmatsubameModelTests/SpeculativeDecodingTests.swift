@@ -537,4 +537,42 @@ struct SpeculativeDecodingTests {
     #expect(specResult.tokens == baseline)
     #expect(specResult.metrics.drafterName == "Qwen4MTP")
   }
+
+  @Test("連続層分割した 2 バックエンド構成でも MTP が最終ステージ側で動作し単一バックエンドと一致する")
+  func multiStagePipelineMTPParity() throws {
+    let dir = try tinyFixtureDirectory()
+    let configData = try Data(contentsOf: dir.appendingPathComponent("config.json"))
+    let config = try Qwen4Config.decode(from: configData)
+    let baseStore = try SafetensorsWeightStore(
+      url: dir.appendingPathComponent("model.safetensors")
+    )
+    let store = try MTPOverlayWeightStore(base: baseStore, config: config, useFusedEHProj: false)
+
+    let single = try Qwen4Model(config: config, from: store, backend: CPUBackend())
+    let stage0 = CPUBackend(deviceName: "Stage0")
+    let stage1 = CPUBackend(deviceName: "Stage1")
+    let pipeline = try Qwen4Model(
+      config: config,
+      from: store,
+      backend: stage0,
+      layerBackends: [2: stage1, 3: stage1]
+    )
+    #expect((pipeline.outputBackend as AnyObject) === (stage1 as AnyObject))
+    #expect(pipeline.mtp != nil)
+
+    let prompt = [1, 5, 12, 34]
+    let baseline = try single.generate(
+      promptTokens: prompt,
+      maxNewTokens: 8,
+      parameters: .greedy
+    )
+    let specResult = try pipeline.generateSpeculative(
+      promptTokens: prompt,
+      maxNewTokens: 8,
+      parameters: .greedy,
+      speculativeConfig: SpeculativeConfig(draftTokens: 2)
+    )
+    #expect(specResult.tokens == baseline)
+    #expect(specResult.metrics.drafterName == "Qwen4MTP")
+  }
 }

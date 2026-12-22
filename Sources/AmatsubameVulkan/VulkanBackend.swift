@@ -47,10 +47,15 @@ import Foundation
     public convenience init(
       preference: VulkanDevicePreference = .automatic,
       enableValidation: Bool? = nil,
+      enableProfiling: Bool? = nil,
       stagingSlotCount: Int = 4,
       stagingSlotBytes: Int = 4 * 1024 * 1024
     ) throws {
-      let dev = try VulkanDevice(preference: preference, enableValidation: enableValidation)
+      let dev = try VulkanDevice(
+        preference: preference,
+        enableValidation: enableValidation,
+        enableProfiling: enableProfiling
+      )
       self.init(
         device: dev,
         stagingSlotCount: stagingSlotCount,
@@ -1745,10 +1750,15 @@ import Foundation
     public convenience init(
       preference: VulkanDevicePreference = .automatic,
       enableValidation: Bool? = nil,
+      enableProfiling: Bool? = nil,
       stagingSlotCount: Int = 4,
       stagingSlotBytes: Int = 4 * 1024 * 1024
     ) throws {
-      let dev = try VulkanDevice(preference: preference, enableValidation: enableValidation)
+      let dev = try VulkanDevice(
+        preference: preference,
+        enableValidation: enableValidation,
+        enableProfiling: enableProfiling
+      )
       self.init(
         device: dev,
         stagingSlotCount: stagingSlotCount,

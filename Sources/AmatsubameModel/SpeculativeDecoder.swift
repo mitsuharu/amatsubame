@@ -291,7 +291,8 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
       embedTokens: model.embedTokens,
       lmHead: model.lmHead,
       cache: &cache,
-      backend: model.backend,
+      backend: model.outputBackend,
+      embedBackend: model.backend,
       skipLogits: true,
       captureFinalHyperHidden: false
     )
@@ -324,7 +325,8 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
         embedTokens: model.embedTokens,
         lmHead: model.lmHead,
         cache: &cache,
-        backend: model.backend,
+        backend: model.outputBackend,
+        embedBackend: model.backend,
         skipLogits: false,
         captureFinalHyperHidden: stepIdx + 1 < count
       )
@@ -366,7 +368,8 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
         embedTokens: model.embedTokens,
         lmHead: model.lmHead,
         cache: &cache,
-        backend: model.backend,
+        backend: model.outputBackend,
+        embedBackend: model.backend,
         skipLogits: true,
         captureFinalHyperHidden: false
       )
