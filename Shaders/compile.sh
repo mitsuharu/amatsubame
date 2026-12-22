@@ -58,13 +58,15 @@ for src in "${GLSL_DIR}"/*.comp; do
   variants=("")
   case "$name" in
     linear_f32|linear_q4_k|linear_q5_k|linear_q6_k|linear_q8_0|linear_iq4_nl|linear_iq4_xs) variants+=("_id") ;;
-    linear_q4_k_dp4a|linear_q5_k_dp4a|linear_q6_k_dp4a|linear_q8_0_dp4a|linear_iq4_xs_dp4a) variants+=("_id" "_gate_up_id") ;;
+    linear_q4_k_dp4a|linear_q5_k_dp4a|linear_q6_k_dp4a|linear_q8_0_dp4a|linear_iq4_xs_dp4a) variants+=("_id" "_gate_up_id" "_grouped_id" "_gate_up_grouped_id") ;;
   esac
   for suffix in "${variants[@]}"; do
     base="$name$suffix"
     flags=()
     if [[ "$suffix" == "_id" ]]; then flags+=(-DEXPERT_ID); fi
     if [[ "$suffix" == "_gate_up_id" ]]; then flags+=(-DEXPERT_ID -DFUSED_GATE_UP); fi
+    if [[ "$suffix" == "_grouped_id" ]]; then flags+=(-DEXPERT_ID -DGROUPED_TILES); fi
+    if [[ "$suffix" == "_gate_up_grouped_id" ]]; then flags+=(-DEXPERT_ID -DFUSED_GATE_UP -DGROUPED_TILES); fi
     if [[ "${CHECK_MODE}" -eq 1 ]]; then
       target="${TMP_DIR}/${base}.spv"
     else

@@ -1,9 +1,13 @@
-// dp4a 量子化カーネルの通常・Expert 間接（単一/マルチトークン）・融合 Gate+Up+SiLU 共通定義。
+// dp4a 量子化カーネルの通常・Expert 間接（単一/マルチトークン）・Expert グループ 4 行タイリング・融合 Gate+Up+SiLU 共通定義。
 // pc.inputStride のビット配置（EXPERT_ID 時）:
 //   bits  0..23: 1 行あたりの入力ストライド（Q8_1 uint32 ワード数）
 //   bits 24..30: topK（0 は seqLen == 1 互換、>= 1 は multi-token バッチ）
 //   bit  31    : 1 = perSlotInput（slot ごと入力）、0 = トークン共有入力
-#ifdef EXPERT_ID
+#ifdef GROUPED_TILES
+layout(set = 0, binding = 3) readonly buffer TileBuf { uint tiles[]; };
+#define DP4A_Y_BASE pc.yOffset
+#define DP4A_W_BASE (pc.wByteOffset + expertId * pc.expertStride)
+#elif defined(EXPERT_ID)
 layout(set = 0, binding = 3) readonly buffer Selection { uint packedIds[]; };
 uint dp4aTopK() {
   return (pc.inputStride >> 24u) & 0x7Fu;
@@ -37,7 +41,9 @@ uint dp4aInputOffset() {
 
 #ifdef FUSED_GATE_UP
 layout(set = 0, binding = 4) readonly buffer UpWeightBuf { uint wUpU32[]; };
-#ifdef EXPERT_ID
+#ifdef GROUPED_TILES
+#define DP4A_WUP_BASE (pc.upByteOffset + expertId * pc.upExpertStride)
+#elif defined(EXPERT_ID)
 #define DP4A_WUP_BASE (pc.upByteOffset + dp4aExpertId() * pc.upExpertStride)
 #else
 #define DP4A_WUP_BASE pc.upByteOffset

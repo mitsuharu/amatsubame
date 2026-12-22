@@ -112,11 +112,53 @@ import AmatsubameCore
             xOffset: UInt32(input.byteOffset / 4)
           ),
           groupCountX: UInt32(numBlocks),
-          groupCountY: UInt32(rows)
+          groupCountY: UInt32(rows),
+          writeBindingMask: (1 << 1)
         )
         return qBuf
       } catch {
         device.releaseBuffer(qBuf)
+        throw error
+      }
+    }
+
+    private func groupMoETiles(
+      topkPacked: DeviceBuffer,
+      seqLen: Int,
+      topK: Int,
+      numExperts: Int
+    ) throws -> (tilesBuf: DeviceBuffer, maxTiles: Int) {
+      let totalSlots = seqLen * topK
+      // 各アクティブ Expert が最大 1 回の端数タイル（+3/4）しか生まないため、
+      // 総タイル数は数学的に min(totalSlots, floor((totalSlots + 3 * numExperts) / 4)) を超えない。
+      let maxTiles = min(totalSlots, (totalSlots + 3 * numExperts) / 4)
+      let tilesBuf = try device.allocateBuffer(bytes: (maxTiles + 1) * 32, usage: .storage)
+      do {
+        let packedAlloc = try device.lookupAllocation(for: topkPacked)
+        let tilesAlloc = try device.lookupAllocation(for: tilesBuf)
+        struct GroupPC {
+          let seqLen: UInt32
+          let topK: UInt32
+          let numExperts: UInt32
+        }
+        let pipe = try pipelines.pipeline(
+          named: "moe_group_tiles",
+          bindingCount: 2,
+          pushConstantSize: MemoryLayout<GroupPC>.size
+        )
+        try pipe.dispatch(
+          buffers: [packedAlloc.buffer, tilesAlloc.buffer],
+          pushConstants: GroupPC(
+            seqLen: UInt32(seqLen),
+            topK: UInt32(topK),
+            numExperts: UInt32(numExperts)
+          ),
+          groupCountX: 1,
+          writeBindingMask: (1 << 1)
+        )
+        return (tilesBuf, maxTiles)
+      } catch {
+        device.releaseBuffer(tilesBuf)
         throw error
       }
     }
@@ -171,15 +213,32 @@ import AmatsubameCore
           x: 0, weight: UInt32(w.byteOffset), y: UInt32(output.byteOffset / 4),
           width: UInt32(width), stride: UInt32(matrix.stride),
           inputStride: packedStride)
-        let pipe = try pipelines.pipeline(
-          named: dp4aBase + "_id", bindingCount: 4, pushConstantSize: MemoryLayout<PC>.size)
-        let buffers = try [qBuf, w.buffer, output.buffer, topkPacked].map {
-          try device.lookupAllocation(for: $0).buffer
+        let useGrouped = seqLen >= 2 && matrix.count <= 256 && totalSlots <= 2048
+        if useGrouped {
+          let (tilesBuf, maxTiles) = try groupMoETiles(
+            topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: matrix.count)
+          defer { device.releaseBuffer(tilesBuf) }
+          let pipe = try pipelines.pipeline(
+            named: dp4aBase + "_grouped_id", bindingCount: 4,
+            pushConstantSize: MemoryLayout<PC>.size)
+          let buffers = try [qBuf, w.buffer, output.buffer, tilesBuf].map {
+            try device.lookupAllocation(for: $0).buffer
+          }
+          try pipe.dispatch(
+            buffers: buffers, pushConstants: pc, groupCountX: UInt32(width),
+            groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(maxTiles),
+            writeBindingMask: 4)
+        } else {
+          let pipe = try pipelines.pipeline(
+            named: dp4aBase + "_id", bindingCount: 4, pushConstantSize: MemoryLayout<PC>.size)
+          let buffers = try [qBuf, w.buffer, output.buffer, topkPacked].map {
+            try device.lookupAllocation(for: $0).buffer
+          }
+          try pipe.dispatch(
+            buffers: buffers, pushConstants: pc, groupCountX: UInt32(width),
+            groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
+            writeBindingMask: 4)
         }
-        try pipe.dispatch(
-          buffers: buffers, pushConstants: pc, groupCountX: UInt32(width),
-          groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
-          writeBindingMask: 4)
         dispatcher.recordDispatch(kernel)
         return
       }
@@ -264,16 +323,33 @@ import AmatsubameCore
           x: 0, weight: UInt32(gw.byteOffset), y: UInt32(output.byteOffset / 4),
           width: UInt32(width), stride: UInt32(gate.stride), inputStride: packedStride,
           upWeight: UInt32(uw.byteOffset), upStride: UInt32(up.stride))
-        let pipe = try pipelines.pipeline(
-          named: dp4aBase + "_gate_up_id", bindingCount: 5,
-          pushConstantSize: MemoryLayout<FusedPC>.size)
-        let buffers = try [qBuf, gw.buffer, output.buffer, topkPacked, uw.buffer].map {
-          try device.lookupAllocation(for: $0).buffer
+        let useGrouped = seqLen >= 2 && gate.count <= 256 && totalSlots <= 2048
+        if useGrouped {
+          let (tilesBuf, maxTiles) = try groupMoETiles(
+            topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: gate.count)
+          defer { device.releaseBuffer(tilesBuf) }
+          let pipe = try pipelines.pipeline(
+            named: dp4aBase + "_gate_up_grouped_id", bindingCount: 5,
+            pushConstantSize: MemoryLayout<FusedPC>.size)
+          let buffers = try [qBuf, gw.buffer, output.buffer, tilesBuf, uw.buffer].map {
+            try device.lookupAllocation(for: $0).buffer
+          }
+          try pipe.dispatch(
+            buffers: buffers, pushConstants: pc, groupCountX: UInt32(width),
+            groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(maxTiles),
+            writeBindingMask: 4)
+        } else {
+          let pipe = try pipelines.pipeline(
+            named: dp4aBase + "_gate_up_id", bindingCount: 5,
+            pushConstantSize: MemoryLayout<FusedPC>.size)
+          let buffers = try [qBuf, gw.buffer, output.buffer, topkPacked, uw.buffer].map {
+            try device.lookupAllocation(for: $0).buffer
+          }
+          try pipe.dispatch(
+            buffers: buffers, pushConstants: pc, groupCountX: UInt32(width),
+            groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
+            writeBindingMask: 4)
         }
-        try pipe.dispatch(
-          buffers: buffers, pushConstants: pc, groupCountX: UInt32(width),
-          groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
-          writeBindingMask: 4)
         dispatcher.recordDispatch(gKernel)
         return
       }

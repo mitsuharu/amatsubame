@@ -118,11 +118,29 @@ void reduceAndStore(uint subRow, uint laneId, bool validCol, uint row, uint outC
 }
 
 void main() {
+#ifdef GROUPED_TILES
+  uint tileIdx = gl_WorkGroupID.z;
+  if (tileIdx >= tiles[0]) {
+    return;
+  }
+  uint tileOff = (tileIdx + 1u) << 3u;
+  uint expertId = tiles[tileOff + 0u];
+  uint rCount = tiles[tileOff + 1u];
+  uint yRow0 = tiles[tileOff + 2u];
+  uint yRow1 = tiles[tileOff + 3u];
+  uint yRow2 = tiles[tileOff + 4u];
+  uint yRow3 = tiles[tileOff + 5u];
+#else
   uint rowBase = DP4A_INPUT_ROW * 4u;
   if (rowBase >= pc.rows) {
     return;
   }
   uint rCount = min(4u, pc.rows - rowBase);
+  uint yRow0 = rowBase + 0u;
+  uint yRow1 = rowBase + 1u;
+  uint yRow2 = rowBase + 2u;
+  uint yRow3 = rowBase + 3u;
+#endif
   uint laneId = gl_LocalInvocationID.x;
   uint subRow = gl_LocalInvocationID.y;
   uint outCol = (gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride) * 4u + subRow;
@@ -134,6 +152,11 @@ void main() {
   float acc3 = 0.0;
 #ifdef FUSED_GATE_UP
   float accUp0 = 0.0;
+#ifdef GROUPED_TILES
+  float accUp1 = 0.0;
+  float accUp2 = 0.0;
+  float accUp3 = 0.0;
+#endif
 #endif
 
   if (validCol) {
@@ -147,7 +170,20 @@ void main() {
     uint lWord = laneId & 7u;
     uint qOff = 4u + (subPair << 3u) + lWord;
     uint xRowWords = (pc.inFeatures >> 5u) * 10u;
+#ifdef GROUPED_TILES
+    uint xStride = pc.inputStride & 0x00FFFFFFu;
+    uint topK = (pc.inputStride >> 24u) & 0x7Fu;
+    bool perSlot = (pc.inputStride & 0x80000000u) != 0u;
+    uint xBase0 = pc.xBlockOffset + (perSlot ? yRow0 : (yRow0 / topK)) * xStride;
+    uint xBase1 = pc.xBlockOffset + (perSlot ? yRow1 : (yRow1 / topK)) * xStride;
+    uint xBase2 = pc.xBlockOffset + (perSlot ? yRow2 : (yRow2 / topK)) * xStride;
+    uint xBase3 = pc.xBlockOffset + (perSlot ? yRow3 : (yRow3 / topK)) * xStride;
+#else
     uint xBase0 = DP4A_X_BASE + rowBase * xRowWords;
+    uint xBase1 = xBase0 + xRowWords;
+    uint xBase2 = xBase0 + xRowWords * 2u;
+    uint xBase3 = xBase0 + xRowWords * 3u;
+#endif
 
     if (rCount == 1u) {
       for (uint b = 0u; b < numBlocks; ++b) {
@@ -171,7 +207,7 @@ void main() {
         acc0 += (dm.x * float(sc1) * dxLo) * float(dotPacked4x8EXT(qLo, xLo))
               + (dm.x * float(sc2) * dxHi) * float(dotPacked4x8EXT(qHi, xHi));
         if (lWord == 0u) {
-          acc0 -= dm.y * (float(m1Raw) * sxLo + float(m2Raw) * sxHi);
+          acc0 -= (dm.y * float(m1Raw)) * sxLo + (dm.y * float(m2Raw)) * sxHi;
         }
 
 #ifdef FUSED_GATE_UP
@@ -186,7 +222,7 @@ void main() {
         accUp0 += (dmU.x * float(sc1U) * dxLo) * float(dotPacked4x8EXT(qLoU, xLo))
                 + (dmU.x * float(sc2U) * dxHi) * float(dotPacked4x8EXT(qHiU, xHi));
         if (lWord == 0u) {
-          accUp0 -= dmU.y * (float(m1U) * sxLo + float(m2U) * sxHi);
+          accUp0 -= (dmU.y * float(m1U)) * sxLo + (dmU.y * float(m2U)) * sxHi;
         }
 #endif
       }
@@ -213,7 +249,7 @@ void main() {
           acc0 -= m1 * uintBitsToFloat(xQ8[xBlk0 + 1u]) + m2 * uintBitsToFloat(xQ8[xBlk0 + 11u]);
         }
         if (rCount > 1u) {
-          uint xBlk1 = xBlk0 + xRowWords;
+          uint xBlk1 = xBase1 + blkOff;
           acc1 += (d1 * uintBitsToFloat(xQ8[xBlk1])) * float(dotPacked4x8EXT(qLo, int(xQ8[xBlk1 + 2u + lWord])))
                 + (d2 * uintBitsToFloat(xQ8[xBlk1 + 10u])) * float(dotPacked4x8EXT(qHi, int(xQ8[xBlk1 + 12u + lWord])));
           if (lWord == 0u) {
@@ -221,7 +257,7 @@ void main() {
           }
         }
         if (rCount > 2u) {
-          uint xBlk2 = xBlk0 + xRowWords * 2u;
+          uint xBlk2 = xBase2 + blkOff;
           acc2 += (d1 * uintBitsToFloat(xQ8[xBlk2])) * float(dotPacked4x8EXT(qLo, int(xQ8[xBlk2 + 2u + lWord])))
                 + (d2 * uintBitsToFloat(xQ8[xBlk2 + 10u])) * float(dotPacked4x8EXT(qHi, int(xQ8[xBlk2 + 12u + lWord])));
           if (lWord == 0u) {
@@ -229,29 +265,85 @@ void main() {
           }
         }
         if (rCount > 3u) {
-          uint xBlk3 = xBlk0 + xRowWords * 3u;
+          uint xBlk3 = xBase3 + blkOff;
           acc3 += (d1 * uintBitsToFloat(xQ8[xBlk3])) * float(dotPacked4x8EXT(qLo, int(xQ8[xBlk3 + 2u + lWord])))
                 + (d2 * uintBitsToFloat(xQ8[xBlk3 + 10u])) * float(dotPacked4x8EXT(qHi, int(xQ8[xBlk3 + 12u + lWord])));
           if (lWord == 0u) {
             acc3 -= m1 * uintBitsToFloat(xQ8[xBlk3 + 1u]) + m2 * uintBitsToFloat(xQ8[xBlk3 + 11u]);
           }
         }
+
+#if defined(FUSED_GATE_UP) && defined(GROUPED_TILES)
+        uint uWord = wUpRowWord + b * 36u;
+        vec2 dmU = unpackHalf2x16(wUpU32[uWord]);
+        uint sc1U, m1RawU, sc2U, m2RawU;
+        decodeScaleMinK4(wUpU32[uWord + 1u], wUpU32[uWord + 2u], wUpU32[uWord + 3u],
+                         subPair, sc1U, m1RawU, sc2U, m2RawU);
+        float d1U = dmU.x * float(sc1U);
+        float m1U = dmU.y * float(m1RawU);
+        float d2U = dmU.x * float(sc2U);
+        float m2U = dmU.y * float(m2RawU);
+        uint qWordU = wUpU32[uWord + qOff];
+        int qLoU = int(qWordU & 0x0F0F0F0Fu);
+        int qHiU = int((qWordU >> 4u) & 0x0F0F0F0Fu);
+
+        accUp0 += (d1U * uintBitsToFloat(xQ8[xBlk0])) * float(dotPacked4x8EXT(qLoU, int(xQ8[xBlk0 + 2u + lWord])))
+                + (d2U * uintBitsToFloat(xQ8[xBlk0 + 10u])) * float(dotPacked4x8EXT(qHiU, int(xQ8[xBlk0 + 12u + lWord])));
+        if (lWord == 0u) {
+          accUp0 -= m1U * uintBitsToFloat(xQ8[xBlk0 + 1u]) + m2U * uintBitsToFloat(xQ8[xBlk0 + 11u]);
+        }
+        if (rCount > 1u) {
+          uint xBlk1 = xBase1 + blkOff;
+          accUp1 += (d1U * uintBitsToFloat(xQ8[xBlk1])) * float(dotPacked4x8EXT(qLoU, int(xQ8[xBlk1 + 2u + lWord])))
+                  + (d2U * uintBitsToFloat(xQ8[xBlk1 + 10u])) * float(dotPacked4x8EXT(qHiU, int(xQ8[xBlk1 + 12u + lWord])));
+          if (lWord == 0u) {
+            accUp1 -= m1U * uintBitsToFloat(xQ8[xBlk1 + 1u]) + m2U * uintBitsToFloat(xQ8[xBlk1 + 11u]);
+          }
+        }
+        if (rCount > 2u) {
+          uint xBlk2 = xBase2 + blkOff;
+          accUp2 += (d1U * uintBitsToFloat(xQ8[xBlk2])) * float(dotPacked4x8EXT(qLoU, int(xQ8[xBlk2 + 2u + lWord])))
+                  + (d2U * uintBitsToFloat(xQ8[xBlk2 + 10u])) * float(dotPacked4x8EXT(qHiU, int(xQ8[xBlk2 + 12u + lWord])));
+          if (lWord == 0u) {
+            accUp2 -= m1U * uintBitsToFloat(xQ8[xBlk2 + 1u]) + m2U * uintBitsToFloat(xQ8[xBlk2 + 11u]);
+          }
+        }
+        if (rCount > 3u) {
+          uint xBlk3 = xBase3 + blkOff;
+          accUp3 += (d1U * uintBitsToFloat(xQ8[xBlk3])) * float(dotPacked4x8EXT(qLoU, int(xQ8[xBlk3 + 2u + lWord])))
+                  + (d2U * uintBitsToFloat(xQ8[xBlk3 + 10u])) * float(dotPacked4x8EXT(qHiU, int(xQ8[xBlk3 + 12u + lWord])));
+          if (lWord == 0u) {
+            accUp3 -= m1U * uintBitsToFloat(xQ8[xBlk3 + 1u]) + m2U * uintBitsToFloat(xQ8[xBlk3 + 11u]);
+          }
+        }
+#endif
       }
     }
   }
 
 #ifdef FUSED_GATE_UP
-  reduceAndStore(subRow, laneId, validCol, rowBase + 0u, outCol, acc0, accUp0);
-#else
-  reduceAndStore(subRow, laneId, validCol, rowBase + 0u, outCol, acc0);
+  reduceAndStore(subRow, laneId, validCol, yRow0, outCol, acc0, accUp0);
+#ifdef GROUPED_TILES
   if (rCount > 1u) {
-    reduceAndStore(subRow, laneId, validCol, rowBase + 1u, outCol, acc1);
+    reduceAndStore(subRow, laneId, validCol, yRow1, outCol, acc1, accUp1);
   }
   if (rCount > 2u) {
-    reduceAndStore(subRow, laneId, validCol, rowBase + 2u, outCol, acc2);
+    reduceAndStore(subRow, laneId, validCol, yRow2, outCol, acc2, accUp2);
   }
   if (rCount > 3u) {
-    reduceAndStore(subRow, laneId, validCol, rowBase + 3u, outCol, acc3);
+    reduceAndStore(subRow, laneId, validCol, yRow3, outCol, acc3, accUp3);
+  }
+#endif
+#else
+  reduceAndStore(subRow, laneId, validCol, yRow0, outCol, acc0);
+  if (rCount > 1u) {
+    reduceAndStore(subRow, laneId, validCol, yRow1, outCol, acc1);
+  }
+  if (rCount > 2u) {
+    reduceAndStore(subRow, laneId, validCol, yRow2, outCol, acc2);
+  }
+  if (rCount > 3u) {
+    reduceAndStore(subRow, laneId, validCol, yRow3, outCol, acc3);
   }
 #endif
 }
