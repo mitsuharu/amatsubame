@@ -134,6 +134,7 @@ git diff --check
 ## ドキュメント
 
 - 利用者向けの手順、仕様、対応バージョン、設定項目が変わったら、READMEなどの関連ドキュメントを同じPRで更新する。
+- 推論速度・メモリ使用量・GPU 同期回数などパフォーマンスに影響する変更・改善 PR では、Release ビルドかつ診断用環境変数（`AMATSUBAME_VULKAN_VALIDATION` / `AMATSUBAME_PROFILE` / `AMATSUBAME_GPU_TIMING`）を解除したクリーン条件で実測し、PR 概要と [docs/performance.md](docs/performance.md) の両方を同じ PR で更新する。
 - 学習用の技術解説は `docs/learn/` に番号付き（例: `docs/learn/01-safetensors-and-mmap.md`）で蓄積する。
 - 機能固有の詳細は `docs/` などの別ファイルに置き、このファイルからリンクする。このファイルにはどの作業でも守るルールだけを書く。
 - 一時的な作業状態、進行中のPR番号、認証情報、一回限りのデバッグログはこのファイルに書かない。Gitの履歴、PR、issueに残す。
@@ -142,5 +143,5 @@ git diff --check
 
 - ビルド・テストが警告やエラーなく通り、CIがすべて成功している
 - 追加・変更した振る舞いにテストがある
-- 関連するドキュメント（必要に応じて `docs/learn/` を含む）が更新されている
+- 関連するドキュメント（必要に応じて `docs/learn/` や、パフォーマンス変更時の `docs/performance.md` を含む）が更新されている
 - 差分に無関係な変更、生成物、機密情報が含まれていない

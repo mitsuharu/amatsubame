@@ -1,0 +1,144 @@
+# パフォーマンスベンチマーク記録（`docs/performance.md`）
+
+`amatsubame` の実モデル推論パフォーマンス（Prefill・Decode・投機的デコード・KV VRAM・GPU 同期回数）と `llama.cpp` との実機比較、および PR ごとの改善履歴を一元管理するドキュメントです。
+
+> **運用ルール（[AGENTS.md](../AGENTS.md) 準拠）**:
+> 推論速度・メモリ使用量・GPU 同期回数などパフォーマンスに影響する変更を行った PR では、**必ずクリーン条件で実測し、PR 概要と本ファイルの両方へ記録**します。
+
+---
+
+## 1. 最新サマリー & `llama.cpp` 実機比較
+
+### 1.1 Windows + 2× RTX 5060 Ti 16 GB（最新 `main`: PR #67 時点）
+
+- **対象モデル**: `unsloth/Qwen4-35B-A3B-GGUF`（`UD-Q4_K_M`、2 分割 GGUF、計 32.77 GB）
+- **ハードウェア**: NVIDIA GeForce RTX 5060 Ti 16 GB × 2（GDDR7 448 GB/s・36 SM / GPU、Vulkan 1.4 / `VK_KHR_cooperative_matrix` + `dp4a`）
+- **比較対象**: Unsloth Desktop 同梱 `llama.cpp` `b13171` (`368fbb730`)、CUDA バックエンド、layer 分割、`fit-target 1024 MiB`、FP32 KV（デスクトップ UI 通信・描画時間は除外）
+
+| 実装 / 条件 | GPU 枚数 | Prefill `seq=64` | Prefill `seq=256` | Decode（通常 `64/64`） | Decode（MTP `draft=3`） | KV VRAM（`64/64`） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **amatsubame Vulkan（PR #67・`f32` KV）** | 2 | **438.94 tok/s** (`145.8 ms`, peak `440.0`) | **535.39 tok/s** (`478.2 ms`, peak `538.3`) | **65.69 tok/s** (`15.22 ms/tok`) | *(PR #65 時点)* **75.02 tok/s** | 5.58 MiB |
+| **amatsubame Vulkan（PR #67・`f16` KV）** | 2 | **443.78 tok/s** (`144.2 ms`, peak `444.7`) | **534.59 tok/s** (`478.9 ms`) | **64.33 tok/s** (peak **65.99**, `15.15 ms/tok`) | — | **3.10 MiB**（KV 本体 -50%） |
+| *(参考)* amatsubame Vulkan（PR #58・1 枚オフロード） | 1 | 170.67 tok/s (`375 ms`) | — | 33.60 tok/s | — | — |
+| **Unsloth `llama-server` (CUDA)** | 1 | 211.30 tok/s (`303.1 ms`) | — | 58.89 tok/s | — | — |
+| **Unsloth `llama-server` (CUDA)** | 2 | **602.93 tok/s** (`106.2 ms`) | — | **94.42 tok/s** (`10.59 ms/tok`) | — | — |
+| **Unsloth `llama-bench` (CUDA)** | 1 | 182.88 tok/s (`353.5 ms`) | — | 53.84 tok/s | — | — |
+| **Unsloth `llama-bench` (CUDA)** | 2 | **1215.88 tok/s** (`52.9 ms`) | — | **94.39 tok/s** (`10.59 ms/tok`) | — | — |
+
+#### `llama.cpp` CUDA（2 枚）との現在位置（PR #67 時点）
+
+- **Prefill**: `amatsubame` `443.8 tok/s`（`seq=64`）/ `535.4 tok/s`（`seq=256`）は、`llama-server` CUDA（`602.9 tok/s`）の **74%（`seq=64`）〜 89%（`seq=256`）** まで到達。
+  - 注: `llama-bench`（`1215.9 tok/s`）はサーバー処理や初回トークン出力（LM Head 含む TTFT）を含まない純粋なバッチ前向き計算時間であり、`amatsubame bench` の `ttft_ms` とは計測範囲が異なります。
+- **通常 Decode**: `amatsubame` `65.7 tok/s`（`15.22 ms/tok`）vs `llama.cpp` CUDA `94.4 tok/s`（`10.59 ms/tok`）＝ **約 70%（残差 `4.63 ms/tok`）**。
+- **投機的デコード（MTP `draft=3`）**: PR #65 時点で **`75.02 tok/s`**（標準プロンプト実測・`llama.cpp` 単発の **79.5%**）。PR #67 の FIFO バリア削減・Subgroup GQA を適用した再計測は未実施（さらに上昇見込み）。
+- **計測条件の注記**:
+  - `amatsubame bench` はウォームアップ 1 回後の複数回平均（Validation / Profile / GPU Timing OFF）。同一設定内の複数回実行で 100% ビット一致を確認。
+  - `llama-server` は同一 64 入力 ID（`1 + 17i`）・greedy・キャッシュ再利用なし・64 生成の初回除く 2 回平均。2 トークン目以降で生成列が分岐するため厳密な同一演算量比較ではない参考値です。
+
+---
+
+### 1.2 Ubuntu Linux + RTX 4070 12 GB 単機ハイブリッド（PR #30 時点）
+
+12 GB VRAM に収まらない 33 GB モデルを「GPU 常駐 + AVX2 `Q8_K` CPU ハイブリッド MoE オフロード」で動かした環境での比較です（以降の主検証機が Windows 2× RTX 5060 Ti へ移行したため、PR #30 が RTX 4070 での最新計測値です）。
+
+- **ハードウェア**: NVIDIA GeForce RTX 4070 12 GB + AMD Ryzen 7 5700X（64 GB RAM）
+- **比較対象**: `llama.cpp b13368`（CUDA 12.8）
+
+| 指標 | amatsubame 初期 (PR #25) | amatsubame (PR #30) | `llama.cpp b13368` (CUDA 12.8) | 比較 |
+| --- | ---: | ---: | ---: | --- |
+| モデルロード時間 | ~2.5 s | **1.30 s** | 2.39 s | **1.84× 高速** |
+| Prefill (`pp16`) | 1.62 tok/s | **101.06 tok/s** | 86.89 tok/s *(25 tok)* | 上回る |
+| Prefill (`pp64`) | 1.62 tok/s | **152.79 tok/s** | 150.40 tok/s | **+1.6%（上回る）** |
+| Decode (`tg16`, 平均 / ピーク) | 0.37 tok/s | **37.11–38.50 tok/s** (`45.0`) | 40.80 tok/s | 91–94% |
+| Decode (`tg64`, ハイブリッド) | 0.37 tok/s | **29.26 tok/s** | 41.09 tok/s | 71% |
+| 日本語 128 tok CLI 総時間 | — | **5.84 s** | 8.92 s | **1.53× 高速** |
+
+---
+
+## 2. PR 別パフォーマンス改善履歴
+
+### 2.1 Series B: 2× RTX 5060 Ti 16 GB マルチ GPU 最適化（PR #46〜#67）
+
+| PR | 日付 | Prefill `seq=64` | Prefill `seq=256` | Decode `64/64` | Decode 同期回数 | 主な変更内容 | 学習ドキュメント |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| PR #46 | 2026-12-21 | 133.45 tok/s *(160 gen)* | — | 31.42 tok/s *(6 回平均)* | ~78 waits | MoE 19 層を副 GPU へ自動分散（CPU フォールバック 44,561→0） | [33-multi-gpu-placement.md](learn/33-multi-gpu-placement.md) |
+| PR #56 | 2026-12-22 | 157.25 tok/s | — | 26.36 tok/s | 84 waits (46+38) | GPU 別同期・転送計測、高分解能時計（Step 1） | [34-gpu-profile.md](learn/34-gpu-profile.md) |
+| PR #57 | 2026-12-22 | 157.25 tok/s | — | 34.18 tok/s | 47 waits (26+21) | 連続層分割（GPU 0: `0..<20` / GPU 1: `20..<40`）＋ KV/GDN 所有権（Step 2） | [35-gpu-stages.md](learn/35-gpu-stages.md) |
+| PR #58 | 2026-12-22 | 164.10 tok/s (`390 ms`) | — | 44.30 tok/s (`22.57 ms`) | 7 waits (6+1) | 全 7 形式の GPU 完結 `mul_mat_id`（Step 3） | [36-indirect-moe.md](learn/36-indirect-moe.md) |
+| PR #59 | 2026-12-22 | 166.3 tok/s (`385 ms`) | — | 46.15 tok/s (`21.67 ms`) | **2 waits (1+1)** | `expandStreams`・Layer 1 PLE の GPU 完結化 | — |
+| PR #60 | 2026-12-22 | 179.7 tok/s (`356 ms`) | — | 46.09 tok/s (`21.70 ms`) | 2 waits (1+1) | 全 5 形式 `dp4a` + 融合 Gate/Up/SiLU + GPU タイムスタンプ計測 | [37-dp4a-and-fused-moe.md](learn/37-dp4a-and-fused-moe.md) |
+| PR #61 | 2026-12-22 | 220.44 tok/s (`290.3 ms`) | — | 59.19 tok/s (定常 `63.5`) | 2 waits (1+1) | GDN128 レジスタ化・融合 4 カーネル・`VK_KHR_push_descriptor`・`kickPendingWork()` | [38-vulkan-overhead-and-kernel-fusion.md](learn/38-vulkan-overhead-and-kernel-fusion.md) |
+| PR #63 | 2026-12-22 | 257.77 tok/s (`248.3 ms`) | 253.11 tok/s (`1011.4 ms`) | 59.55 tok/s (`16.79 ms`) | 2 waits (1+1) | Prefill/Multi-Token 一括間接 MoE・`Q8_0` shuffle・バッチ内 `.storage` 再利用 | [39-batched-indirect-moe-and-scratch-reuse.md](learn/39-batched-indirect-moe-and-scratch-reuse.md) |
+| PR #64 | 2026-12-22 | 343.84 tok/s (`186.1 ms`) | 354.74 tok/s (`721.7 ms`) | 59.76 tok/s (`16.73 ms`) | 2 waits (1+1) | `moe_group_tiles` 4 行エキスパートグルーピングタイリング（全 5 形式・決定論化） | [40-grouped-moe-4row-tiling.md](learn/40-grouped-moe-4row-tiling.md) |
+| PR #65 | 2026-12-22 | 344.78 tok/s (`185.6 ms`) | — | 59.63 / **Spec `75.02`** | 2 waits (1+1) | マルチ GPU MTP GPU 完結・`argmax_rows`・PLE GPU スナップショット・GDN ゼロコピー | [41-multi-gpu-mtp-speculative-optimization.md](learn/41-multi-gpu-mtp-speculative-optimization.md) |
+| PR #66 | 2026-12-22 | 431.17 tok/s (`148.4 ms`) | 514.65 tok/s (`497.4 ms`) | 59.80 tok/s (peak `60.00`) | 2 waits (1+1) | `VK_KHR_cooperative_matrix` 64×64×32 Q8_0/BF16 Prefill GEMM + SM 占有率ゲート | [42-coopmat-q80-bf16-prefill-gemm.md](learn/42-coopmat-q80-bf16-prefill-gemm.md) |
+| **PR #67** | 2026-12-22 | **438.94** (`f16`: **443.78**) | **535.39** (peak **538.25**) | **65.69** (`f16` peak **65.99**) | 2 waits (1+1) | Subgroup レジスタ常駐 Flash GQA（3.32×）・GPU FP16 KV・FIFO プール＆MoE 4 射影並列化 | [43-subgroup-gqa-fp16-kv-and-barrier-overlap.md](learn/43-subgroup-gqa-fp16-kv-and-barrier-overlap.md) |
+
+### 2.2 Series A: RTX 4070 12 GB 単機ハイブリッド最適化（PR #25〜#30）
+
+| PR | 日付 | Prefill (`pp64`) | Decode (`tg16`) | Decode (`tg64`) | 主な変更内容 | 学習ドキュメント |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| PR #25 | 2026-12-20 | 1.62 tok/s *(16 tok)* | 0.37 tok/s | — | 実モデル `Qwen4-35B-A3B` GGUF 完全 E2E 初動作（`IQ4_XS`・分割 GGUF） | [24-real-gguf-qwen4-e2e.md](learn/24-real-gguf-qwen4-e2e.md) |
+| PR #26 | 2026-12-20 | 15.26 tok/s | 14.00–14.64 tok/s | 13.14 tok/s | 非 MoE 常駐化・256 MiB VRAM アリーナ（スラブ 2048→3639）・バッチ記録 | [25-vulkan-inference-optimization.md](learn/25-vulkan-inference-optimization.md) |
+| PR #27 | 2026-12-20 | 21.23–21.67 tok/s | 20.14 tok/s | 19.34 tok/s | 4×4 タイル Subgroup シェーダー・GPU 常駐 KV/SSM・Prefill MoE GPU 完結 | [26-vulkan-subgroup-and-gpu-kv-optimization.md](learn/26-vulkan-subgroup-and-gpu-kv-optimization.md) |
+| PR #28 | 2026-12-20 | 67.55 tok/s | 27.09 tok/s | 23.80 tok/s | バッチ転送一本化・GPU Top-K・Wave MoE・実モデル MTP 結合 | [27-batched-upload-gpu-topk-and-real-mtp.md](learn/27-batched-upload-gpu-topk-and-real-mtp.md) |
+| PR #29 | 2026-12-20 | 121.25 tok/s | 33.06 tok/s | 29.95 tok/s | AVX2 `Q8_K` ハイブリッド MoE・`HOST_CACHED`・ペア展開 `Q8_0`・HC 融合 | [28-avx2-hybrid-moe-and-gpu-cpu-overlap.md](learn/28-avx2-hybrid-moe-and-gpu-cpu-overlap.md) |
+| PR #30 | 2026-12-20 | **152.79 tok/s** | **37.11–38.50** (`45.0` peak) | 29.26 tok/s | ハードウェア `dp4a`・結合射影ゼロコピー・レジスタ列 GDN・MoE Wave 4 融合 | [29-dp4a-fused-projections-and-gpu-occupancy.md](learn/29-dp4a-fused-projections-and-gpu-occupancy.md) |
+
+---
+
+## 3. 最新ボトルネック内訳（PR #67 時点・`AMATSUBAME_GPU_TIMING=1`）
+
+### Decode 1 トークン（壁時計 `15.22 ms/tok` = GPU 合計 `14.22 ms` + ホスト/同期 `~1.00 ms`）
+
+- **GPU 0（`6.57 ms`）+ GPU 1（`7.65 ms`）の主要内訳**:
+  1. `linear_q8_0[2048×4096]`（40 回）: `2.86 ms`（20.1%）
+  2. `linear_q8_0[8192×256]`（81 回）: `2.37 ms`（16.7%）
+  3. MoE 量子化間接 GEMV（`q4_k`/`q5_k`/`q6_k`/`iq4_xs` 計 80 回）: `~3.10 ms`（21.8%）
+  4. `linear_q8_0[12288×2048]`（30 回）: `1.86 ms`（13.1%）
+  5. `linear_q8_0[248320×2048]`（LM Head 1 回）: `1.26 ms`（8.9%）
+  6. その他（`vec1`・GDN・RMSNorm・HC・Attention 等）: `~2.77 ms`（19.5%）
+
+### Prefill `seq=256`（壁時計 `478.2 ms`、GPU 合計 `377.81 ms` = GPU 0 `187.46 ms` + GPU 1 `190.35 ms`）
+
+1. **MoE グループ化 `dp4a`（`q4_k`/`q5_k`/`q6_k`/`iq4_xs`）**: **`241.67 ms`（GPU 時間の 64.0%）** ← 次期最大の高速化余地（CoopMat 化対象）
+2. 非 MoE `Q8_0`（CoopMat + 細長 `dp4a` + `quantize_q8_1`）: `~47 ms`（12.4%）
+3. `linear_f32`（router gate 等）: `17.35 ms`（4.6%）
+4. `rmsnorm` / `hc_stream_inject`: `27.74 ms`（7.3%）
+5. `gqa_attention`（Subgroup レジスタ常駐化後）: `8.16 ms`（2.2%、PR #66 の `27.12 ms` から **3.32× 短縮**）
+
+---
+
+## 4. 標準ベンチマーク計測手順と更新ルール
+
+### 4.1 クリーン計測の必須条件
+
+1. 必ず **Release ビルド**（`swift build -c release`）で計測する。
+2. 計測前に診断用環境変数（**特に `AMATSUBAME_VULKAN_VALIDATION`、`AMATSUBAME_PROFILE`、`AMATSUBAME_GPU_TIMING`**）を必ず解除する。Validation Layer が有効だと CPU コマンド記録が 4 倍以上遅くなるため、クリーンベンチ値へ混入させないこと。
+3. 同一条件で **2〜3 回連続計測** し、平均値・ピーク値・`generated_tokens` のビット一致を確認する。
+
+```powershell
+# Windows (2x RTX 5060 Ti) 標準計測コマンド例
+Remove-Item Env:AMATSUBAME_VULKAN_VALIDATION, Env:AMATSUBAME_PROFILE, Env:AMATSUBAME_GPU_TIMING -ErrorAction SilentlyContinue
+$exe = ".\.build\out\Products\Release-windows-x86_64\amatsubame.exe"
+$model = "<path-to-Qwen4-35B-A3B-UD-Q4_K_M-dir>"
+
+# 通常 64/64 (f32 / f16 KV)
+& $exe bench $model --backend vulkan --gpus all --prompt-tokens 64 --decode-tokens 64
+& $exe bench $model --backend vulkan --gpus all --prompt-tokens 64 --decode-tokens 64 --kv-precision f16
+
+# 長文 Prefill 256/8
+& $exe bench $model --backend vulkan --gpus all --prompt-tokens 256 --decode-tokens 8
+
+# MTP 投機的デコード (draft=3)
+& $exe bench $model --backend vulkan --gpus all --prompt-tokens 64 --decode-tokens 64 --speculative --draft-tokens 3
+```
+
+### 4.2 PR 作成時の更新チェックリスト
+
+パフォーマンスに影響する PR（シェーダー最適化・ディスパッチ経路変更・メモリ/同期改善・キャッシュ圧縮など）では、同一 PR 内で以下を更新します。
+
+- [ ] **セクション 1（最新サマリー）**: 最新 `main` 行の数値と `llama.cpp` 比較を最新値へ更新する。
+- [ ] **セクション 2（PR 別改善履歴）**: 該当シリーズ表へ 1 行追記し、PR 番号・日付・実測値・主な変更内容・`docs/learn/` リンクを残す。
+- [ ] **セクション 3（最新ボトルネック内訳）**: `AMATSUBAME_GPU_TIMING=1` の主要内訳が大きく変化した場合は更新する。
+- [ ] **計測環境が異なる場合**（別 GPU・別モデル・別量子化など）: 既存表の数値を上書きせず、環境ごとのセクションを追加して条件差を明記する。

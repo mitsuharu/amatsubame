@@ -263,9 +263,10 @@ swift run amatsubame bench /mnt/data/llm-models/Qwen4-35B-A3B-UD-Q4_K_M --backen
 
 - [docs/setup.md](docs/setup.md): 開発環境構築・必要パッケージ一覧とトラブルシューティング
 - [docs/architecture.md](docs/architecture.md): アーキテクチャ設計、`Qwen4-35B-A3B` 実仕様、`ComputeBackend`・`VulkanBackend`・3 階層オフロード設計
-- [docs/roadmap.md](docs/roadmap.md): PR 分割ロードマップ（PR #1〜#33 + 将来の高速化アイデア集）
-- [AGENTS.md](AGENTS.md): 開発ルール（Git / PR / CI / テスト / モデル使い分け方針）
-- `docs/learn/`: PR と同期した技術解説シリーズ（`00-engine-overview.md` 〜 `32-realtime-performance-monitor.md`）
+- [docs/performance.md](docs/performance.md): 実機ベンチマーク履歴・`llama.cpp` 比較・最新ボトルネック内訳・標準計測手順
+- [docs/roadmap.md](docs/roadmap.md): PR 分割ロードマップと次期高速化計画
+- [AGENTS.md](AGENTS.md): 開発ルール（Git / PR / CI / テスト / パフォーマンス記録・モデル使い分け方針）
+- `docs/learn/`: PR と同期した技術解説シリーズ（`00-engine-overview.md` 〜 `43-subgroup-gqa-fp16-kv-and-barrier-overlap.md`）
 
 ## ライセンス
 
