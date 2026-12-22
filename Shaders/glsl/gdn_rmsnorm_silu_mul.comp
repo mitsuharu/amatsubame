@@ -1,0 +1,95 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Qwen4 GatedDeltaNet 出力ゲート融合カーネル:
+// y[row, d] = RMSNorm(x[row, d], w[d], eps, weightOffset) * SiLU(z[row, d])
+// 1 Workgroup = 1 ヘッド行（headVDim 要素、実モデルでは 128）を 1 パスで処理し、
+// 層あたりの rmsnorm + siluMul の 2 ディスパッチ・1 バリア・中間バッファ確保を削減する。
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) readonly buffer GateBuf {
+  float zData[];
+};
+layout(set = 0, binding = 3) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint numRows;
+  uint rowWidth;
+  uint xOffset;
+  uint wByteOffset;
+  uint zOffset;
+  uint yOffset;
+  uint wDtypeMode; // 0 = F32, 1 = BF16, 2 = F16
+  float eps;
+  float weightOffset;
+} pc;
+
+shared float sdata[64];
+
+float loadWeight(uint elemIdx) {
+  if (pc.wDtypeMode == 0u) {
+    uint idx = (pc.wByteOffset >> 2u) + elemIdx;
+    return uintBitsToFloat(wU32[idx]);
+  }
+  uint byteIdx = pc.wByteOffset + elemIdx * 2u;
+  uint word = wU32[byteIdx >> 2u];
+  uint shift = (byteIdx & 2u) * 8u;
+  uint bits16 = (word >> shift) & 0xFFFFu;
+  if (pc.wDtypeMode == 1u) {
+    return uintBitsToFloat(bits16 << 16u);
+  }
+  return unpackHalf2x16(bits16).x;
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= pc.numRows) {
+    return;
+  }
+
+  uint base = row * pc.rowWidth;
+  uint tid = gl_LocalInvocationID.x;
+
+  float partial = 0.0;
+  for (uint i = tid; i < pc.rowWidth; i += 64u) {
+    float v = xData[pc.xOffset + base + i];
+    partial += v * v;
+  }
+
+  float sumSq;
+  if (gl_SubgroupSize == 32u) {
+    float wSum = subgroupAdd(partial);
+    if ((tid & 31u) == 0u) {
+      sdata[tid >> 5u] = wSum;
+    }
+    barrier();
+    sumSq = sdata[0] + sdata[1];
+  } else {
+    sdata[tid] = partial;
+    barrier();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+      if (tid < stride) {
+        sdata[tid] += sdata[tid + stride];
+      }
+      barrier();
+    }
+    sumSq = sdata[0];
+  }
+
+  float invRms = inversesqrt(sumSq / float(pc.rowWidth) + pc.eps);
+  for (uint i = tid; i < pc.rowWidth; i += 64u) {
+    float scale = pc.weightOffset + loadWeight(i);
+    float normed = xData[pc.xOffset + base + i] * invRms * scale;
+    float zv = zData[pc.zOffset + base + i];
+    float siluZ = zv / (1.0 + exp(-zv));
+    yData[pc.yOffset + base + i] = normed * siluZ;
+  }
+}

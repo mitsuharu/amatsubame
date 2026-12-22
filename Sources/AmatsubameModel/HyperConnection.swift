@@ -5,10 +5,17 @@ import AmatsubameWeights
 public struct HyperConnectionMixResult: Sendable {
   public let mixedInput: TensorView
   public let injectionWeights: TensorView?
+  // true の場合、injectionWeights は活性化前の生ロジット（combine 側で 2*sigmoid(x/hcCount) を融合計算）
+  public let injectionWeightsAreRawLogits: Bool
 
-  public init(mixedInput: TensorView, injectionWeights: TensorView?) {
+  public init(
+    mixedInput: TensorView,
+    injectionWeights: TensorView?,
+    injectionWeightsAreRawLogits: Bool = false
+  ) {
     self.mixedInput = mixedInput
     self.injectionWeights = injectionWeights
+    self.injectionWeightsAreRawLogits = injectionWeightsAreRawLogits
   }
 }
 
@@ -153,6 +160,7 @@ public struct HyperConnection: Sendable {
   // hyperInput: [seqLen, hcCount * hiddenSize] -> mixedInput: [seqLen, hiddenSize]
   public func mix(
     hyperInput: TensorView,
+    deferInjectActivation: Bool = false,
     backend: any ComputeBackend
   ) throws -> HyperConnectionMixResult {
     guard hyperInput.shape.rank == 2, hyperInput.shape.dimensions[1] == hcWidth else {
@@ -217,50 +225,82 @@ public struct HyperConnection: Sendable {
         injectRaw = nil
       }
     }
+    var transferFusedToResult = false
+    var transferInjectToResult = false
     defer {
       if let fusedOutBuf {
-        backend.release(fusedOutBuf.buffer)
+        if !transferFusedToResult { backend.release(fusedOutBuf.buffer) }
       } else {
         if ownsSeparateDown { backend.release(downRaw.buffer) }
-        if let injectRaw { backend.release(injectRaw.buffer) }
+        if let injectRaw, !transferInjectToResult { backend.release(injectRaw.buffer) }
       }
     }
 
-    // 3. 融合単項カーネル: SiLU(downRaw / hcCount) と 2 * sigmoid(injectRaw / hcCount) を 1 バリアで並列実行
+    // 3. 融合単項カーネル: SiLU(downRaw / hcCount)。
+    //    deferInjectActivation == true 時は 2 * sigmoid(injectRaw / hcCount) を combine の
+    //    hc_stream_inject カーネルへ融合し、層あたり 2 ディスパッチ・2 バリアを削減する。
     let downAct = try backend.allocateTensor(shape: downRaw.shape)
     defer { backend.release(downAct.buffer) }
     try backend.scaledSilu(input: downRaw, scale: invHcCount, output: downAct)
 
     let injectionWeights: TensorView?
+    let rawLogitsMode: Bool
     if let injectRaw {
-      let weights = try backend.allocateTensor(shape: injectRaw.shape)
-      try backend.scaledSigmoidScale(
-        input: injectRaw,
-        preScale: invHcCount,
-        postScale: 2.0,
-        output: weights
-      )
-      injectionWeights = weights
+      if deferInjectActivation {
+        injectionWeights = injectRaw
+        rawLogitsMode = true
+      } else {
+        let weights = try backend.allocateTensor(shape: injectRaw.shape)
+        try backend.scaledSigmoidScale(
+          input: injectRaw,
+          preScale: invHcCount,
+          postScale: 2.0,
+          output: weights
+        )
+        injectionWeights = weights
+        rawLogitsMode = false
+      }
     } else {
       injectionWeights = nil
+      rawLogitsMode = false
     }
 
     // 4. up 射影 -> 融合 sigmoid(upRaw) * normed ストリーム平均（3 カーネルを 1 パス化）
     let upRaw = try backend.allocateTensor(shape: hyperInput.shape)
     defer { backend.release(upRaw.buffer) }
-    try backend.linear(input: downAct, weight: inputMixWeightUp, output: upRaw)
+    do {
+      try backend.linear(input: downAct, weight: inputMixWeightUp, output: upRaw)
 
-    let mixedInput = try backend.allocateTensor(shape: try TensorShape([seqLen, hiddenSize]))
-    try backend.hyperConnectionSigmoidMulMean(
-      logits: upRaw,
-      normed: normed,
-      hcCount: hcCount,
-      output: mixedInput
-    )
-    return HyperConnectionMixResult(
-      mixedInput: mixedInput,
-      injectionWeights: injectionWeights
-    )
+      let mixedInput = try backend.allocateTensor(shape: try TensorShape([seqLen, hiddenSize]))
+      do {
+        try backend.hyperConnectionSigmoidMulMean(
+          logits: upRaw,
+          normed: normed,
+          hcCount: hcCount,
+          output: mixedInput
+        )
+      } catch {
+        backend.release(mixedInput.buffer)
+        throw error
+      }
+      if rawLogitsMode {
+        if fusedOutBuf != nil {
+          transferFusedToResult = true
+        } else {
+          transferInjectToResult = true
+        }
+      }
+      return HyperConnectionMixResult(
+        mixedInput: mixedInput,
+        injectionWeights: injectionWeights,
+        injectionWeightsAreRawLogits: rawLogitsMode
+      )
+    } catch {
+      if !rawLogitsMode, let w = injectionWeights {
+        backend.release(w.buffer)
+      }
+      throw error
+    }
   }
 
   // hyperInput + (blockOutput.unsqueeze(-2) * injectionWeights.unsqueeze(-1)).flatten(-2)
@@ -268,6 +308,7 @@ public struct HyperConnection: Sendable {
     hyperInput: TensorView,
     blockOutput: TensorView,
     injectionWeights: TensorView,
+    isRawLogits: Bool = false,
     backend: any ComputeBackend
   ) throws -> TensorView {
     guard hyperInput.shape.rank == 2, hyperInput.shape.dimensions[1] == hcWidth else {
@@ -294,12 +335,23 @@ public struct HyperConnection: Sendable {
     }
 
     let output = try backend.allocateTensor(shape: hyperInput.shape)
-    try backend.hyperConnectionStreamInject(
-      residual: hyperInput,
-      blockOutput: blockOutput,
-      injectionWeights: injectionWeights,
-      output: output
-    )
+    if isRawLogits {
+      try backend.hyperConnectionStreamInject(
+        residual: hyperInput,
+        blockOutput: blockOutput,
+        injectionWeights: injectionWeights,
+        preScale: 1.0 / Float(hcCount),
+        postScale: 2.0,
+        output: output
+      )
+    } else {
+      try backend.hyperConnectionStreamInject(
+        residual: hyperInput,
+        blockOutput: blockOutput,
+        injectionWeights: injectionWeights,
+        output: output
+      )
+    }
     return output
   }
 }

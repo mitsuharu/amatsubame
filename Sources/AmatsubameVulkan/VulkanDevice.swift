@@ -71,6 +71,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     public let validationEnabled: Bool
     public let cooperativeMatrixF16F32Tile16Enabled: Bool
     public let integerDotProduct4x8Enabled: Bool
+    public let pushDescriptorEnabled: Bool
+    internal let cmdPushDescriptorSetKHR: PFN_vkCmdPushDescriptorSetKHR?
     internal let timestampPeriodNs: Double
     internal var isGPUTimingEnabled: Bool { timestampQueryPool != nil }
 
@@ -143,7 +145,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     // コマンドバッファのバッチ記録状態（queueLock 保護下）。
     private var batchActive: Bool = false
     private var batchCommandCount: Int = 0
-    private let maxBatchCommands: Int = 1024
+    // 40 層単一 GPU 構成（約 1,400 コマンド）でも途中強制フラッシュを起こさない上限にする。
+    private let maxBatchCommands: Int = 2048
     // RAW / WAW / WAR ハザード追跡により、互いに独立なディスパッチ間の不要な GPU パイプライン停止を省く。
     private var dirtyReadBuffers: Set<UInt> = []
     private var dirtyWriteBuffers: Set<UInt> = []
@@ -226,6 +229,9 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         physicalDevice: selected.physicalDevice,
         info: selected.info
       )
+      let supportsPushDescriptor = selected.info.supportedExtensions.contains(
+        "VK_KHR_push_descriptor"
+      )
 
       let createdDevice: VkDevice
       do {
@@ -234,11 +240,23 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
           computeQueueFamilyIndex: computeFamily,
           transferQueueFamilyIndex: hasDedicatedTransfer ? effectiveTransferFamily : nil,
           enableCooperativeMatrix: supportsCoopMatTile16,
-          enableIntegerDotProduct: supportsIntDot4x8
+          enableIntegerDotProduct: supportsIntDot4x8,
+          enablePushDescriptor: supportsPushDescriptor
         )
       } catch {
         vkDestroyInstance(createdInstance, nil)
         throw error
+      }
+
+      let resolvedPushDescFn: PFN_vkCmdPushDescriptorSetKHR?
+      if supportsPushDescriptor,
+        let rawPushFn = "vkCmdPushDescriptorSetKHR".withCString({
+          vkGetDeviceProcAddr(createdDevice, $0)
+        })
+      {
+        resolvedPushDescFn = unsafeBitCast(rawPushFn, to: PFN_vkCmdPushDescriptorSetKHR.self)
+      } else {
+        resolvedPushDescFn = nil
       }
 
       var rawQueue: VkQueue?
@@ -368,6 +386,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       self.validationEnabled = shouldEnableValidation
       self.cooperativeMatrixF16F32Tile16Enabled = supportsCoopMatTile16
       self.integerDotProduct4x8Enabled = supportsIntDot4x8
+      self.pushDescriptorEnabled = resolvedPushDescFn != nil
+      self.cmdPushDescriptorSetKHR = resolvedPushDescFn
       self.timestampPeriodNs = Double(physProps.limits.timestampPeriod)
       self.timestampQueryPool = rawQueryPool
     }
@@ -1753,74 +1773,84 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       computeQueueFamilyIndex: UInt32,
       transferQueueFamilyIndex: UInt32?,
       enableCooperativeMatrix: Bool,
-      enableIntegerDotProduct: Bool
+      enableIntegerDotProduct: Bool,
+      enablePushDescriptor: Bool
     ) throws -> VkDevice {
       var queuePriority: Float = 1.0
       let coopExtName = Array("VK_KHR_cooperative_matrix".utf8CString)
+      let pushDescExtName = Array("VK_KHR_push_descriptor".utf8CString)
       var rawDevice: VkDevice?
       let result: VkResult = withUnsafePointer(to: &queuePriority) { prioPtr in
         coopExtName.withUnsafeBufferPointer { extNamePtr in
-          var queueInfos: [VkDeviceQueueCreateInfo] = []
-          var computeInfo = VkDeviceQueueCreateInfo()
-          computeInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
-          computeInfo.queueFamilyIndex = computeQueueFamilyIndex
-          computeInfo.queueCount = 1
-          computeInfo.pQueuePriorities = prioPtr
-          queueInfos.append(computeInfo)
+          pushDescExtName.withUnsafeBufferPointer { pushDescPtr in
+            var queueInfos: [VkDeviceQueueCreateInfo] = []
+            var computeInfo = VkDeviceQueueCreateInfo()
+            computeInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
+            computeInfo.queueFamilyIndex = computeQueueFamilyIndex
+            computeInfo.queueCount = 1
+            computeInfo.pQueuePriorities = prioPtr
+            queueInfos.append(computeInfo)
 
-          if let transferIdx = transferQueueFamilyIndex, transferIdx != computeQueueFamilyIndex {
-            var transferInfo = VkDeviceQueueCreateInfo()
-            transferInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
-            transferInfo.queueFamilyIndex = transferIdx
-            transferInfo.queueCount = 1
-            transferInfo.pQueuePriorities = prioPtr
-            queueInfos.append(transferInfo)
-          }
+            if let transferIdx = transferQueueFamilyIndex, transferIdx != computeQueueFamilyIndex {
+              var transferInfo = VkDeviceQueueCreateInfo()
+              transferInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
+              transferInfo.queueFamilyIndex = transferIdx
+              transferInfo.queueCount = 1
+              transferInfo.pQueuePriorities = prioPtr
+              queueInfos.append(transferInfo)
+            }
 
-          let enabledExtensions: [UnsafePointer<CChar>?] =
-            enableCooperativeMatrix ? [extNamePtr.baseAddress] : []
+            var enabledExtensions: [UnsafePointer<CChar>?] = []
+            if enableCooperativeMatrix {
+              enabledExtensions.append(extNamePtr.baseAddress)
+            }
+            if enablePushDescriptor {
+              enabledExtensions.append(pushDescPtr.baseAddress)
+            }
 
-          var dotFeatures = VkPhysicalDeviceShaderIntegerDotProductFeatures()
-          dotFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES
-          dotFeatures.shaderIntegerDotProduct = VkBool32(VK_TRUE)
+            var dotFeatures = VkPhysicalDeviceShaderIntegerDotProductFeatures()
+            dotFeatures.sType =
+              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES
+            dotFeatures.shaderIntegerDotProduct = VkBool32(VK_TRUE)
 
-          var coopFeatures = VkPhysicalDeviceCooperativeMatrixFeaturesKHR()
-          coopFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR
-          coopFeatures.cooperativeMatrix = VkBool32(VK_TRUE)
+            var coopFeatures = VkPhysicalDeviceCooperativeMatrixFeaturesKHR()
+            coopFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR
+            coopFeatures.cooperativeMatrix = VkBool32(VK_TRUE)
 
-          var vk12Features = VkPhysicalDeviceVulkan12Features()
-          vk12Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
-          vk12Features.shaderFloat16 = VkBool32(VK_TRUE)
-          vk12Features.vulkanMemoryModel = VkBool32(VK_TRUE)
-          vk12Features.vulkanMemoryModelDeviceScope = VkBool32(VK_TRUE)
+            var vk12Features = VkPhysicalDeviceVulkan12Features()
+            vk12Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
+            vk12Features.shaderFloat16 = VkBool32(VK_TRUE)
+            vk12Features.vulkanMemoryModel = VkBool32(VK_TRUE)
+            vk12Features.vulkanMemoryModelDeviceScope = VkBool32(VK_TRUE)
 
-          var vk11Features = VkPhysicalDeviceVulkan11Features()
-          vk11Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES
-          vk11Features.storageBuffer16BitAccess = VkBool32(VK_TRUE)
+            var vk11Features = VkPhysicalDeviceVulkan11Features()
+            vk11Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES
+            vk11Features.storageBuffer16BitAccess = VkBool32(VK_TRUE)
 
-          return queueInfos.withUnsafeBufferPointer { qBuf in
-            enabledExtensions.withUnsafeBufferPointer { extBuf in
-              withUnsafeMutablePointer(to: &dotFeatures) { dotPtr in
-                if enableIntegerDotProduct {
-                  coopFeatures.pNext = UnsafeMutableRawPointer(dotPtr)
-                }
-                return withUnsafeMutablePointer(to: &coopFeatures) { coopPtr in
-                  vk12Features.pNext = UnsafeMutableRawPointer(coopPtr)
-                  return withUnsafeMutablePointer(to: &vk12Features) { vk12Ptr in
-                    vk11Features.pNext = UnsafeMutableRawPointer(vk12Ptr)
-                    return withUnsafeMutablePointer(to: &vk11Features) { vk11Ptr in
-                      var deviceCreateInfo = VkDeviceCreateInfo()
-                      deviceCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
-                      deviceCreateInfo.queueCreateInfoCount = UInt32(qBuf.count)
-                      deviceCreateInfo.pQueueCreateInfos = qBuf.baseAddress
-                      deviceCreateInfo.enabledExtensionCount = UInt32(extBuf.count)
-                      deviceCreateInfo.ppEnabledExtensionNames = extBuf.baseAddress
-                      if enableCooperativeMatrix {
-                        deviceCreateInfo.pNext = UnsafeRawPointer(vk11Ptr)
-                      } else if enableIntegerDotProduct {
-                        deviceCreateInfo.pNext = UnsafeRawPointer(dotPtr)
+            return queueInfos.withUnsafeBufferPointer { qBuf in
+              enabledExtensions.withUnsafeBufferPointer { extBuf in
+                withUnsafeMutablePointer(to: &dotFeatures) { dotPtr in
+                  if enableIntegerDotProduct {
+                    coopFeatures.pNext = UnsafeMutableRawPointer(dotPtr)
+                  }
+                  return withUnsafeMutablePointer(to: &coopFeatures) { coopPtr in
+                    vk12Features.pNext = UnsafeMutableRawPointer(coopPtr)
+                    return withUnsafeMutablePointer(to: &vk12Features) { vk12Ptr in
+                      vk11Features.pNext = UnsafeMutableRawPointer(vk12Ptr)
+                      return withUnsafeMutablePointer(to: &vk11Features) { vk11Ptr in
+                        var deviceCreateInfo = VkDeviceCreateInfo()
+                        deviceCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
+                        deviceCreateInfo.queueCreateInfoCount = UInt32(qBuf.count)
+                        deviceCreateInfo.pQueueCreateInfos = qBuf.baseAddress
+                        deviceCreateInfo.enabledExtensionCount = UInt32(extBuf.count)
+                        deviceCreateInfo.ppEnabledExtensionNames = extBuf.baseAddress
+                        if enableCooperativeMatrix {
+                          deviceCreateInfo.pNext = UnsafeRawPointer(vk11Ptr)
+                        } else if enableIntegerDotProduct {
+                          deviceCreateInfo.pNext = UnsafeRawPointer(dotPtr)
+                        }
+                        return vkCreateDevice(physicalDevice, &deviceCreateInfo, nil, &rawDevice)
                       }
-                      return vkCreateDevice(physicalDevice, &deviceCreateInfo, nil, &rawDevice)
                     }
                   }
                 }
@@ -1856,6 +1886,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     public let validationEnabled: Bool
     public let cooperativeMatrixF16F32Tile16Enabled = false
     public let integerDotProduct4x8Enabled = false
+    public let pushDescriptorEnabled = false
 
     public init(
       preference: VulkanDevicePreference = .automatic,

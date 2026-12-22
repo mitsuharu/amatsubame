@@ -489,4 +489,188 @@ struct VulkanQwen4ParityTests {
     #expect(convErr < 1e-4, "pleDilatedConv1DSiLUAdd maxAbsError=\(convErr)")
     #expect(histErr < 1e-4, "pleDilatedConv1DSiLUAdd history maxAbsError=\(histErr)")
   }
+
+  @Test(
+    "Real-scale headKDim=128 GatedDeltaNet, fused HC inject, sigmoidScaleRows, and PushConstant RoPE match CPUBackend"
+  )
+  func testOptimizedGDN128AndFusedKernelsParity() throws {
+    guard isVulkanModelParityEnabled() else { return }
+    let cpu = CPUBackend()
+    let gpu = try VulkanBackend(preference: .automatic)
+
+    // 1. headKDim = 128, headVDim = 128 の 4-warp x 32-col レジスタ経路（Prefill seq=4 + Decode seq=1）
+    let numKHeads = 2
+    let numVHeads = 4
+    let headKDim = 128
+    let headVDim = 128
+    let convDim = numKHeads * headKDim * 2 + numVHeads * headVDim
+    let aLogVals = (0..<numVHeads).map { Float(-0.5 - 0.1 * Double($0)) }
+    let dtBiasVals = (0..<numVHeads).map { Float(0.2 + 0.05 * Double($0)) }
+    let initState = (0..<(numVHeads * headKDim * headVDim)).map {
+      Float(sin(Double($0) * 0.013)) * 0.05
+    }
+
+    let cpuState = try cpu.uploadFloat32(
+      initState, shape: try TensorShape([numVHeads, headKDim, headVDim]))
+    let gpuState = try gpu.uploadFloat32(
+      initState, shape: try TensorShape([numVHeads, headKDim, headVDim]))
+    let cpuALog = try cpu.uploadFloat32(aLogVals, shape: try TensorShape([numVHeads]))
+    let gpuALog = try gpu.uploadFloat32(aLogVals, shape: try TensorShape([numVHeads]))
+    let cpuDt = try cpu.uploadFloat32(dtBiasVals, shape: try TensorShape([numVHeads]))
+    let gpuDt = try gpu.uploadFloat32(dtBiasVals, shape: try TensorShape([numVHeads]))
+    defer {
+      cpu.release(cpuState.buffer)
+      gpu.release(gpuState.buffer)
+      cpu.release(cpuALog.buffer)
+      gpu.release(gpuALog.buffer)
+      cpu.release(cpuDt.buffer)
+      gpu.release(gpuDt.buffer)
+    }
+
+    for (stepIdx, seqLen) in [4, 1].enumerated() {
+      let convVals = (0..<(seqLen * convDim)).map {
+        Float(cos(Double($0 + stepIdx * 997) * 0.029)) * 0.4
+      }
+      let rawAVals = (0..<(seqLen * numVHeads)).map { Float(sin(Double($0 + stepIdx) * 0.37)) }
+      let rawBVals = (0..<(seqLen * numVHeads)).map { Float(cos(Double($0 + stepIdx) * 0.41)) }
+
+      let cConv = try cpu.uploadFloat32(convVals, shape: try TensorShape([seqLen, convDim]))
+      let gConv = try gpu.uploadFloat32(convVals, shape: try TensorShape([seqLen, convDim]))
+      let cA = try cpu.uploadFloat32(rawAVals, shape: try TensorShape([seqLen, numVHeads]))
+      let gA = try gpu.uploadFloat32(rawAVals, shape: try TensorShape([seqLen, numVHeads]))
+      let cB = try cpu.uploadFloat32(rawBVals, shape: try TensorShape([seqLen, numVHeads]))
+      let gB = try gpu.uploadFloat32(rawBVals, shape: try TensorShape([seqLen, numVHeads]))
+      let cOut = try cpu.allocateTensor(shape: try TensorShape([seqLen * numVHeads, headVDim]))
+      let gOut = try gpu.allocateTensor(shape: try TensorShape([seqLen * numVHeads, headVDim]))
+      defer {
+        cpu.release(cConv.buffer)
+        gpu.release(gConv.buffer)
+        cpu.release(cA.buffer)
+        gpu.release(gA.buffer)
+        cpu.release(cB.buffer)
+        gpu.release(gB.buffer)
+        cpu.release(cOut.buffer)
+        gpu.release(gOut.buffer)
+      }
+
+      try cpu.gatedDeltaNetRecurrence(
+        convOut: cConv, rawA: cA, rawB: cB, aLog: cpuALog, dtBias: cpuDt,
+        numKHeads: numKHeads, numVHeads: numVHeads, headKDim: headKDim, headVDim: headVDim,
+        tiledKeyHeads: true, state: cpuState, output: cOut)
+      try gpu.gatedDeltaNetRecurrence(
+        convOut: gConv, rawA: gA, rawB: gB, aLog: gpuALog, dtBias: gpuDt,
+        numKHeads: numKHeads, numVHeads: numVHeads, headKDim: headKDim, headVDim: headVDim,
+        tiledKeyHeads: true, state: gpuState, output: gOut)
+
+      let outErr = maxAbsError(try gpu.downloadFloat32(gOut), try cpu.downloadFloat32(cOut))
+      let stateErr = maxAbsError(
+        try gpu.downloadFloat32(gpuState), try cpu.downloadFloat32(cpuState))
+      #expect(outErr < 1e-4, "GDN128 seq=\(seqLen) outErr=\(outErr)")
+      #expect(stateErr < 1e-4, "GDN128 seq=\(seqLen) stateErr=\(stateErr)")
+    }
+
+    // 2. 融合 hyperConnectionStreamInject（生ロジット活性化込み）
+    let seqLen = 3
+    let hcCount = 4
+    let hidden = 64
+    let resVals = (0..<(seqLen * hcCount * hidden)).map { Float(sin(Double($0) * 0.07)) }
+    let blkVals = (0..<(seqLen * hidden)).map { Float(cos(Double($0) * 0.11)) }
+    let rawLogits = (0..<(seqLen * hcCount)).map { Float(sin(Double($0) * 0.53)) * 2.0 }
+    let cRes = try cpu.uploadFloat32(resVals, shape: try TensorShape([seqLen, hcCount * hidden]))
+    let gRes = try gpu.uploadFloat32(resVals, shape: try TensorShape([seqLen, hcCount * hidden]))
+    let cBlk = try cpu.uploadFloat32(blkVals, shape: try TensorShape([seqLen, hidden]))
+    let gBlk = try gpu.uploadFloat32(blkVals, shape: try TensorShape([seqLen, hidden]))
+    let cW = try cpu.uploadFloat32(rawLogits, shape: try TensorShape([seqLen, hcCount]))
+    let gW = try gpu.uploadFloat32(rawLogits, shape: try TensorShape([seqLen, hcCount]))
+    let cInj = try cpu.allocateTensor(shape: try TensorShape([seqLen, hcCount * hidden]))
+    let gInj = try gpu.allocateTensor(shape: try TensorShape([seqLen, hcCount * hidden]))
+    defer {
+      cpu.release(cRes.buffer)
+      gpu.release(gRes.buffer)
+      cpu.release(cBlk.buffer)
+      gpu.release(gBlk.buffer)
+      cpu.release(cW.buffer)
+      gpu.release(gW.buffer)
+      cpu.release(cInj.buffer)
+      gpu.release(gInj.buffer)
+    }
+    try cpu.hyperConnectionStreamInject(
+      residual: cRes, blockOutput: cBlk, injectionWeights: cW,
+      preScale: 0.25, postScale: 2.0, output: cInj)
+    try gpu.hyperConnectionStreamInject(
+      residual: gRes, blockOutput: gBlk, injectionWeights: gW,
+      preScale: 0.25, postScale: 2.0, output: gInj)
+    let injErr = maxAbsError(try gpu.downloadFloat32(gInj), try cpu.downloadFloat32(cInj))
+    #expect(injErr < 1e-5, "fused hyperConnectionStreamInject err=\(injErr)")
+
+    // 3. 融合 sigmoidScaleRows
+    let rowLogitVals: [Float] = [-1.5, 0.25, 2.0]
+    let cRL = try cpu.uploadFloat32(rowLogitVals, shape: try TensorShape([seqLen, 1]))
+    let gRL = try gpu.uploadFloat32(rowLogitVals, shape: try TensorShape([seqLen, 1]))
+    let cSR = try cpu.allocateTensor(shape: try TensorShape([seqLen, hidden]))
+    let gSR = try gpu.allocateTensor(shape: try TensorShape([seqLen, hidden]))
+    defer {
+      cpu.release(cRL.buffer)
+      gpu.release(gRL.buffer)
+      cpu.release(cSR.buffer)
+      gpu.release(gSR.buffer)
+    }
+    try cpu.sigmoidScaleRows(src: cBlk, rowLogits: cRL, dst: cSR)
+    try gpu.sigmoidScaleRows(src: gBlk, rowLogits: gRL, dst: gSR)
+    let srErr = maxAbsError(try gpu.downloadFloat32(gSR), try cpu.downloadFloat32(cSR))
+    #expect(srErr < 1e-5, "sigmoidScaleRows err=\(srErr)")
+
+    // 4. PushConstant 連番 RoPE と非連番 RoPE の両方
+    let ropeInput = (0..<(seqLen * 2 * 64)).map { Float(sin(Double($0) * 0.13)) }
+    let cRI = try cpu.uploadFloat32(ropeInput, shape: try TensorShape([seqLen, 2, 64]))
+    let gRI = try gpu.uploadFloat32(ropeInput, shape: try TensorShape([seqLen, 2, 64]))
+    let cRO = try cpu.allocateTensor(shape: try TensorShape([seqLen, 2, 64]))
+    let gRO = try gpu.allocateTensor(shape: try TensorShape([seqLen, 2, 64]))
+    defer {
+      cpu.release(cRI.buffer)
+      gpu.release(gRI.buffer)
+      cpu.release(cRO.buffer)
+      gpu.release(gRO.buffer)
+    }
+    for pos in [[7, 8, 9], [3, 11, 2]] {
+      try cpu.applyPartialRoPE(
+        tensor: cRI, positions: pos, rotaryDim: 32, ropeTheta: 10000.0, output: cRO)
+      try gpu.applyPartialRoPE(
+        tensor: gRI, positions: pos, rotaryDim: 32, ropeTheta: 10000.0, output: gRO)
+      let ropeErr = maxAbsError(try gpu.downloadFloat32(gRO), try cpu.downloadFloat32(cRO))
+      #expect(ropeErr < 1e-5, "applyPartialRoPE pos=\(pos) err=\(ropeErr)")
+    }
+
+    // 5. 融合 GatedDeltaNet RMSNorm + SiLU 乗算（gdn_rmsnorm_silu_mul）
+    let gdnRows = 32
+    let gdnDim = 128
+    let xVals = (0..<(gdnRows * gdnDim)).map { Float(sin(Double($0) * 0.031)) }
+    let zVals = (0..<(gdnRows * gdnDim)).map { Float(cos(Double($0) * 0.027)) * 1.5 }
+    let wVals = (0..<gdnDim).map { Float(0.8 + 0.3 * sin(Double($0) * 0.19)) }
+    let cX = try cpu.uploadFloat32(xVals, shape: try TensorShape([gdnRows, gdnDim]))
+    let gX = try gpu.uploadFloat32(xVals, shape: try TensorShape([gdnRows, gdnDim]))
+    let cZ = try cpu.uploadFloat32(zVals, shape: try TensorShape([gdnRows, gdnDim]))
+    let gZ = try gpu.uploadFloat32(zVals, shape: try TensorShape([gdnRows, gdnDim]))
+    let cNW = try cpu.uploadFloat32(wVals, shape: try TensorShape([gdnDim]))
+    let gNW = try gpu.uploadFloat32(wVals, shape: try TensorShape([gdnDim]))
+    let cGdnOut = try cpu.allocateTensor(shape: try TensorShape([gdnRows, gdnDim]))
+    let gGdnOut = try gpu.allocateTensor(shape: try TensorShape([gdnRows, gdnDim]))
+    defer {
+      cpu.release(cX.buffer)
+      gpu.release(gX.buffer)
+      cpu.release(cZ.buffer)
+      gpu.release(gZ.buffer)
+      cpu.release(cNW.buffer)
+      gpu.release(gNW.buffer)
+      cpu.release(cGdnOut.buffer)
+      gpu.release(gGdnOut.buffer)
+    }
+    try cpu.rmsNormSiLUMul(
+      input: cX, weight: cNW, gate: cZ, eps: 1e-6, weightOffset: 0.0, output: cGdnOut)
+    try gpu.rmsNormSiLUMul(
+      input: gX, weight: gNW, gate: gZ, eps: 1e-6, weightOffset: 0.0, output: gGdnOut)
+    let gdnFuseErr = maxAbsError(
+      try gpu.downloadFloat32(gGdnOut), try cpu.downloadFloat32(cGdnOut))
+    #expect(gdnFuseErr < 1e-5, "rmsNormSiLUMul err=\(gdnFuseErr)")
+  }
 }

@@ -119,6 +119,19 @@ public protocol ComputeBackend: Sendable {
     rowWeights: TensorView,
     dst: TensorView
   ) throws
+  func sigmoidScaleRows(
+    src: TensorView,
+    rowLogits: TensorView,
+    dst: TensorView
+  ) throws
+  func rmsNormSiLUMul(
+    input: TensorView,
+    weight: TensorView,
+    gate: TensorView,
+    eps: Float,
+    weightOffset: Float,
+    output: TensorView
+  ) throws
   func moeRouterTopK(
     logits: TensorView,
     topK: Int,
@@ -181,6 +194,15 @@ public protocol ComputeBackend: Sendable {
     residual: TensorView,
     blockOutput: TensorView,
     injectionWeights: TensorView,
+    output: TensorView
+  ) throws
+
+  func hyperConnectionStreamInject(
+    residual: TensorView,
+    blockOutput: TensorView,
+    injectionWeights: TensorView,
+    preScale: Float,
+    postScale: Float,
     output: TensorView
   ) throws
 
@@ -684,6 +706,24 @@ extension ComputeBackend {
     injectionWeights: TensorView,
     output: TensorView
   ) throws {
+    try hyperConnectionStreamInject(
+      residual: residual,
+      blockOutput: blockOutput,
+      injectionWeights: injectionWeights,
+      preScale: 1.0,
+      postScale: 0.0,
+      output: output
+    )
+  }
+
+  public func hyperConnectionStreamInject(
+    residual: TensorView,
+    blockOutput: TensorView,
+    injectionWeights: TensorView,
+    preScale: Float,
+    postScale: Float,
+    output: TensorView
+  ) throws {
     let seqLen = blockOutput.shape.dimensions[0]
     let hiddenSize = blockOutput.shape.dimensions[1]
     let hcCount = injectionWeights.shape.dimensions[1]
@@ -694,7 +734,8 @@ extension ComputeBackend {
       let blockBase = t * hiddenSize
       let weightBase = t * hcCount
       for stream in 0..<hcCount {
-        let scale = weights[weightBase + stream]
+        let raw = weights[weightBase + stream]
+        let scale = postScale > 0.0 ? (postScale / (1.0 + expf(-raw * preScale))) : raw
         let outBase = (t * hcCount + stream) * hiddenSize
         for d in 0..<hiddenSize {
           outValues[outBase + d] += blockValues[blockBase + d] * scale
@@ -704,6 +745,49 @@ extension ComputeBackend {
     try outValues.withUnsafeBytes { raw in
       try upload(raw, to: output.buffer, offset: output.byteOffset)
     }
+  }
+
+  public func sigmoidScaleRows(
+    src: TensorView,
+    rowLogits: TensorView,
+    dst: TensorView
+  ) throws {
+    let numRows = src.shape.dimensions[0]
+    let rowWidth = src.shape.dimensions[src.shape.rank - 1]
+    let srcVals = try downloadFloat32(src)
+    let logits = try downloadFloat32(rowLogits)
+    var out = [Float](repeating: 0, count: numRows * rowWidth)
+    for r in 0..<numRows {
+      let w = 1.0 / (1.0 + expf(-logits[r]))
+      let base = r * rowWidth
+      for d in 0..<rowWidth {
+        out[base + d] = srcVals[base + d] * w
+      }
+    }
+    try out.withUnsafeBytes { raw in
+      try upload(raw, to: dst.buffer, offset: dst.byteOffset)
+    }
+  }
+
+  public func rmsNormSiLUMul(
+    input: TensorView,
+    weight: TensorView,
+    gate: TensorView,
+    eps: Float,
+    weightOffset: Float,
+    output: TensorView
+  ) throws {
+    let normed = try allocateTensor(shape: input.shape)
+    defer { release(normed.buffer) }
+    try rmsNorm(
+      input: input,
+      weight: weight,
+      eps: eps,
+      weightOffset: weightOffset,
+      groupSize: nil,
+      output: normed
+    )
+    try siluMul(gate: gate, up: normed, output: output)
   }
 
   public func causalGQAAttention(

@@ -425,7 +425,10 @@ public struct Qwen4Model: Sendable {
     defer { owner.release(hiddenStates.buffer) }
 
     // 2. N 層デコーダループ
-    for layer in layers {
+    //    Decode（seqLen == 1）かつ 1 GPU ステージが 6 層以上ある場合、先頭 3 層目の末尾で
+    //    非同期 kickPendingWork() を 1 回だけ発行し、残り層の CPU コマンド記録を GPU 実行と重複させる。
+    var stageLayerPos = 0
+    for (idx, layer) in layers.enumerated() {
       let backend = layer.backend
       if (owner as AnyObject) !== (backend as AnyObject) {
         let sXfer = profile ? BackendProfileCounters.seconds : 0.0
@@ -434,8 +437,16 @@ public struct Qwen4Model: Sendable {
         owner.release(hiddenStates.buffer)
         hiddenStates = next
         owner = backend
+        stageLayerPos = 0
         if profile { tXfer += (BackendProfileCounters.seconds - sXfer) * 1000.0 }
       }
+      var remainingInStage = 0
+      var j = idx
+      while j < layers.count, (layers[j].backend as AnyObject) === (backend as AnyObject) {
+        remainingInStage += 1
+        j += 1
+      }
+      let stageTotalLayers = stageLayerPos + remainingInStage
       if let ple = layer.ple {
         let s = profile ? BackendProfileCounters.seconds : 0.0
         var pleState = cache?.pleStates[layer.layerIndex]
@@ -469,6 +480,7 @@ public struct Qwen4Model: Sendable {
       let sHC1 = profile ? BackendProfileCounters.seconds : 0.0
       let attnMix = try layer.attnHyperConnection.mix(
         hyperInput: hiddenStates,
+        deferInjectActivation: true,
         backend: backend
       )
       if profile { tHC += (BackendProfileCounters.seconds - sHC1) * 1000.0 }
@@ -522,6 +534,7 @@ public struct Qwen4Model: Sendable {
         hyperInput: hiddenStates,
         blockOutput: attnOut,
         injectionWeights: attnInject,
+        isRawLogits: attnMix.injectionWeightsAreRawLogits,
         backend: backend
       )
       backend.release(hiddenStates.buffer)
@@ -530,6 +543,7 @@ public struct Qwen4Model: Sendable {
       // MoE サブブロック
       let mlpMix = try layer.mlpHyperConnection.mix(
         hyperInput: hiddenStates,
+        deferInjectActivation: true,
         backend: backend
       )
       if profile { tHC += (BackendProfileCounters.seconds - sHC2) * 1000.0 }
@@ -551,11 +565,19 @@ public struct Qwen4Model: Sendable {
         hyperInput: hiddenStates,
         blockOutput: mlpOut,
         injectionWeights: mlpInject,
+        isRawLogits: mlpMix.injectionWeightsAreRawLogits,
         backend: backend
       )
       backend.release(hiddenStates.buffer)
       hiddenStates = afterMLP
       if profile { tHC += (BackendProfileCounters.seconds - sHC3) * 1000.0 }
+
+      // ステージ前半（6 層以上で層 4 付近）で非同期 kick することで、
+      // GPU がスロット 0 を実行している間に残り層の CPU 記録を完全に隠蔽しアイドルバブルを防ぐ。
+      if seqLen == 1, stageTotalLayers >= 6, stageLayerPos == min(4, stageTotalLayers / 3) {
+        try backend.kickPendingWork()
+      }
+      stageLayerPos += 1
     }
 
     cache?.recordProcessed(tokens: seqLen)

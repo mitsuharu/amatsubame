@@ -21,6 +21,8 @@ layout(push_constant) uniform PushConstants {
   uint xOffset;
   uint yOffset;
   float logRopeTheta;
+  int posBase;
+  uint useContiguousPos;
 } pc;
 
 void main() {
@@ -35,7 +37,7 @@ void main() {
   uint halfDim = pc.rotaryDim >> 1u;
 
   if (d < halfDim) {
-    float pos = float(positions[t]);
+    float pos = (pc.useContiguousPos != 0u) ? float(pc.posBase + int(t)) : float(positions[t]);
     float exponent = float(2u * d) / float(pc.rotaryDim);
     float invFreq = exp(-exponent * pc.logRopeTheta);
     float angle = pos * invFreq;
