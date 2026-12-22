@@ -97,29 +97,22 @@ public enum SpeculativeVerifier {
 
     let isGreedy = parameters.temperature == 0 || parameters.topK == 1
     if isGreedy {
-      var accepted = 0
-      for i in 0..<k {
+      var targetTokenIds: [Int] = []
+      targetTokenIds.reserveCapacity(k + 1)
+      for i in 0...k {
         let start = i * vocabSize
-        let slice = Array(targetLogits[start..<(start + vocabSize)])
-        let targetToken = TokenSampler.argmax(slice)
-        emitted.append(targetToken)
-        if targetToken == draftSteps[i].tokenId {
-          accepted += 1
-        } else {
-          return SpeculativeVerificationResult(
-            emittedTokens: emitted,
-            acceptedDraftCount: accepted
-          )
+        var bestIdx = 0
+        var bestVal = targetLogits[start]
+        for c in 1..<vocabSize {
+          let v = targetLogits[start + c]
+          if v > bestVal {
+            bestVal = v
+            bestIdx = c
+          }
         }
+        targetTokenIds.append(bestIdx)
       }
-      // 全ドラフトが受理されたため、末尾のボーナス位置からもう 1 トークン獲得する
-      let bonusStart = k * vocabSize
-      let bonusSlice = Array(targetLogits[bonusStart..<(bonusStart + vocabSize)])
-      emitted.append(TokenSampler.argmax(bonusSlice))
-      return SpeculativeVerificationResult(
-        emittedTokens: emitted,
-        acceptedDraftCount: accepted
-      )
+      return verifyGreedyTokenIds(draftSteps: draftSteps, targetTokenIds: targetTokenIds)
     }
 
     // 確率的サンプリング（Leviathan et al. / Chen et al. の棄却サンプリング）
@@ -181,6 +174,33 @@ public enum SpeculativeVerifier {
     )
     emitted.append(sampleFromDistribution(bonusProbs, generator: &generator))
     return SpeculativeVerificationResult(emittedTokens: emitted, acceptedDraftCount: accepted)
+  }
+
+  internal static func verifyGreedyTokenIds(
+    draftSteps: [DraftStep],
+    targetTokenIds: [Int]
+  ) -> SpeculativeVerificationResult {
+    let k = draftSteps.count
+    var emitted: [Int] = []
+    emitted.reserveCapacity(k + 1)
+    var accepted = 0
+    for i in 0..<k {
+      let targetToken = targetTokenIds[i]
+      emitted.append(targetToken)
+      if targetToken == draftSteps[i].tokenId {
+        accepted += 1
+      } else {
+        return SpeculativeVerificationResult(
+          emittedTokens: emitted,
+          acceptedDraftCount: accepted
+        )
+      }
+    }
+    emitted.append(targetTokenIds[k])
+    return SpeculativeVerificationResult(
+      emittedTokens: emitted,
+      acceptedDraftCount: accepted
+    )
   }
 
   private static func sampleResidual(
@@ -371,6 +391,132 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
         backend: model.outputBackend,
         embedBackend: model.backend,
         skipLogits: true,
+        captureFinalHyperHidden: false
+      )
+    }
+    committedCacheLength = cache?.processedTokens ?? 0
+  }
+
+  // MARK: - GPU 常駐高速経路（finalHyper のホスト往復と全語彙ロジット転送をゼロ化）
+
+  internal mutating func warmUpDevice(
+    promptTokens: [Int],
+    promptHyperHiddenView: TensorView,
+    model: Qwen4Model
+  ) throws {
+    let p = promptTokens.count
+    guard p >= 2 else { return }
+    let hcWidth = model.config.hyperConnectionWidth
+    let prefixView = try TensorView(
+      buffer: promptHyperHiddenView.buffer,
+      shape: try TensorShape([p - 1, hcWidth]),
+      dtype: .float32,
+      byteOffset: promptHyperHiddenView.byteOffset
+    )
+    let nextIds = Array(promptTokens[1..<p])
+    _ = try mtp.forwardDevice(
+      hyperHiddenView: prefixView,
+      nextTokenIds: nextIds,
+      embedTokens: model.embedTokens,
+      lmHead: model.lmHead,
+      cache: &cache,
+      backend: model.outputBackend,
+      embedBackend: model.backend,
+      skipLogits: true,
+      greedyArgmax: false,
+      captureFinalHyperHidden: false
+    )
+    committedCacheLength = cache?.processedTokens ?? 0
+  }
+
+  internal mutating func proposeDevice(
+    currentToken: Int,
+    currentHyperHiddenView: TensorView,
+    count: Int,
+    parameters: SamplingParameters,
+    generator: inout SeededGenerator,
+    model: Qwen4Model
+  ) throws -> [DraftStep] {
+    guard count > 0 else { return [] }
+    committedCacheLength = cache?.processedTokens ?? 0
+
+    var steps: [DraftStep] = []
+    steps.reserveCapacity(count)
+
+    let isGreedy = parameters.temperature == 0 || parameters.topK == 1
+    var token = currentToken
+    var curView = currentHyperHiddenView
+    var ownedView: TensorView? = nil
+    defer {
+      if let v = ownedView {
+        model.outputBackend.release(v.buffer)
+      }
+    }
+
+    for stepIdx in 0..<count {
+      let out = try mtp.forwardDevice(
+        hyperHiddenView: curView,
+        nextTokenIds: [token],
+        embedTokens: model.embedTokens,
+        lmHead: model.lmHead,
+        cache: &cache,
+        backend: model.outputBackend,
+        embedBackend: model.backend,
+        skipLogits: false,
+        greedyArgmax: isGreedy,
+        captureFinalHyperHidden: stepIdx + 1 < count
+      )
+      if let old = ownedView {
+        model.outputBackend.release(old.buffer)
+        ownedView = nil
+      }
+      if let nextView = out.finalHyperView {
+        ownedView = nextView
+        curView = nextView
+      }
+
+      let nextTok: Int
+      let probs: [Float]?
+      if isGreedy {
+        nextTok = out.greedyTokenIds[0]
+        probs = nil
+      } else {
+        nextTok = try TokenSampler.sample(
+          logits: out.logits,
+          parameters: parameters,
+          generator: &generator
+        )
+        probs = try TokenSampler.filteredDistribution(logits: out.logits, parameters: parameters)
+      }
+      steps.append(DraftStep(tokenId: nextTok, draftProbabilities: probs))
+      token = nextTok
+    }
+    return steps
+  }
+
+  internal mutating func commitAcceptedDevice(
+    acceptedCount: Int,
+    draftedCount: Int,
+    finalAcceptedHiddenView: TensorView?,
+    finalAcceptedToken: Int?,
+    model: Qwen4Model
+  ) throws {
+    let keep = min(cache?.processedTokens ?? 0, committedCacheLength + acceptedCount + 1)
+    try cache?.truncate(to: keep)
+    if acceptedCount == draftedCount, draftedCount > 0,
+      let hiddenView = finalAcceptedHiddenView,
+      let token = finalAcceptedToken
+    {
+      _ = try mtp.forwardDevice(
+        hyperHiddenView: hiddenView,
+        nextTokenIds: [token],
+        embedTokens: model.embedTokens,
+        lmHead: model.lmHead,
+        cache: &cache,
+        backend: model.outputBackend,
+        embedBackend: model.backend,
+        skipLogits: true,
+        greedyArgmax: false,
         captureFinalHyperHidden: false
       )
     }

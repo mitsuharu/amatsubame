@@ -468,6 +468,7 @@ public final class PLEDeviceStateBox: @unchecked Sendable {
   private let backend: any ComputeBackend
   private let lock = NSLock()
   private var convHistories: [Int: TensorView] = [:]
+  private var snapshots: [Int: [TensorView]] = [:]
 
   public init(backend: any ComputeBackend) {
     self.backend = backend
@@ -512,22 +513,89 @@ public final class PLEDeviceStateBox: @unchecked Sendable {
     state.convHistory = try backend.downloadFloat32(existing)
   }
 
+  // 投機的デコード検証バッチ内の各位置 t の直後に、GPU->GPU コピーのみで
+  // PLE の dilated conv1d 履歴スナップショットを保存する（PCIe 転送ゼロ）。
+  public func captureSnapshot(layerIndex: Int, slotIndex: Int) throws {
+    lock.lock()
+    guard let current = convHistories[layerIndex] else {
+      lock.unlock()
+      return
+    }
+    var layerSnaps = snapshots[layerIndex] ?? []
+    lock.unlock()
+
+    while layerSnaps.count <= slotIndex {
+      let snapView = try backend.allocateTensor(shape: current.shape, usage: .state)
+      layerSnaps.append(snapView)
+    }
+
+    let target = layerSnaps[slotIndex]
+    try backend.copyTensorSlice(
+      srcK: current,
+      srcV: nil,
+      dstK: target.buffer,
+      dstV: nil,
+      dstElementOffset: 0
+    )
+
+    lock.lock()
+    snapshots[layerIndex] = layerSnaps
+    lock.unlock()
+  }
+
+  // 棄却発生時に GPU スナップショットスロット slotIndex から全 PLE 層の conv 履歴を復元する。
+  public func restoreAllFromSnapshot(slotIndex: Int) throws -> Bool {
+    lock.lock()
+    let pairs: [(TensorView, TensorView)] = convHistories.compactMap { (layerIdx, current) in
+      guard let layerSnaps = snapshots[layerIdx], slotIndex >= 0, slotIndex < layerSnaps.count
+      else {
+        return nil
+      }
+      return (layerSnaps[slotIndex], current)
+    }
+    let expectedCount = convHistories.count
+    lock.unlock()
+
+    guard expectedCount > 0, pairs.count == expectedCount else {
+      return false
+    }
+    for (src, dst) in pairs {
+      try backend.copyTensorSlice(
+        srcK: src,
+        srcV: nil,
+        dstK: dst.buffer,
+        dstV: nil,
+        dstElementOffset: 0
+      )
+    }
+    return true
+  }
+
   public func invalidateLayer(_ layerIndex: Int) {
     lock.lock()
     let removed = convHistories.removeValue(forKey: layerIndex)
+    let removedSnaps = snapshots.removeValue(forKey: layerIndex) ?? []
     lock.unlock()
     if let removed {
       backend.release(removed.buffer)
+    }
+    for snap in removedSnaps {
+      backend.release(snap.buffer)
     }
   }
 
   public func clear() {
     lock.lock()
     let all = Array(convHistories.values)
+    let allSnaps = snapshots.values.flatMap { $0 }
     convHistories.removeAll()
+    snapshots.removeAll()
     lock.unlock()
     for view in all {
       backend.release(view.buffer)
+    }
+    for snap in allSnaps {
+      backend.release(snap.buffer)
     }
   }
 }
@@ -638,7 +706,14 @@ public struct Qwen4Cache: Sendable {
       for box in uniqueDeltaNetBoxes { box.clear() }
     }
     self.pleStates = snapshot.pleStates
-    for box in uniquePLEBoxes { box.clear() }
+    if let snapshotIndex,
+      !uniquePLEBoxes.isEmpty,
+      try uniquePLEBoxes.allSatisfy({ try $0.restoreAllFromSnapshot(slotIndex: snapshotIndex) })
+    {
+      // GPU 常駐 PLE conv 履歴は GPU->GPU スナップショットコピーで復元済み（ホスト往復ゼロ）。
+    } else {
+      for box in uniquePLEBoxes { box.clear() }
+    }
     self.processedTokens = newProcessedTokens
   }
 

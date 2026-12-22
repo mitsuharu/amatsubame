@@ -265,8 +265,10 @@ public struct Qwen4PLELayer: Sendable {
     }
 
     var localState = state ?? makeInitialState()
-    if stepCheckpoints != nil, let deviceStateBox {
-      // 投機的デコード検証時は GPU 常駐 conv 履歴をホストへ取り出してからチェックポイントを作成する。
+    let histLen = localState.convHistoryLength
+    let useDevicePath = deviceStateBox != nil && histLen > 0 && histLen <= 32
+    if stepCheckpoints != nil, !useDevicePath, let deviceStateBox {
+      // GPU 常駐経路を使えない場合のみホストへ conv 履歴を取り出してからチェックポイントを作成する。
       try deviceStateBox.syncLayerToHost(layerIndex: layerIndex, into: &localState)
     }
     let initialPreviousTokens = localState.previousTokens
@@ -314,10 +316,10 @@ public struct Qwen4PLELayer: Sendable {
     defer { backend.release(valueView.buffer) }
     try backend.linear(input: embedView, weight: valueProj, output: valueView)
 
-    let histLen = localState.convHistoryLength
-    if let deviceStateBox, stepCheckpoints == nil, histLen > 0, histLen <= 32 {
+    if let deviceStateBox, useDevicePath {
       // GPU 完結高速経路: ストリーム別ゲート・norm_conv・Dilated Causal Conv1D + SiLU + 残差加算を
-      // 一切ホストへ読み戻さずに完結させ、Layer 1 での 4 回の WDDM フェンス待機をゼロにする。
+      // 一切ホストへ読み戻さずに完結させる。投機的検証時（stepCheckpoints != nil）も
+      // 1 ステップずつゼロコピービューで更新し、GPU->GPU スナップショットで PCIe 往復をゼロにする。
       let gatedView = try backend.allocateTensor(shape: hiddenStates.shape)
       defer { backend.release(gatedView.buffer) }
       try backend.pleGatedValue(
@@ -342,16 +344,56 @@ public struct Qwen4PLELayer: Sendable {
       let devHist = try deviceStateBox.getOrCreate(layerIndex: layerIndex, initial: localState)
       let outView = try backend.allocateTensor(shape: hiddenStates.shape)
       do {
-        try backend.pleDilatedConv1DSiLUAdd(
-          input: convNormedView,
-          weight: conv1dWeightView,
-          history: devHist,
-          residual: gatedView,
-          kernelSize: convKernelSize,
-          dilation: convDilation,
-          updateHistory: state != nil,
-          output: outView
-        )
+        if stepCheckpoints == nil {
+          try backend.pleDilatedConv1DSiLUAdd(
+            input: convNormedView,
+            weight: conv1dWeightView,
+            history: devHist,
+            residual: gatedView,
+            kernelSize: convKernelSize,
+            dilation: convDilation,
+            updateHistory: state != nil,
+            output: outView
+          )
+        } else {
+          let rowShape = try TensorShape([1, hcWidth])
+          let rowBytes = hcWidth * 4
+          let ctxLen = localState.contextLength
+          var checkpoints: [PLEState] = []
+          checkpoints.reserveCapacity(seqLen)
+          for t in 0..<seqLen {
+            let offset = t * rowBytes
+            let stepConv = try TensorView(
+              buffer: convNormedView.buffer, shape: rowShape, dtype: .float32,
+              byteOffset: convNormedView.byteOffset + offset)
+            let stepRes = try TensorView(
+              buffer: gatedView.buffer, shape: rowShape, dtype: .float32,
+              byteOffset: gatedView.byteOffset + offset)
+            let stepOut = try TensorView(
+              buffer: outView.buffer, shape: rowShape, dtype: .float32,
+              byteOffset: outView.byteOffset + offset)
+            try backend.pleDilatedConv1DSiLUAdd(
+              input: stepConv,
+              weight: conv1dWeightView,
+              history: devHist,
+              residual: stepRes,
+              kernelSize: convKernelSize,
+              dilation: convDilation,
+              updateHistory: state != nil,
+              output: stepOut
+            )
+            if t + 1 < seqLen && state != nil {
+              try deviceStateBox.captureSnapshot(layerIndex: layerIndex, slotIndex: t)
+            }
+            var snap = localState
+            if ctxLen > 0 {
+              snap.previousTokens = Array(
+                (initialPreviousTokens + inputIds.prefix(t + 1)).suffix(ctxLen))
+            }
+            checkpoints.append(snap)
+          }
+          stepCheckpoints = checkpoints
+        }
       } catch {
         backend.release(outView.buffer)
         throw error

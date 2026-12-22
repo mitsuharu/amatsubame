@@ -236,6 +236,12 @@ public struct Qwen4MTPModule: Sendable {
     return Qwen4MTPCache(kvCaches: kvCaches, attentionDeviceKV: deviceKV)
   }
 
+  internal struct DeviceForwardOutput: Sendable {
+    let logits: [Float]
+    let greedyTokenIds: [Int]
+    let finalHyperView: TensorView?
+  }
+
   // hyperHiddenStates: [seqLen * hcCount * hiddenSize]（メインモデルまたは前段 MTP の 4 ストリーム隠れ状態）
   // nextTokenIds: [seqLen]（各位置の次トークン ID）
   public func forward(
@@ -256,6 +262,62 @@ public struct Qwen4MTPModule: Sendable {
         component: "Qwen4MTPModule.forward",
         expected: "[\(seqLen), \(hcWidth)]",
         actual: "elements=\(hyperHiddenStates.count), tokens=\(seqLen)"
+      )
+    }
+    let rawHidden = try backend.uploadFloat32(
+      hyperHiddenStates,
+      shape: try TensorShape([seqLen, hcWidth])
+    )
+    defer { backend.release(rawHidden.buffer) }
+
+    let devOut = try forwardDevice(
+      hyperHiddenView: rawHidden,
+      nextTokenIds: nextTokenIds,
+      embedTokens: embedTokens,
+      lmHead: lmHead,
+      cache: &cache,
+      backend: backend,
+      embedBackend: embedBackend,
+      skipLogits: skipLogits,
+      greedyArgmax: false,
+      captureFinalHyperHidden: captureFinalHyperHidden
+    )
+    defer {
+      if let v = devOut.finalHyperView {
+        backend.release(v.buffer)
+      }
+    }
+    let finalHyper =
+      if let v = devOut.finalHyperView {
+        try backend.downloadFloat32(v)
+      } else {
+        [Float]()
+      }
+    return MTPForwardOutput(logits: devOut.logits, finalHyperHidden: finalHyper)
+  }
+
+  // GPU 常駐 TensorView（byteOffset スライス対応）を直接受け取り、
+  // greedyArgmax 時は GPU argmax で 4 バイト/行のみ返却して PCIe 往復と同期回数を最小化する。
+  // captureFinalHyperHidden == true の場合、戻り値 finalHyperView の解放責務は呼び出し側にある。
+  internal func forwardDevice(
+    hyperHiddenView: TensorView,
+    nextTokenIds: [Int],
+    embedTokens: TokenEmbeddingTable,
+    lmHead: MatrixWeightView,
+    cache: inout Qwen4MTPCache?,
+    backend: any ComputeBackend,
+    embedBackend: (any ComputeBackend)? = nil,
+    skipLogits: Bool = false,
+    greedyArgmax: Bool = false,
+    captureFinalHyperHidden: Bool = true
+  ) throws -> DeviceForwardOutput {
+    let seqLen = nextTokenIds.count
+    let hcWidth = config.hyperConnectionWidth
+    guard seqLen > 0, hyperHiddenView.shape.dimensions == [seqLen, hcWidth] else {
+      throw ModelError.invalidInputShape(
+        component: "Qwen4MTPModule.forwardDevice",
+        expected: "[\(seqLen), \(hcWidth)]",
+        actual: "\(hyperHiddenView.shape)"
       )
     }
 
@@ -283,13 +345,10 @@ public struct Qwen4MTPModule: Sendable {
     )
 
     let hyperShape = try TensorShape([seqLen, hcWidth])
-    let rawHidden = try backend.uploadFloat32(hyperHiddenStates, shape: hyperShape)
-    defer { backend.release(rawHidden.buffer) }
-
     let normHidden = try backend.allocateTensor(shape: hyperShape)
     defer { backend.release(normHidden.buffer) }
     try backend.rmsNorm(
-      input: rawHidden,
+      input: hyperHiddenView,
       weight: preFcNormHidden,
       eps: eps,
       weightOffset: normWeightOffset,
@@ -301,7 +360,12 @@ public struct Qwen4MTPModule: Sendable {
     //    split: fc_hidden(norm_h) + broadcast(fc_embedding(norm_e))
     //    fused: eh_proj([norm_e; norm_h_s]) を全ストリーム一括 GEMM
     var hiddenStates = try backend.allocateTensor(shape: hyperShape)
-    defer { backend.release(hiddenStates.buffer) }
+    var keepHiddenStates = false
+    defer {
+      if !keepHiddenStates {
+        backend.release(hiddenStates.buffer)
+      }
+    }
 
     let streamBatchShape = try TensorShape([seqLen * config.hcCount, config.hiddenSize])
     switch inputProjection {
@@ -354,7 +418,11 @@ public struct Qwen4MTPModule: Sendable {
 
     // 4. MTP デコーダ層（full_attention + Sparse MoE + Hyper-Connections）
     for layer in layers {
-      let attnMix = try layer.attnHyperConnection.mix(hyperInput: hiddenStates, backend: backend)
+      let attnMix = try layer.attnHyperConnection.mix(
+        hyperInput: hiddenStates,
+        deferInjectActivation: true,
+        backend: backend
+      )
       defer {
         backend.release(attnMix.mixedInput.buffer)
         if let w = attnMix.injectionWeights { backend.release(w.buffer) }
@@ -379,12 +447,17 @@ public struct Qwen4MTPModule: Sendable {
         hyperInput: hiddenStates,
         blockOutput: attnOut,
         injectionWeights: attnInject,
+        isRawLogits: attnMix.injectionWeightsAreRawLogits,
         backend: backend
       )
       backend.release(hiddenStates.buffer)
       hiddenStates = afterAttn
 
-      let mlpMix = try layer.mlpHyperConnection.mix(hyperInput: hiddenStates, backend: backend)
+      let mlpMix = try layer.mlpHyperConnection.mix(
+        hyperInput: hiddenStates,
+        deferInjectActivation: true,
+        backend: backend
+      )
       defer {
         backend.release(mlpMix.mixedInput.buffer)
         if let w = mlpMix.injectionWeights { backend.release(w.buffer) }
@@ -400,6 +473,7 @@ public struct Qwen4MTPModule: Sendable {
         hyperInput: hiddenStates,
         blockOutput: mlpOut,
         injectionWeights: mlpInject,
+        isRawLogits: mlpMix.injectionWeightsAreRawLogits,
         backend: backend
       )
       backend.release(hiddenStates.buffer)
@@ -408,12 +482,12 @@ public struct Qwen4MTPModule: Sendable {
 
     cache?.recordProcessed(tokens: seqLen)
 
-    // 2 トークン先以降の連続ドラフトのため、mixer 前の 4 ストリーム状態を返す
-    let finalHyper =
-      captureFinalHyperHidden ? try backend.downloadFloat32(hiddenStates) : []
-
     if skipLogits {
-      return MTPForwardOutput(logits: [], finalHyperHidden: finalHyper)
+      if captureFinalHyperHidden {
+        keepHiddenStates = true
+        return DeviceForwardOutput(logits: [], greedyTokenIds: [], finalHyperView: hiddenStates)
+      }
+      return DeviceForwardOutput(logits: [], greedyTokenIds: [], finalHyperView: nil)
     }
 
     let finalMix = try finalMixer.mix(hyperInput: hiddenStates, backend: backend)
@@ -425,7 +499,21 @@ public struct Qwen4MTPModule: Sendable {
     defer { backend.release(logitsView.buffer) }
     try backend.linear(input: finalMix.mixedInput, weight: lmHead, output: logitsView)
 
+    if greedyArgmax {
+      let tokenIds = try backend.argmaxRows(logits: logitsView)
+      if captureFinalHyperHidden {
+        keepHiddenStates = true
+        return DeviceForwardOutput(
+          logits: [], greedyTokenIds: tokenIds, finalHyperView: hiddenStates)
+      }
+      return DeviceForwardOutput(logits: [], greedyTokenIds: tokenIds, finalHyperView: nil)
+    }
+
     let logits = try backend.downloadFloat32(logitsView)
-    return MTPForwardOutput(logits: logits, finalHyperHidden: finalHyper)
+    if captureFinalHyperHidden {
+      keepHiddenStates = true
+      return DeviceForwardOutput(logits: logits, greedyTokenIds: [], finalHyperView: hiddenStates)
+    }
+    return DeviceForwardOutput(logits: logits, greedyTokenIds: [], finalHyperView: nil)
   }
 }

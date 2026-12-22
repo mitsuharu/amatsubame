@@ -1,0 +1,67 @@
+#version 450
+
+// 2 次元ロジット行列（[rows, cols]）の各行 argmax を GPU 上で完結させ、
+// 248,320 語彙（約 1 MB/行）の全ロジット転送を 4 バイト/行へ削減するカーネル。
+// 同値時は最小インデックスを採用し、TokenSampler.argmax と厳密に一致する。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer LogitsBuf {
+  float logits[];
+};
+
+layout(set = 0, binding = 1) writeonly buffer OutIdsBuf {
+  uint outIds[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint cols;
+  uint logitsOffset;
+} pc;
+
+shared float sVal[256];
+shared uint sIdx[256];
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= pc.rows || pc.cols == 0u) {
+    return;
+  }
+  uint tid = gl_LocalInvocationID.x;
+  uint rowBase = pc.logitsOffset + row * pc.cols;
+
+  float bestVal = uintBitsToFloat(0xFF800000u);
+  uint bestIdx = 0xFFFFFFFFu;
+  for (uint c = tid; c < pc.cols; c += 256u) {
+    float v = logits[rowBase + c];
+    if (v == v) {
+      if (bestIdx == 0xFFFFFFFFu || v > bestVal || (v == bestVal && c < bestIdx)) {
+        bestVal = v;
+        bestIdx = c;
+      }
+    }
+  }
+  sVal[tid] = bestVal;
+  sIdx[tid] = bestIdx;
+  barrier();
+
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      uint otherIdx = sIdx[tid + stride];
+      if (otherIdx != 0xFFFFFFFFu) {
+        float otherVal = sVal[tid + stride];
+        uint curIdx = sIdx[tid];
+        float curVal = sVal[tid];
+        if (curIdx == 0xFFFFFFFFu || otherVal > curVal || (otherVal == curVal && otherIdx < curIdx)) {
+          sVal[tid] = otherVal;
+          sIdx[tid] = otherIdx;
+        }
+      }
+    }
+    barrier();
+  }
+
+  if (tid == 0u) {
+    outIds[row] = (sIdx[0] == 0xFFFFFFFFu) ? 0u : sIdx[0];
+  }
+}

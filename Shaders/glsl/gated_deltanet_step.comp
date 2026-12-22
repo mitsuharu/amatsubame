@@ -39,6 +39,8 @@ layout(push_constant) uniform PushConstants {
   uint tiledKeyHeads;
   uint rawAOffset;
   uint rawBOffset;
+  uint convOffset;
+  uint outOffset;
 } pc;
 
 shared float qShared[256];
@@ -118,7 +120,7 @@ void main() {
     }
 
     for (uint t = 0u; t < pc.seqLen; ++t) {
-      uint convBase = t * convDim;
+      uint convBase = pc.convOffset + t * convDim;
       uint qStart = convBase + hk * 128u;
       uint kStartConv = convBase + keyDim + hk * 128u;
       uint vStart = convBase + keyDim * 2u + hv * pc.headVDim;
@@ -210,7 +212,7 @@ void main() {
       sWarp[kGroup][lane] = oPart;
       barrier();
       if (kGroup == 0u && validDv) {
-        uint outHeadBase = t * valueDim + hv * pc.headVDim;
+        uint outHeadBase = pc.outOffset + t * valueDim + hv * pc.headVDim;
         outData[outHeadBase + dv] = sWarp[0][lane] + sWarp[1][lane] + sWarp[2][lane] + sWarp[3][lane];
       }
       barrier();
@@ -232,7 +234,7 @@ void main() {
   // 汎用フォールバック経路（Tiny モデル等の headKDim != 128）
   uint dvEnd = min(dvBase + 32u, pc.headVDim);
   for (uint t = 0u; t < pc.seqLen; ++t) {
-    uint convBase = t * convDim;
+    uint convBase = pc.convOffset + t * convDim;
     uint qStart = convBase + hk * pc.headKDim;
     uint kStart = convBase + keyDim + hk * pc.headKDim;
     uint vStart = convBase + keyDim * 2u + hv * pc.headVDim;
@@ -275,7 +277,7 @@ void main() {
     float decay = exp(negExpALog * softplus);
     float beta = 1.0 / (1.0 + exp(-rawBData[pc.rawBOffset + abIdx]));
 
-    uint outHeadBase = t * valueDim + hv * pc.headVDim;
+    uint outHeadBase = pc.outOffset + t * valueDim + hv * pc.headVDim;
     uint dv = dvBase + tid;
     if (dv < dvEnd) {
       float kvMem = 0.0;
