@@ -1,0 +1,590 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// VK_KHR_cooperative_matrix（Tensor Core 16x16x16 FP16 -> FP32 累積）グループ化 MoE K-Quant カーネル。
+// - moe_group_tiles_16 が生成した最大 16 行/Expert のタイル記述子を読み込み、
+//   1 Workgroup (4 Warp = 128 threads) で 16 行 × 64 出力列を BK = 32（1 サブブロック）単位で計算する。
+// - 各 K-Quant スーパーブロック（256 要素 = 8 サブブロック）のヘッダ・スケールを 1 回だけ読み込み、
+//   重みを FP16 共有メモリ sB[64 * 40] へ展開して最大 16 行で再利用する（quantize_q8_1 不要）。
+// - -DFUSED_GATE_UP 時は sB + sBUp を同時展開してバリア回数を半減（4 -> 2 回/サブブロック）しつつ
+//   Gate / Up のグローバル読み出しを重複させ、共有メモリ総量を 15.375 KiB（< 16 KiB）に収める。
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+layout(set = 0, binding = 3) readonly buffer TileBuf {
+  uint tiles[];
+};
+#ifdef FUSED_GATE_UP
+layout(set = 0, binding = 4) readonly buffer UpWeightBuf {
+  uint wUpU32[];
+};
+#endif
+
+// pc.inputFlags のビット配置:
+//   bits  0..23: topK
+//   bit  31    : 1 = perSlotInput（slot ごと入力）、0 = トークン共有入力
+layout(push_constant) uniform PushConstants {
+  uint outFeatures;
+  uint inFeatures;
+  uint xOffset;
+  uint wByteOffset;
+  uint yOffset;
+  uint expertStride;
+  uint inputFlags;
+#ifdef FUSED_GATE_UP
+  uint upByteOffset;
+  uint upExpertStride;
+#endif
+} pc;
+
+// stride=40 (80B = 16B 倍数) でパディングし共有メモリのバンクコンフリクトを回避する。
+const uint TILE_STRIDE = 40u;
+
+shared float16_t sA[16u * TILE_STRIDE];
+shared float16_t sB[64u * TILE_STRIDE];
+#ifdef FUSED_GATE_UP
+shared float16_t sBUp[64u * TILE_STRIDE];
+#endif
+shared float sC[4][256];
+shared uint sYRow[16];
+shared uint sXBase[16];
+
+#if defined(FORMAT_Q4_K) || defined(FORMAT_Q5_K)
+void decodeScaleMinK4(
+  uint s0, uint s1, uint s2, uint subPair,
+  out uint sc1, out uint m1, out uint sc2, out uint m2
+) {
+  if (subPair == 0u) {
+    sc1 = s0 & 63u;
+    m1 = s1 & 63u;
+    sc2 = (s0 >> 8u) & 63u;
+    m2 = (s1 >> 8u) & 63u;
+  } else if (subPair == 1u) {
+    sc1 = (s0 >> 16u) & 63u;
+    m1 = (s1 >> 16u) & 63u;
+    sc2 = (s0 >> 24u) & 63u;
+    m2 = (s1 >> 24u) & 63u;
+  } else if (subPair == 2u) {
+    uint p4 = s2 & 0xFFu;
+    uint p5 = (s2 >> 8u) & 0xFFu;
+    sc1 = (p4 & 0x0Fu) | (((s0 & 0xFFu) >> 6u) << 4u);
+    m1 = (p4 >> 4u) | (((s1 & 0xFFu) >> 6u) << 4u);
+    sc2 = (p5 & 0x0Fu) | ((((s0 >> 8u) & 0xFFu) >> 6u) << 4u);
+    m2 = (p5 >> 4u) | ((((s1 >> 8u) & 0xFFu) >> 6u) << 4u);
+  } else {
+    uint p6 = (s2 >> 16u) & 0xFFu;
+    uint p7 = (s2 >> 24u) & 0xFFu;
+    sc1 = (p6 & 0x0Fu) | ((((s0 >> 16u) & 0xFFu) >> 6u) << 4u);
+    m1 = (p6 >> 4u) | ((((s1 >> 16u) & 0xFFu) >> 6u) << 4u);
+    sc2 = (p7 & 0x0Fu) | (((s0 >> 24u) >> 6u) << 4u);
+    m2 = (p7 >> 4u) | (((s1 >> 24u) >> 6u) << 4u);
+  }
+}
+
+void store4NibblesScaled(uint dstIdx, uint qWord, bool isHi, float dSc, float dMin) {
+  uint w = isHi ? ((qWord >> 4u) & 0x0F0F0F0Fu) : (qWord & 0x0F0F0F0Fu);
+  sB[dstIdx + 0u] = float16_t(clamp(dSc * float(w & 0xFFu) - dMin, -65504.0, 65504.0));
+  sB[dstIdx + 1u] = float16_t(clamp(dSc * float((w >> 8u) & 0xFFu) - dMin, -65504.0, 65504.0));
+  sB[dstIdx + 2u] = float16_t(clamp(dSc * float((w >> 16u) & 0xFFu) - dMin, -65504.0, 65504.0));
+  sB[dstIdx + 3u] = float16_t(clamp(dSc * float(w >> 24u) - dMin, -65504.0, 65504.0));
+}
+
+#ifdef FUSED_GATE_UP
+void store4NibblesScaledUp(uint dstIdx, uint qWord, bool isHi, float dSc, float dMin) {
+  uint w = isHi ? ((qWord >> 4u) & 0x0F0F0F0Fu) : (qWord & 0x0F0F0F0Fu);
+  sBUp[dstIdx + 0u] = float16_t(clamp(dSc * float(w & 0xFFu) - dMin, -65504.0, 65504.0));
+  sBUp[dstIdx + 1u] = float16_t(clamp(dSc * float((w >> 8u) & 0xFFu) - dMin, -65504.0, 65504.0));
+  sBUp[dstIdx + 2u] = float16_t(clamp(dSc * float((w >> 16u) & 0xFFu) - dMin, -65504.0, 65504.0));
+  sBUp[dstIdx + 3u] = float16_t(clamp(dSc * float(w >> 24u) - dMin, -65504.0, 65504.0));
+}
+#endif
+#endif
+
+#ifdef FORMAT_Q5_K
+void store4Q5Scaled(uint dstIdx, uint qlWord, uint qhWord, uint sub, bool isHi, float dSc, float dMin) {
+  uint low4 = isHi ? ((qlWord >> 4u) & 0x0F0F0F0Fu) : (qlWord & 0x0F0F0F0Fu);
+  uint hi1 = ((qhWord >> sub) & 0x01010101u) << 4u;
+  uint q = low4 | hi1;
+  sB[dstIdx + 0u] = float16_t(clamp(dSc * float(q & 0xFFu) - dMin, -65504.0, 65504.0));
+  sB[dstIdx + 1u] = float16_t(clamp(dSc * float((q >> 8u) & 0xFFu) - dMin, -65504.0, 65504.0));
+  sB[dstIdx + 2u] = float16_t(clamp(dSc * float((q >> 16u) & 0xFFu) - dMin, -65504.0, 65504.0));
+  sB[dstIdx + 3u] = float16_t(clamp(dSc * float(q >> 24u) - dMin, -65504.0, 65504.0));
+}
+
+#ifdef FUSED_GATE_UP
+void store4Q5ScaledUp(uint dstIdx, uint qlWord, uint qhWord, uint sub, bool isHi, float dSc, float dMin) {
+  uint low4 = isHi ? ((qlWord >> 4u) & 0x0F0F0F0Fu) : (qlWord & 0x0F0F0F0Fu);
+  uint hi1 = ((qhWord >> sub) & 0x01010101u) << 4u;
+  uint q = low4 | hi1;
+  sBUp[dstIdx + 0u] = float16_t(clamp(dSc * float(q & 0xFFu) - dMin, -65504.0, 65504.0));
+  sBUp[dstIdx + 1u] = float16_t(clamp(dSc * float((q >> 8u) & 0xFFu) - dMin, -65504.0, 65504.0));
+  sBUp[dstIdx + 2u] = float16_t(clamp(dSc * float((q >> 16u) & 0xFFu) - dMin, -65504.0, 65504.0));
+  sBUp[dstIdx + 3u] = float16_t(clamp(dSc * float(q >> 24u) - dMin, -65504.0, 65504.0));
+}
+#endif
+#endif
+
+#ifdef FORMAT_IQ4_XS
+// 動的添字によるローカルメモリスピルを防ぐため、IQ4_NL 16 要素 LUT を 4 個の u32 即値から
+// レジスタ ALU のみで復元する。
+float iq4Lut(uint idx) {
+  uint w = (idx < 8u)
+    ? ((idx < 4u) ? 0xBFAD9881u : 0xF6EADDCFu)
+    : ((idx < 12u) ? 0x26190D01u : 0x71594535u);
+  return float(bitfieldExtract(int(w), int((idx & 3u) << 3u), 8));
+}
+
+void store4IQ4Scaled(uint dstIdx, uint qWord, bool isHi, float dl) {
+  uint shift = isHi ? 4u : 0u;
+  uint i0 = (qWord >> (0u + shift)) & 0x0Fu;
+  uint i1 = (qWord >> (8u + shift)) & 0x0Fu;
+  uint i2 = (qWord >> (16u + shift)) & 0x0Fu;
+  uint i3 = (qWord >> (24u + shift)) & 0x0Fu;
+  sB[dstIdx + 0u] = float16_t(clamp(dl * iq4Lut(i0), -65504.0, 65504.0));
+  sB[dstIdx + 1u] = float16_t(clamp(dl * iq4Lut(i1), -65504.0, 65504.0));
+  sB[dstIdx + 2u] = float16_t(clamp(dl * iq4Lut(i2), -65504.0, 65504.0));
+  sB[dstIdx + 3u] = float16_t(clamp(dl * iq4Lut(i3), -65504.0, 65504.0));
+}
+
+#ifdef FUSED_GATE_UP
+void store4IQ4ScaledUp(uint dstIdx, uint qWord, bool isHi, float dl) {
+  uint shift = isHi ? 4u : 0u;
+  uint i0 = (qWord >> (0u + shift)) & 0x0Fu;
+  uint i1 = (qWord >> (8u + shift)) & 0x0Fu;
+  uint i2 = (qWord >> (16u + shift)) & 0x0Fu;
+  uint i3 = (qWord >> (24u + shift)) & 0x0Fu;
+  sBUp[dstIdx + 0u] = float16_t(clamp(dl * iq4Lut(i0), -65504.0, 65504.0));
+  sBUp[dstIdx + 1u] = float16_t(clamp(dl * iq4Lut(i1), -65504.0, 65504.0));
+  sBUp[dstIdx + 2u] = float16_t(clamp(dl * iq4Lut(i2), -65504.0, 65504.0));
+  sBUp[dstIdx + 3u] = float16_t(clamp(dl * iq4Lut(i3), -65504.0, 65504.0));
+}
+#endif
+#endif
+
+#ifdef FORMAT_Q6_K
+uint readU32LE(uint byteIdx) {
+  uint wordIdx = byteIdx >> 2u;
+  uint shift = (byteIdx & 3u) * 8u;
+  uint lo = wU32[wordIdx];
+  if (shift == 0u) {
+    return lo;
+  }
+  return (lo >> shift) | (wU32[wordIdx + 1u] << (32u - shift));
+}
+
+uint readU16LE(uint byteIdx) {
+  uint wordIdx = byteIdx >> 2u;
+  uint rem = byteIdx & 3u;
+  uint lo = wU32[wordIdx];
+  if (rem <= 2u) {
+    return (lo >> (rem * 8u)) & 0xFFFFu;
+  }
+  return (lo >> 24u) | ((wU32[wordIdx + 1u] & 0xFFu) << 8u);
+}
+
+float readI8(uint byteIdx) {
+  uint word = wU32[byteIdx >> 2u];
+  return float(bitfieldExtract(int(word), int((byteIdx & 3u) * 8u), 8));
+}
+
+void store4Q6Scaled(uint dstIdx, uint qlWord, uint qhWord, bool isHi, uint qhShift, float ds) {
+  uint low4 = isHi ? ((qlWord >> 4u) & 0x0F0F0F0Fu) : (qlWord & 0x0F0F0F0Fu);
+  uint hi2 = ((qhWord >> qhShift) & 0x03030303u) << 4u;
+  uint q = low4 | hi2;
+  sB[dstIdx + 0u] = float16_t(clamp(ds * float(int(q & 0xFFu) - 32), -65504.0, 65504.0));
+  sB[dstIdx + 1u] = float16_t(clamp(ds * float(int((q >> 8u) & 0xFFu) - 32), -65504.0, 65504.0));
+  sB[dstIdx + 2u] = float16_t(clamp(ds * float(int((q >> 16u) & 0xFFu) - 32), -65504.0, 65504.0));
+  sB[dstIdx + 3u] = float16_t(clamp(ds * float(int(q >> 24u) - 32), -65504.0, 65504.0));
+}
+
+#ifdef FUSED_GATE_UP
+uint readUpU32LE(uint byteIdx) {
+  uint wordIdx = byteIdx >> 2u;
+  uint shift = (byteIdx & 3u) * 8u;
+  uint lo = wUpU32[wordIdx];
+  if (shift == 0u) {
+    return lo;
+  }
+  return (lo >> shift) | (wUpU32[wordIdx + 1u] << (32u - shift));
+}
+
+uint readUpU16LE(uint byteIdx) {
+  uint wordIdx = byteIdx >> 2u;
+  uint rem = byteIdx & 3u;
+  uint lo = wUpU32[wordIdx];
+  if (rem <= 2u) {
+    return (lo >> (rem * 8u)) & 0xFFFFu;
+  }
+  return (lo >> 24u) | ((wUpU32[wordIdx + 1u] & 0xFFu) << 8u);
+}
+
+float readUpI8(uint byteIdx) {
+  uint word = wUpU32[byteIdx >> 2u];
+  return float(bitfieldExtract(int(word), int((byteIdx & 3u) * 8u), 8));
+}
+
+void store4Q6ScaledUp(uint dstIdx, uint qlWord, uint qhWord, bool isHi, uint qhShift, float ds) {
+  uint low4 = isHi ? ((qlWord >> 4u) & 0x0F0F0F0Fu) : (qlWord & 0x0F0F0F0Fu);
+  uint hi2 = ((qhWord >> qhShift) & 0x03030303u) << 4u;
+  uint q = low4 | hi2;
+  sBUp[dstIdx + 0u] = float16_t(clamp(ds * float(int(q & 0xFFu) - 32), -65504.0, 65504.0));
+  sBUp[dstIdx + 1u] = float16_t(clamp(ds * float(int((q >> 8u) & 0xFFu) - 32), -65504.0, 65504.0));
+  sBUp[dstIdx + 2u] = float16_t(clamp(ds * float(int((q >> 16u) & 0xFFu) - 32), -65504.0, 65504.0));
+  sBUp[dstIdx + 3u] = float16_t(clamp(ds * float(int(q >> 24u) - 32), -65504.0, 65504.0));
+}
+#endif
+#endif
+
+void main() {
+  uint tileIdx = gl_WorkGroupID.z;
+  if (tileIdx >= tiles[0]) {
+    return;
+  }
+  uint tileCol = gl_WorkGroupID.x * 64u;
+  if (tileCol >= pc.outFeatures) {
+    return;
+  }
+
+  uint laneId = gl_LocalInvocationID.x;
+  uint warpId = gl_LocalInvocationID.y;
+  uint tid = warpId * 32u + laneId;
+
+  uint tileOff = (tileIdx + 1u) * 20u;
+  uint expertId = tiles[tileOff + 0u];
+  uint rCount = tiles[tileOff + 1u];
+
+  if (tid < 16u) {
+    uint yRow = (tid < rCount) ? tiles[tileOff + 2u + tid] : 0u;
+    sYRow[tid] = yRow;
+    uint topK = pc.inputFlags & 0x00FFFFFFu;
+    bool perSlot = (pc.inputFlags & 0x80000000u) != 0u;
+    uint xRow = perSlot ? yRow : (yRow / topK);
+    sXBase[tid] = pc.xOffset + xRow * pc.inFeatures;
+  }
+  barrier();
+
+  uint warpCol = warpId * 16u;
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> accGate =
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+#ifdef FUSED_GATE_UP
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> accUp =
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+#endif
+
+  uint numSuperBlocks = pc.inFeatures >> 8u;
+  uint xKLane = tid & 31u;
+  uint xRGroup = tid >> 5u;
+
+  uint wN = tid >> 1u;
+  uint wHalf = tid & 1u;
+  uint globalN = tileCol + wN;
+  bool validN = globalN < pc.outFeatures;
+  uint sBDstBase = wN * TILE_STRIDE + wHalf * 16u;
+
+#ifdef FORMAT_Q4_K
+  uint rowWeightWords = numSuperBlocks * 36u;
+  uint wRowWord = ((pc.wByteOffset + expertId * pc.expertStride) >> 2u) + globalN * rowWeightWords;
+#ifdef FUSED_GATE_UP
+  uint wUpRowWord = ((pc.upByteOffset + expertId * pc.upExpertStride) >> 2u) + globalN * rowWeightWords;
+#endif
+#elif defined(FORMAT_Q5_K)
+  uint rowWeightWords = numSuperBlocks * 44u;
+  uint wRowWord = ((pc.wByteOffset + expertId * pc.expertStride) >> 2u) + globalN * rowWeightWords;
+#ifdef FUSED_GATE_UP
+  uint wUpRowWord = ((pc.upByteOffset + expertId * pc.upExpertStride) >> 2u) + globalN * rowWeightWords;
+#endif
+#elif defined(FORMAT_IQ4_XS)
+  uint rowWeightWords = numSuperBlocks * 34u;
+  uint wRowWord = ((pc.wByteOffset + expertId * pc.expertStride) >> 2u) + globalN * rowWeightWords;
+#ifdef FUSED_GATE_UP
+  uint wUpRowWord = ((pc.upByteOffset + expertId * pc.upExpertStride) >> 2u) + globalN * rowWeightWords;
+#endif
+#elif defined(FORMAT_Q6_K)
+  uint rowWeightBytes = numSuperBlocks * 210u;
+  uint wRowByte = pc.wByteOffset + expertId * pc.expertStride + globalN * rowWeightBytes;
+#ifdef FUSED_GATE_UP
+  uint wUpRowByte = pc.upByteOffset + expertId * pc.upExpertStride + globalN * rowWeightBytes;
+#endif
+#endif
+
+  for (uint sb = 0u; sb < numSuperBlocks; ++sb) {
+#ifdef FORMAT_Q4_K
+    uint bWord = wRowWord + sb * 36u;
+    vec2 dm = vec2(0.0);
+    uint s0 = 0u, s1 = 0u, s2 = 0u;
+    if (validN) {
+      dm = unpackHalf2x16(wU32[bWord]);
+      s0 = wU32[bWord + 1u];
+      s1 = wU32[bWord + 2u];
+      s2 = wU32[bWord + 3u];
+    }
+#ifdef FUSED_GATE_UP
+    uint uWord = wUpRowWord + sb * 36u;
+    vec2 dmU = vec2(0.0);
+    uint s0U = 0u, s1U = 0u, s2U = 0u;
+    if (validN) {
+      dmU = unpackHalf2x16(wUpU32[uWord]);
+      s0U = wUpU32[uWord + 1u];
+      s1U = wUpU32[uWord + 2u];
+      s2U = wUpU32[uWord + 3u];
+    }
+#endif
+#elif defined(FORMAT_Q5_K)
+    uint bWord = wRowWord + sb * 44u;
+    vec2 dm = vec2(0.0);
+    uint s0 = 0u, s1 = 0u, s2 = 0u;
+    uint qh0 = 0u, qh1 = 0u, qh2 = 0u, qh3 = 0u;
+    if (validN) {
+      dm = unpackHalf2x16(wU32[bWord]);
+      s0 = wU32[bWord + 1u];
+      s1 = wU32[bWord + 2u];
+      s2 = wU32[bWord + 3u];
+      uint qhBase = bWord + 4u + (wHalf << 2u);
+      qh0 = wU32[qhBase + 0u];
+      qh1 = wU32[qhBase + 1u];
+      qh2 = wU32[qhBase + 2u];
+      qh3 = wU32[qhBase + 3u];
+    }
+#ifdef FUSED_GATE_UP
+    uint uWord = wUpRowWord + sb * 44u;
+    vec2 dmU = vec2(0.0);
+    uint s0U = 0u, s1U = 0u, s2U = 0u;
+    uint qh0U = 0u, qh1U = 0u, qh2U = 0u, qh3U = 0u;
+    if (validN) {
+      dmU = unpackHalf2x16(wUpU32[uWord]);
+      s0U = wUpU32[uWord + 1u];
+      s1U = wUpU32[uWord + 2u];
+      s2U = wUpU32[uWord + 3u];
+      uint qhBaseU = uWord + 4u + (wHalf << 2u);
+      qh0U = wUpU32[qhBaseU + 0u];
+      qh1U = wUpU32[qhBaseU + 1u];
+      qh2U = wUpU32[qhBaseU + 2u];
+      qh3U = wUpU32[qhBaseU + 3u];
+    }
+#endif
+#elif defined(FORMAT_IQ4_XS)
+    uint bWord = wRowWord + sb * 34u;
+    float d = 0.0;
+    uint scalesH = 0u, scalesL = 0u;
+    if (validN) {
+      uint header = wU32[bWord];
+      d = unpackHalf2x16(header).x;
+      scalesH = header >> 16u;
+      scalesL = wU32[bWord + 1u];
+    }
+#ifdef FUSED_GATE_UP
+    uint uWord = wUpRowWord + sb * 34u;
+    float dU = 0.0;
+    uint scalesHU = 0u, scalesLU = 0u;
+    if (validN) {
+      uint headerU = wUpU32[uWord];
+      dU = unpackHalf2x16(headerU).x;
+      scalesHU = headerU >> 16u;
+      scalesLU = wUpU32[uWord + 1u];
+    }
+#endif
+#elif defined(FORMAT_Q6_K)
+    uint sbByte = wRowByte + sb * 210u;
+    float d = validN ? unpackHalf2x16(readU16LE(sbByte + 208u)).x : 0.0;
+#ifdef FUSED_GATE_UP
+    uint sbUpByte = wUpRowByte + sb * 210u;
+    float dU = validN ? unpackHalf2x16(readUpU16LE(sbUpByte + 208u)).x : 0.0;
+#endif
+#endif
+
+    for (uint sub = 0u; sub < 8u; ++sub) {
+      uint kTile = (sb << 8u) + (sub << 5u);
+
+      // 1. 入力 X[0..<rCount, kTile..+32] (FP32) を sA[16 x 40] へ FP16 格納。
+      for (uint iter = 0u; iter < 4u; ++iter) {
+        uint r = xRGroup + iter * 4u;
+        float16_t v = float16_t(0.0);
+        if (r < rCount) {
+          float xf = xData[sXBase[r] + kTile + xKLane];
+          v = float16_t(clamp(xf, -65504.0, 65504.0));
+        }
+        sA[r * TILE_STRIDE + xKLane] = v;
+      }
+
+      // 2. 重み（Gate、および FUSED_GATE_UP 時は Up も同時）を sB / sBUp へ FP16 展開。
+      if (validN) {
+#ifdef FORMAT_Q4_K
+        uint subPair = sub >> 1u;
+        bool isHi = (sub & 1u) != 0u;
+        uint sc1, m1, sc2, m2;
+        decodeScaleMinK4(s0, s1, s2, subPair, sc1, m1, sc2, m2);
+        float dSc = dm.x * float(isHi ? sc2 : sc1);
+        float dMin = dm.y * float(isHi ? m2 : m1);
+        uint qBase = bWord + 4u + (subPair << 3u) + (wHalf << 2u);
+        store4NibblesScaled(sBDstBase + 0u,  wU32[qBase + 0u], isHi, dSc, dMin);
+        store4NibblesScaled(sBDstBase + 4u,  wU32[qBase + 1u], isHi, dSc, dMin);
+        store4NibblesScaled(sBDstBase + 8u,  wU32[qBase + 2u], isHi, dSc, dMin);
+        store4NibblesScaled(sBDstBase + 12u, wU32[qBase + 3u], isHi, dSc, dMin);
+#ifdef FUSED_GATE_UP
+        uint sc1U, m1U, sc2U, m2U;
+        decodeScaleMinK4(s0U, s1U, s2U, subPair, sc1U, m1U, sc2U, m2U);
+        float dScU = dmU.x * float(isHi ? sc2U : sc1U);
+        float dMinU = dmU.y * float(isHi ? m2U : m1U);
+        uint qBaseU = uWord + 4u + (subPair << 3u) + (wHalf << 2u);
+        store4NibblesScaledUp(sBDstBase + 0u,  wUpU32[qBaseU + 0u], isHi, dScU, dMinU);
+        store4NibblesScaledUp(sBDstBase + 4u,  wUpU32[qBaseU + 1u], isHi, dScU, dMinU);
+        store4NibblesScaledUp(sBDstBase + 8u,  wUpU32[qBaseU + 2u], isHi, dScU, dMinU);
+        store4NibblesScaledUp(sBDstBase + 12u, wUpU32[qBaseU + 3u], isHi, dScU, dMinU);
+#endif
+#elif defined(FORMAT_Q5_K)
+        uint subPair = sub >> 1u;
+        bool isHi = (sub & 1u) != 0u;
+        uint sc1, m1, sc2, m2;
+        decodeScaleMinK4(s0, s1, s2, subPair, sc1, m1, sc2, m2);
+        float dSc = dm.x * float(isHi ? sc2 : sc1);
+        float dMin = dm.y * float(isHi ? m2 : m1);
+        uint qBase = bWord + 12u + (subPair << 3u) + (wHalf << 2u);
+        store4Q5Scaled(sBDstBase + 0u,  wU32[qBase + 0u], qh0, sub, isHi, dSc, dMin);
+        store4Q5Scaled(sBDstBase + 4u,  wU32[qBase + 1u], qh1, sub, isHi, dSc, dMin);
+        store4Q5Scaled(sBDstBase + 8u,  wU32[qBase + 2u], qh2, sub, isHi, dSc, dMin);
+        store4Q5Scaled(sBDstBase + 12u, wU32[qBase + 3u], qh3, sub, isHi, dSc, dMin);
+#ifdef FUSED_GATE_UP
+        uint sc1U, m1U, sc2U, m2U;
+        decodeScaleMinK4(s0U, s1U, s2U, subPair, sc1U, m1U, sc2U, m2U);
+        float dScU = dmU.x * float(isHi ? sc2U : sc1U);
+        float dMinU = dmU.y * float(isHi ? m2U : m1U);
+        uint qBaseU = uWord + 12u + (subPair << 3u) + (wHalf << 2u);
+        store4Q5ScaledUp(sBDstBase + 0u,  wUpU32[qBaseU + 0u], qh0U, sub, isHi, dScU, dMinU);
+        store4Q5ScaledUp(sBDstBase + 4u,  wUpU32[qBaseU + 1u], qh1U, sub, isHi, dScU, dMinU);
+        store4Q5ScaledUp(sBDstBase + 8u,  wUpU32[qBaseU + 2u], qh2U, sub, isHi, dScU, dMinU);
+        store4Q5ScaledUp(sBDstBase + 12u, wUpU32[qBaseU + 3u], qh3U, sub, isHi, dScU, dMinU);
+#endif
+#elif defined(FORMAT_IQ4_XS)
+        uint ls = ((scalesL >> (4u * sub)) & 0x0Fu) | (((scalesH >> (2u * sub)) & 0x03u) << 4u);
+        float dl = d * float(int(ls) - 32);
+        bool isHi = (wHalf != 0u);
+        uint qBase = bWord + 2u + (sub << 2u);
+        store4IQ4Scaled(sBDstBase + 0u,  wU32[qBase + 0u], isHi, dl);
+        store4IQ4Scaled(sBDstBase + 4u,  wU32[qBase + 1u], isHi, dl);
+        store4IQ4Scaled(sBDstBase + 8u,  wU32[qBase + 2u], isHi, dl);
+        store4IQ4Scaled(sBDstBase + 12u, wU32[qBase + 3u], isHi, dl);
+#ifdef FUSED_GATE_UP
+        uint lsU = ((scalesLU >> (4u * sub)) & 0x0Fu) | (((scalesHU >> (2u * sub)) & 0x03u) << 4u);
+        float dlU = dU * float(int(lsU) - 32);
+        uint qBaseU = uWord + 2u + (sub << 2u);
+        store4IQ4ScaledUp(sBDstBase + 0u,  wUpU32[qBaseU + 0u], isHi, dlU);
+        store4IQ4ScaledUp(sBDstBase + 4u,  wUpU32[qBaseU + 1u], isHi, dlU);
+        store4IQ4ScaledUp(sBDstBase + 8u,  wUpU32[qBaseU + 2u], isHi, dlU);
+        store4IQ4ScaledUp(sBDstBase + 12u, wUpU32[qBaseU + 3u], isHi, dlU);
+#endif
+#elif defined(FORMAT_Q6_K)
+        uint halfIdx = sub >> 2u;
+        bool isB = ((sub >> 1u) & 1u) != 0u;
+        uint qSub = sub & 1u;
+        uint qhShift = (sub & 3u) * 2u;
+        float ds = d * readI8(sbByte + 192u + (sub << 1u) + wHalf);
+        uint qlBase = sbByte + halfIdx * 64u + qSub * 32u + (wHalf << 4u);
+        uint qhBase = sbByte + 128u + halfIdx * 32u + (wHalf << 4u);
+        store4Q6Scaled(sBDstBase + 0u,  readU32LE(qlBase + 0u),  readU32LE(qhBase + 0u),  isB, qhShift, ds);
+        store4Q6Scaled(sBDstBase + 4u,  readU32LE(qlBase + 4u),  readU32LE(qhBase + 4u),  isB, qhShift, ds);
+        store4Q6Scaled(sBDstBase + 8u,  readU32LE(qlBase + 8u),  readU32LE(qhBase + 8u),  isB, qhShift, ds);
+        store4Q6Scaled(sBDstBase + 12u, readU32LE(qlBase + 12u), readU32LE(qhBase + 12u), isB, qhShift, ds);
+#ifdef FUSED_GATE_UP
+        float dsU = dU * readUpI8(sbUpByte + 192u + (sub << 1u) + wHalf);
+        uint qlBaseU = sbUpByte + halfIdx * 64u + qSub * 32u + (wHalf << 4u);
+        uint qhBaseU = sbUpByte + 128u + halfIdx * 32u + (wHalf << 4u);
+        store4Q6ScaledUp(sBDstBase + 0u,  readUpU32LE(qlBaseU + 0u),  readUpU32LE(qhBaseU + 0u),  isB, qhShift, dsU);
+        store4Q6ScaledUp(sBDstBase + 4u,  readUpU32LE(qlBaseU + 4u),  readUpU32LE(qhBaseU + 4u),  isB, qhShift, dsU);
+        store4Q6ScaledUp(sBDstBase + 8u,  readUpU32LE(qlBaseU + 8u),  readUpU32LE(qhBaseU + 8u),  isB, qhShift, dsU);
+        store4Q6ScaledUp(sBDstBase + 12u, readUpU32LE(qlBaseU + 12u), readUpU32LE(qhBaseU + 12u), isB, qhShift, dsU);
+#endif
+#endif
+      } else {
+        for (uint i = 0u; i < 16u; ++i) {
+          sB[sBDstBase + i] = float16_t(0.0);
+#ifdef FUSED_GATE_UP
+          sBUp[sBDstBase + i] = float16_t(0.0);
+#endif
+        }
+      }
+
+      barrier();
+
+      // 3. Tensor Core 16x16x16 MMA × 2 ステップ (kOff = 0, 16) で累積。
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB0;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB1;
+
+      coopMatLoad(matA0, sA, 0u,  TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(matA1, sA, 16u, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(matB0, sB, warpCol * TILE_STRIDE + 0u,  TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(matB1, sB, warpCol * TILE_STRIDE + 16u, TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+
+      accGate = coopMatMulAdd(matA0, matB0, accGate);
+      accGate = coopMatMulAdd(matA1, matB1, accGate);
+
+#ifdef FUSED_GATE_UP
+      coopMatLoad(matB0, sBUp, warpCol * TILE_STRIDE + 0u,  TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(matB1, sBUp, warpCol * TILE_STRIDE + 16u, TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+
+      accUp = coopMatMulAdd(matA0, matB0, accUp);
+      accUp = coopMatMulAdd(matA1, matB1, accUp);
+#endif
+
+      barrier();
+    }
+  }
+
+  // 4. ワープ専用バッファ sC[warpId] 経由で各フラットスロットの出力行へスキャッタ書き出し。
+  uint outColBase = tileCol + warpCol;
+  if (outColBase >= pc.outFeatures) {
+    return;
+  }
+
+  coopMatStore(accGate, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+
+#ifdef FUSED_GATE_UP
+  float gReg[8];
+  for (uint i = 0u; i < 8u; ++i) {
+    gReg[i] = sC[warpId][laneId + i * 32u];
+  }
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+
+  coopMatStore(accUp, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+
+  for (uint i = 0u; i < 8u; ++i) {
+    uint e = laneId + i * 32u;
+    uint lr = e >> 4u;
+    uint lc = e & 15u;
+    uint c = outColBase + lc;
+    if (lr < rCount && c < pc.outFeatures) {
+      float g = gReg[i];
+      float u = sC[warpId][e];
+      yData[pc.yOffset + sYRow[lr] * pc.outFeatures + c] = (g / (1.0 + exp(-g))) * u;
+    }
+  }
+#else
+  for (uint i = 0u; i < 8u; ++i) {
+    uint e = laneId + i * 32u;
+    uint lr = e >> 4u;
+    uint lc = e & 15u;
+    uint c = outColBase + lc;
+    if (lr < rCount && c < pc.outFeatures) {
+      yData[pc.yOffset + sYRow[lr] * pc.outFeatures + c] = sC[warpId][e];
+    }
+  }
+#endif
+}
