@@ -33,10 +33,11 @@ struct VulkanKQuantTests {
       try gpu.moeRouterTopKDevice(
         logits: logits, topK: 2, normalizeWeights: true, outPacked: packed)
       let x = try gpu.uploadFloat32(
-        [Float](repeating: 1.0 / 65536, count: 256), shape: TensorShape([1, 256]))
+        (0..<256).map { Float(($0 % 17) - 8) / 1024.0 }, shape: TensorShape([1, 256]))
       defer { gpu.release(x.buffer) }
       let perSlot = try gpu.uploadFloat32(
-        [Float](repeating: 1.0 / 65536, count: 256) + [Float](repeating: -1.0 / 65536, count: 256),
+        (0..<256).map { Float(($0 % 17) - 8) / 1024.0 }
+          + (0..<256).map { -Float(($0 % 17) - 8) / 1024.0 },
         shape: TensorShape([2, 256]))
       defer { gpu.release(perSlot.buffer) }
       let y = try gpu.allocateTensor(shape: TensorShape([2, 5]))
@@ -47,7 +48,21 @@ struct VulkanKQuantTests {
         .none(.float32), .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80, .ggmlIQ4NL, .ggmlIQ4XS,
       ] {
         let size = try TensorShape([5, 256]).byteCount(quantFormat: format)
-        let bytes = [UInt8](repeating: 0x3d, count: size) + [UInt8](repeating: 0x3e, count: size)
+        // FP16 スケール部が非 NaN かつブロック内ビット位置が多様になるよう生成する。
+        func makeDeterministicBytes(seed: UInt8) -> [UInt8] {
+          if format == .none(.float32) {
+            let floats: [Float] = (0..<(5 * 256)).map { idx in
+              Float(((idx &+ Int(seed) &* 13) % 19) - 9) * 0.03125
+            }
+            return floats.withUnsafeBytes { Array($0) }
+          }
+          return (0..<size).map { idx in
+            // 0x38..0x3f 帯を中心に保ちつつ各位置で異なる下位ビットを割り当てる（FP16 指数部が 0x1F=NaN にならない）。
+            let v = (idx &* 37 &+ Int(seed) &* 17) & 0xFF
+            return UInt8((v & 0x0F) | 0x30)
+          }
+        }
+        let bytes = makeDeterministicBytes(seed: 1) + makeDeterministicBytes(seed: 2)
         let w = try gpu.allocate(bytes: 2 * size, usage: .weights)
         defer { gpu.release(w) }
         try bytes.withUnsafeBytes { try gpu.upload($0, to: w, offset: 0) }
@@ -58,8 +73,10 @@ struct VulkanKQuantTests {
         #expect(ExpertMatrix([views[0], views[0]]) == nil)
         let matrix = try #require(ExpertMatrix(views))
         let before = gpu.readProfileCounters()
+        let beforeDispatches = gpu.dispatcher.dispatchStats().values.reduce(0, +)
         try gpu.linearIndirectExperts(
           input: x, perSlotInput: false, matrix: matrix, topkPacked: packed, topK: 2, output: y)
+        #expect(gpu.dispatcher.dispatchStats().values.reduce(0, +) == beforeDispatches + 1)
         let accum = try gpu.uploadFloat32(
           [Float](repeating: 1, count: 5), shape: TensorShape([1, 5]))
         defer { gpu.release(accum.buffer) }
@@ -86,6 +103,18 @@ struct VulkanKQuantTests {
           #expect(abs(down[i] - target) < 1e-4)
         }
       }
+
+      // 全要素 NaN のルーター logits でも有効な Expert ID へフォールバックし安全に完走する。
+      let nanLogits = try gpu.uploadFloat32([.nan, .nan], shape: TensorShape([1, 2]))
+      defer { gpu.release(nanLogits.buffer) }
+      try gpu.moeRouterTopKDevice(
+        logits: nanLogits, topK: 2, normalizeWeights: true, outPacked: packed)
+      var rawPacked = [UInt32](repeating: 0, count: 4)
+      try rawPacked.withUnsafeMutableBytes { dst in
+        try gpu.download(from: packed, offset: 0, into: dst)
+      }
+      #expect(rawPacked[0] < 2 && rawPacked[1] < 2 && rawPacked[0] != rawPacked[1])
+      #expect(Float(bitPattern: rawPacked[2]) == 0 && Float(bitPattern: rawPacked[3]) == 0)
     }
   #endif
 

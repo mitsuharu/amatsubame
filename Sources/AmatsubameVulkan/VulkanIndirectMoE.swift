@@ -84,6 +84,7 @@ import AmatsubameCore
         buffers: buffers, pushConstants: pc, groupCountX: UInt32(width),
         groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(topK),
         writeBindingMask: 4)
+      dispatcher.recordDispatch(kernel)
     }
 
     public func moeReduceWeightedDevice(
