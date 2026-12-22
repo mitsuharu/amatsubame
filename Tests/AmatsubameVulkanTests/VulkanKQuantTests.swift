@@ -117,7 +117,10 @@ struct VulkanKQuantTests {
       #expect(Float(bitPattern: rawPacked[2]) == 0 && Float(bitPattern: rawPacked[3]) == 0)
     }
 
-    @Test("全 5 形式の dp4a 通常・間接・融合 Gate+Up+SiLU カーネルが CPU 参照実装と一致する", .enabled(if: isKQuantVulkanEnabled()))
+    @Test(
+      "全 5 形式の dp4a 通常・間接・融合 Gate+Up+SiLU カーネルが CPU 参照実装と一致する",
+      .enabled(if: isKQuantVulkanEnabled())
+    )
     func dp4aLinearAndFusedGateUpParity() throws {
       let cpu = CPUBackend()
       let gpu = try VulkanBackend(enableValidation: true)
@@ -142,13 +145,18 @@ struct VulkanKQuantTests {
       let gpuX1 = try gpu.uploadFloat32(x1Data, shape: TensorShape([1, inDim]))
       let gpuX4 = try gpu.uploadFloat32(x4Data, shape: TensorShape([4, inDim]))
       defer {
-        cpu.release(cpuX1.buffer); cpu.release(cpuX4.buffer)
-        gpu.release(gpuX1.buffer); gpu.release(gpuX4.buffer)
+        cpu.release(cpuX1.buffer)
+        cpu.release(cpuX4.buffer)
+        gpu.release(gpuX1.buffer)
+        gpu.release(gpuX4.buffer)
       }
 
       let logits = try gpu.uploadFloat32([0.2, 1.5], shape: TensorShape([1, 2]))
       let packed = try gpu.allocate(bytes: 16, usage: .storage)
-      defer { gpu.release(logits.buffer); gpu.release(packed) }
+      defer {
+        gpu.release(logits.buffer)
+        gpu.release(packed)
+      }
       try gpu.moeRouterTopKDevice(
         logits: logits, topK: 2, normalizeWeights: true, outPacked: packed)
 
@@ -168,8 +176,10 @@ struct VulkanKQuantTests {
         let gpuGBuf = try gpu.allocate(bytes: gBytes.count, usage: .weights)
         let gpuUBuf = try gpu.allocate(bytes: uBytes.count, usage: .weights)
         defer {
-          cpu.release(cpuGBuf); cpu.release(cpuUBuf)
-          gpu.release(gpuGBuf); gpu.release(gpuUBuf)
+          cpu.release(cpuGBuf)
+          cpu.release(cpuUBuf)
+          gpu.release(gpuGBuf)
+          gpu.release(gpuUBuf)
         }
         try gBytes.withUnsafeBytes {
           try cpu.upload($0, to: cpuGBuf, offset: 0)
@@ -192,8 +202,10 @@ struct VulkanKQuantTests {
         let cpuY4 = try cpu.allocateTensor(shape: TensorShape([4, outDim]))
         let gpuY4 = try gpu.allocateTensor(shape: TensorShape([4, outDim]))
         defer {
-          cpu.release(cpuY1.buffer); gpu.release(gpuY1.buffer)
-          cpu.release(cpuY4.buffer); gpu.release(gpuY4.buffer)
+          cpu.release(cpuY1.buffer)
+          gpu.release(gpuY1.buffer)
+          cpu.release(cpuY4.buffer)
+          gpu.release(gpuY4.buffer)
         }
         try cpu.linear(input: cpuX1, weight: cpuW, output: cpuY1)
         try gpu.linear(input: gpuX1, weight: gpuW, output: gpuY1)
@@ -228,7 +240,9 @@ struct VulkanKQuantTests {
         let cpuTmpU = try cpu.allocateTensor(shape: TensorShape([1, outDim]))
         let cpuTmpA = try cpu.allocateTensor(shape: TensorShape([1, outDim]))
         defer {
-          cpu.release(cpuTmpG.buffer); cpu.release(cpuTmpU.buffer); cpu.release(cpuTmpA.buffer)
+          cpu.release(cpuTmpG.buffer)
+          cpu.release(cpuTmpU.buffer)
+          cpu.release(cpuTmpA.buffer)
         }
         for off in [sliceBytes, 0] {
           let cg = try MatrixWeightView(

@@ -451,9 +451,13 @@ struct VulkanQwen4ParityTests {
     try gpu.pleGatedValue(
       keyNormed: gpuK, queryNormed: gpuQ, value: gpuV, hcCount: hcCount, output: gpuGated)
     defer {
-      cpu.release(cpuK.buffer); cpu.release(cpuQ.buffer); cpu.release(cpuV.buffer)
+      cpu.release(cpuK.buffer)
+      cpu.release(cpuQ.buffer)
+      cpu.release(cpuV.buffer)
       cpu.release(cpuGated.buffer)
-      gpu.release(gpuK.buffer); gpu.release(gpuQ.buffer); gpu.release(gpuV.buffer)
+      gpu.release(gpuK.buffer)
+      gpu.release(gpuQ.buffer)
+      gpu.release(gpuV.buffer)
       gpu.release(gpuGated.buffer)
     }
     let gatedErr = maxAbsError(try gpu.downloadFloat32(gpuGated), try cpu.downloadFloat32(cpuGated))
@@ -473,8 +477,12 @@ struct VulkanQwen4ParityTests {
       input: gpuGated, weight: gpuW, history: gpuH, residual: gpuGated,
       kernelSize: kernelSize, dilation: dilation, updateHistory: true, output: gpuOut)
     defer {
-      cpu.release(cpuW.buffer); cpu.release(cpuH.buffer); cpu.release(cpuOut.buffer)
-      gpu.release(gpuW.buffer); gpu.release(gpuH.buffer); gpu.release(gpuOut.buffer)
+      cpu.release(cpuW.buffer)
+      cpu.release(cpuH.buffer)
+      cpu.release(cpuOut.buffer)
+      gpu.release(gpuW.buffer)
+      gpu.release(gpuH.buffer)
+      gpu.release(gpuOut.buffer)
     }
     let convErr = maxAbsError(try gpu.downloadFloat32(gpuOut), try cpu.downloadFloat32(cpuOut))
     let histErr = maxAbsError(try gpu.downloadFloat32(gpuH), try cpu.downloadFloat32(cpuH))
