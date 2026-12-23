@@ -133,7 +133,7 @@ Windows 実機検証および PR #39〜#49 のコードレビューで洗い出�
 - **今後の拡張（中期）**: GitHub Actions で生成する Linux / Windows プリビルドバイナリ（`.tar.gz` / `.zip` + SHA-256）を `stable` チャネルで直接差し替えられるようにし、Swift 未導入環境でも更新可能にする。
 
 #### その他の優先度 A 項目
-1. **プレフィックス KV / SSM キャッシュ再利用（Prompt Caching）**: OpenCode / `dsh` 等のエージェント運用では毎ターン長いシステムプロンプト＋ツール定義＋会話履歴の先頭が一致するため、共通プレフィックスの KV ページと GatedDeltaNet 再帰状態をスナップショット再利用すれば 2 ターン目以降の TTFT を数分の 1 へ短縮可能。
+1. **プレフィックス KV / SSM キャッシュ再利用（Prompt Caching）** — **完了（PR #78）**: `Qwen4PromptCache`（単一 VRAM ライブキャッシュ + `systemBoundary` pinned / `preGenerationBoundary` / 512 トークン間隔のホスト RAM チェックポイント復元）、`Qwen4ChatEngine` の 256 チャンク Prefill / Greedy 4B argmax 化、OpenAI `usage.prompt_tokens_details.cached_tokens` および `/api/metrics` `prompt_cache` 連携を実装。2× RTX 5060 Ti 実機（2,200+ tok `f16` KV）で TTFT を **`3,344 ms → 296–313 ms`（9.7〜11.3× 高速化、コールド出力と 100% 一致）** へ短縮（[52-prompt-prefix-caching.md](learn/52-prompt-prefix-caching.md)）。
 2. **Windows / Linux プリビルドバイナリ配布（GitHub Releases）**: `v*` タグ push 時の GitHub Actions で Linux (`x86_64`) / Windows (`x86_64`) リリースバイナリを自動生成し、`stable` チャネル更新と 1 コマンド導入を Swift 不要化する。
 3. **OpenAI Responses API（`POST /v1/responses`）対応**: OpenAI Codex CLI 等の次世代ハーネスからも直接接続可能にする。
 4. **会話セッション保存 & エクスポート（Studio UI）**: ブラウザ側または `~/.amatsubame/sessions/` への履歴保存・Markdown エクスポート・再生成ボタン。
