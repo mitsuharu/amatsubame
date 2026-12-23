@@ -16,7 +16,8 @@ param(
   [switch]$StageOnly,
   [switch]$SkipBuild,
   [switch]$InstallDependencies,
-  [switch]$Uninstall
+  [switch]$Uninstall,
+  [int]$WaitForPid = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,24 +30,31 @@ $ShortcutPath = Join-Path $StartMenuDir "amatsubame Studio.lnk"
 if ($StageOnly -and (-not $Update -or -not $PSBoundParameters.ContainsKey('InstallDir'))) {
   throw '一時配置には -Update と -InstallDir が必要です。'
 }
-if ($Update -and (Test-Path $MetaFile)) {
+if (($Update -or $Uninstall) -and (Test-Path $MetaFile)) {
   try {
     $Prev = Get-Content -Raw -Path $MetaFile | ConvertFrom-Json
     if (-not $PSBoundParameters.ContainsKey("InstallDir") -and $Prev.prefix) { $InstallDir = $Prev.prefix }
-    if (-not $PSBoundParameters.ContainsKey("ModelsDir") -and $Prev.models_dir) { $ModelsDir = $Prev.models_dir }
-    if (-not $PSBoundParameters.ContainsKey("Port") -and $Prev.port) { $Port = [int]$Prev.port }
-    if (-not $PSBoundParameters.ContainsKey("Lan") -and $Prev.lan) { $Lan = $true }
-    if (-not $PSBoundParameters.ContainsKey("Channel") -and $Prev.update_channel -in @('stable', 'nightly')) {
-      $Channel = $Prev.update_channel
+    if ($Update) {
+      if (-not $PSBoundParameters.ContainsKey("ModelsDir") -and $Prev.models_dir) { $ModelsDir = $Prev.models_dir }
+      if (-not $PSBoundParameters.ContainsKey("Port") -and $Prev.port) { $Port = [int]$Prev.port }
+      if (-not $PSBoundParameters.ContainsKey("Lan") -and $Prev.lan) { $Lan = $true }
+      if (-not $PSBoundParameters.ContainsKey("Channel") -and $Prev.update_channel -in @('stable', 'nightly')) {
+        $Channel = $Prev.update_channel
+      }
     }
   } catch {}
 }
 
 if ($Uninstall) {
+  if ($WaitForPid -gt 0) {
+    Wait-Process -Id $WaitForPid -Timeout 10 -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 200
+  }
   Write-Host "amatsubame をアンインストールしています..."
+  $ExePath = Join-Path $InstallDir "amatsubame.exe"
   if (Test-Path $InstallDir) {
     Remove-Item -LiteralPath (Join-Path $InstallDir 'amatsubame.commit') -ErrorAction SilentlyContinue
-    Remove-Item -Path (Join-Path $InstallDir "amatsubame.exe") -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path $ExePath -Force -ErrorAction SilentlyContinue
     Remove-Item -Path (Join-Path $InstallDir "amatsubame.ico") -Force -ErrorAction SilentlyContinue
     Remove-Item -Path (Join-Path $InstallDir "amatsubame_AmatsubameVulkan.bundle") -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -Path (Join-Path $InstallDir "amatsubame_AmatsubameVulkan.resources") -Recurse -Force -ErrorAction SilentlyContinue
@@ -57,7 +65,10 @@ if ($Uninstall) {
   if (Test-Path $MetaFile) {
     Remove-Item -Path $MetaFile -Force -ErrorAction SilentlyContinue
   }
-  Write-Host "完了しました（%USERPROFILE%\.amatsubame の設定・モデルファイルは保持されています）。"
+  if (Test-Path $ExePath) {
+    Write-Warning "amatsubame.exe が使用中のため削除できませんでした。起動中の amatsubame サーバーを停止してから再実行してください: $ExePath"
+  }
+  Write-Host "完了しました（%USERPROFILE%\.amatsubame の設定・会話履歴・モデルファイルは保持されています）。"
   exit 0
 }
 

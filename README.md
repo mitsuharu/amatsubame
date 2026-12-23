@@ -66,7 +66,7 @@ Ubuntu では通常ユーザーで `./Scripts/install.sh --update-path` を実�
 
 確認を省略するには `./Scripts/install.sh --install-dependencies --update-path` を使います。sudo の認証は別途必要です。`--skip-build` でも配置元を調べるため Swift は必要です。`--uninstall` は依存環境を変更しません。GPU ドライバーや検証用ツールは必要に応じて下記の手動手順で導入してください。
 
-> **macOS についての補足**: 現在 macOS は Xcode 26 / Swift 6 でのビルドおよび **`CPUBackend` のみ**動作します（GPU 加速は未実装）。Apple Silicon 向けの `MetalBackend`・Unified Memory 最適化・`.app` バンドル対応は [docs/roadmap.md](docs/roadmap.md) の Phase 7 で計画しています。
+> **macOS についての補足**: 現在 macOS は Xcode 26 / Swift 6 でのビルドおよび **`CPUBackend` のみ**動作します（GPU 加速は未実装）。Apple Silicon 向けの `MetalBackend`・Unified Memory 最適化・`.app` バンドル対応は [docs/roadmap.md](docs/roadmap.md) の Phase 8+（優先度 C）で計画しています。
 
 ```sh
 ./Scripts/install.sh --update-path
@@ -97,6 +97,17 @@ amatsubame dsh-config --host 127.0.0.1 --port 8080  # DeepSeek ハーネス (~/.
 ```
 
 スタートメニューに **「amatsubame Studio」** ショートカットが作成され、新しいターミナルから `amatsubame` コマンドが利用可能になります。
+
+### アンインストール
+
+インストール済みの `amatsubame` バイナリ・Vulkan シェーダーバンドル・デスクトップショートカット（/ スタートメニュー）を削除するには、次のいずれかを実行します。`~/.amatsubame/` 配下の設定・保存済みチャット履歴・ダウンロード済みモデルファイルや、導入済みの開発ツール（Swift / Vulkan SDK 等）は削除されません。
+
+```sh
+amatsubame uninstall                  # 確認プロンプト付きでアンインストール（--yes で確認省略）
+# またはリポジトリ直下で:
+./Scripts/install.sh --uninstall      # Linux / macOS
+.\Scripts\install.ps1 -Uninstall      # Windows PowerShell
+```
 
 ## エージェントハーネスとの連携（dsh / OpenCode / Continue / Aider / Cline）
 
