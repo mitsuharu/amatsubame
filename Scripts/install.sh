@@ -17,6 +17,7 @@ INSTALL_BIN_DIR="${AMATSUBAME_INSTALL_DIR:-$HOME/.local/bin}"
 MODELS_DIR=""
 EXPOSE_LAN=0
 SKIP_BUILD=0
+PREBUILT=0
 INSTALL_DEPENDENCIES=0
 UNINSTALL=0
 UPDATE_MODE=0
@@ -24,6 +25,10 @@ UPDATE_PATH=0
 PORT=8080
 UPDATE_CHANNEL="stable"
 TARGET_REF=""
+RELEASE_BASE_URL="${AMATSUBAME_RELEASE_BASE_URL:-https://github.com/mitsuharu/amatsubame/releases/download}"
+RELEASE_LATEST_API="${AMATSUBAME_RELEASE_LATEST_URL:-https://api.github.com/repos/mitsuharu/amatsubame/releases/latest}"
+INSTALL_MODE="source"
+RESOLVED_RELEASE_TAG=""
 
 USER_SET_PREFIX=0
 USER_SET_MODELS_DIR=0
@@ -44,6 +49,7 @@ Options:
   --port <port>       デスクトップランチャーの待ち受けポート (既定: 8080)
   --lan               デスクトップランチャーで --host 0.0.0.0（他 PC から OpenAI API 共有）を有効化
   --update-path       ~/.bashrc に ~/.local/bin の PATH 設定を追記
+  --prebuilt          GitHub Releases のプリビルド安定版バイナリを導入（Swift 不要・SHA-256 検証付き）
   --skip-build        既にビルド済みの release バイナリをそのまま配置
   --install-dependencies  Ubuntu で不足分の導入確認を省略（apt / swiftly）
   --uninstall         インストール済みのバイナリ・バンドル・デスクトップランチャーを削除
@@ -96,6 +102,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-build)
       SKIP_BUILD=1
+      shift
+      ;;
+    --prebuilt)
+      PREBUILT=1
       shift
       ;;
     --uninstall)
@@ -164,6 +174,7 @@ if [[ "${UNINSTALL}" -eq 1 ]]; then
   echo "amatsubame をアンインストールしています..."
   rm -f "${INSTALL_BIN_DIR}/amatsubame"
   rm -f "${INSTALL_BIN_DIR}/amatsubame.commit"
+  rm -rf "${INSTALL_BIN_DIR}/amatsubame.lib"
   rm -rf "${INSTALL_BIN_DIR}/amatsubame_AmatsubameVulkan.bundle"
   rm -rf "${INSTALL_BIN_DIR}/amatsubame_AmatsubameVulkan.resources"
   rm -f "${DESKTOP_FILE}" "${ICON_FILE_SVG}" "${ICON_FILE_256}" "${ICON_FILE_512}"
@@ -172,6 +183,98 @@ if [[ "${UNINSTALL}" -eq 1 ]]; then
   exit 0
 fi
 
+ICON_SRC_256="${REPO_ROOT}/Assets/Icons/amatsubame-256.png"
+ICON_SRC_512="${REPO_ROOT}/Assets/Icons/amatsubame-512.png"
+REVISION=""
+
+if [[ "${PREBUILT}" -eq 1 ]]; then
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    echo "error: --prebuilt は現在 Linux (x86_64) のみ対応しています。" >&2
+    exit 1
+  fi
+  ARCH="$(uname -m)"
+  if [[ "${ARCH}" != "x86_64" ]]; then
+    echo "error: --prebuilt は現在 x86_64 のみ対応しています（検出: ${ARCH}）。" >&2
+    exit 1
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "error: 'curl' コマンドが見つかりません。" >&2
+    exit 1
+  fi
+
+  if [[ -n "${TARGET_REF}" ]]; then
+    if [[ ! "${TARGET_REF}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      echo "error: 不正なリリースタグ指定です: ${TARGET_REF}" >&2
+      exit 1
+    fi
+    RESOLVED_RELEASE_TAG="${TARGET_REF}"
+  else
+    echo "[1/3] 最新の安定版リリースを確認しています..."
+    LATEST_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" "${RELEASE_LATEST_API}")"
+    RESOLVED_RELEASE_TAG="$(printf '%s' "${LATEST_JSON}" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    if [[ ! "${RESOLVED_RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      echo "error: 最新安定版リリースタグを取得できませんでした。--ref vX.Y.Z で明示指定してください。" >&2
+      exit 1
+    fi
+  fi
+
+  ARCHIVE_NAME="amatsubame-${RESOLVED_RELEASE_TAG}-linux-${ARCH}.tar.gz"
+  BASE_TRIMMED="${RELEASE_BASE_URL%/}"
+  ARCHIVE_URL="${BASE_TRIMMED}/${RESOLVED_RELEASE_TAG}/${ARCHIVE_NAME}"
+  SUMS_URL="${BASE_TRIMMED}/${RESOLVED_RELEASE_TAG}/SHA256SUMS.txt"
+
+  DL_TMP="$(mktemp -d)"
+  trap 'rm -rf -- "${DL_TMP}"' EXIT
+
+  echo "[1/3] プリビルドアーカイブを取得しています (${ARCHIVE_NAME})..."
+  curl -fsSL "${ARCHIVE_URL}" -o "${DL_TMP}/${ARCHIVE_NAME}"
+  curl -fsSL "${SUMS_URL}" -o "${DL_TMP}/SHA256SUMS.txt"
+
+  EXPECTED_SHA="$(awk -v f="${ARCHIVE_NAME}" '$2 == f || $2 == ("*" f) { print $1; exit }' "${DL_TMP}/SHA256SUMS.txt")"
+  if [[ ! "${EXPECTED_SHA}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "error: SHA256SUMS.txt に ${ARCHIVE_NAME} の有効なハッシュが見つかりません。" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL_SHA="$(sha256sum "${DL_TMP}/${ARCHIVE_NAME}" | awk '{print $1}')"
+  else
+    ACTUAL_SHA="$(shasum -a 256 "${DL_TMP}/${ARCHIVE_NAME}" | awk '{print $1}')"
+  fi
+  if [[ "${ACTUAL_SHA,,}" != "${EXPECTED_SHA,,}" ]]; then
+    echo "error: SHA-256 チェックサムが一致しません（expected=${EXPECTED_SHA}, actual=${ACTUAL_SHA}）。" >&2
+    exit 1
+  fi
+  echo "  SHA-256 検証 OK (${ACTUAL_SHA:0:16}...)"
+
+  EXTRACT_DIR="${DL_TMP}/extract"
+  mkdir -p "${EXTRACT_DIR}"
+  tar -xzf "${DL_TMP}/${ARCHIVE_NAME}" -C "${EXTRACT_DIR}"
+
+  if [[ ! -x "${EXTRACT_DIR}/amatsubame" ]]; then
+    echo "error: 展開したアーカイブ内に実行可能な amatsubame が見つかりません。" >&2
+    exit 1
+  fi
+
+  echo "[2/3] バイナリ・ランタイム・Vulkan シェーダーバンドルを ${INSTALL_BIN_DIR} へ配置しています..."
+  mkdir -p "${INSTALL_BIN_DIR}"
+  install -m 755 "${EXTRACT_DIR}/amatsubame" "${INSTALL_BIN_DIR}/amatsubame"
+  if [[ -d "${EXTRACT_DIR}/amatsubame.lib" ]]; then
+    rm -rf "${INSTALL_BIN_DIR}/amatsubame.lib"
+    cp -R "${EXTRACT_DIR}/amatsubame.lib" "${INSTALL_BIN_DIR}/amatsubame.lib"
+  fi
+  for bundle_name in "amatsubame_AmatsubameVulkan.bundle" "amatsubame_AmatsubameVulkan.resources"; do
+    if [[ -d "${EXTRACT_DIR}/${bundle_name}" ]]; then
+      rm -rf "${INSTALL_BIN_DIR}/${bundle_name}"
+      cp -R "${EXTRACT_DIR}/${bundle_name}" "${INSTALL_BIN_DIR}/${bundle_name}"
+    fi
+  done
+  if [[ -f "${EXTRACT_DIR}/amatsubame.commit" ]]; then
+    REVISION="$(tr -d '[:space:]' < "${EXTRACT_DIR}/amatsubame.commit")"
+  fi
+  [[ -f "${EXTRACT_DIR}/assets/amatsubame-256.png" ]] && ICON_SRC_256="${EXTRACT_DIR}/assets/amatsubame-256.png"
+  [[ -f "${EXTRACT_DIR}/assets/amatsubame-512.png" ]] && ICON_SRC_512="${EXTRACT_DIR}/assets/amatsubame-512.png"
+  INSTALL_MODE="prebuilt"
+else
 cd "${REPO_ROOT}"
 
 if [[ "${UPDATE_MODE}" -eq 1 ]]; then
@@ -265,18 +368,19 @@ for bundle_name in "amatsubame_AmatsubameVulkan.bundle" "amatsubame_AmatsubameVu
     cp -R "${BIN_PATH}/${bundle_name}" "${INSTALL_BIN_DIR}/${bundle_name}"
   fi
 done
+fi
 
 if [[ "$(uname -s)" == "Linux" ]]; then
   echo "[3/3] Linux デスクトップランチャー (amatsubame Studio) を登録しています..."
   mkdir -p "${DESKTOP_DIR}" "${ICON_DIR_256}" "${ICON_DIR_512}"
 
-  # リポジトリ同梱のアプリアイコン PNG を配置し、旧プレースホルダ SVG があれば削除する
+  # 同梱のアプリアイコン PNG を配置し、旧プレースホルダ SVG があれば削除する
   rm -f "${ICON_FILE_SVG}"
-  if [[ -f "${REPO_ROOT}/Assets/Icons/amatsubame-256.png" ]]; then
-    install -m 644 "${REPO_ROOT}/Assets/Icons/amatsubame-256.png" "${ICON_FILE_256}"
+  if [[ -f "${ICON_SRC_256}" ]]; then
+    install -m 644 "${ICON_SRC_256}" "${ICON_FILE_256}"
   fi
-  if [[ -f "${REPO_ROOT}/Assets/Icons/amatsubame-512.png" ]]; then
-    install -m 644 "${REPO_ROOT}/Assets/Icons/amatsubame-512.png" "${ICON_FILE_512}"
+  if [[ -f "${ICON_SRC_512}" ]]; then
+    install -m 644 "${ICON_SRC_512}" "${ICON_FILE_512}"
   fi
   if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -f -t "${ICON_ROOT}" >/dev/null 2>&1 || true
@@ -325,7 +429,9 @@ cat > "${META_FILE}" <<EOF
   "models_dir": "${MODELS_DIR}",
   "port": ${PORT},
   "lan": ${LAN_JSON},
-  "update_channel": "${UPDATE_CHANNEL}"
+  "update_channel": "${UPDATE_CHANNEL}",
+  "install_mode": "${INSTALL_MODE}",
+  "release_tag": "${RESOLVED_RELEASE_TAG}"
 }
 EOF
 
