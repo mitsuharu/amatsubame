@@ -96,10 +96,10 @@ struct AmatsubameCLI {
       \(AmatsubameInfo.name) \(AmatsubameInfo.version) (target: \(AmatsubameInfo.targetModel))
       Usage:
         amatsubame inspect <model-dir-or-gguf> [--ple <engram.gguf>] [--tensors]
-        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T]
+        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--image <img.png>] [--mmproj <mmproj.gguf>] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T]
         amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--json]
-        amatsubame serve [model-dir-or-gguf] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--open|--window] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K]
-        amatsubame app [model-dir-or-gguf] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--window|--browser|--no-open] [--window-width W] [--window-height H] [--keep-alive] [--gpus all|<uuid1,uuid2>]
+        amatsubame serve [model-dir-or-gguf] [--mmproj <mmproj.gguf>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--open|--window] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K]
+        amatsubame app [model-dir-or-gguf] [--mmproj <mmproj.gguf>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--window|--browser|--no-open] [--window-width W] [--window-height H] [--keep-alive] [--gpus all|<uuid1,uuid2>]
         amatsubame dsh-config [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
         amatsubame harness-config [dsh|codex|opencode|continue|aider|cline] [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
         amatsubame update [--channel stable|nightly] [--ref <vX.Y.Z>] [--repo <source-repo-dir>]
@@ -165,6 +165,8 @@ struct AmatsubameCLI {
   private static func runGenerate(arguments: [String]) throws {
     var modelPath: String?
     var plePath: String?
+    var mmprojPath: String?
+    var imagePaths: [String] = []
     var configPath: String?
     var tokensArg: String?
     var promptArg: String?
@@ -200,6 +202,12 @@ struct AmatsubameCLI {
       case "--ple":
         idx += 1
         if idx < arguments.count { plePath = arguments[idx] }
+      case "--mmproj":
+        idx += 1
+        if idx < arguments.count { mmprojPath = arguments[idx] }
+      case "--image", "-i":
+        idx += 1
+        if idx < arguments.count { imagePaths.append(arguments[idx]) }
       case "--config":
         idx += 1
         if idx < arguments.count { configPath = arguments[idx] }
@@ -328,6 +336,80 @@ struct AmatsubameCLI {
     }
 
     let tokenizer = try loadTokenizer(from: dirURL, ggufStore: loaded.ggufStore)
+    if !imagePaths.isEmpty {
+      guard
+        let visionEncoder = try loadVisionEncoderIfAvailable(
+          modelPath: path,
+          explicitMMProjPath: mmprojPath,
+          loaded: loaded
+        )
+      else {
+        throw ModelError.invalidSamplingParameter(
+          "Image input requires a vision encoder (mmproj GGUF). Pass --mmproj <mmproj.gguf> or place mmproj-*.gguf near the model."
+        )
+      }
+      var encodedImages: [EncodedVisionImage] = []
+      var tokenCounts: [Int] = []
+      for imgPath in imagePaths {
+        let imgData = try Data(contentsOf: URL(fileURLWithPath: imgPath))
+        let decoded = try ImageDecoder.decode(imgData)
+        let encoded = try visionEncoder.encode(image: decoded)
+        encodedImages.append(encoded)
+        tokenCounts.append(encoded.tokenCount)
+      }
+      let chatEncoder = Qwen4ChatEncoder()
+      let rendered = try chatEncoder.renderTokensWithBoundaries(
+        messages: [ChatMessage(role: .user, content: prompt, imageTokenCounts: tokenCounts)],
+        using: tokenizer,
+        addGenerationPrompt: true,
+        enableThinking: false
+      )
+      guard rendered.visionPadRanges.count == encodedImages.count else {
+        throw ModelError.invalidSamplingParameter("Vision pad range mismatch.")
+      }
+      let injections = zip(rendered.visionPadRanges, encodedImages).map { range, enc in
+        VisionEmbeddingInjection(
+          startIndex: range.lowerBound,
+          tokenCount: enc.tokenCount,
+          embeddings: enc.embeddings
+        )
+      }
+      if let imEnd = tokenizer.specialTokens[Qwen4ChatEncoder.imEnd] {
+        stopIds.insert(imEnd)
+      }
+      var cache: Qwen4Cache? = model.makeCache(kvPrecision: kvPrecision, kvPageSize: kvPageSize)
+      let isGreedy = (params.temperature == 0 || params.topK == 1)
+      var rng = SeededGenerator(seed: params.seed)
+      let prefill = try model.forwardPrefillSuffix(
+        suffixTokens: rendered.tokens,
+        cache: &cache,
+        greedyArgmaxOnly: isGreedy,
+        embeddingInjections: injections
+      )
+      var nextToken: Int =
+        if isGreedy, let g = prefill.greedyTokenId {
+          g
+        } else {
+          try TokenSampler.sample(
+            logits: prefill.lastTokenLogits, parameters: params, generator: &rng)
+        }
+      var generated: [Int] = []
+      for step in 0..<maxTokens {
+        if stopIds.contains(nextToken) { break }
+        generated.append(nextToken)
+        if step + 1 < maxTokens {
+          if isGreedy {
+            nextToken = try model.forwardLastTokenGreedy(inputIds: [nextToken], cache: &cache)
+          } else {
+            let logits = try model.forwardLastTokenLogits(inputIds: [nextToken], cache: &cache)
+            nextToken = try TokenSampler.sample(logits: logits, parameters: params, generator: &rng)
+          }
+        }
+      }
+      print(tokenizer.decode(generated, skipSpecialTokens: true))
+      return
+    }
+
     let promptTokens = tokenizer.encode(prompt, allowSpecial: false)
     if useSpeculative {
       let result = try model.generateSpeculative(
@@ -496,6 +578,7 @@ struct AmatsubameCLI {
   ) throws {
     var modelPath: String?
     var plePath: String?
+    var mmprojPath: String?
     var configPath: String?
     var host = "127.0.0.1"
     var port: UInt16 = 8080
@@ -568,6 +651,9 @@ struct AmatsubameCLI {
       case "--ple":
         idx += 1
         if idx < arguments.count { plePath = arguments[idx] }
+      case "--mmproj":
+        idx += 1
+        if idx < arguments.count { mmprojPath = arguments[idx] }
       case "--config":
         idx += 1
         if idx < arguments.count { configPath = arguments[idx] }
@@ -653,10 +739,16 @@ struct AmatsubameCLI {
       )
       let dirURL = URL(fileURLWithPath: req.path)
       let tokenizer = try? loadTokenizer(from: dirURL, ggufStore: loaded.ggufStore)
+      let visionEncoder = try loadVisionEncoderIfAvailable(
+        modelPath: req.path,
+        explicitMMProjPath: req.mmprojPath,
+        loaded: loaded
+      )
       let resolvedId = req.modelName ?? dirURL.lastPathComponent
       return Qwen4ChatEngine(
         modelId: resolvedId,
         model: loaded.model,
+        visionEncoder: visionEncoder,
         deviceSummary: loaded.deviceSummary,
         tokenizer: tokenizer,
         offloadManager: loaded.offloadManager,
@@ -679,6 +771,7 @@ struct AmatsubameCLI {
           path: path,
           modelName: modelName,
           plePath: plePath,
+          mmprojPath: mmprojPath,
           configPath: configPath,
           engine: effectiveEngine
         ),
@@ -1275,6 +1368,42 @@ struct AmatsubameCLI {
       offloadManager: offloadManager,
       ggufStore: ggufStore
     )
+  }
+
+  private static func loadVisionEncoderIfAvailable(
+    modelPath: String,
+    explicitMMProjPath: String?,
+    loaded: LoadedModel
+  ) throws -> Qwen4VisionEncoder? {
+    // 低 VRAM オフロード稼働時は ~900MB の mmproj が MoE スラブ用 VRAM を圧迫しないよう CPU 側へ配置する。
+    let visionBackend: any ComputeBackend =
+      (loaded.offloadManager != nil) ? CPUBackend() : loaded.model.backend
+    if let explicit = explicitMMProjPath, !explicit.trimmingCharacters(in: .whitespaces).isEmpty {
+      let mmURL = URL(fileURLWithPath: explicit)
+      let encoder = try Qwen4VisionEncoder(contentsOf: mmURL, backend: visionBackend)
+      print(
+        "  vision encoder: \(mmURL.lastPathComponent) (\(encoder.config.blockCount) layers, \(encoder.config.projectionDim)d on \(visionBackend.capabilities.deviceName))"
+      )
+      return encoder
+    }
+    guard
+      let discovered = Qwen4VisionEncoder.discoverMMProjURL(near: URL(fileURLWithPath: modelPath))
+    else {
+      return nil
+    }
+    do {
+      let encoder = try Qwen4VisionEncoder(contentsOf: discovered, backend: visionBackend)
+      print(
+        "  vision encoder: \(discovered.lastPathComponent) (\(encoder.config.blockCount) layers, \(encoder.config.projectionDim)d on \(visionBackend.capabilities.deviceName))"
+      )
+      return encoder
+    } catch {
+      // 自動検出した mmproj が別モデル向け・破損等で読み込めない場合でもテキスト推論は継続させる。
+      FileHandle.standardError.write(
+        Data("warning: failed to load discovered mmproj '\(discovered.path)': \(error)\n".utf8)
+      )
+      return nil
+    }
   }
 
   private static func loadTokenizer(

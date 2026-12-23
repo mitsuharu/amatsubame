@@ -2,6 +2,7 @@ import AmatsubameBackend
 import AmatsubameCPU
 import AmatsubameCore
 import AmatsubameModel
+import AmatsubameTokenizer
 import AmatsubameWeights
 import Foundation
 import Testing
@@ -2052,5 +2053,334 @@ struct OpenAIServerTests {
     #expect(manifestObj?["name"] as? String == "amatsubame Studio")
     #expect(manifestObj?["display"] as? String == "standalone")
     #expect(WebUI.indexHTML.contains(#"rel="manifest" href="/manifest.json""#))
+  }
+
+  @Test(
+    "Multimodal image_url/input_image API, Qwen4ChatEncoder vision ranges, Qwen4ChatEngine E2E, and Studio UI"
+  )
+  func testMultimodalInferenceAPIAndUI() throws {
+    // 1. OpenAI Chat Completions の image_url マルチパートデコード
+    let chatJSON = Data(
+      """
+      {
+        "model": "qwen4",
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA", "detail": "low"}},
+              {"type": "text", "text": "この画像は何ですか？"}
+            ]
+          }
+        ]
+      }
+      """.utf8
+    )
+    let decodedChat = try JSONDecoder().decode(ChatCompletionRequest.self, from: chatJSON)
+    #expect(decodedChat.messages.count == 1)
+    #expect(decodedChat.messages[0].content == "この画像は何ですか？")
+    #expect(decodedChat.messages[0].imageURLs == ["data:image/png;base64,AAAA"])
+
+    // 2. OpenAI Responses API の input_image → OpenAIChatMessage.imageURLs 変換
+    let respJSON = Data(
+      """
+      {
+        "model": "qwen4",
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {"type": "input_image", "image_url": "data:image/jpeg;base64,BBBB"},
+              {"type": "input_text", "text": "説明して"}
+            ]
+          }
+        ]
+      }
+      """.utf8
+    )
+    let decodedResp = try JSONDecoder().decode(ResponsesRequest.self, from: respJSON)
+    let converted = ResponsesRequestConverter.convert(request: decodedResp)
+    #expect(converted.messages.count == 1)
+    #expect(converted.messages[0].content == "説明して")
+    #expect(converted.messages[0].imageURLs == ["data:image/jpeg;base64,BBBB"])
+
+    // 3. Qwen4ChatEncoder の <|vision_start|> + N×<|image_pad|> + <|vision_end|> と visionPadRanges
+    struct TinyVisionMockTokenizer: SegmentTokenizer {
+      func tokenizeSegment(_ text: String, allowSpecial: Bool) -> [Int] {
+        if allowSpecial {
+          switch text {
+          case Qwen4ChatEncoder.visionStart: return [248053]
+          case Qwen4ChatEncoder.visionEnd: return [248054]
+          case Qwen4ChatEncoder.imagePad: return [248056]
+          default: return [10]
+          }
+        }
+        return Array(repeating: 20, count: max(1, text.utf8.count))
+      }
+      func decode(_ tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
+    }
+    let chatEncoder = Qwen4ChatEncoder()
+    let rendered = try chatEncoder.renderTokensWithBoundaries(
+      messages: [ChatMessage(role: .user, content: "hi", imageTokenCounts: [4, 2])],
+      using: TinyVisionMockTokenizer(),
+      addGenerationPrompt: true,
+      enableThinking: false
+    )
+    #expect(rendered.visionPadRanges.count == 2)
+    #expect(rendered.visionPadRanges[0].count == 4)
+    #expect(rendered.visionPadRanges[1].count == 2)
+    #expect(rendered.tokens[rendered.visionPadRanges[0]] == [248056, 248056, 248056, 248056])
+    #expect(rendered.tokens[rendered.visionPadRanges[0].lowerBound - 1] == 248053)
+    #expect(rendered.tokens[rendered.visionPadRanges[0].upperBound] == 248054)
+
+    // 4. Tiny Qwen4 + Tiny Vision Encoder での E2E マルチモーダル推論と安全性検証
+    final class InMemoryTestStore: WeightStore, @unchecked Sendable {
+      private let map: [String: (TensorMetadata, Data)]
+      let tensorNames: [String]
+      let totalWeightBytes: Int
+      init(entries: [(String, [Int], [Float])]) throws {
+        var dict: [String: (TensorMetadata, Data)] = [:]
+        var total = 0
+        for (name, shape, vals) in entries {
+          var data = Data(count: vals.count * MemoryLayout<Float>.size)
+          data.withUnsafeMutableBytes { dst in
+            vals.withUnsafeBytes { src in dst.copyBytes(from: src) }
+          }
+          let meta = TensorMetadata(
+            name: name,
+            shape: try TensorShape(shape),
+            quantFormat: .none(.float32),
+            byteOffset: 0,
+            byteLength: data.count,
+            shardName: "mem"
+          )
+          dict[name] = (meta, data)
+          total += data.count
+        }
+        self.map = dict
+        self.tensorNames = dict.keys.sorted()
+        self.totalWeightBytes = total
+      }
+      func metadata(for name: String) -> TensorMetadata? { map[name]?.0 }
+      func withTensorBytes<R>(
+        for name: String,
+        _ body: (UnsafeRawBufferPointer) throws -> R
+      ) throws -> R {
+        guard let e = map[name] else { throw WeightsError.tensorNotFound(name) }
+        return try e.1.withUnsafeBytes(body)
+      }
+    }
+
+    let fixtureDir = tinyQwen4FixtureDir()
+    let configData = try Data(contentsOf: fixtureDir.appendingPathComponent("config.json"))
+    let config = try Qwen4Config.decode(from: configData)
+    let store = try SafetensorsWeightStore(
+      url: fixtureDir.appendingPathComponent("model.safetensors")
+    )
+    let backend = CPUBackend()
+    let model = try Qwen4Model(config: config, from: store, backend: backend)
+
+    // 4a. Vision Encoder なし: supports_vision == false、画像付きリクエストは 400
+    let textOnlyEngine = Qwen4ChatEngine(modelId: "tiny-text", model: model, tokenizer: nil)
+    #expect(!textOnlyEngine.supportsVision)
+    let textOnlyRouter = OpenAIRouter(engine: textOnlyEngine)
+    func invoke(_ router: OpenAIRouter, _ req: HTTPRequest) -> (String, Data) {
+      var out = Data()
+      router.handle(request: req) { chunk in
+        out.append(chunk)
+        return true
+      }
+      return splitHTTPResponse(out) ?? ("", Data())
+    }
+    let (stHead0, stBody0) = invoke(textOnlyRouter, HTTPRequest(method: "GET", path: "/api/status"))
+    #expect(stHead0.contains("200 OK"))
+    let st0 = try JSONDecoder().decode(ModelSessionState.self, from: stBody0)
+    #expect(!st0.supportsVision)
+
+    // 最小の PPM (P6) 4×4 RGB Data URL を 2 種（赤・青）生成
+    func makePPMDataURL(r: UInt8, g: UInt8, b: UInt8) -> String {
+      var raw = Data("P6\n4 4\n255\n".utf8)
+      for _ in 0..<(4 * 4) {
+        raw.append(contentsOf: [r, g, b])
+      }
+      return "data:image/x-portable-pixmap;base64," + raw.base64EncodedString()
+    }
+    let redURL = makePPMDataURL(r: 240, g: 20, b: 20)
+    let blueURL = makePPMDataURL(r: 20, g: 20, b: 240)
+
+    let errReqBody = Data(
+      """
+      {
+        "model": "tiny-text",
+        "max_tokens": 2,
+        "messages": [
+          {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "\(redURL)"}}, {"type": "text", "text": "Hi"}]}
+        ]
+      }
+      """.utf8
+    )
+    let (errHead, _) = invoke(
+      textOnlyRouter,
+      HTTPRequest(method: "POST", path: "/v1/chat/completions", body: errReqBody)
+    )
+    #expect(errHead.contains("400 Bad Request"))
+
+    // 4b. Tiny Vision Encoder 付き（projectionDim == config.hiddenSize）
+    let dModel = 8
+    let patchSize = 2
+    let merge = 2
+    let patchDim = patchSize * patchSize * 3
+    let mergedDim = dModel * merge * merge
+    let projDim = config.hiddenSize
+    let ff = 16
+    let vCfg = Qwen4VisionConfig(
+      imageSize: 4,
+      patchSize: patchSize,
+      spatialMergeSize: merge,
+      embeddingLength: dModel,
+      feedForwardLength: ff,
+      blockCount: 1,
+      headCount: 2,
+      projectionDim: projDim,
+      layerNormEpsilon: 1e-6
+    )
+    let vStore = try InMemoryTestStore(entries: [
+      (
+        "v.patch_embd.weight",
+        [dModel, 3, patchSize, patchSize],
+        (0..<(dModel * patchDim)).map { Float(($0 % 5) - 2) * 0.05 }
+      ),
+      (
+        "v.patch_embd.weight.1",
+        [dModel, 3, patchSize, patchSize],
+        (0..<(dModel * patchDim)).map { Float(($0 % 3) - 1) * 0.05 }
+      ),
+      ("v.patch_embd.bias", [dModel], [Float](repeating: 0, count: dModel)),
+      ("v.position_embd.weight", [4, dModel], [Float](repeating: 0.01, count: 4 * dModel)),
+      ("v.blk.0.ln1.weight", [dModel], [Float](repeating: 1, count: dModel)),
+      ("v.blk.0.ln1.bias", [dModel], [Float](repeating: 0, count: dModel)),
+      (
+        "v.blk.0.attn_qkv.weight",
+        [3 * dModel, dModel],
+        (0..<(3 * dModel * dModel)).map { Float(($0 % 7) - 3) * 0.03 }
+      ),
+      ("v.blk.0.attn_qkv.bias", [3 * dModel], [Float](repeating: 0, count: 3 * dModel)),
+      (
+        "v.blk.0.attn_out.weight",
+        [dModel, dModel],
+        (0..<(dModel * dModel)).map { Float(($0 % 5) - 2) * 0.03 }
+      ),
+      ("v.blk.0.attn_out.bias", [dModel], [Float](repeating: 0, count: dModel)),
+      ("v.blk.0.ln2.weight", [dModel], [Float](repeating: 1, count: dModel)),
+      ("v.blk.0.ln2.bias", [dModel], [Float](repeating: 0, count: dModel)),
+      (
+        "v.blk.0.ffn_up.weight",
+        [ff, dModel],
+        (0..<(ff * dModel)).map { Float(($0 % 5) - 2) * 0.03 }
+      ),
+      ("v.blk.0.ffn_up.bias", [ff], [Float](repeating: 0, count: ff)),
+      (
+        "v.blk.0.ffn_down.weight",
+        [dModel, ff],
+        (0..<(dModel * ff)).map { Float(($0 % 5) - 2) * 0.03 }
+      ),
+      ("v.blk.0.ffn_down.bias", [dModel], [Float](repeating: 0, count: dModel)),
+      ("v.post_ln.weight", [dModel], [Float](repeating: 1, count: dModel)),
+      ("v.post_ln.bias", [dModel], [Float](repeating: 0, count: dModel)),
+      (
+        "mm.0.weight",
+        [mergedDim, mergedDim],
+        (0..<(mergedDim * mergedDim)).map { Float(($0 % 7) - 3) * 0.02 }
+      ),
+      ("mm.0.bias", [mergedDim], [Float](repeating: 0, count: mergedDim)),
+      (
+        "mm.2.weight",
+        [projDim, mergedDim],
+        (0..<(projDim * mergedDim)).map { Float(($0 % 9) - 4) * 0.02 }
+      ),
+      ("mm.2.bias", [projDim], [Float](repeating: 0, count: projDim)),
+    ])
+    let visionEncoder = try Qwen4VisionEncoder(from: vStore, config: vCfg, backend: backend)
+    let mmEngine = Qwen4ChatEngine(
+      modelId: "tiny-qwen4-vl",
+      model: model,
+      visionEncoder: visionEncoder,
+      tokenizer: nil
+    )
+    #expect(mmEngine.supportsVision)
+    let mmRouter = OpenAIRouter(engine: mmEngine)
+
+    let (stHead1, stBody1) = invoke(mmRouter, HTTPRequest(method: "GET", path: "/api/status"))
+    #expect(stHead1.contains("200 OK"))
+    let st1 = try JSONDecoder().decode(ModelSessionState.self, from: stBody1)
+    #expect(st1.supportsVision)
+
+    // 画像付きチャット完了（非ストリーミング）が成功し、cached_tokens == 0 であること
+    let mmReqRed = Data(
+      """
+      {
+        "model": "tiny-qwen4-vl",
+        "max_tokens": 3,
+        "temperature": 0.0,
+        "messages": [
+          {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "\(redURL)"}}, {"type": "text", "text": "Hi"}]}
+        ]
+      }
+      """.utf8
+    )
+    let (okHead1, okBody1) = invoke(
+      mmRouter,
+      HTTPRequest(method: "POST", path: "/v1/chat/completions", body: mmReqRed)
+    )
+    #expect(okHead1.contains("200 OK"))
+    let resp1 = try JSONDecoder().decode(ChatCompletionResponse.self, from: okBody1)
+    #expect(resp1.usage.completionTokens == 3)
+    #expect((resp1.usage.promptTokensDetails?.cachedTokens ?? 0) == 0)
+
+    // 同解像度の別画像（青）でもテキストキャッシュ誤ヒットせず正常完了すること
+    let mmReqBlue = Data(
+      """
+      {
+        "model": "tiny-qwen4-vl",
+        "max_tokens": 3,
+        "temperature": 0.0,
+        "messages": [
+          {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "\(blueURL)"}}, {"type": "text", "text": "Hi"}]}
+        ]
+      }
+      """.utf8
+    )
+    let (okHead2, okBody2) = invoke(
+      mmRouter,
+      HTTPRequest(method: "POST", path: "/v1/chat/completions", body: mmReqBlue)
+    )
+    #expect(okHead2.contains("200 OK"))
+    let resp2 = try JSONDecoder().decode(ChatCompletionResponse.self, from: okBody2)
+    #expect(resp2.usage.completionTokens == 3)
+    #expect((resp2.usage.promptTokensDetails?.cachedTokens ?? 0) == 0)
+
+    // ローカルオフライン安全性: 非 data URL（http:// 等）は 400 で拒否されること
+    let remoteURLReq = Data(
+      """
+      {
+        "model": "tiny-qwen4-vl",
+        "max_tokens": 2,
+        "messages": [
+          {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "http://example.com/cat.png"}}]}
+        ]
+      }
+      """.utf8
+    )
+    let (remoteHead, _) = invoke(
+      mmRouter,
+      HTTPRequest(method: "POST", path: "/v1/chat/completions", body: remoteURLReq)
+    )
+    #expect(remoteHead.contains("400 Bad Request"))
+
+    // 5. Studio HTML に画像添付 UI 要素が含まれること
+    #expect(WebUI.indexHTML.contains("id=\"visionBadge\""))
+    #expect(WebUI.indexHTML.contains("id=\"attachImageBtn\""))
+    #expect(WebUI.indexHTML.contains("id=\"imageFileInput\""))
+    #expect(WebUI.indexHTML.contains("id=\"imageAttachmentsBar\""))
   }
 }

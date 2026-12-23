@@ -231,9 +231,33 @@ public struct OpenAIStreamOptions: Sendable, Codable, Equatable {
 
 // MARK: - Chat Messages（String / null / マルチパート配列すべてを安全にデコード）
 
+private struct OpenAIImageURLObject: Decodable {
+  let url: String?
+}
+
 private struct OpenAIContentPart: Decodable {
   let type: String?
   let text: String?
+  let imageURL: String?
+
+  enum CodingKeys: String, CodingKey {
+    case type
+    case text
+    case imageURL = "image_url"
+  }
+
+  init(from decoder: any Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    self.type = try container.decodeIfPresent(String.self, forKey: .type)
+    self.text = try container.decodeIfPresent(String.self, forKey: .text)
+    if let obj = try? container.decodeIfPresent(OpenAIImageURLObject.self, forKey: .imageURL) {
+      self.imageURL = obj.url
+    } else if let str = try? container.decodeIfPresent(String.self, forKey: .imageURL) {
+      self.imageURL = str
+    } else {
+      self.imageURL = nil
+    }
+  }
 }
 
 public struct OpenAIChatMessage: Sendable, Codable, Equatable {
@@ -243,6 +267,7 @@ public struct OpenAIChatMessage: Sendable, Codable, Equatable {
   public let toolCalls: [OpenAIToolCall]?
   public let toolCallId: String?
   public let name: String?
+  public let imageURLs: [String]
 
   enum CodingKeys: String, CodingKey {
     case role
@@ -260,7 +285,8 @@ public struct OpenAIChatMessage: Sendable, Codable, Equatable {
     reasoningContent: String? = nil,
     toolCalls: [OpenAIToolCall]? = nil,
     toolCallId: String? = nil,
-    name: String? = nil
+    name: String? = nil,
+    imageURLs: [String] = []
   ) {
     self.role = role
     self.content = content
@@ -268,6 +294,7 @@ public struct OpenAIChatMessage: Sendable, Codable, Equatable {
     self.toolCalls = toolCalls
     self.toolCallId = toolCallId
     self.name = name
+    self.imageURLs = imageURLs
   }
 
   public init(from decoder: any Decoder) throws {
@@ -275,23 +302,29 @@ public struct OpenAIChatMessage: Sendable, Codable, Equatable {
     self.role = try container.decode(String.self, forKey: .role)
 
     // DeepSeek Harness (`dsh`) や OpenAI SDK は tool_calls 付き assistant メッセージで
-    // content: null や content 省略、あるいは [{type:"text", text:"..."}] 配列を送る。
+    // content: null や content 省略、あるいは [{type:"text"}, {type:"image_url"}] 配列を送る。
+    var collectedImages: [String] = []
     if !container.contains(.content) || (try? container.decodeNil(forKey: .content)) == true {
       self.content = ""
     } else if let str = try? container.decode(String.self, forKey: .content) {
       self.content = str
     } else if let parts = try? container.decode([OpenAIContentPart].self, forKey: .content) {
-      self.content = parts.compactMap { part in
-        if part.type == nil || part.type == "text" {
-          return part.text
+      var texts: [String] = []
+      for part in parts {
+        let kind = part.type ?? "text"
+        if kind == "text" || kind == "input_text" {
+          if let t = part.text { texts.append(t) }
+        } else if kind == "image_url" || kind == "input_image" {
+          if let u = part.imageURL, !u.isEmpty { collectedImages.append(u) }
         }
-        return nil
-      }.joined()
+      }
+      self.content = texts.joined()
     } else if let jsonVal = try? container.decode(JSONValue.self, forKey: .content) {
       self.content = jsonVal.compactJSONString()
     } else {
       self.content = ""
     }
+    self.imageURLs = collectedImages
 
     let primaryReasoning = try container.decodeIfPresent(String.self, forKey: .reasoningContent)
     let fallbackReasoning = try container.decodeIfPresent(String.self, forKey: .reasoning)

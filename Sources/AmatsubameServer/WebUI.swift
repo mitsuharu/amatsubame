@@ -309,6 +309,76 @@ public enum WebUI {
           display: flex;
           flex-direction: column;
           min-height: 0;
+          position: relative;
+        }
+        .chat-pane.drag-over {
+          outline: 2px dashed var(--accent);
+          outline-offset: -4px;
+          background: var(--accent-soft);
+        }
+        .msg-images {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 8px;
+          margin-bottom: 8px;
+        }
+        .msg-images img {
+          max-width: 240px;
+          max-height: 180px;
+          border-radius: 8px;
+          border: 1px solid var(--border);
+          object-fit: contain;
+          background: var(--bg);
+        }
+        .image-attachments-bar {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 8px;
+          padding: 8px 18px 0;
+          background: var(--surface);
+          border-top: 1px solid var(--border);
+        }
+        .image-thumb-card {
+          position: relative;
+          display: inline-flex;
+          align-items: center;
+          gap: 8px;
+          padding: 5px 8px 5px 5px;
+          border-radius: 9px;
+          background: var(--surface-2);
+          border: 1px solid var(--border);
+          max-width: 220px;
+        }
+        .image-thumb-card img {
+          width: 44px;
+          height: 44px;
+          border-radius: 6px;
+          object-fit: cover;
+          display: block;
+          flex-shrink: 0;
+        }
+        .image-thumb-meta {
+          min-width: 0;
+          font-size: 11px;
+          line-height: 1.35;
+        }
+        .image-thumb-name {
+          font-weight: 600;
+          color: var(--text);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          max-width: 120px;
+        }
+        .image-thumb-dim {
+          font-family: var(--mono);
+          color: var(--muted);
+        }
+        .image-thumb-remove {
+          padding: 2px 6px;
+          font-size: 11px;
+          line-height: 1.2;
+          flex-shrink: 0;
         }
         .session-panel {
           display: flex;
@@ -1117,6 +1187,7 @@ public enum WebUI {
           <span class="pill" id="pillStatus">状態: <strong id="badgeStatus">確認中</strong></span>
           <span class="pill">model: <strong id="badgeModel">未読み込み</strong></span>
           <span class="pill">backend: <strong id="badgeBackend">-</strong></span>
+          <span class="pill ok" id="visionBadge" style="display:none;">Vision: <strong>有効</strong></span>
           <button id="themeToggleBtn" class="sm" type="button" title="ライト / ダークテーマ切替">☀ ライト</button>
           <button id="quickUnloadBtn" class="sm danger" type="button" style="display:none;">アンロード</button>
         </div>
@@ -1238,8 +1309,11 @@ public enum WebUI {
               </div>
             </div>
             <div id="messages"></div>
+            <div id="imageAttachmentsBar" class="image-attachments-bar" style="display:none;"></div>
             <form id="chatForm" class="composer">
-              <textarea id="prompt" placeholder="メッセージを入力（Ctrl+Enter / Cmd+Enter で送信）"></textarea>
+              <input id="imageFileInput" type="file" accept="image/*" multiple style="display:none;" />
+              <button id="attachImageBtn" type="button" title="画像を添付（ドラッグ&ドロップ・クリップボード貼り付けにも対応）">画像添付</button>
+              <textarea id="prompt" placeholder="メッセージを入力（Ctrl+Enter / Cmd+Enter で送信・画像ドロップ対応）"></textarea>
               <button id="sendBtn" class="primary" type="submit">送信</button>
               <button id="stopBtn" class="danger" type="button" disabled>停止</button>
             </form>
@@ -1891,6 +1965,7 @@ public enum WebUI {
           const dot = el("statusDot");
           const pill = el("pillStatus");
           const unloadBtn = el("quickUnloadBtn");
+          const visionBadge = el("visionBadge");
 
           dot.className = "dot " + (st.status || "idle");
           pill.className = "pill";
@@ -1901,6 +1976,7 @@ public enum WebUI {
             el("badgeModel").textContent = st.loaded_model_id || "-";
             el("badgeBackend").textContent = st.backend || "-";
             unloadBtn.style.display = "inline-block";
+            if (visionBadge) visionBadge.style.display = st.supports_vision ? "inline-flex" : "none";
             hideBanner();
           } else if (st.status === "loading") {
             pill.classList.add("warn");
@@ -1908,6 +1984,7 @@ public enum WebUI {
             el("badgeModel").textContent = st.loading_message || "Loading...";
             el("badgeBackend").textContent = st.active_settings ? st.active_settings.backend : "-";
             unloadBtn.style.display = "none";
+            if (visionBadge) visionBadge.style.display = "none";
             showBanner("warn", st.loading_message || "モデルを読み込んでいます...");
           } else if (st.status === "error") {
             pill.classList.add("danger");
@@ -1915,12 +1992,14 @@ public enum WebUI {
             el("badgeModel").textContent = "未読み込み";
             el("badgeBackend").textContent = "-";
             unloadBtn.style.display = "none";
+            if (visionBadge) visionBadge.style.display = "none";
             if (st.last_error) showBanner("error", "エラー: " + st.last_error);
           } else {
             el("badgeStatus").textContent = "待機中";
             el("badgeModel").textContent = "未読み込み";
             el("badgeBackend").textContent = "standby";
             unloadBtn.style.display = "none";
+            if (visionBadge) visionBadge.style.display = "none";
           }
 
           renderStandbyIfEmpty();
@@ -2954,6 +3033,103 @@ public enum WebUI {
         let activeChatSessionId = null;
         let activeChatSessionTitle = "新しいチャット";
         let chatSessionsCache = [];
+        let pendingImages = [];
+
+        function renderPendingImagesBar() {
+          const bar = el("imageAttachmentsBar");
+          if (!bar) return;
+          if (!pendingImages.length) {
+            bar.style.display = "none";
+            bar.textContent = "";
+            return;
+          }
+          bar.style.display = "flex";
+          bar.textContent = "";
+          pendingImages.forEach((item, idx) => {
+            const card = document.createElement("div");
+            card.className = "image-thumb-card";
+            const img = document.createElement("img");
+            img.src = item.dataUrl;
+            img.alt = item.name;
+            const meta = document.createElement("div");
+            meta.className = "image-thumb-meta";
+            const nameEl = document.createElement("div");
+            nameEl.className = "image-thumb-name";
+            nameEl.textContent = item.name;
+            const dimEl = document.createElement("div");
+            dimEl.className = "image-thumb-dim";
+            dimEl.textContent = `${item.width}×${item.height}`;
+            meta.append(nameEl, dimEl);
+            const removeBtn = document.createElement("button");
+            removeBtn.type = "button";
+            removeBtn.className = "image-thumb-remove danger";
+            removeBtn.title = "この添付画像を削除";
+            removeBtn.textContent = "×";
+            removeBtn.addEventListener("click", () => {
+              pendingImages.splice(idx, 1);
+              renderPendingImagesBar();
+            });
+            card.append(img, meta, removeBtn);
+            bar.appendChild(card);
+          });
+        }
+
+        function normalizeImageFileToDataURL(file) {
+          return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onerror = () => reject(new Error("画像の読み込みに失敗しました"));
+            reader.onload = () => {
+              const img = new Image();
+              img.onerror = () => reject(new Error("非対応の画像形式です"));
+              img.onload = () => {
+                const maxEdge = 1024;
+                let w = img.naturalWidth || img.width;
+                let h = img.naturalHeight || img.height;
+                if (w > maxEdge || h > maxEdge) {
+                  const scale = maxEdge / Math.max(w, h);
+                  w = Math.max(1, Math.round(w * scale));
+                  h = Math.max(1, Math.round(h * scale));
+                }
+                const canvas = document.createElement("canvas");
+                canvas.width = w;
+                canvas.height = h;
+                const ctx = canvas.getContext("2d");
+                ctx.fillStyle = "#ffffff";
+                ctx.fillRect(0, 0, w, h);
+                ctx.drawImage(img, 0, 0, w, h);
+                resolve({
+                  name: file.name || "image.png",
+                  dataUrl: canvas.toDataURL("image/png"),
+                  width: w,
+                  height: h,
+                });
+              };
+              img.src = reader.result;
+            };
+            reader.readAsDataURL(file);
+          });
+        }
+
+        async function addImageFiles(fileList) {
+          const files = Array.from(fileList || []).filter((f) => f && f.type && f.type.startsWith("image/"));
+          if (!files.length) return;
+          for (const file of files) {
+            if (pendingImages.length >= 4) {
+              showToast("画像は 1 メッセージあたり最大 4 枚まで添付できます");
+              break;
+            }
+            try {
+              const normalized = await normalizeImageFileToDataURL(file);
+              pendingImages.push(normalized);
+            } catch (err) {
+              showToast((file.name || "画像") + ": " + err.message);
+            }
+          }
+          renderPendingImagesBar();
+          if (currentSession && currentSession.status === "ready" && !currentSession.supports_vision) {
+            showToast("現在のモデルには mmproj が読み込まれていません（送信前に mmproj-*.gguf 付きモデルを読み込んでください）");
+          }
+        }
 
         function formatSessionTime(epochSec) {
           if (!epochSec) return "";
@@ -3066,7 +3242,7 @@ public enum WebUI {
           for (let i = 0; i < historyMessages.length; i++) {
             const m = historyMessages[i];
             const isLast = i === historyMessages.length - 1;
-            const ui = appendMessageElement(m.role, m.content || "", m.reasoning_content || "");
+            const ui = appendMessageElement(m.role, m.content || "", m.reasoning_content || "", m.images || []);
             if (m.role === "assistant") {
               attachAssistantActions(ui, m.content || "", isLast);
             }
@@ -3108,6 +3284,8 @@ public enum WebUI {
           activeChatSessionId = null;
           activeChatSessionTitle = "新しいチャット";
           historyMessages.length = 0;
+          pendingImages = [];
+          renderPendingImagesBar();
           el("messages").textContent = "";
           renderStandbyIfEmpty();
           renderSessionList();
@@ -3205,7 +3383,7 @@ public enum WebUI {
           ui.actionsBox.style.display = "flex";
         }
 
-        function appendMessageElement(role, initialText, initialReasoning) {
+        function appendMessageElement(role, initialText, initialReasoning, initialImages) {
           const box = el("messages");
           const standby = box.querySelector(".standby-card");
           if (standby) standby.remove();
@@ -3216,6 +3394,18 @@ public enum WebUI {
           roleLabel.className = "msg-role";
           roleLabel.textContent = role === "user" ? "User" : `Assistant (${(currentSession && currentSession.loaded_model_id) || "model"})`;
           wrap.appendChild(roleLabel);
+
+          if (Array.isArray(initialImages) && initialImages.length > 0) {
+            const imgGrid = document.createElement("div");
+            imgGrid.className = "msg-images";
+            for (const url of initialImages) {
+              const img = document.createElement("img");
+              img.src = url;
+              img.alt = "添付画像";
+              imgGrid.appendChild(img);
+            }
+            wrap.appendChild(imgGrid);
+          }
 
           let reasoningBody = null;
           let reasoningBox = null;
@@ -3267,11 +3457,20 @@ public enum WebUI {
           const sys = el("systemPrompt").value.trim();
           if (sys) payloadMessages.push({ role: "system", content: sys });
           for (const m of historyMessages) {
-            payloadMessages.push({
-              role: m.role,
-              content: m.content,
-              reasoning_content: m.reasoning_content || undefined,
-            });
+            if (Array.isArray(m.images) && m.images.length > 0) {
+              const parts = m.images.map((url) => ({ type: "image_url", image_url: { url } }));
+              if (m.content) parts.push({ type: "text", text: m.content });
+              payloadMessages.push({
+                role: m.role,
+                content: parts,
+              });
+            } else {
+              payloadMessages.push({
+                role: m.role,
+                content: m.content,
+                reasoning_content: m.reasoning_content || undefined,
+              });
+            }
           }
 
           activeAbort = new AbortController();
@@ -3387,7 +3586,7 @@ public enum WebUI {
 
         async function sendChat(text) {
           const trimmed = text.trim();
-          if (!trimmed || activeAbort) return;
+          if ((!trimmed && pendingImages.length === 0) || activeAbort) return;
 
           if (currentSession && currentSession.status !== "ready") {
             showToast("先にモデルを読み込んでください");
@@ -3395,9 +3594,14 @@ public enum WebUI {
             return;
           }
 
+          const attachedURLs = pendingImages.map((item) => item.dataUrl);
+          pendingImages = [];
+          renderPendingImagesBar();
+
           historyMessages.push({
             role: "user",
             content: trimmed,
+            images: attachedURLs.length > 0 ? attachedURLs : undefined,
             created_at: Math.floor(Date.now() / 1000),
           });
           renderAllHistoryMessages();
@@ -3430,6 +3634,48 @@ public enum WebUI {
           input.value = "";
           sendChat(val);
         });
+
+        el("attachImageBtn").addEventListener("click", () => {
+          el("imageFileInput").click();
+        });
+        el("imageFileInput").addEventListener("change", (e) => {
+          addImageFiles(e.target.files);
+          e.target.value = "";
+        });
+        el("prompt").addEventListener("paste", (e) => {
+          const items = e.clipboardData && e.clipboardData.items;
+          if (!items) return;
+          const files = [];
+          for (const item of items) {
+            if (item.type && item.type.startsWith("image/")) {
+              const f = item.getAsFile();
+              if (f) files.push(f);
+            }
+          }
+          if (files.length > 0) {
+            e.preventDefault();
+            addImageFiles(files);
+          }
+        });
+        const chatPaneEl = document.querySelector(".chat-pane");
+        if (chatPaneEl) {
+          chatPaneEl.addEventListener("dragover", (e) => {
+            e.preventDefault();
+            chatPaneEl.classList.add("drag-over");
+          });
+          chatPaneEl.addEventListener("dragleave", (e) => {
+            if (!chatPaneEl.contains(e.relatedTarget)) {
+              chatPaneEl.classList.remove("drag-over");
+            }
+          });
+          chatPaneEl.addEventListener("drop", (e) => {
+            e.preventDefault();
+            chatPaneEl.classList.remove("drag-over");
+            if (e.dataTransfer && e.dataTransfer.files) {
+              addImageFiles(e.dataTransfer.files);
+            }
+          });
+        }
 
         let sendShortcutMode = "ctrl_enter";
 

@@ -98,6 +98,18 @@ public struct Qwen4DecoderLayer: Sendable {
   }
 }
 
+public struct VisionEmbeddingInjection: Sendable, Equatable {
+  public let startIndex: Int
+  public let tokenCount: Int
+  public let embeddings: [Float]
+
+  public init(startIndex: Int, tokenCount: Int, embeddings: [Float]) {
+    self.startIndex = startIndex
+    self.tokenCount = tokenCount
+    self.embeddings = embeddings
+  }
+}
+
 public struct Qwen4ForwardOutput: Sendable {
   public let logits: [Float]
   public let finalHyperHidden: [Float]?
@@ -441,7 +453,8 @@ public struct Qwen4Model: Sendable {
     captureStepSnapshots: Bool,
     lastTokenOnly: Bool = false,
     greedyArgmaxOnly: Bool = false,
-    skipOutputHead: Bool = false
+    skipOutputHead: Bool = false,
+    embeddingInjections: [VisionEmbeddingInjection] = []
   ) throws -> ForwardDetailedDeviceOutput {
     guard !inputIds.isEmpty else {
       throw ModelError.invalidInputShape(
@@ -480,6 +493,31 @@ public struct Qwen4Model: Sendable {
     )
     defer { backend.release(embeds.buffer) }
     try embedTokens.lookup(tokenIds: inputIds, into: embeds, backend: backend)
+
+    // マルチモーダル視覚トークン（<|image_pad|> 位置）の埋め込みを Vision Encoder 出力で上書きする。
+    for injection in embeddingInjections {
+      let injStart = injection.startIndex
+      let injEnd = injStart + injection.tokenCount
+      let overlapStart = max(0, injStart)
+      let overlapEnd = min(seqLen, injEnd)
+      guard overlapStart < overlapEnd else { continue }
+      let count = overlapEnd - overlapStart
+      let srcTokenOffset = overlapStart - injStart
+      let srcFloatStart = srcTokenOffset * config.hiddenSize
+      let srcFloatEnd = srcFloatStart + count * config.hiddenSize
+      guard srcFloatEnd <= injection.embeddings.count else {
+        throw ModelError.invalidInputShape(
+          component: "Qwen4Model.visionEmbeddingInjection",
+          expected: "\(srcFloatEnd) floats",
+          actual: "\(injection.embeddings.count) floats"
+        )
+      }
+      let dstByteOffset =
+        embeds.byteOffset + overlapStart * config.hiddenSize * MemoryLayout<Float>.size
+      try injection.embeddings[srcFloatStart..<srcFloatEnd].withUnsafeBytes { raw in
+        try backend.upload(raw, to: embeds.buffer, offset: dstByteOffset)
+      }
+    }
 
     var hiddenStates = try HyperConnection.expandStreams(
       embeddings: embeds,
@@ -931,7 +969,8 @@ public struct Qwen4Model: Sendable {
     cache: inout Qwen4Cache?,
     checkpointAtAbsoluteTokenCounts: [Int] = [],
     greedyArgmaxOnly: Bool = false,
-    prefillChunkSize: Int = Qwen4Model.defaultPrefillChunkSize
+    prefillChunkSize: Int = Qwen4Model.defaultPrefillChunkSize,
+    embeddingInjections: [VisionEmbeddingInjection] = []
   ) throws -> PrefillSuffixOutput {
     guard !suffixTokens.isEmpty else {
       throw ModelError.invalidInputShape(
@@ -967,6 +1006,15 @@ public struct Qwen4Model: Sendable {
         }
       }
       let isLast = (end == suffixTokens.count)
+      let chunkInjections: [VisionEmbeddingInjection] = embeddingInjections.compactMap { inj in
+        let injEnd = inj.startIndex + inj.tokenCount
+        guard injEnd > offset && inj.startIndex < end else { return nil }
+        return VisionEmbeddingInjection(
+          startIndex: inj.startIndex - offset,
+          tokenCount: inj.tokenCount,
+          embeddings: inj.embeddings
+        )
+      }
       let detailed = try forwardDetailedInternal(
         inputIds: Array(suffixTokens[offset..<end]),
         cache: &cache,
@@ -975,7 +1023,8 @@ public struct Qwen4Model: Sendable {
         captureStepSnapshots: false,
         lastTokenOnly: true,
         greedyArgmaxOnly: isLast && greedyArgmaxOnly,
-        skipOutputHead: !isLast
+        skipOutputHead: !isLast,
+        embeddingInjections: chunkInjections
       )
       if captureAfterChunk, cache != nil {
         let snap = try cache!.captureHostSnapshot()
