@@ -1263,7 +1263,7 @@ public enum WebUI {
                   <option value="5000">5 秒</option>
                   <option value="0">一時停止</option>
                 </select>
-                <button id="monExportPngBtn" class="sm primary" type="button" title="X（旧 Twitter）等のシェアに最適な 16:9 パフォーマンスカードを PNG 保存">PNG 保存 (X 用)</button>
+                <button id="monExportPngBtn" class="sm primary" type="button" title="モニターのパフォーマンスカードを 16:9 PNG 画像として保存">PNG 保存</button>
                 <button id="monCopyReportBtn" class="sm" type="button" title="GitHub Issue へそのまま貼れる診断レポート（Markdown）をコピー">Issue 用コピー</button>
                 <button id="monExportMdBtn" class="sm" type="button" title="診断レポートを Markdown ファイルで保存">MD 保存</button>
                 <button id="monExportJsonBtn" class="sm" type="button" title="時系列ログ込みの詳細診断レポートを JSON 保存">JSON 保存</button>
@@ -1799,11 +1799,60 @@ public enum WebUI {
 
         async function copyText(text, label) {
           try {
-            await navigator.clipboard.writeText(text);
-            showToast(label + " をコピーしました");
-          } catch (_) {
-            showToast("コピーに失敗しました（ブラウザ権限を確認してください）");
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              await navigator.clipboard.writeText(text);
+              showToast(label + " をコピーしました");
+              return true;
+            }
+          } catch (_) {}
+          try {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.setAttribute("readonly", "");
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = document.execCommand("copy");
+            ta.remove();
+            if (ok) {
+              showToast(label + " をコピーしました");
+              return true;
+            }
+          } catch (_) {}
+          showToast("コピーに失敗しました（ブラウザ権限を確認してください）");
+          return false;
+        }
+
+        async function saveExportBlob(blob, filename, pickerTypes) {
+          if (typeof window.showSaveFilePicker === "function") {
+            try {
+              const handle = await window.showSaveFilePicker({
+                suggestedName: filename,
+                types: pickerTypes,
+              });
+              const writable = await handle.createWritable();
+              await writable.write(blob);
+              await writable.close();
+              showToast(`保存しました: ${handle.name || filename}`);
+              return "picked";
+            } catch (err) {
+              if (err && err.name === "AbortError") {
+                return "cancelled";
+              }
+              // 権限・iframe 制約等で File System Access API が使えない環境は通常ダウンロードへフォールバック
+            }
           }
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 5000);
+          showToast(`ブラウザのダウンロードフォルダへ保存しました: ${filename}`);
+          return "downloaded";
         }
 
         // MARK: - Status & Metrics Polling
@@ -3098,16 +3147,26 @@ public enum WebUI {
           } catch (_) {}
         }
 
-        function exportCurrentSessionMarkdown() {
+        async function exportCurrentSessionMarkdown() {
           if (!historyMessages.length) return;
           if (activeChatSessionId) {
-            const a = document.createElement("a");
-            a.href = "/api/sessions/" + encodeURIComponent(activeChatSessionId) + "/export";
-            a.download = "";
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-            showToast("Markdown をエクスポートしました");
+            try {
+              const res = await fetch(
+                "/api/sessions/" + encodeURIComponent(activeChatSessionId) + "/export",
+                { cache: "no-store" }
+              );
+              if (!res.ok) throw new Error("HTTP " + res.status);
+              const md = await res.text();
+              const cd = res.headers.get("content-disposition") || "";
+              const m = cd.match(/filename="([^"]+)"/);
+              const filename = (m && m[1]) || `amatsubame-chat-${formatExportStamp()}.md`;
+              const blob = new Blob([md], { type: "text/markdown; charset=utf-8" });
+              await saveExportBlob(blob, filename, [
+                { description: "Markdown ファイル", accept: { "text/markdown": [".md"] } },
+              ]);
+            } catch (err) {
+              showToast("Markdown の出力に失敗しました（サーバー起動状態を確認してください）: " + err.message);
+            }
             return;
           }
           const lines = ["# " + (activeChatSessionTitle || "amatsubame Chat"), ""];
@@ -3118,16 +3177,10 @@ public enum WebUI {
             }
             lines.push(m.content || "", "");
           }
-          const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = "amatsubame-chat.md";
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          URL.revokeObjectURL(url);
-          showToast("Markdown をエクスポートしました");
+          const blob = new Blob([lines.join("\n")], { type: "text/markdown; charset=utf-8" });
+          await saveExportBlob(blob, `amatsubame-chat-${formatExportStamp()}.md`, [
+            { description: "Markdown ファイル", accept: { "text/markdown": [".md"] } },
+          ]);
         }
 
         function attachAssistantActions(ui, contentText, allowRegenerate) {
@@ -4383,14 +4436,15 @@ public enum WebUI {
           );
           ctx.textAlign = "left";
 
-          const dataUrl = canvas.toDataURL("image/png");
-          const a = document.createElement("a");
-          a.href = dataUrl;
-          a.download = `amatsubame-monitor-${formatExportStamp()}.png`;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          showToast("X シェア用 PNG（16:9・2400×1350）を保存しました");
+          const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+          if (!blob) {
+            showToast("PNG 画像の生成に失敗しました");
+            return;
+          }
+          const filename = `amatsubame-monitor-${formatExportStamp()}.png`;
+          await saveExportBlob(blob, filename, [
+            { description: "PNG 画像", accept: { "image/png": [".png"] } },
+          ]);
         }
 
         el("monExportPngBtn").addEventListener("click", exportMonitorPNG);
@@ -4402,29 +4456,34 @@ public enum WebUI {
             const md = await res.text();
             await copyText(md, "GitHub Issue 用診断レポート");
           } catch (err) {
-            showToast("診断レポート取得に失敗しました: " + err.message);
+            showToast("診断レポートの取得に失敗しました（サーバー起動状態を確認してください）: " + err.message);
           }
         });
 
-        el("monExportMdBtn").addEventListener("click", () => {
-          const a = document.createElement("a");
-          a.href = "/api/monitor/report?format=markdown&download=1";
-          a.download = "";
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          showToast("診断レポート（Markdown）を保存しました");
-        });
+        async function exportMonitorReport(format) {
+          const isJson = format === "json";
+          try {
+            const res = await fetch(
+              `/api/monitor/report?format=${isJson ? "json" : "markdown"}&download=0`,
+              { cache: "no-store" }
+            );
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            const text = await res.text();
+            const mime = isJson ? "application/json; charset=utf-8" : "text/markdown; charset=utf-8";
+            const ext = isJson ? ".json" : ".md";
+            const desc = isJson ? "JSON レポート" : "Markdown レポート";
+            const filename = `amatsubame-diagnostic-${formatExportStamp()}${ext}`;
+            const blob = new Blob([text], { type: mime });
+            await saveExportBlob(blob, filename, [
+              { description: desc, accept: { [isJson ? "application/json" : "text/markdown"]: [ext] } },
+            ]);
+          } catch (err) {
+            showToast("診断レポートの取得に失敗しました（サーバー起動状態を確認してください）: " + err.message);
+          }
+        }
 
-        el("monExportJsonBtn").addEventListener("click", () => {
-          const a = document.createElement("a");
-          a.href = "/api/monitor/report?format=json&download=1";
-          a.download = "";
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          showToast("詳細診断レポート（JSON）を保存しました");
-        });
+        el("monExportMdBtn").addEventListener("click", () => exportMonitorReport("markdown"));
+        el("monExportJsonBtn").addEventListener("click", () => exportMonitorReport("json"));
 
         // Initial Bootstrap
         (async function init() {
