@@ -157,4 +157,78 @@ struct Qwen4EndToEndTests {
       )
     }
   }
+
+  @Test("長文チャンク Prefill が非分割 Prefill とロジット・後続 Decode・MTP 投機的デコードまで完全一致する")
+  func chunkedPrefillMatchesUnchunkedAcrossLogitsGreedyAndSpeculative() throws {
+    let fixtureDir = try tinyFixtureDirectory()
+    let config = try Qwen4Config.decode(
+      from: try Data(contentsOf: fixtureDir.appendingPathComponent("config.json"))
+    )
+    let store = try SafetensorsWeightStore(
+      url: fixtureDir.appendingPathComponent("model.safetensors")
+    )
+    let backend = CPUBackend()
+    let model = try Qwen4Model(config: config, from: store, backend: backend)
+
+    // チャンク長 4 / 5 で割り切れない 17 トークンプロンプト（EOS を含めて PLE 境界リセットも検証）
+    let eosId = config.eosTokenId ?? 2
+    let vocab = config.vocabSize
+    let prompt: [Int] = (0..<17).map { i in
+      i == 6 ? eosId : ((i * 11 + 3) % vocab)
+    }
+
+    // 1. forwardLastTokenLogits（チャンク長 4 vs 非分割）+ 後続 Decode 1 ステップ
+    var refCache: Qwen4Cache? = model.makeCache()
+    var chunkCache: Qwen4Cache? = model.makeCache()
+    let refLogits = try model.forwardLastTokenLogits(
+      inputIds: prompt, cache: &refCache, prefillChunkSize: .max)
+    let chunkLogits = try model.forwardLastTokenLogits(
+      inputIds: prompt, cache: &chunkCache, prefillChunkSize: 4)
+    #expect(chunkCache?.processedTokens == prompt.count)
+    let prefillDiff = zip(refLogits, chunkLogits).map { abs($0 - $1) }.max() ?? 0
+    #expect(prefillDiff < 1e-4, "Chunked prefill logits diff: \(prefillDiff)")
+
+    let nextTok = refLogits.enumerated().max(by: { $0.element < $1.element })?.offset ?? 0
+    let refDec = try model.forwardLastTokenLogits(inputIds: [nextTok], cache: &refCache)
+    let chunkDec = try model.forwardLastTokenLogits(inputIds: [nextTok], cache: &chunkCache)
+    let decodeDiff = zip(refDec, chunkDec).map { abs($0 - $1) }.max() ?? 0
+    #expect(decodeDiff < 1e-4, "Post-chunked decode logits diff: \(decodeDiff)")
+
+    // 2. forwardLastTokenGreedy & generate（チャンク長 5 vs 非分割）
+    var gRefCache: Qwen4Cache? = model.makeCache()
+    var gChunkCache: Qwen4Cache? = model.makeCache()
+    let gRef = try model.forwardLastTokenGreedy(
+      inputIds: prompt, cache: &gRefCache, prefillChunkSize: .max)
+    let gChunk = try model.forwardLastTokenGreedy(
+      inputIds: prompt, cache: &gChunkCache, prefillChunkSize: 5)
+    #expect(gRef == gChunk)
+
+    let genRef = try model.generate(
+      promptTokens: prompt, maxNewTokens: 5, parameters: .greedy, prefillChunkSize: .max)
+    let genChunk = try model.generate(
+      promptTokens: prompt, maxNewTokens: 5, parameters: .greedy, prefillChunkSize: 5)
+    #expect(genRef == genChunk)
+
+    // 3. MTP 投機的デコード（チャンク長 5 vs 非分割）
+    var specRefCache: Qwen4Cache? = nil
+    var specChunkCache: Qwen4Cache? = nil
+    let (specRefToks, specRefMetrics) = try model.generateSpeculative(
+      promptTokens: prompt, maxNewTokens: 5, parameters: .greedy,
+      speculativeConfig: SpeculativeConfig(draftTokens: 2),
+      prefillChunkSize: .max, finalCache: &specRefCache)
+    let (specChunkToks, specChunkMetrics) = try model.generateSpeculative(
+      promptTokens: prompt, maxNewTokens: 5, parameters: .greedy,
+      speculativeConfig: SpeculativeConfig(draftTokens: 2),
+      prefillChunkSize: 5, finalCache: &specChunkCache)
+    #expect(specChunkToks == genRef)
+    #expect(specChunkToks == specRefToks)
+    #expect(specChunkMetrics.acceptedTokens == specRefMetrics.acceptedTokens)
+
+    // 4. cache == nil のステートレス呼出しではチャンク分割せず全トークンを正しく評価する
+    var nilCache: Qwen4Cache? = nil
+    let statelessLogits = try model.forwardLastTokenLogits(
+      inputIds: prompt, cache: &nilCache, prefillChunkSize: 4)
+    let statelessDiff = zip(refLogits, statelessLogits).map { abs($0 - $1) }.max() ?? 0
+    #expect(statelessDiff < 1e-4, "Stateless prefill logits diff: \(statelessDiff)")
+  }
 }
