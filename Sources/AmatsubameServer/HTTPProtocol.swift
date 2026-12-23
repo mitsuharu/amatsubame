@@ -312,6 +312,22 @@ public struct OpenAIRouter: Sendable {
       )
       _ = writeChunk(resp.serialize())
 
+    case "/manifest.json":
+      guard request.method == "GET" else {
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
+        return
+      }
+      var headers = corsHeaders()
+      headers.append(("Content-Type", "application/manifest+json; charset=utf-8"))
+      headers.append(("Cache-Control", "public, max-age=3600"))
+      let resp = HTTPResponse(
+        statusCode: 200,
+        statusText: "OK",
+        headers: headers,
+        body: DesktopWindowLauncher.webAppManifestData
+      )
+      _ = writeChunk(resp.serialize())
+
     case "/api/metrics":
       guard request.method == "GET" else {
         _ = writeChunk(methodNotAllowed("Use GET.").serialize())

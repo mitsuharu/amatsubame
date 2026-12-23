@@ -147,7 +147,7 @@ Windows 実機検証および PR #39〜#49 のコードレビューで洗い出�
 3. **Studio「モデル管理・DL」タブの探索フォルダ設定導線改善 + `amatsubame uninstall` 整備** — **完了（PR #82）**: 「モデル管理・DL」タブ上での探索フォルダチップ一覧・ワンクリック追加/削除・詳細設定ジャンプ・ダウンロード保存先インライン編集、および `amatsubame uninstall` コマンドと `README.md` アンインストール手順を整備。
 4. **Windows / Linux プリビルドバイナリ配布（GitHub Releases・`v*` タグ限定）** — **完了（PR #84）**: `vX.Y.Z` タグ push 時および手動 dispatch 時のみ `.github/workflows/release.yml` で Linux (`x86_64`・Swift ランタイム同梱 `$ORIGIN/amatsubame.lib`) / Windows (`x86_64`・Vulkan 有効・Swift ランタイム DLL 同梱) アーカイブと `SHA256SUMS.txt` を生成・公開。`Scripts/install.sh --prebuilt` / `Scripts/install.ps1 -Prebuilt` で Swift 不要導入と SHA-256 検証・`AMATSUBAME_RELEASE_BASE_URL` 配布 URL 抽象化・CI 往復テストを整備。
 5. **OpenAI Responses API（`POST /v1/responses`）対応** — **完了（PR #85）**: `POST /v1/responses`（非ストリーミング / 名前付き SSE ストリーミング・`reasoning` / `message` / `function_call` 出力・`function_call_output` 履歴再生・`previous_response_id` 連鎖・`usage.input_tokens_details.cached_tokens`）、`GET` / `DELETE /v1/responses/{id}`（有界 `ResponsesStore`）、および OpenAI Codex CLI（`wire_api = "responses"`）向け `harness-config codex` を実装（[53-openai-responses-api.md](learn/53-openai-responses-api.md)）。
-6. **ネイティブデスクトップウィンドウ化（軽量 WebView ラッパー）**: Windows WebView2 / Linux WebKitGTK / macOS WKWebView により、ブラウザタブではなく独立したデスクトップアプリウィンドウとして `amatsubame Studio` を起動可能にする。
+6. **ネイティブデスクトップウィンドウ化（軽量 WebView ラッパー）** — **完了（PR #86）**: `amatsubame app` でブラウザタブではなく独立したデスクトップアプリウィンドウを起動（macOS: AppKit + `WKWebView`、Linux: `dlopen` 経由の `WebKitGTK` / Chromium `--app=`、Windows: Microsoft Edge / Chrome `--app=` 独立ウィンドウ＋PWA `/manifest.json`、未検出時は既定ブラウザへ安全フォールバック）。`--browser` / `--no-open` / `--window-width` / `--window-height` / `--keep-alive` オプション対応（[54-native-desktop-webview-wrapper.md](learn/54-native-desktop-webview-wrapper.md)）。
 7. **マルチモーダル（Qwen4 Vision Encoder + 画像入力 UI）**: 公式 `config.json` / テンソル仕様を検証のうえ Vision Encoder を実装し、OpenAI `image_url` マルチパート入力と Studio UI からの画像ドラッグ＆ドロップ添付に対応。
 
 ### 優先度 B（さらなる推論高速化）
@@ -242,4 +242,7 @@ Ubuntu + RTX 4070 12 GB でのクリーン実測（[docs/performance.md](perform
    - **ネイティブ配布体験**: macOS `.app` バンドル（添付済みの `amatsubame-macOS-1024.png` / `AppIcon.icns` 適用）、メニューバー常駐または独立ウィンドウ起動、Homebrew Formula / `.dmg` 配布、macOS 向けシステム監視（メモリ・GPU テレメトリ）。
 10. **他モデルアーキテクチャ対応（例: `deepseek41` / DeepSeek v4.1 Flash、Qwen3 等）**: `AmatsubameModel` にモデルグラフ抽象化を導入し、`ModelManager` で自動切替できるように拡張。
 11. **ネイティブ FP4 経路（RTX 5000 Blackwell 等）**: `Capability` 判定による次世代量子化カーネル自動切替。
-12. **マルチモーダル（Vision Encoder） & ネイティブデスクトップウィンドウ化**: 画像入力対応や、軽量 WebView ラッパーによる独立アプリウィンドウ起動。
+12. **将来の配布パッケージ・公式ストア展開（中期〜長期・希望含む）**:
+    - **Ubuntu `.deb` パッケージ / APT リポジトリ（PPA）配布**: `dpkg` / `apt install amatsubame` でシステム標準のパッケージ管理・依存解決・デスクトップランチャー登録・更新を完結できるようにする（GitHub Releases の `.tar.gz` 配布からの次のステップ）。
+    - **Windows 公式ストア / `winget` 配布（将来希望）**: まず `winget` 公式マニフェスト登録（`winget install amatsubame`）を検討し、コード署名・MSIX パッケージング体制が整った段階で **Microsoft Store** 公開も視野に入れる。
+    - **macOS 公式ストア / Homebrew Cask 配布（将来希望）**: `MetalBackend` と `.app` バンドル・公証済み `.dmg` が整った段階で Homebrew Cask 配布を行い、将来的に **Mac App Store** 公開（サンドボックス制約下でのモデルフォルダ選択権 `NSOpenPanel` / Security-Scoped Bookmarks 設計を含む）も検討する。
