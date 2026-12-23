@@ -1597,6 +1597,9 @@ struct OpenAIServerTests {
 
     // 4. モニタータブ UI に PNG / Issue コピー / MD / JSON 出力ボタンが存在すること
     #expect(WebUI.indexHTML.contains("id=\"monExportPngBtn\""))
+    #expect(WebUI.indexHTML.contains(">PNG 保存</button>"))
+    #expect(!WebUI.indexHTML.contains("PNG 保存 (X 用)"))
+    #expect(WebUI.indexHTML.contains("saveExportBlob"))
     #expect(WebUI.indexHTML.contains("id=\"monCopyReportBtn\""))
     #expect(WebUI.indexHTML.contains("id=\"monExportMdBtn\""))
     #expect(WebUI.indexHTML.contains("id=\"monExportJsonBtn\""))
