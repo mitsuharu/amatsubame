@@ -76,6 +76,13 @@ struct AmatsubameCLI {
         FileHandle.standardError.write(Data("error: \(error)\n".utf8))
         exit(1)
       }
+    case "uninstall":
+      do {
+        try runUninstall(arguments: Array(args.dropFirst()))
+      } catch {
+        FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+        exit(1)
+      }
     default:
       FileHandle.standardError.write(Data("error: unknown command '\(args[0])'\n".utf8))
       printUsage()
@@ -96,6 +103,7 @@ struct AmatsubameCLI {
         amatsubame dsh-config [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
         amatsubame harness-config [dsh|opencode|continue|aider|cline] [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
         amatsubame update [--channel stable|nightly] [--ref <vX.Y.Z>] [--repo <source-repo-dir>]
+        amatsubame uninstall [--repo <source-repo-dir>] [--yes]
         amatsubame --version
         amatsubame --help
       """
@@ -809,9 +817,50 @@ struct AmatsubameCLI {
 
   private struct InstallMetadata: Decodable {
     let repoRoot: String
+    let prefix: String?
     enum CodingKeys: String, CodingKey {
       case repoRoot = "repo_root"
+      case prefix
     }
+  }
+
+  private static func loadInstallMetadata() -> InstallMetadata? {
+    var home = FileManager.default.homeDirectoryForCurrentUser
+    #if os(Windows)
+      if let profile = ProcessInfo.processInfo.environment["USERPROFILE"], !profile.isEmpty {
+        home = URL(fileURLWithPath: profile)
+      }
+    #endif
+    let metaURL =
+      home
+      .appendingPathComponent(".amatsubame")
+      .appendingPathComponent("install.json")
+    guard let data = try? Data(contentsOf: metaURL) else { return nil }
+    return try? JSONDecoder().decode(InstallMetadata.self, from: data)
+  }
+
+  private static func resolveInstalledRepoRoot(repoOverride: String?) throws -> String {
+    if let repoOverride {
+      return (repoOverride as NSString).expandingTildeInPath
+    }
+    if let meta = loadInstallMetadata(), !meta.repoRoot.isEmpty {
+      return meta.repoRoot
+    }
+    let cwd = FileManager.default.currentDirectoryPath
+    let cwdURL = URL(fileURLWithPath: cwd)
+    #if os(Windows)
+      let probe = cwdURL.appendingPathComponent("Scripts").appendingPathComponent("install.ps1")
+      let installHint = ".\\Scripts\\install.ps1"
+    #else
+      let probe = cwdURL.appendingPathComponent("Scripts").appendingPathComponent("install.sh")
+      let installHint = "./Scripts/install.sh"
+    #endif
+    if FileManager.default.fileExists(atPath: probe.path) {
+      return cwd
+    }
+    throw ModelError.invalidSamplingParameter(
+      "Install metadata (~/.amatsubame/install.json) not found. Run \(installHint) once or pass --repo <path>."
+    )
   }
 
   private static func runSelfUpdate(arguments: [String]) throws {
@@ -853,38 +902,7 @@ struct AmatsubameCLI {
     }
 
     let resolvedChannel = channelOverride ?? AppSettingsStore().current().updateChannel
-
-    let repoRoot: String
-    if let repoOverride {
-      repoRoot = (repoOverride as NSString).expandingTildeInPath
-    } else {
-      var home = FileManager.default.homeDirectoryForCurrentUser
-      #if os(Windows)
-        if let profile = ProcessInfo.processInfo.environment["USERPROFILE"], !profile.isEmpty {
-          home = URL(fileURLWithPath: profile)
-        }
-      #endif
-      let metaURL =
-        home
-        .appendingPathComponent(".amatsubame")
-        .appendingPathComponent("install.json")
-      if let data = try? Data(contentsOf: metaURL),
-        let meta = try? JSONDecoder().decode(InstallMetadata.self, from: data),
-        !meta.repoRoot.isEmpty
-      {
-        repoRoot = meta.repoRoot
-      } else {
-        let cwd = FileManager.default.currentDirectoryPath
-        let probe = URL(fileURLWithPath: cwd).appendingPathComponent("Scripts/install.sh")
-        if FileManager.default.fileExists(atPath: probe.path) {
-          repoRoot = cwd
-        } else {
-          throw ModelError.invalidSamplingParameter(
-            "Install metadata (~/.amatsubame/install.json) not found. Run ./Scripts/install.sh once or pass --repo <path>."
-          )
-        }
-      }
-    }
+    let repoRoot = try resolveInstalledRepoRoot(repoOverride: repoOverride)
 
     print("Updating amatsubame (channel: \(resolvedChannel.rawValue))...")
     let process = Process()
@@ -919,6 +937,95 @@ struct AmatsubameCLI {
     if process.terminationStatus != 0 {
       throw ModelError.invalidSamplingParameter(
         "Update script exited with status \(process.terminationStatus)."
+      )
+    }
+  }
+
+  private static func runUninstall(arguments: [String]) throws {
+    var repoOverride: String?
+    var assumeYes = false
+    var idx = 0
+    while idx < arguments.count {
+      switch arguments[idx] {
+      case "--repo":
+        if idx + 1 < arguments.count {
+          idx += 1
+          repoOverride = arguments[idx]
+        }
+      case "--yes", "-y":
+        assumeYes = true
+      default:
+        throw ModelError.invalidSamplingParameter(
+          "Unknown option '\(arguments[idx])' for 'uninstall'. Expected --repo <dir> or --yes."
+        )
+      }
+      idx += 1
+    }
+
+    let meta = loadInstallMetadata()
+    let repoRoot = try resolveInstalledRepoRoot(repoOverride: repoOverride)
+
+    if !assumeYes {
+      print("amatsubame の実行ファイル・シェーダーリソース・ショートカットを削除します。")
+      print("※ ~/.amatsubame 配下の設定・会話履歴・モデルファイルおよび開発依存環境は保持されます。")
+      print("アンインストールを続行しますか？ [y/N]: ", terminator: "")
+      fflush(stdout)
+      let answer = (readLine() ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      guard answer == "y" || answer == "yes" else {
+        print("アンインストールをキャンセルしました。")
+        return
+      }
+    }
+
+    let process = Process()
+    #if os(Windows)
+      let scriptPath = URL(fileURLWithPath: repoRoot)
+        .appendingPathComponent("Scripts")
+        .appendingPathComponent("install.ps1").path
+      process.executableURL = URL(
+        fileURLWithPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+      var psArgs = ["-ExecutionPolicy", "Bypass", "-File", scriptPath, "-Uninstall"]
+
+      // Windows では実行中の amatsubame.exe 自身を同期的に削除できないため、
+      // インストール先から起動されている場合のみ自 PID の終了待ち付きで非同期起動する。
+      let currentExe = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+        .lowercased()
+      let defaultPrefix = ProcessInfo.processInfo.environment["LOCALAPPDATA"].map {
+        URL(fileURLWithPath: $0).appendingPathComponent("amatsubame").appendingPathComponent("bin")
+          .standardizedFileURL.path.lowercased()
+      }
+      let installDir =
+        (meta?.prefix.map {
+          URL(fileURLWithPath: $0).standardizedFileURL.path.lowercased()
+        }) ?? defaultPrefix
+      let isSelfInstalledExe = installDir.map { currentExe.hasPrefix($0) } ?? false
+      if isSelfInstalledExe {
+        psArgs.append(contentsOf: [
+          "-WaitForPid", String(ProcessInfo.processInfo.processIdentifier),
+        ])
+      }
+      process.arguments = psArgs
+      process.currentDirectoryURL = URL(fileURLWithPath: repoRoot)
+      try process.run()
+      if isSelfInstalledExe {
+        print("実行ファイルの解放後にアンインストールを完了します...")
+        return
+      }
+      process.waitUntilExit()
+    #else
+      let scriptPath = URL(fileURLWithPath: repoRoot)
+        .appendingPathComponent("Scripts")
+        .appendingPathComponent("install.sh").path
+      process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+      process.arguments = ["bash", scriptPath, "--uninstall"]
+      process.currentDirectoryURL = URL(fileURLWithPath: repoRoot)
+      try process.run()
+      process.waitUntilExit()
+    #endif
+
+    if process.terminationStatus != 0 {
+      throw ModelError.invalidSamplingParameter(
+        "Uninstall script exited with status \(process.terminationStatus)."
       )
     }
   }

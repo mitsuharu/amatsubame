@@ -1600,5 +1600,13 @@ struct OpenAIServerTests {
     #expect(WebUI.indexHTML.contains("id=\"monCopyReportBtn\""))
     #expect(WebUI.indexHTML.contains("id=\"monExportMdBtn\""))
     #expect(WebUI.indexHTML.contains("id=\"monExportJsonBtn\""))
+
+    // 5. モデル管理タブ UI に探索フォルダチップ・追加・保存先変更・詳細設定導線が存在すること
+    #expect(WebUI.indexHTML.contains("id=\"modelsDirsChips\""))
+    #expect(WebUI.indexHTML.contains("id=\"quickAddModelDirInput\""))
+    #expect(WebUI.indexHTML.contains("id=\"quickAddModelDirBtn\""))
+    #expect(WebUI.indexHTML.contains("id=\"openFolderSettingsBtn\""))
+    #expect(WebUI.indexHTML.contains("id=\"editDownloadDirBtn\""))
+    #expect(WebUI.indexHTML.contains("id=\"quickSaveDownloadDirBtn\""))
   }
 }

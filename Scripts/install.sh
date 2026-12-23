@@ -114,8 +114,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# --update 時は前回のインストール設定（install.json）を復元する（明示指定があればそちらを優先）
-if [[ "${UPDATE_MODE}" -eq 1 ]] && [[ -f "${META_FILE}" ]] && command -v python3 >/dev/null 2>&1; then
+# --update / --uninstall 時は前回のインストール設定（install.json）を復元する（明示指定があればそちらを優先）
+if [[ "${UPDATE_MODE}" -eq 1 || "${UNINSTALL}" -eq 1 ]] && [[ -f "${META_FILE}" ]] && command -v python3 >/dev/null 2>&1; then
   read_meta() {
     python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); v=d.get(sys.argv[2],""); print("" if v is None else v)' "${META_FILE}" "$1" 2>/dev/null || true
   }
@@ -123,22 +123,24 @@ if [[ "${UPDATE_MODE}" -eq 1 ]] && [[ -f "${META_FILE}" ]] && command -v python3
     PREV_PREFIX="$(read_meta prefix)"
     [[ -n "${PREV_PREFIX}" ]] && INSTALL_BIN_DIR="${PREV_PREFIX}"
   fi
-  if [[ "${USER_SET_MODELS_DIR}" -eq 0 ]]; then
-    PREV_MODELS="$(read_meta models_dir)"
-    [[ -n "${PREV_MODELS}" ]] && MODELS_DIR="${PREV_MODELS}"
-  fi
-  if [[ "${USER_SET_PORT}" -eq 0 ]]; then
-    PREV_PORT="$(read_meta port)"
-    [[ -n "${PREV_PORT}" ]] && PORT="${PREV_PORT}"
-  fi
-  if [[ "${USER_SET_LAN}" -eq 0 ]]; then
-    PREV_LAN="$(read_meta lan)"
-    [[ "${PREV_LAN}" == "True" || "${PREV_LAN}" == "true" || "${PREV_LAN}" == "1" ]] && EXPOSE_LAN=1
-  fi
-  if [[ "${USER_SET_CHANNEL}" -eq 0 ]]; then
-    PREV_CHANNEL="$(read_meta update_channel)"
-    if [[ "${PREV_CHANNEL}" == "stable" || "${PREV_CHANNEL}" == "nightly" ]]; then
-      UPDATE_CHANNEL="${PREV_CHANNEL}"
+  if [[ "${UPDATE_MODE}" -eq 1 ]]; then
+    if [[ "${USER_SET_MODELS_DIR}" -eq 0 ]]; then
+      PREV_MODELS="$(read_meta models_dir)"
+      [[ -n "${PREV_MODELS}" ]] && MODELS_DIR="${PREV_MODELS}"
+    fi
+    if [[ "${USER_SET_PORT}" -eq 0 ]]; then
+      PREV_PORT="$(read_meta port)"
+      [[ -n "${PREV_PORT}" ]] && PORT="${PREV_PORT}"
+    fi
+    if [[ "${USER_SET_LAN}" -eq 0 ]]; then
+      PREV_LAN="$(read_meta lan)"
+      [[ "${PREV_LAN}" == "True" || "${PREV_LAN}" == "true" || "${PREV_LAN}" == "1" ]] && EXPOSE_LAN=1
+    fi
+    if [[ "${USER_SET_CHANNEL}" -eq 0 ]]; then
+      PREV_CHANNEL="$(read_meta update_channel)"
+      if [[ "${PREV_CHANNEL}" == "stable" || "${PREV_CHANNEL}" == "nightly" ]]; then
+        UPDATE_CHANNEL="${PREV_CHANNEL}"
+      fi
     fi
   fi
 fi

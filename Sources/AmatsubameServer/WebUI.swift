@@ -867,6 +867,51 @@ public enum WebUI {
           font-family: var(--mono);
           font-size: 12px;
         }
+        .folder-panel {
+          background: var(--bg);
+          border: 1px solid var(--border);
+          border-radius: 10px;
+          padding: 10px 12px;
+          margin-bottom: 12px;
+        }
+        .folder-chips {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 6px;
+          align-items: center;
+        }
+        .folder-chip {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          max-width: 100%;
+          padding: 4px 8px 4px 10px;
+          border-radius: 999px;
+          background: var(--surface-2);
+          border: 1px solid var(--border);
+          font-family: var(--mono);
+          font-size: 11px;
+          color: var(--text);
+        }
+        .folder-chip-path {
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          max-width: 440px;
+        }
+        .folder-chip-del {
+          border: none;
+          background: transparent;
+          color: var(--muted);
+          padding: 0 3px;
+          font-size: 13px;
+          line-height: 1;
+          border-radius: 4px;
+        }
+        .folder-chip-del:hover:not(:disabled) {
+          background: var(--danger-soft);
+          color: var(--danger);
+        }
 
         .progress-track {
           width: 100%;
@@ -1356,6 +1401,19 @@ public enum WebUI {
               <p class="card-desc">
                 探索対象ディレクトリ内の GGUF / Safetensors モデルを自動検出します。ボタン 1 つで動的読み込み・切り替え・VRAM 解放ができます。
               </p>
+              <div class="folder-panel">
+                <div class="card-header" style="margin-bottom: 6px;">
+                  <span class="section-title">スキャン対象フォルダ</span>
+                  <button id="openFolderSettingsBtn" class="sm" type="button">詳細設定を開く</button>
+                </div>
+                <div id="modelsDirsChips" class="folder-chips">
+                  <span class="model-path">読み込み中...</span>
+                </div>
+                <div class="inline-bar" style="margin-top: 8px;">
+                  <input id="quickAddModelDirInput" type="text" placeholder="探索フォルダを追加（例: D:\llm-models や /mnt/data/llm-models）" />
+                  <button id="quickAddModelDirBtn" class="sm primary" type="button">フォルダを追加</button>
+                </div>
+              </div>
               <div id="localModelsList" class="model-list">
                 <div class="model-path">読み込み中...</div>
               </div>
@@ -1372,7 +1430,15 @@ public enum WebUI {
             <div class="card" id="downloadsCard">
               <div class="card-header">
                 <h3>ダウンロード状況</h3>
-                <span class="pill">保存先: <strong id="downloadDirLabel">-</strong></span>
+                <div class="item-actions">
+                  <span class="pill">保存先: <strong id="downloadDirLabel">-</strong></span>
+                  <button id="editDownloadDirBtn" class="sm" type="button">保存先を変更</button>
+                </div>
+              </div>
+              <div id="quickDownloadDirBar" class="inline-bar" style="display:none; margin-bottom: 10px;">
+                <input id="quickDownloadDirInput" type="text" placeholder="新規ダウンロード保存先フォルダのパス" />
+                <button id="quickSaveDownloadDirBtn" class="sm primary" type="button">保存先を適用</button>
+                <button id="quickCancelDownloadDirBtn" class="sm" type="button">キャンセル</button>
               </div>
               <div id="downloadsList" class="model-list">
                 <div class="model-path">進行中または最近のダウンロードはありません。</div>
@@ -1716,6 +1782,7 @@ public enum WebUI {
           if (tabName === "monitor") {
             refreshMonitor();
           } else if (tabName === "models") {
+            refreshSettings();
             refreshLocalModels();
             refreshDownloads();
           } else if (tabName === "settings") {
@@ -2019,6 +2086,136 @@ public enum WebUI {
           loadModelByPath(el("manualModelPath").value);
         });
 
+        function normalizeFolderPathInput(raw) {
+          let s = String(raw || "").trim();
+          if (
+            (s.startsWith('"') && s.endsWith('"')) ||
+            (s.startsWith("'") && s.endsWith("'"))
+          ) {
+            s = s.slice(1, -1).trim();
+          }
+          return s;
+        }
+
+        function renderModelsDirsChips(dirs) {
+          const box = el("modelsDirsChips");
+          if (!box) return;
+          const list = Array.isArray(dirs) ? dirs.filter((d) => String(d || "").trim().length > 0) : [];
+          if (!list.length) {
+            box.innerHTML = `<span class="model-path">探索フォルダが未設定です。下の入力欄から追加してください。</span>`;
+            return;
+          }
+          box.innerHTML = "";
+          for (const dir of list) {
+            const chip = document.createElement("span");
+            chip.className = "folder-chip";
+            const label = document.createElement("span");
+            label.className = "folder-chip-path";
+            label.textContent = dir;
+            label.title = dir;
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "folder-chip-del";
+            delBtn.textContent = "×";
+            delBtn.setAttribute("aria-label", `${dir} をスキャン対象から外す`);
+            if (list.length <= 1) {
+              delBtn.disabled = true;
+              delBtn.title = "探索フォルダは 1 件以上必要です";
+            } else {
+              delBtn.title = "スキャン対象から外す";
+              delBtn.addEventListener("click", async () => {
+                const nextDirs = list.filter((d) => d !== dir);
+                el("modelsDirsInput").value = nextDirs.join("\n");
+                const saved = await saveSettings(false);
+                if (saved) {
+                  showToast("スキャン対象から外しました: " + dir);
+                }
+              });
+            }
+            chip.append(label, delBtn);
+            box.appendChild(chip);
+          }
+        }
+
+        async function addQuickModelDir() {
+          const input = el("quickAddModelDirInput");
+          const dir = normalizeFolderPathInput(input.value);
+          if (!dir) {
+            showToast("追加するフォルダのパスを入力してください");
+            return;
+          }
+          const existing = el("modelsDirsInput").value
+            .split("\n")
+            .map((line) => line.trim())
+            .filter((line) => line.length > 0);
+          if (existing.includes(dir)) {
+            showToast("このフォルダはすでに登録されています");
+            input.value = "";
+            return;
+          }
+          const nextDirs = [...existing, dir];
+          el("modelsDirsInput").value = nextDirs.join("\n");
+          const saved = await saveSettings(false);
+          if (saved) {
+            input.value = "";
+            showToast("スキャン対象フォルダを追加しました: " + dir);
+          }
+        }
+
+        el("quickAddModelDirBtn").addEventListener("click", addQuickModelDir);
+        el("quickAddModelDirInput").addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            addQuickModelDir();
+          }
+        });
+        el("openFolderSettingsBtn").addEventListener("click", () => {
+          switchTab("settings");
+          setTimeout(() => {
+            const target = el("modelsDirsInput");
+            if (target) {
+              target.scrollIntoView({ behavior: "smooth", block: "center" });
+              target.focus();
+            }
+          }, 50);
+        });
+
+        el("editDownloadDirBtn").addEventListener("click", () => {
+          const bar = el("quickDownloadDirBar");
+          const isOpen = bar.style.display !== "none";
+          if (isOpen) {
+            bar.style.display = "none";
+            return;
+          }
+          el("quickDownloadDirInput").value =
+            (currentSettings && currentSettings.download_dir) || el("downloadDirInput").value || "";
+          bar.style.display = "flex";
+          el("quickDownloadDirInput").focus();
+        });
+        el("quickCancelDownloadDirBtn").addEventListener("click", () => {
+          el("quickDownloadDirBar").style.display = "none";
+        });
+        async function saveQuickDownloadDir() {
+          const dir = normalizeFolderPathInput(el("quickDownloadDirInput").value);
+          if (!dir) {
+            showToast("保存先フォルダのパスを入力してください");
+            return;
+          }
+          el("downloadDirInput").value = dir;
+          const saved = await saveSettings(false);
+          if (saved) {
+            el("quickDownloadDirBar").style.display = "none";
+            showToast("ダウンロード保存先を更新しました: " + (saved.download_dir || dir));
+          }
+        }
+        el("quickSaveDownloadDirBtn").addEventListener("click", saveQuickDownloadDir);
+        el("quickDownloadDirInput").addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            saveQuickDownloadDir();
+          }
+        });
+
         // MARK: - Presets, HF Search & Downloads
 
         async function loadPresets() {
@@ -2279,7 +2476,11 @@ public enum WebUI {
 
             el("downloadDirLabel").textContent = s.download_dir || "-";
             el("downloadDirInput").value = s.download_dir || "";
+            if (el("quickDownloadDirInput")) {
+              el("quickDownloadDirInput").value = s.download_dir || "";
+            }
             el("modelsDirsInput").value = (s.models_dirs || []).join("\n");
+            renderModelsDirsChips(s.models_dirs || []);
             if (el("updateChannelSelect")) {
               el("updateChannelSelect").value = s.update_channel || "stable";
             }
@@ -2592,6 +2793,12 @@ public enum WebUI {
           if (res.ok) {
             currentSettings = await res.json();
             el("downloadDirLabel").textContent = currentSettings.download_dir || "-";
+            el("downloadDirInput").value = currentSettings.download_dir || "";
+            if (el("quickDownloadDirInput")) {
+              el("quickDownloadDirInput").value = currentSettings.download_dir || "";
+            }
+            el("modelsDirsInput").value = (currentSettings.models_dirs || []).join("\n");
+            renderModelsDirsChips(currentSettings.models_dirs || []);
             if (showFeedback) showToast("設定を ~/.amatsubame/config.json に保存しました");
             refreshLocalModels();
             return currentSettings;
