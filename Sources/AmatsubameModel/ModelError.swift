@@ -7,6 +7,7 @@ public enum ModelError: Error, Sendable, Equatable, CustomStringConvertible {
   case invalidLayerIndex(Int)
   case invalidCacheState(String)
   case invalidSamplingParameter(String)
+  case invalidConfiguration(String)
 
   public var description: String {
     switch self {
@@ -22,6 +23,8 @@ public enum ModelError: Error, Sendable, Equatable, CustomStringConvertible {
       return "Invalid inference cache state: \(reason)"
     case .invalidSamplingParameter(let reason):
       return "Invalid sampling parameter: \(reason)"
+    case .invalidConfiguration(let reason):
+      return "Invalid model configuration: \(reason)"
     }
   }
 }
