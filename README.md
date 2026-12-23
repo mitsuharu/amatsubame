@@ -82,7 +82,7 @@ Ubuntu では通常ユーザーで `./Scripts/install.sh --update-path` を実�
 インストール後は、Ubuntu のアプリケーションメニューから **「amatsubame Studio」** を起動するか、ターミナルから次を実行します。
 
 ```sh
-amatsubame app                                  # Studio UI をブラウザで開く（モデル未指定で OK）
+amatsubame app                                  # Studio を独立デスクトップウィンドウで起動（--browser で既定ブラウザ起動）
 amatsubame serve --host 0.0.0.0 --port 8080     # 他 PC からも接続可能な LAN OpenAI API サーバー起動
 amatsubame dsh-config --host 127.0.0.1 --port 8080  # DeepSeek ハーネス (~/.dsh/settings.yaml) 設定を出力
 ```

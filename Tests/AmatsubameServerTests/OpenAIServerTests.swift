@@ -1945,4 +1945,112 @@ struct OpenAIServerTests {
     #expect(codex.snippet.contains(#"wire_api = "responses""#))
     #expect(codex.snippet.contains(#"base_url = "http://127.0.0.1:8080/v1""#))
   }
+
+  @Test(
+    "DesktopWindowLauncher detects platform backends, builds app window flags, and serves /manifest.json"
+  )
+  func testDesktopWindowLauncherAndManifest() throws {
+    // 1. CLI 起動モード解決の優先順位
+    #expect(
+      StudioLaunchMode.resolve(
+        defaultMode: .window, openWindowFlag: false, openBrowserFlag: false, noOpenFlag: false
+      ) == .window
+    )
+    #expect(
+      StudioLaunchMode.resolve(
+        defaultMode: .window, openWindowFlag: false, openBrowserFlag: true, noOpenFlag: false
+      ) == .browser
+    )
+    #expect(
+      StudioLaunchMode.resolve(
+        defaultMode: .window, openWindowFlag: true, openBrowserFlag: false, noOpenFlag: true
+      ) == .headless
+    )
+    #expect(
+      StudioLaunchMode.resolve(
+        defaultMode: .headless, openWindowFlag: true, openBrowserFlag: false, noOpenFlag: false
+      ) == .window
+    )
+
+    // 2. Windows: Edge 優先 → Chrome → 既定ブラウザ
+    let edgePath = #"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"#
+    let winEdge = DesktopWindowLauncher.detectBackend(
+      platform: .windows,
+      environment: ["ProgramFiles(x86)": #"C:\Program Files (x86)"#],
+      fileExists: { $0 == edgePath },
+      canLoadSharedLibrary: { _ in false }
+    )
+    #expect(winEdge == .chromiumAppWindow(executablePath: edgePath, displayName: "Microsoft Edge"))
+
+    let winFallback = DesktopWindowLauncher.detectBackend(
+      platform: .windows,
+      environment: [:],
+      fileExists: { _ in false },
+      canLoadSharedLibrary: { _ in false }
+    )
+    #expect(winFallback == .defaultBrowser)
+
+    // 3. Linux: DISPLAY あり＋WebKitGTK → Chromium → DISPLAY なしは既定ブラウザ
+    let linuxWebKit = DesktopWindowLauncher.detectBackend(
+      platform: .linux,
+      environment: ["DISPLAY": ":0"],
+      fileExists: { _ in false },
+      canLoadSharedLibrary: { $0 == "libgtk-3.so.0" || $0 == "libwebkit2gtk-4.1.so.0" }
+    )
+    #expect(
+      linuxWebKit
+        == .linuxWebKitGTK(webkitLib: "libwebkit2gtk-4.1.so.0", gtkLib: "libgtk-3.so.0")
+    )
+
+    let linuxChromium = DesktopWindowLauncher.detectBackend(
+      platform: .linux,
+      environment: ["WAYLAND_DISPLAY": "wayland-0", "PATH": "/usr/bin"],
+      fileExists: { $0 == "/usr/bin/chromium" },
+      canLoadSharedLibrary: { _ in false }
+    )
+    #expect(
+      linuxChromium
+        == .chromiumAppWindow(executablePath: "/usr/bin/chromium", displayName: "Chromium")
+    )
+
+    let linuxHeadless = DesktopWindowLauncher.detectBackend(
+      platform: .linux,
+      environment: [:],
+      fileExists: { _ in true },
+      canLoadSharedLibrary: { _ in true }
+    )
+    #expect(linuxHeadless == .defaultBrowser)
+
+    // 4. macOS: WKWebView
+    #expect(DesktopWindowLauncher.detectBackend(platform: .macos) == .macOSWKWebView)
+
+    // 5. Chromium 独立ウィンドウ引数と最小サイズ下限
+    let cfg = DesktopWindowConfig(
+      url: "http://127.0.0.1:8080/",
+      width: 300,
+      height: 200,
+      profileDir: URL(fileURLWithPath: "/tmp/studio-profile")
+    )
+    #expect(cfg.width == 640)
+    #expect(cfg.height == 480)
+    let args = DesktopWindowLauncher.buildChromiumAppArguments(config: cfg)
+    #expect(args.contains("--app=http://127.0.0.1:8080/"))
+    #expect(args.contains("--window-size=640,480"))
+    #expect(args.contains("--new-window"))
+
+    // 6. GET /manifest.json と WebUI の manifest リンク
+    let router = OpenAIRouter(engine: MockChatEngine())
+    var collected = Data()
+    router.handle(request: HTTPRequest(method: "GET", path: "/manifest.json")) { chunk in
+      collected.append(chunk)
+      return true
+    }
+    let (head, body) = try #require(splitHTTPResponse(collected))
+    #expect(head.contains("200 OK"))
+    #expect(head.contains("application/manifest+json"))
+    let manifestObj = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+    #expect(manifestObj?["name"] as? String == "amatsubame Studio")
+    #expect(manifestObj?["display"] as? String == "standalone")
+    #expect(WebUI.indexHTML.contains(#"rel="manifest" href="/manifest.json""#))
+  }
 }

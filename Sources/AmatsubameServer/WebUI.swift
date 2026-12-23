@@ -11,6 +11,8 @@ public enum WebUI {
       <meta charset="utf-8" />
       <meta name="viewport" content="width=device-width, initial-scale=1" />
       <title>amatsubame Studio — Local Qwen4 Inference</title>
+      <meta name="theme-color" content="#0b0f17" />
+      <link rel="manifest" href="/manifest.json" />
       <link rel="icon" type="image/png" href="/icon.png" />
       <style>
         :root {

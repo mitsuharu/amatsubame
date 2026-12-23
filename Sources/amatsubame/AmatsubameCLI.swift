@@ -53,14 +53,14 @@ struct AmatsubameCLI {
       }
     case "serve":
       do {
-        try runServe(arguments: Array(args.dropFirst()), defaultOpenBrowser: false)
+        try runServe(arguments: Array(args.dropFirst()), defaultLaunchMode: .headless)
       } catch {
         FileHandle.standardError.write(Data("error: \(error)\n".utf8))
         exit(1)
       }
     case "app":
       do {
-        try runServe(arguments: Array(args.dropFirst()), defaultOpenBrowser: true)
+        try runServe(arguments: Array(args.dropFirst()), defaultLaunchMode: .window)
       } catch {
         FileHandle.standardError.write(Data("error: \(error)\n".utf8))
         exit(1)
@@ -98,8 +98,8 @@ struct AmatsubameCLI {
         amatsubame inspect <model-dir-or-gguf> [--ple <engram.gguf>] [--tensors]
         amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T]
         amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--json]
-        amatsubame serve [model-dir-or-gguf] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--open] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K]
-        amatsubame app [model-dir-or-gguf] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--no-open] [--gpus all|<uuid1,uuid2>]
+        amatsubame serve [model-dir-or-gguf] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--open|--window] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K]
+        amatsubame app [model-dir-or-gguf] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--window|--browser|--no-open] [--window-width W] [--window-height H] [--keep-alive] [--gpus all|<uuid1,uuid2>]
         amatsubame dsh-config [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
         amatsubame harness-config [dsh|codex|opencode|continue|aider|cline] [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
         amatsubame update [--channel stable|nightly] [--ref <vX.Y.Z>] [--repo <source-repo-dir>]
@@ -490,7 +490,10 @@ struct AmatsubameCLI {
     }
   }
 
-  private static func runServe(arguments: [String], defaultOpenBrowser: Bool) throws {
+  private static func runServe(
+    arguments: [String],
+    defaultLaunchMode: StudioLaunchMode
+  ) throws {
     var modelPath: String?
     var plePath: String?
     var configPath: String?
@@ -498,7 +501,12 @@ struct AmatsubameCLI {
     var port: UInt16 = 8080
     var modelName: String?
     var extraModelsDirs: [String] = []
-    var openBrowser = defaultOpenBrowser
+    var openWindowFlag = false
+    var openBrowserFlag = false
+    var noOpenFlag = false
+    var windowWidth = 1360
+    var windowHeight = 880
+    var keepAliveAfterWindowClose = false
     var hasEngineOverride = false
     var backendName = "auto"
     var gpuUUIDs: [String]?
@@ -525,10 +533,26 @@ struct AmatsubameCLI {
       case "--models-dir":
         idx += 1
         if idx < arguments.count { extraModelsDirs.append(arguments[idx]) }
-      case "--open":
-        openBrowser = true
+      case "--window":
+        openWindowFlag = true
+        openBrowserFlag = false
+        noOpenFlag = false
+      case "--open", "--browser":
+        openBrowserFlag = true
+        openWindowFlag = false
+        noOpenFlag = false
       case "--no-open":
-        openBrowser = false
+        noOpenFlag = true
+        openWindowFlag = false
+        openBrowserFlag = false
+      case "--window-width":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]) { windowWidth = max(640, v) }
+      case "--window-height":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]) { windowHeight = max(480, v) }
+      case "--keep-alive":
+        keepAliveAfterWindowClose = true
       case "--backend":
         idx += 1
         if idx < arguments.count {
@@ -695,27 +719,39 @@ struct AmatsubameCLI {
       "  OpenAI API: GET /v1/models, POST /v1/chat/completions, POST /v1/responses, GET /health, GET /api/harness/dsh-config"
     )
 
-    if openBrowser {
-      openURLInDefaultBrowser(studioURL)
-    }
-    server.runLoop()
-  }
+    let launchMode = StudioLaunchMode.resolve(
+      defaultMode: defaultLaunchMode,
+      openWindowFlag: openWindowFlag,
+      openBrowserFlag: openBrowserFlag,
+      noOpenFlag: noOpenFlag
+    )
 
-  private static func openURLInDefaultBrowser(_ urlString: String) {
-    let process = Process()
-    #if os(macOS)
-      process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-      process.arguments = [urlString]
-    #elseif os(Windows)
-      process.executableURL = URL(fileURLWithPath: "C:\\Windows\\System32\\cmd.exe")
-      process.arguments = ["/c", "start", "", urlString]
-    #else
-      process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-      process.arguments = ["xdg-open", urlString]
-    #endif
-    process.standardOutput = Pipe()
-    process.standardError = Pipe()
-    try? process.run()
+    switch launchMode {
+    case .window:
+      server.startInBackground()
+      let winConfig = DesktopWindowConfig(
+        url: studioURL,
+        width: windowWidth,
+        height: windowHeight,
+        keepServerAliveAfterWindowClose: keepAliveAfterWindowClose
+      )
+      let outcome = DesktopWindowLauncher.launch(config: winConfig)
+      switch outcome {
+      case .windowClosed:
+        print("amatsubame Studio window closed — shutting down server.")
+        server.stop()
+      case .keepServerRunning(let reason):
+        print("  server staying active (\(reason)) — press Ctrl+C to stop.")
+        while true {
+          Thread.sleep(forTimeInterval: 60.0)
+        }
+      }
+    case .browser:
+      DesktopWindowLauncher.openInDefaultBrowser(studioURL)
+      server.runLoop()
+    case .headless:
+      server.runLoop()
+    }
   }
 
   private static func runDSHConfig(arguments: [String]) {
