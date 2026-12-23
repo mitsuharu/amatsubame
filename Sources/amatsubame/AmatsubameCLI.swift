@@ -962,14 +962,13 @@ struct AmatsubameCLI {
       idx += 1
     }
 
-    let meta = loadInstallMetadata()
     let repoRoot = try resolveInstalledRepoRoot(repoOverride: repoOverride)
 
     if !assumeYes {
       print("amatsubame の実行ファイル・シェーダーリソース・ショートカットを削除します。")
       print("※ ~/.amatsubame 配下の設定・会話履歴・モデルファイルおよび開発依存環境は保持されます。")
-      print("アンインストールを続行しますか？ [y/N]: ", terminator: "")
-      fflush(stdout)
+      fflush(nil)
+      FileHandle.standardOutput.write(Data("アンインストールを続行しますか？ [y/N]: ".utf8))
       let answer = (readLine() ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
       guard answer == "y" || answer == "yes" else {
         print("アンインストールをキャンセルしました。")
@@ -979,6 +978,7 @@ struct AmatsubameCLI {
 
     let process = Process()
     #if os(Windows)
+      let meta = loadInstallMetadata()
       let scriptPath = URL(fileURLWithPath: repoRoot)
         .appendingPathComponent("Scripts")
         .appendingPathComponent("install.ps1").path
