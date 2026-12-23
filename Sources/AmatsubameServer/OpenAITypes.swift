@@ -425,21 +425,36 @@ public struct ChatCompletionRequest: Sendable, Codable, Equatable {
   }
 }
 
+public struct PromptTokensDetails: Sendable, Codable, Equatable {
+  public let cachedTokens: Int
+
+  enum CodingKeys: String, CodingKey {
+    case cachedTokens = "cached_tokens"
+  }
+
+  public init(cachedTokens: Int) {
+    self.cachedTokens = cachedTokens
+  }
+}
+
 public struct TokenUsage: Sendable, Codable, Equatable {
   public let promptTokens: Int
   public let completionTokens: Int
   public let totalTokens: Int
+  public let promptTokensDetails: PromptTokensDetails?
 
   enum CodingKeys: String, CodingKey {
     case promptTokens = "prompt_tokens"
     case completionTokens = "completion_tokens"
     case totalTokens = "total_tokens"
+    case promptTokensDetails = "prompt_tokens_details"
   }
 
-  public init(promptTokens: Int, completionTokens: Int) {
+  public init(promptTokens: Int, completionTokens: Int, cachedTokens: Int? = nil) {
     self.promptTokens = promptTokens
     self.completionTokens = completionTokens
     self.totalTokens = promptTokens + completionTokens
+    self.promptTokensDetails = cachedTokens.map { PromptTokensDetails(cachedTokens: $0) }
   }
 }
 

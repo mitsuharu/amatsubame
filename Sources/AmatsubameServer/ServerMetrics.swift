@@ -52,10 +52,50 @@ public struct ServerSparseMetrics: Sendable, Codable, Equatable {
   }
 }
 
+public struct ServerPromptCacheMetrics: Sendable, Codable, Equatable {
+  public let hits: UInt64
+  public let misses: UInt64
+  public let liveHits: UInt64
+  public let checkpointHits: UInt64
+  public let totalReusedTokens: UInt64
+  public let hitRate: Double
+  public let tokenReuseRate: Double
+  public let cachedTokens: Int
+  public let checkpointCount: Int
+  public let checkpointBytes: UInt64
+
+  enum CodingKeys: String, CodingKey {
+    case hits
+    case misses
+    case liveHits = "live_hits"
+    case checkpointHits = "checkpoint_hits"
+    case totalReusedTokens = "total_reused_tokens"
+    case hitRate = "hit_rate"
+    case tokenReuseRate = "token_reuse_rate"
+    case cachedTokens = "cached_tokens"
+    case checkpointCount = "checkpoint_count"
+    case checkpointBytes = "checkpoint_bytes"
+  }
+
+  public init(from stats: PromptCacheStats) {
+    self.hits = stats.hits
+    self.misses = stats.misses
+    self.liveHits = stats.liveHits
+    self.checkpointHits = stats.checkpointHits
+    self.totalReusedTokens = stats.totalReusedTokens
+    self.hitRate = stats.hitRate
+    self.tokenReuseRate = stats.tokenReuseRate
+    self.cachedTokens = stats.cachedTokenCount
+    self.checkpointCount = stats.checkpointCount
+    self.checkpointBytes = stats.checkpointBytes
+  }
+}
+
 public struct RequestTelemetryRecord: Sendable, Codable, Equatable {
   public let timestampEpochSec: Int
   public let model: String
   public let promptTokens: Int
+  public let cachedPromptTokens: Int
   public let completionTokens: Int
   public let ttftMs: Double
   public let prefillTokensPerSec: Double
@@ -66,6 +106,7 @@ public struct RequestTelemetryRecord: Sendable, Codable, Equatable {
     case timestampEpochSec = "timestamp_epoch_sec"
     case model
     case promptTokens = "prompt_tokens"
+    case cachedPromptTokens = "cached_prompt_tokens"
     case completionTokens = "completion_tokens"
     case ttftMs = "ttft_ms"
     case prefillTokensPerSec = "prefill_tokens_per_sec"
@@ -77,6 +118,7 @@ public struct RequestTelemetryRecord: Sendable, Codable, Equatable {
     timestampEpochSec: Int = Int(Date().timeIntervalSince1970),
     model: String,
     promptTokens: Int,
+    cachedPromptTokens: Int = 0,
     completionTokens: Int,
     ttftMs: Double,
     prefillTokensPerSec: Double,
@@ -86,11 +128,25 @@ public struct RequestTelemetryRecord: Sendable, Codable, Equatable {
     self.timestampEpochSec = timestampEpochSec
     self.model = model
     self.promptTokens = promptTokens
+    self.cachedPromptTokens = cachedPromptTokens
     self.completionTokens = completionTokens
     self.ttftMs = ttftMs
     self.prefillTokensPerSec = prefillTokensPerSec
     self.decodeTokensPerSec = decodeTokensPerSec
     self.finishReason = finishReason
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.timestampEpochSec = try c.decode(Int.self, forKey: .timestampEpochSec)
+    self.model = try c.decode(String.self, forKey: .model)
+    self.promptTokens = try c.decode(Int.self, forKey: .promptTokens)
+    self.cachedPromptTokens = try c.decodeIfPresent(Int.self, forKey: .cachedPromptTokens) ?? 0
+    self.completionTokens = try c.decode(Int.self, forKey: .completionTokens)
+    self.ttftMs = try c.decode(Double.self, forKey: .ttftMs)
+    self.prefillTokensPerSec = try c.decode(Double.self, forKey: .prefillTokensPerSec)
+    self.decodeTokensPerSec = try c.decode(Double.self, forKey: .decodeTokensPerSec)
+    self.finishReason = try c.decode(String.self, forKey: .finishReason)
   }
 }
 
@@ -116,6 +172,7 @@ public struct ServerMetricsSnapshot: Sendable, Codable, Equatable {
   public let peakDecodeTokensPerSec: Double
   public let offload: ServerOffloadMetrics?
   public let sparse: ServerSparseMetrics?
+  public let promptCache: ServerPromptCacheMetrics?
   public let recentRequests: [RequestTelemetryRecord]
 
   enum CodingKeys: String, CodingKey {
@@ -140,6 +197,7 @@ public struct ServerMetricsSnapshot: Sendable, Codable, Equatable {
     case peakDecodeTokensPerSec = "peak_decode_tokens_per_sec"
     case offload
     case sparse
+    case promptCache = "prompt_cache"
     case recentRequests = "recent_requests"
   }
 
@@ -165,6 +223,7 @@ public struct ServerMetricsSnapshot: Sendable, Codable, Equatable {
     peakDecodeTokensPerSec: Double = 0,
     offload: ServerOffloadMetrics? = nil,
     sparse: ServerSparseMetrics? = nil,
+    promptCache: ServerPromptCacheMetrics? = nil,
     recentRequests: [RequestTelemetryRecord] = []
   ) {
     self.model = model
@@ -188,6 +247,7 @@ public struct ServerMetricsSnapshot: Sendable, Codable, Equatable {
     self.peakDecodeTokensPerSec = peakDecodeTokensPerSec
     self.offload = offload
     self.sparse = sparse
+    self.promptCache = promptCache
     self.recentRequests = recentRequests
   }
 }

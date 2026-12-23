@@ -1016,4 +1016,148 @@ struct VulkanQwen4ParityTests {
       prefillChunkSize: 5, finalCache: &specCache)
     #expect(specTokens == cpuGen)
   }
+
+  @Test(
+    "Multi-GPU Vulkan Prompt Caching (live exact & checkpoint rollback in FP32/FP16 KV) matches cold CPU prefill",
+    .enabled(if: isVulkanModelParityEnabled())
+  )
+  func testMultiGPUVulkanPromptCachingParity() throws {
+    let fixtureDir = tinyQwen4FixtureDirectory()
+    let config = try Qwen4Config.decode(
+      from: try Data(contentsOf: fixtureDir.appendingPathComponent("config.json"))
+    )
+    let store = try SafetensorsWeightStore(
+      url: fixtureDir.appendingPathComponent("model.safetensors")
+    )
+
+    let cpu = CPUBackend()
+    let primary = try VulkanBackend(enableValidation: true)
+    let secondary = try VulkanBackend(enableValidation: true)
+    let cpuModel = try Qwen4Model(config: config, from: store, backend: cpu)
+    let splitModel = try Qwen4Model(
+      config: config, from: store, backend: primary,
+      layerBackends: [2: secondary, 3: secondary])
+
+    let eosId = config.eosTokenId ?? 2
+    let systemTokens = [3, 7, 11, eosId, 17, 23]
+    let user1Tokens = [29, 31, 37, 41, 43]
+    let genSuffix = [47, 53]
+    let turn1Prompt = systemTokens + user1Tokens + genSuffix
+    let systemBoundary = systemTokens.count
+    let preGenBoundary = systemTokens.count + user1Tokens.count
+
+    for kvPrecision in [KVStoragePrecision.float32, KVStoragePrecision.float16] {
+      let tol: Float = (kvPrecision == .float16) ? 5e-3 : 1e-4
+      let promptCache = Qwen4PromptCache(
+        config: Qwen4PromptCacheConfig(
+          enabled: true,
+          maxCheckpoints: 4,
+          checkpointStride: 0,
+          minCheckpointTokens: 2
+        )
+      )
+
+      // Turn 1: コールド Prefill + 1 トークン Decode
+      let (c1, lookup1, retained1) = try promptCache.prepare(
+        promptTokens: turn1Prompt, model: splitModel, kvPrecision: kvPrecision, kvPageSize: 4)
+      #expect(lookup1.mode == .miss)
+      var cache1: Qwen4Cache? = c1
+      let targets = promptCache.planCheckpointTargets(
+        reusedTokens: 0,
+        totalPromptTokens: turn1Prompt.count,
+        pinnedBoundary: systemBoundary,
+        explicitBoundaries: [preGenBoundary]
+      )
+      let out1 = try splitModel.forwardPrefillSuffix(
+        suffixTokens: turn1Prompt,
+        cache: &cache1,
+        checkpointAtAbsoluteTokenCounts: targets,
+        prefillChunkSize: 5
+      )
+      let nextTok =
+        out1.lastTokenLogits.indices.max(by: {
+          out1.lastTokenLogits[$0] < out1.lastTokenLogits[$1]
+        }) ?? 1
+      _ = try splitModel.forwardLastTokenLogits(inputIds: [nextTok], cache: &cache1)
+      let turn1History = turn1Prompt + [nextTok]
+      let cps1 =
+        retained1
+        + out1.capturedCheckpoints.map {
+          PromptPrefixCheckpoint(
+            tokenCount: $0.tokenCount,
+            snapshot: $0.snapshot,
+            isPinned: $0.tokenCount == systemBoundary
+          )
+        }
+      promptCache.commit(
+        cache: try #require(cache1),
+        processedTokens: turn1History,
+        checkpoints: cps1,
+        kvPrecision: kvPrecision,
+        kvPageSize: 4
+      )
+
+      // Turn 2a: ライブ完全一致（VRAM そのまま再利用）
+      let turn2Live = turn1History + [59, 61, 67]
+      let (c2, lookup2, retained2) = try promptCache.prepare(
+        promptTokens: turn2Live, model: splitModel, kvPrecision: kvPrecision, kvPageSize: 4)
+      #expect(lookup2.mode == .liveExact)
+      #expect(lookup2.reusedTokens == turn1History.count)
+      var cache2: Qwen4Cache? = c2
+      let out2 = try splitModel.forwardPrefillSuffix(
+        suffixTokens: Array(turn2Live[lookup2.reusedTokens...]),
+        cache: &cache2,
+        prefillChunkSize: 5
+      )
+      var cpuRef2: Qwen4Cache? = cpuModel.makeCache(kvPrecision: kvPrecision, kvPageSize: 4)
+      let cpuLogits2 = try cpuModel.forwardLastTokenLogits(inputIds: turn2Live, cache: &cpuRef2)
+      #expect(maxAbsError(out2.lastTokenLogits, cpuLogits2) < tol)
+      promptCache.commit(
+        cache: try #require(cache2),
+        processedTokens: turn2Live,
+        checkpoints: retained2,
+        kvPrecision: kvPrecision,
+        kvPageSize: 4
+      )
+
+      // Turn 2b: preGenBoundary チェックポイント復元（インプレース GPU アップロード + KV 切り詰め）
+      let turn2Branch = Array(turn1Prompt.prefix(preGenBoundary)) + [71, 73, 79, 83]
+      let (c3, lookup3, retained3) = try promptCache.prepare(
+        promptTokens: turn2Branch, model: splitModel, kvPrecision: kvPrecision, kvPageSize: 4)
+      #expect(lookup3.mode == .checkpointRollback)
+      #expect(lookup3.reusedTokens == preGenBoundary)
+      var cache3: Qwen4Cache? = c3
+      let out3 = try splitModel.forwardPrefillSuffix(
+        suffixTokens: Array(turn2Branch[lookup3.reusedTokens...]),
+        cache: &cache3,
+        prefillChunkSize: 5
+      )
+      var cpuRef3: Qwen4Cache? = cpuModel.makeCache(kvPrecision: kvPrecision, kvPageSize: 4)
+      let cpuLogits3 = try cpuModel.forwardLastTokenLogits(inputIds: turn2Branch, cache: &cpuRef3)
+      #expect(maxAbsError(out3.lastTokenLogits, cpuLogits3) < tol)
+      promptCache.commit(
+        cache: try #require(cache3),
+        processedTokens: turn2Branch,
+        checkpoints: retained3,
+        kvPrecision: kvPrecision,
+        kvPageSize: 4
+      )
+
+      // Turn 3: pinned systemBoundary チェックポイント復元
+      let turn3System = systemTokens + [89, 97, 101, 103]
+      let (c4, lookup4, _) = try promptCache.prepare(
+        promptTokens: turn3System, model: splitModel, kvPrecision: kvPrecision, kvPageSize: 4)
+      #expect(lookup4.mode == .checkpointRollback)
+      #expect(lookup4.reusedTokens == systemBoundary)
+      var cache4: Qwen4Cache? = c4
+      let out4 = try splitModel.forwardPrefillSuffix(
+        suffixTokens: Array(turn3System[lookup4.reusedTokens...]),
+        cache: &cache4,
+        prefillChunkSize: 5
+      )
+      var cpuRef4: Qwen4Cache? = cpuModel.makeCache(kvPrecision: kvPrecision, kvPageSize: 4)
+      let cpuLogits4 = try cpuModel.forwardLastTokenLogits(inputIds: turn3System, cache: &cpuRef4)
+      #expect(maxAbsError(out4.lastTokenLogits, cpuLogits4) < tol)
+    }
+  }
 }

@@ -157,6 +157,34 @@ public final class DeltaNetDeviceStateBox: @unchecked Sendable {
     return true
   }
 
+  // ホスト側スナップショットから既存の GPU バッファへ直接上書き復元する（VRAM 再確保を回避）。
+  public func restoreAllFromHost(_ hostStates: [Int: GatedDeltaNetState]) throws -> Bool {
+    lock.lock()
+    let entries = Array(states)
+    lock.unlock()
+    for (layerIdx, current) in entries {
+      guard let host = hostStates[layerIdx] else { return false }
+      let histData =
+        host.convHistoryLength > 0
+        ? host.convHistory
+        : [Float](repeating: 0, count: host.convDim)
+      guard histData.count == current.convHistory.shape.elementCount,
+        host.recurrentState.count == current.recurrentState.shape.elementCount
+      else {
+        return false
+      }
+      try histData.withUnsafeBytes { raw in
+        try backend.upload(
+          raw, to: current.convHistory.buffer, offset: current.convHistory.byteOffset)
+      }
+      try host.recurrentState.withUnsafeBytes { raw in
+        try backend.upload(
+          raw, to: current.recurrentState.buffer, offset: current.recurrentState.byteOffset)
+      }
+    }
+    return true
+  }
+
   public func invalidateLayer(_ layerIndex: Int) {
     lock.lock()
     let removed = states.removeValue(forKey: layerIndex)
@@ -559,6 +587,17 @@ public struct Qwen4StepStateSnapshot: Sendable {
     self.deltaNetStates = deltaNetStates
     self.pleStates = pleStates
   }
+
+  public var estimatedBytes: Int {
+    let gdnBytes = deltaNetStates.values.reduce(0) { acc, st in
+      acc + (st.convHistory.count + st.recurrentState.count) * MemoryLayout<Float>.stride
+    }
+    let pleBytes = pleStates.values.reduce(0) { acc, st in
+      acc + st.previousTokens.count * MemoryLayout<Int>.stride
+        + st.convHistory.count * MemoryLayout<Float>.stride
+    }
+    return gdnBytes + pleBytes
+  }
 }
 
 // GPU バックエンド上で Layer 1 PLE の dilated conv1d 履歴を VRAM 常駐させ、
@@ -670,6 +709,25 @@ public final class PLEDeviceStateBox: @unchecked Sendable {
     return true
   }
 
+  // ホスト側 PLE スナップショットから既存の GPU conv 履歴バッファへ直接上書き復元する。
+  public func restoreAllFromHost(_ hostStates: [Int: PLEState]) throws -> Bool {
+    lock.lock()
+    let entries = Array(convHistories)
+    lock.unlock()
+    for (layerIdx, current) in entries {
+      guard let host = hostStates[layerIdx] else { return false }
+      let data =
+        host.convHistoryLength > 0
+        ? host.convHistory
+        : [Float](repeating: 0, count: host.hcWidth)
+      guard data.count == current.shape.elementCount else { return false }
+      try data.withUnsafeBytes { raw in
+        try backend.upload(raw, to: current.buffer, offset: current.byteOffset)
+      }
+    }
+    return true
+  }
+
   public func invalidateLayer(_ layerIndex: Int) {
     lock.lock()
     let removed = convHistories.removeValue(forKey: layerIndex)
@@ -759,6 +817,12 @@ public struct Qwen4Cache: Sendable {
     }
   }
 
+  // 現在の不可逆状態（GatedDeltaNet SSM・PLE 履歴）をホストスナップショットとして採取する。
+  public mutating func captureHostSnapshot() throws -> Qwen4StepStateSnapshot {
+    try syncDeviceStatesToHost()
+    return Qwen4StepStateSnapshot(deltaNetStates: deltaNetStates, pleStates: pleStates)
+  }
+
   public var totalKVCacheBytes: Int {
     let hostBytes = kvCaches.values.reduce(0) { $0 + $1.activeStorageBytes }
     let deviceBytes = uniqueAttentionKVBoxes.reduce(0) { $0 + $1.activeBytes }
@@ -802,7 +866,11 @@ public struct Qwen4Cache: Sendable {
       // GPU 常駐 GDN 状態は GPU->GPU スナップショットコピーで復元済み（ホスト往復ゼロ）。
     } else {
       self.deltaNetStates = snapshot.deltaNetStates
-      for box in uniqueDeltaNetBoxes { box.clear() }
+      for box in uniqueDeltaNetBoxes {
+        if !(try box.restoreAllFromHost(snapshot.deltaNetStates)) {
+          box.clear()
+        }
+      }
     }
     self.pleStates = snapshot.pleStates
     if let snapshotIndex,
@@ -811,7 +879,11 @@ public struct Qwen4Cache: Sendable {
     {
       // GPU 常駐 PLE conv 履歴は GPU->GPU スナップショットコピーで復元済み（ホスト往復ゼロ）。
     } else {
-      for box in uniquePLEBoxes { box.clear() }
+      for box in uniquePLEBoxes {
+        if !(try box.restoreAllFromHost(snapshot.pleStates)) {
+          box.clear()
+        }
+      }
     }
     self.processedTokens = newProcessedTokens
   }

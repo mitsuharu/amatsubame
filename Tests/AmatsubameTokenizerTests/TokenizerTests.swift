@@ -261,4 +261,65 @@ struct TokenizerTests {
       }
     }
   }
+
+  @Test("renderTokensWithBoundaries が system 終端と生成プロンプト直前の正確な境界位置を返す")
+  func renderTokensWithBoundariesMatchesPrefixSplits() throws {
+    let tokenizer = try makeTestTokenizer()
+    let encoder = Qwen4ChatEncoder()
+    let messages1 = [
+      ChatMessage(role: .system, content: "Be concise."),
+      ChatMessage(role: .user, content: "Hello"),
+    ]
+    let rendered1 = try encoder.renderTokensWithBoundaries(
+      messages: messages1,
+      using: tokenizer,
+      addGenerationPrompt: true,
+      reasoningEffort: .high
+    )
+    let plain1 = try encoder.renderTokens(
+      messages: messages1,
+      using: tokenizer,
+      addGenerationPrompt: true,
+      reasoningEffort: .high
+    )
+    #expect(rendered1.tokens == plain1)
+    let sysBoundary = try #require(rendered1.systemBoundary)
+    let preGenBoundary = try #require(rendered1.preGenerationBoundary)
+    #expect(sysBoundary > 0 && sysBoundary < preGenBoundary)
+    #expect(preGenBoundary < rendered1.tokens.count)
+
+    // 別ユーザー質問でも先頭 systemBoundary までは完全一致する
+    let messagesOther = [
+      ChatMessage(role: .system, content: "Be concise."),
+      ChatMessage(role: .user, content: "Different question"),
+    ]
+    let renderedOther = try encoder.renderTokensWithBoundaries(
+      messages: messagesOther,
+      using: tokenizer,
+      addGenerationPrompt: true,
+      reasoningEffort: .high
+    )
+    #expect(
+      Array(rendered1.tokens.prefix(sysBoundary))
+        == Array(renderedOther.tokens.prefix(sysBoundary))
+    )
+
+    // 次ターンで assistant 履歴から reasoningContent が省略されても preGenBoundary までは完全一致する
+    let messagesTurn2 = [
+      ChatMessage(role: .system, content: "Be concise."),
+      ChatMessage(role: .user, content: "Hello"),
+      ChatMessage(role: .assistant, content: "Hi!"),
+      ChatMessage(role: .user, content: "Follow up"),
+    ]
+    let renderedTurn2 = try encoder.renderTokensWithBoundaries(
+      messages: messagesTurn2,
+      using: tokenizer,
+      addGenerationPrompt: true,
+      reasoningEffort: .high
+    )
+    #expect(
+      Array(rendered1.tokens.prefix(preGenBoundary))
+        == Array(renderedTurn2.tokens.prefix(preGenBoundary))
+    )
+  }
 }

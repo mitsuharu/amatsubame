@@ -23,6 +23,7 @@ public struct GenerationEvent: Sendable, Equatable {
 
 public struct GenerationSummary: Sendable, Equatable {
   public let promptTokens: Int
+  public let cachedPromptTokens: Int
   public let completionTokens: Int
   public let finishReason: String
   public let fullReasoning: String?
@@ -31,6 +32,7 @@ public struct GenerationSummary: Sendable, Equatable {
 
   public init(
     promptTokens: Int,
+    cachedPromptTokens: Int = 0,
     completionTokens: Int,
     finishReason: String,
     fullReasoning: String?,
@@ -38,6 +40,7 @@ public struct GenerationSummary: Sendable, Equatable {
     toolCalls: [OpenAIToolCall] = []
   ) {
     self.promptTokens = promptTokens
+    self.cachedPromptTokens = cachedPromptTokens
     self.completionTokens = completionTokens
     self.finishReason = finishReason
     self.fullReasoning = fullReasoning
@@ -77,6 +80,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
   private let offloadManager: OffloadManager?
   private let kvPrecision: KVStoragePrecision
   private let kvPageSize: Int
+  private let promptCache: Qwen4PromptCache
   private let chatEncoder = Qwen4ChatEncoder()
   private let inferenceLock = NSLock()
   private let metricsLock = NSLock()
@@ -104,7 +108,8 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     tokenizer: BPETokenizer? = nil,
     offloadManager: OffloadManager? = nil,
     kvPrecision: KVStoragePrecision = .float32,
-    kvPageSize: Int = 16
+    kvPageSize: Int = 16,
+    promptCacheConfig: Qwen4PromptCacheConfig = Qwen4PromptCacheConfig()
   ) {
     self.modelId = modelId
     self.backendDescription = deviceSummary ?? model.backend.capabilities.deviceName
@@ -113,6 +118,17 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     self.offloadManager = offloadManager
     self.kvPrecision = kvPrecision
     self.kvPageSize = max(1, kvPageSize)
+    self.promptCache = Qwen4PromptCache(config: promptCacheConfig)
+  }
+
+  public func clearPromptCache() {
+    inferenceLock.lock()
+    defer { inferenceLock.unlock() }
+    promptCache.invalidate()
+  }
+
+  public func promptCacheStats() -> PromptCacheStats {
+    promptCache.stats()
   }
 
   public func metricsSnapshot() -> ServerMetricsSnapshot {
@@ -165,6 +181,8 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       peakDecodeTokensPerSec: peakTPS,
       offload: offloadManager.map { ServerOffloadMetrics(from: $0.stats()) },
       sparse: sparse.map { ServerSparseMetrics(from: $0) },
+      promptCache: promptCache.config.enabled
+        ? ServerPromptCacheMetrics(from: promptCache.stats()) : nil,
       recentRequests: history
     )
   }
@@ -196,6 +214,8 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     }
 
     let promptTokens: [Int]
+    let systemBoundary: Int?
+    let preGenerationBoundary: Int?
     let startsInsideThink: Bool
     if let tokenizer {
       let messages: [ChatMessage] = request.messages.map { msg in
@@ -221,7 +241,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
         reasoningEffort: effort
       )
       startsInsideThink = (resolvedEffort != .off)
-      promptTokens = try chatEncoder.renderTokens(
+      let rendered = try chatEncoder.renderTokensWithBoundaries(
         messages: messages,
         tools: toolDefs,
         using: tokenizer,
@@ -229,6 +249,9 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
         enableThinking: request.enableThinking,
         reasoningEffort: effort
       )
+      promptTokens = rendered.tokens
+      systemBoundary = rendered.systemBoundary
+      preGenerationBoundary = rendered.preGenerationBoundary
     } else {
       // トークナイザ未同梱の Tiny フィクスチャ等ではメッセージ文字列を安全にフォールバック ID 化
       startsInsideThink = false
@@ -236,6 +259,14 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       let vocab = max(model.config.vocabSize, 1)
       let bytes = Array(joined.utf8)
       promptTokens = bytes.isEmpty ? [1] : bytes.map { Int($0) % vocab }
+      if request.messages.count >= 2, let firstBytes = request.messages.first?.content.utf8.count,
+        firstBytes > 0, firstBytes < promptTokens.count
+      {
+        systemBoundary = firstBytes
+      } else {
+        systemBoundary = nil
+      }
+      preGenerationBoundary = promptTokens.count > 1 ? promptTokens.count - 1 : nil
     }
 
     let maxNewTokens = max(1, request.resolvedMaxTokens ?? 256)
@@ -260,7 +291,6 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     inferenceLock.lock()
     defer { inferenceLock.unlock() }
 
-    var cache: Qwen4Cache? = model.makeCache(kvPrecision: kvPrecision, kvPageSize: kvPageSize)
     var rng = SeededGenerator(seed: params.seed)
     var parser = ReasoningContentParser(startsInsideThink: startsInsideThink)
     let parseToolCalls = !activeTools.isEmpty
@@ -317,17 +347,53 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       metricsLock.unlock()
     }
 
+    let isGreedy = (params.temperature == 0 || params.topK == 1)
     let prefillStart = ProcessInfo.processInfo.systemUptime
-    let prefillLogits = try model.forward(inputIds: promptTokens, cache: &cache)
-    let ttftMs = max(0, (ProcessInfo.processInfo.systemUptime - prefillStart) * 1000.0)
-    let prefillTPS = ttftMs > 0 ? (Double(promptTokens.count) / (ttftMs / 1000.0)) : 0
-    let vocab = model.config.vocabSize
-    let lastStart = (promptTokens.count - 1) * vocab
-    var nextToken = try TokenSampler.sample(
-      logits: Array(prefillLogits[lastStart..<(lastStart + vocab)]),
-      parameters: params,
-      generator: &rng
+    let (preparedCache, lookup, retainedCheckpoints) = try promptCache.prepare(
+      promptTokens: promptTokens,
+      model: model,
+      kvPrecision: kvPrecision,
+      kvPageSize: kvPageSize
     )
+    var cache: Qwen4Cache? = preparedCache
+    let suffixTokens = Array(promptTokens[lookup.reusedTokens...])
+    let explicitBoundaries = preGenerationBoundary.map { [$0] } ?? []
+    let checkpointTargets = promptCache.planCheckpointTargets(
+      reusedTokens: lookup.reusedTokens,
+      totalPromptTokens: promptTokens.count,
+      pinnedBoundary: systemBoundary,
+      explicitBoundaries: explicitBoundaries
+    )
+    let prefillOut = try model.forwardPrefillSuffix(
+      suffixTokens: suffixTokens,
+      cache: &cache,
+      checkpointAtAbsoluteTokenCounts: checkpointTargets,
+      greedyArgmaxOnly: isGreedy
+    )
+    let ttftMs = max(0, (ProcessInfo.processInfo.systemUptime - prefillStart) * 1000.0)
+    let prefillTPS = ttftMs > 0 ? (Double(suffixTokens.count) / (ttftMs / 1000.0)) : 0
+    var processedTokenHistory = promptTokens
+    var allCheckpoints = retainedCheckpoints
+    for (tokenCount, snapshot) in prefillOut.capturedCheckpoints {
+      allCheckpoints.append(
+        PromptPrefixCheckpoint(
+          tokenCount: tokenCount,
+          snapshot: snapshot,
+          isPinned: systemBoundary == tokenCount
+        )
+      )
+    }
+
+    var nextToken: Int
+    if isGreedy, let greedyToken = prefillOut.greedyTokenId {
+      nextToken = greedyToken
+    } else {
+      nextToken = try TokenSampler.sample(
+        logits: prefillOut.lastTokenLogits,
+        parameters: params,
+        generator: &rng
+      )
+    }
 
     metricsLock.lock()
     currentPhase = "decode"
@@ -391,7 +457,18 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       }
 
       if step + 1 < maxNewTokens {
-        let stepLogits = try model.forward(inputIds: [nextToken], cache: &cache)
+        let fedToken = nextToken
+        if isGreedy {
+          nextToken = try model.forwardLastTokenGreedy(inputIds: [fedToken], cache: &cache)
+        } else {
+          let stepLogits = try model.forwardLastTokenLogits(inputIds: [fedToken], cache: &cache)
+          nextToken = try TokenSampler.sample(
+            logits: stepLogits,
+            parameters: params,
+            generator: &rng
+          )
+        }
+        processedTokenHistory.append(fedToken)
         decodeStepCount += 1
         let nowElapsed = max(0.001, ProcessInfo.processInfo.systemUptime - decodeStart)
         let runningTPS = Double(decodeStepCount) / nowElapsed
@@ -401,12 +478,22 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
         if runningTPS > peakDecodeTokensPerSec { peakDecodeTokensPerSec = runningTPS }
         lastKVCacheBytes = UInt64(cache?.totalKVCacheBytes ?? 0)
         metricsLock.unlock()
-        nextToken = try TokenSampler.sample(
-          logits: stepLogits,
-          parameters: params,
-          generator: &rng
-        )
       }
+    }
+
+    let finalKVCacheBytes = UInt64(cache?.totalKVCacheBytes ?? 0)
+    let finalSparseStats = cache?.totalSparseAttentionStats
+    if let finalCache = cache {
+      // 推論ステップが例外なく完了（正常終了またはステップ間キャンセル）した場合のみ
+      // プレフィックスキャッシュへ安全に返却する。
+      promptCache.commit(
+        cache: finalCache,
+        processedTokens: processedTokenHistory,
+        checkpoints: allCheckpoints,
+        kvPrecision: kvPrecision,
+        kvPageSize: kvPageSize
+      )
+      cache = nil
     }
 
     let decodeElapsed = max(0, ProcessInfo.processInfo.systemUptime - decodeStart)
@@ -418,6 +505,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     let record = RequestTelemetryRecord(
       model: modelId,
       promptTokens: promptTokens.count,
+      cachedPromptTokens: lookup.reusedTokens,
       completionTokens: completionTokens,
       ttftMs: ttftMs,
       prefillTokensPerSec: prefillTPS,
@@ -435,8 +523,8 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     liveDecodeTokensPerSec = decodeTPS
     activeGeneratedTokens = completionTokens
     if decodeTPS > peakDecodeTokensPerSec { peakDecodeTokensPerSec = decodeTPS }
-    lastKVCacheBytes = UInt64(cache?.totalKVCacheBytes ?? 0)
-    lastSparseStats = cache?.totalSparseAttentionStats
+    lastKVCacheBytes = finalKVCacheBytes
+    lastSparseStats = finalSparseStats
     recentRequests.insert(record, at: 0)
     if recentRequests.count > 20 {
       recentRequests.removeLast(recentRequests.count - 20)
@@ -496,6 +584,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
 
     return GenerationSummary(
       promptTokens: promptTokens.count,
+      cachedPromptTokens: lookup.reusedTokens,
       completionTokens: completionTokens,
       finishReason: finishReason,
       fullReasoning: fullReasoning.isEmpty ? nil : fullReasoning,
