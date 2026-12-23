@@ -1,6 +1,7 @@
 import AmatsubameBackend
 import AmatsubameCPU
 import AmatsubameCore
+import AmatsubameModel
 import AmatsubameVulkan
 import Foundation
 import Testing
@@ -1958,6 +1959,329 @@ struct VulkanFastPathTests {
           f16Diff < 2e-3,
           "Split-K FP16 mismatch (kv=\(c.totalKVLen), past=\(c.pastLen), D=\(c.headDim)): \(f16Diff)"
         )
+      }
+    }
+
+    @Test(
+      "PR #77 GPU-resident Lightning Indexer (poolIndexerKeyGroups + sparseCausalGQAAttention FP32/FP16 Decode Split-K & straddling Prefill) match CPU reference"
+    )
+    func gpuSparseAttentionMatchesCPUReference() throws {
+      guard ProcessInfo.processInfo.environment["AMATSUBAME_RUN_VULKAN_TESTS"] == "1" else {
+        return
+      }
+      let cpu = CPUBackend()
+      let gpu = try VulkanBackend()
+
+      func cpuSparseRef(
+        qVals: [Float],
+        kVals: [Float],
+        vVals: [Float],
+        idxQVals: [Float],
+        idxKVals: [Float],
+        seqLen: Int,
+        pastLen: Int,
+        totalKVLen: Int,
+        numQHeads: Int,
+        numKVHeads: Int,
+        headDim: Int,
+        idxNumHeads: Int,
+        idxNumKVHeads: Int,
+        idxHeadDim: Int,
+        budget: Int,
+        compressRatio: Int
+      ) throws -> [Float] {
+        var keyCache = IndexerKeyCache(
+          numKVHeads: idxNumKVHeads, headDim: idxHeadDim, compressRatio: compressRatio)
+        try keyCache.append(keys: idxKVals, tokenCount: totalKVLen)
+        let groupKeys = keyCache.groupKeys
+        let kGroupStride = idxNumKVHeads * idxHeadDim
+        let invIdxScale = 1.0 / (Float(idxNumHeads) * sqrtf(Float(idxHeadDim)))
+        let attnScale = 1.0 / sqrtf(Float(headDim))
+
+        var out = [Float](repeating: 0, count: seqLen * numQHeads * headDim)
+        let qRowElems = numQHeads * headDim
+        let kvRowElems = numKVHeads * headDim
+
+        for t in 0..<seqLen {
+          let qPos = pastLen + t
+          let validTokens = min(qPos + 1, totalKVLen)
+          let causalCompleteGroups = min(validTokens / compressRatio, keyCache.completeGroupCount)
+          var scores = [Float](repeating: 0, count: causalCompleteGroups)
+          let qIdxBase = t * idxNumHeads * idxHeadDim
+          for g in 0..<causalCompleteGroups {
+            let kBase = g * kGroupStride
+            var headSum: Float = 0
+            for h in 0..<idxNumHeads {
+              let kvH = h % idxNumKVHeads
+              var dot: Float = 0
+              for d in 0..<idxHeadDim {
+                let qv = idxQVals[qIdxBase + h * idxHeadDim + d]
+                let kv = groupKeys[kBase + kvH * idxHeadDim + d]
+                dot += qv * kv
+              }
+              if dot > 0 { headSum += dot }
+            }
+            scores[g] = headSum * invIdxScale
+          }
+          let selected = LightningIndexerSelector.selectCausalTokenIndices(
+            groupScores: scores,
+            queryPosition: qPos,
+            totalKVLen: totalKVLen,
+            budget: budget,
+            compressRatio: compressRatio
+          )
+          var gatheredK = [Float](repeating: 0, count: selected.count * kvRowElems)
+          var gatheredV = [Float](repeating: 0, count: selected.count * kvRowElems)
+          for (sIdx, pos) in selected.enumerated() {
+            let src = pos * kvRowElems
+            let dst = sIdx * kvRowElems
+            for j in 0..<kvRowElems {
+              gatheredK[dst + j] = kVals[src + j]
+              gatheredV[dst + j] = vVals[src + j]
+            }
+          }
+          let qSlice = Array(qVals[(t * qRowElems)..<((t + 1) * qRowElems)])
+          let cQ = try cpu.uploadFloat32(qSlice, shape: try TensorShape([1, numQHeads, headDim]))
+          let cK = try cpu.uploadFloat32(
+            gatheredK, shape: try TensorShape([selected.count, numKVHeads, headDim]))
+          let cV = try cpu.uploadFloat32(
+            gatheredV, shape: try TensorShape([selected.count, numKVHeads, headDim]))
+          let cO = try cpu.allocateTensor(shape: cQ.shape)
+          defer {
+            cpu.release(cQ.buffer)
+            cpu.release(cK.buffer)
+            cpu.release(cV.buffer)
+            cpu.release(cO.buffer)
+          }
+          try cpu.causalGQAAttention(
+            q: cQ, k: cK, v: cV, pastLen: selected.count - 1, scale: attnScale, output: cO)
+          let stepOut = try cpu.downloadFloat32(cO)
+          for j in 0..<qRowElems {
+            out[t * qRowElems + j] = stepOut[j]
+          }
+        }
+        return out
+      }
+
+      // 1. Decode（seqLen=1, totalKVLen=2500 > budget=1024, compressRatio=16 -> 156 グループから上位 64 + 末尾 4）
+      //    FP32 KV と FP16 KV の双方で GPU Split-K スパース経路が CPU リファレンスと一致することを検証。
+      do {
+        let totalKVLen = 2500
+        let pastLen = 2499
+        let numQHeads = 8
+        let numKVHeads = 2
+        let headDim = 128
+        let idxNumHeads = 4
+        let idxNumKVHeads = 1
+        let idxHeadDim = 128
+        let budget = 1024
+        let compressRatio = 16
+        let rowDim = idxNumKVHeads * idxHeadDim
+
+        let qVals = (0..<(numQHeads * headDim)).map { i in sin(Float(i) * 0.07) * 0.6 }
+        let kVals = (0..<(totalKVLen * numKVHeads * headDim)).map { i in
+          cos(Float(i) * 0.013) * 0.5
+        }
+        let vVals = (0..<(totalKVLen * numKVHeads * headDim)).map { i in
+          sin(Float(i) * 0.017) * 0.6
+        }
+        let idxQVals = (0..<(idxNumHeads * idxHeadDim)).map { i in cos(Float(i) * 0.05) * 0.5 }
+        let idxKVals = (0..<(totalKVLen * rowDim)).map { i in
+          // グループ間で明確なスコア差が出るよう低周波成分を混ぜる
+          sin(Float(i / (rowDim * compressRatio)) * 0.73 + Float(i % rowDim) * 0.05) * 0.4
+        }
+
+        let expected = try cpuSparseRef(
+          qVals: qVals, kVals: kVals, vVals: vVals, idxQVals: idxQVals, idxKVals: idxKVals,
+          seqLen: 1, pastLen: pastLen, totalKVLen: totalKVLen,
+          numQHeads: numQHeads, numKVHeads: numKVHeads, headDim: headDim,
+          idxNumHeads: idxNumHeads, idxNumKVHeads: idxNumKVHeads, idxHeadDim: idxHeadDim,
+          budget: budget, compressRatio: compressRatio)
+
+        let completeGroups = totalKVLen / compressRatio
+        let gIdxRaw = try gpu.uploadFloat32(
+          idxKVals, shape: try TensorShape([totalKVLen, rowDim]))
+        let gIdxGrp = try gpu.allocateTensor(
+          shape: try TensorShape([completeGroups, idxNumKVHeads, idxHeadDim]))
+        let gIdxQ = try gpu.uploadFloat32(
+          idxQVals, shape: try TensorShape([1, idxNumHeads, idxHeadDim]))
+        let gQ = try gpu.uploadFloat32(qVals, shape: try TensorShape([1, numQHeads, headDim]))
+        let gK = try gpu.uploadFloat32(
+          kVals, shape: try TensorShape([totalKVLen, numKVHeads, headDim]))
+        let gV = try gpu.uploadFloat32(
+          vVals, shape: try TensorShape([totalKVLen, numKVHeads, headDim]))
+        let gOut = try gpu.allocateTensor(shape: gQ.shape)
+        defer {
+          for v in [gIdxRaw, gIdxGrp, gIdxQ, gQ, gK, gV, gOut] { gpu.release(v.buffer) }
+        }
+        try gpu.poolIndexerKeyGroups(
+          rawKeys: gIdxRaw.buffer, groupKeys: gIdxGrp.buffer,
+          startGroup: 0, groupCount: completeGroups,
+          compressRatio: compressRatio, rowDim: rowDim)
+
+        // 1a. FP32 KV
+        try gpu.sparseCausalGQAAttention(
+          q: gQ, k: gK, v: gV, indexerQ: gIdxQ, indexerGroupK: gIdxGrp,
+          pastLen: pastLen, scale: 1.0 / sqrtf(Float(headDim)),
+          budget: budget, compressRatio: compressRatio, output: gOut)
+        let f32Diff = maxAbsDiff(expected, try gpu.downloadFloat32(gOut))
+        #expect(f32Diff < 2e-4, "GPU Sparse Decode FP32 mismatch: \(f32Diff)")
+
+        // 1b. FP16 KV
+        let kF16 = kVals.map { Float16Bits($0).bitPattern }
+        let vF16 = vVals.map { Float16Bits($0).bitPattern }
+        let gKF16Buf = try gpu.allocate(bytes: kF16.count * 2, usage: .storage)
+        let gVF16Buf = try gpu.allocate(bytes: vF16.count * 2, usage: .storage)
+        defer {
+          gpu.release(gKF16Buf)
+          gpu.release(gVF16Buf)
+        }
+        try kF16.withUnsafeBytes { try gpu.upload($0, to: gKF16Buf, offset: 0) }
+        try vF16.withUnsafeBytes { try gpu.upload($0, to: gVF16Buf, offset: 0) }
+        let kvShape = try TensorShape([totalKVLen, numKVHeads, headDim])
+        let gKF16 = try TensorView(buffer: gKF16Buf, shape: kvShape, dtype: .float16)
+        let gVF16 = try TensorView(buffer: gVF16Buf, shape: kvShape, dtype: .float16)
+        try gpu.sparseCausalGQAAttention(
+          q: gQ, k: gKF16, v: gVF16, indexerQ: gIdxQ, indexerGroupK: gIdxGrp,
+          pastLen: pastLen, scale: 1.0 / sqrtf(Float(headDim)),
+          budget: budget, compressRatio: compressRatio, output: gOut)
+        let f16Diff = maxAbsDiff(expected, try gpu.downloadFloat32(gOut))
+        #expect(f16Diff < 2e-3, "GPU Sparse Decode FP16 mismatch: \(f16Diff)")
+      }
+
+      // 2. Prefill（seqLen=12 が budget=256 境界を跨ぐケース: pastLen=250 -> 前半 6 クエリ密、後半 6 クエリ疎）
+      do {
+        let seqLen = 12
+        let pastLen = 250
+        let totalKVLen = pastLen + seqLen
+        let numQHeads = 4
+        let numKVHeads = 2
+        let headDim = 64
+        let idxNumHeads = 4
+        let idxNumKVHeads = 1
+        let idxHeadDim = 32
+        let budget = 256
+        let compressRatio = 16
+        let rowDim = idxNumKVHeads * idxHeadDim
+
+        let qVals = (0..<(seqLen * numQHeads * headDim)).map { i in sin(Float(i) * 0.04) * 0.5 }
+        let kVals = (0..<(totalKVLen * numKVHeads * headDim)).map { i in
+          cos(Float(i) * 0.03) * 0.5
+        }
+        let vVals = (0..<(totalKVLen * numKVHeads * headDim)).map { i in
+          sin(Float(i) * 0.05) * 0.6
+        }
+        let idxQVals = (0..<(seqLen * idxNumHeads * idxHeadDim)).map { i in
+          cos(Float(i) * 0.06) * 0.5
+        }
+        let idxKVals = (0..<(totalKVLen * rowDim)).map { i in
+          sin(Float(i / (rowDim * compressRatio)) * 0.91 + Float(i % rowDim) * 0.07) * 0.5
+        }
+
+        let expected = try cpuSparseRef(
+          qVals: qVals, kVals: kVals, vVals: vVals, idxQVals: idxQVals, idxKVals: idxKVals,
+          seqLen: seqLen, pastLen: pastLen, totalKVLen: totalKVLen,
+          numQHeads: numQHeads, numKVHeads: numKVHeads, headDim: headDim,
+          idxNumHeads: idxNumHeads, idxNumKVHeads: idxNumKVHeads, idxHeadDim: idxHeadDim,
+          budget: budget, compressRatio: compressRatio)
+
+        let completeGroups = totalKVLen / compressRatio
+        let gIdxRaw = try gpu.uploadFloat32(
+          idxKVals, shape: try TensorShape([totalKVLen, rowDim]))
+        let gIdxGrp = try gpu.allocateTensor(
+          shape: try TensorShape([completeGroups, idxNumKVHeads, idxHeadDim]))
+        let gIdxQ = try gpu.uploadFloat32(
+          idxQVals, shape: try TensorShape([seqLen, idxNumHeads, idxHeadDim]))
+        let gQ = try gpu.uploadFloat32(
+          qVals, shape: try TensorShape([seqLen, numQHeads, headDim]))
+        let gK = try gpu.uploadFloat32(
+          kVals, shape: try TensorShape([totalKVLen, numKVHeads, headDim]))
+        let gV = try gpu.uploadFloat32(
+          vVals, shape: try TensorShape([totalKVLen, numKVHeads, headDim]))
+        let gOut = try gpu.allocateTensor(shape: gQ.shape)
+        defer {
+          for v in [gIdxRaw, gIdxGrp, gIdxQ, gQ, gK, gV, gOut] { gpu.release(v.buffer) }
+        }
+        // 増分プーリング（前半 8 グループ + 後半残りグループ）も同時検証
+        try gpu.poolIndexerKeyGroups(
+          rawKeys: gIdxRaw.buffer, groupKeys: gIdxGrp.buffer,
+          startGroup: 0, groupCount: 8, compressRatio: compressRatio, rowDim: rowDim)
+        try gpu.poolIndexerKeyGroups(
+          rawKeys: gIdxRaw.buffer, groupKeys: gIdxGrp.buffer,
+          startGroup: 8, groupCount: completeGroups - 8,
+          compressRatio: compressRatio, rowDim: rowDim)
+
+        try gpu.sparseCausalGQAAttention(
+          q: gQ, k: gK, v: gV, indexerQ: gIdxQ, indexerGroupK: gIdxGrp,
+          pastLen: pastLen, scale: 1.0 / sqrtf(Float(headDim)),
+          budget: budget, compressRatio: compressRatio, output: gOut)
+        let prefillDiff = maxAbsDiff(expected, try gpu.downloadFloat32(gOut))
+        #expect(prefillDiff < 2e-4, "GPU Sparse Prefill straddling budget mismatch: \(prefillDiff)")
+      }
+
+      // 3. Qwen4-35B-A3B 実モデル同一設定（compressRatio=4, budget=2048 -> groupBudget=512,
+      //    totalKVLen=4099 [1024 グループ + 末尾 3]）＋同点タイブレーク境界を検証。
+      do {
+        let totalKVLen = 4099
+        let pastLen = 4098
+        let numQHeads = 4
+        let numKVHeads = 2
+        let headDim = 128
+        let idxNumHeads = 4
+        let idxNumKVHeads = 1
+        let idxHeadDim = 128
+        let budget = 2048
+        let compressRatio = 4
+        let rowDim = idxNumKVHeads * idxHeadDim
+
+        let qVals = (0..<(numQHeads * headDim)).map { i in sin(Float(i) * 0.05) * 0.5 }
+        let kVals = (0..<(totalKVLen * numKVHeads * headDim)).map { i in
+          cos(Float(i) * 0.011) * 0.4
+        }
+        let vVals = (0..<(totalKVLen * numKVHeads * headDim)).map { i in
+          sin(Float(i) * 0.019) * 0.5
+        }
+        let idxQVals = (0..<(idxNumHeads * idxHeadDim)).map { i in cos(Float(i) * 0.03) * 0.4 }
+        // 一部グループを定数にして同点タイブレーク（小さいグループ番号優先）も同時に踏む
+        let idxKVals = (0..<(totalKVLen * rowDim)).map { i -> Float in
+          let g = i / (rowDim * compressRatio)
+          if g % 7 == 0 { return 0.25 }
+          return sin(Float(g) * 0.37 + Float(i % rowDim) * 0.04) * 0.4
+        }
+
+        let expected = try cpuSparseRef(
+          qVals: qVals, kVals: kVals, vVals: vVals, idxQVals: idxQVals, idxKVals: idxKVals,
+          seqLen: 1, pastLen: pastLen, totalKVLen: totalKVLen,
+          numQHeads: numQHeads, numKVHeads: numKVHeads, headDim: headDim,
+          idxNumHeads: idxNumHeads, idxNumKVHeads: idxNumKVHeads, idxHeadDim: idxHeadDim,
+          budget: budget, compressRatio: compressRatio)
+
+        let completeGroups = totalKVLen / compressRatio
+        let gIdxRaw = try gpu.uploadFloat32(
+          idxKVals, shape: try TensorShape([totalKVLen, rowDim]))
+        let gIdxGrp = try gpu.allocateTensor(
+          shape: try TensorShape([completeGroups, idxNumKVHeads, idxHeadDim]))
+        let gIdxQ = try gpu.uploadFloat32(
+          idxQVals, shape: try TensorShape([1, idxNumHeads, idxHeadDim]))
+        let gQ = try gpu.uploadFloat32(qVals, shape: try TensorShape([1, numQHeads, headDim]))
+        let gK = try gpu.uploadFloat32(
+          kVals, shape: try TensorShape([totalKVLen, numKVHeads, headDim]))
+        let gV = try gpu.uploadFloat32(
+          vVals, shape: try TensorShape([totalKVLen, numKVHeads, headDim]))
+        let gOut = try gpu.allocateTensor(shape: gQ.shape)
+        defer {
+          for v in [gIdxRaw, gIdxGrp, gIdxQ, gQ, gK, gV, gOut] { gpu.release(v.buffer) }
+        }
+        try gpu.poolIndexerKeyGroups(
+          rawKeys: gIdxRaw.buffer, groupKeys: gIdxGrp.buffer,
+          startGroup: 0, groupCount: completeGroups,
+          compressRatio: compressRatio, rowDim: rowDim)
+        try gpu.sparseCausalGQAAttention(
+          q: gQ, k: gK, v: gV, indexerQ: gIdxQ, indexerGroupK: gIdxGrp,
+          pastLen: pastLen, scale: 1.0 / sqrtf(Float(headDim)),
+          budget: budget, compressRatio: compressRatio, output: gOut)
+        let diff512 = maxAbsDiff(expected, try gpu.downloadFloat32(gOut))
+        #expect(diff512 < 2e-4, "GPU Sparse 4099 (groupBudget=512 + ties) mismatch: \(diff512)")
       }
     }
   #endif

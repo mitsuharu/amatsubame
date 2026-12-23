@@ -9,15 +9,16 @@
 
 ## 1. 最新サマリー & `llama.cpp` 実機比較
 
-### 1.1 Windows + 2× RTX 5060 Ti 16 GB（最新 `main`: PR #76 時点）
+### 1.1 Windows + 2× RTX 5060 Ti 16 GB（最新 `main`: PR #77 時点）
 
 - **対象モデル**: `unsloth/Qwen4-35B-A3B-GGUF`（`UD-Q4_K_M`、2 分割 GGUF、計 32.77 GB）
 - **ハードウェア**: NVIDIA GeForce RTX 5060 Ti 16 GB × 2（GDDR7 448 GB/s・36 SM / GPU、Vulkan 1.4 / `VK_KHR_cooperative_matrix` + `dp4a`）
 - **比較対象**: Unsloth Desktop 同梱 `llama.cpp` `b13171` (`368fbb730`)、CUDA バックエンド、layer 分割、`fit-target 1024 MiB`、FP32 KV（デスクトップ UI 通信・描画時間は除外）
 
-| 実装 / 条件 | GPU 枚数 | Prefill `seq=64` | Prefill `seq=256` / 長文 `2048` | Decode（通常 `64/64`） | Decode（MTP `draft=3`） | KV VRAM（`64/64`） |
+| 実装 / 条件 | GPU 枚数 | Prefill `seq=64` | Prefill `seq=256` / 長文 `2048` / `4096` | Decode（通常 `64/64` / 長文 `2048` / `4096`） | Decode（MTP `draft=3`） | KV VRAM |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **amatsubame Vulkan（PR #76・チャンク 256＋動的 `22/18`）** *(注 1)* | 2 | *(PR #75 同等)* 446.69 tok/s | `256`: 702.58 / `768`: **905.01** (+58.6%) / `2048`: **1,173.16 tok/s** (avg **`1,168.77`**) | `64/64`: *(PR #75)* **63.02** / `1920/16 f16`: **53.37 tok/s** (Split-K) | — | `64/64`: 5.58 MiB / `2048 f16`: 40.31 MiB |
+| **amatsubame Vulkan（PR #77・GPU 完結 Sparse Attention）** *(注 1)* | 2 | *(PR #75)* 446.69 tok/s | `2048`: **1,033.7** / **`4096`: 1,048.88 tok/s** (avg **`1,042.03`**) | **`2048/16 f16`: 67.80 tok/s** (avg `63.87`, PR #76 比 **8.55×**) / **`4096/32 f16`: 50.73 tok/s** (avg `47.82`) | — | `2048 f16`: 52.88 MiB / `4096 f16`: **105.79 MiB** |
+| *(同条件 A/B 対照)* amatsubame Vulkan（PR #76・チャンク 256＋動的 `22/18`） *(注 1)* | 2 | *(PR #75 同等)* 446.69 tok/s | `256`: 702.58 / `768`: **905.01** (+58.6%) / `2048`: **1,173.16 tok/s** (avg `1,168.77`) | `64/64`: *(PR #75)* 63.02 / `1920/16 f16`: 53.37 / `2048/16 f16`: 7.93 *(CPU 移行)* | — | `64/64`: 5.58 MiB / `2048 f16`: 40.31 MiB |
 | *(同条件 A/B 対照)* amatsubame Vulkan（PR #75・`f32` KV・動的 `22/18`） *(注 1)* | 2 | **446.69 tok/s** peak (avg `429.51`, `143.3 ms`) *(GPU 1 1522 MHz)* | `256`: **744.43 tok/s** peak (avg `722.94`) / `2048`: OOM | **63.02 tok/s** peak (avg `62.62`, `15.87 ms/tok`；GPU 1 `7.41 ms`) | — | 5.58 MiB（GPU 0 `10.90 GiB` / GPU 1 `10.81 GiB`） |
 | *(同条件 A/B 対照)* amatsubame Vulkan（PR #74・`f32` KV） *(注 1)* | 2 | 428.40 tok/s (`149.4 ms`) | 701.25 tok/s (avg `666.95`, `365.1 ms`) | 62.10 tok/s (`16.10 ms/tok`；長文 `768/16 f16` Split-K `<0.06 ms/層`) | — | 5.58 MiB (`768/16 f16`: 19.12 MiB) |
 | *(同条件 A/B 対照)* amatsubame Vulkan（PR #73・`f32` KV） *(注 1)* | 2 | 424.81 tok/s (`150.7 ms`) | 520.67 tok/s (`491.7 ms`) | **66.80 tok/s** (avg `64.27`, `14.97 ms/tok`；PR #70 比 **+31.1%**) | 65.74 tok/s (`41.7 ms/verify`、`65.1%` 受諾) | 5.58 MiB |
@@ -34,10 +35,10 @@
 | **Unsloth `llama-bench` (CUDA)** | 1 | 182.88 tok/s (`353.5 ms`) | — | 53.84 tok/s | — | — |
 | **Unsloth `llama-bench` (CUDA)** | 2 | **1215.88 tok/s** (`52.9 ms`) | — | **94.39 tok/s** (`10.59 ms/tok`) | — | — |
 
-#### `llama.cpp` CUDA（2 枚）との現在位置（PR #76 時点）
+#### `llama.cpp` CUDA（2 枚）との現在位置（PR #77 時点）
 
-- *(注 1: PR #71〜#76 実測セッションでは実行中 `nvidia-smi` 上で GPU 0 が `2872 MHz` フルブーストする一方、WDDM GUI コンテキストを保持する GPU 1 が `1522 MHz` へクロック制限されていたため、同一マシン状態での PR #70〜#75 対照値と併記しています。PR #76 では 256 トークンチャンク Prefill＋`kickPendingWork()` によるマルチ GPU チャンクパイプライン並列により、従来 OOM していた `seq=2048` Prefill が **`1,173.16 tok/s`（2 回平均 `1,168.77 tok/s`）**、`seq=768` Prefill が `570.51 → 905.01 tok/s`（**+58.6%**）、`1920/16 f16` の Split-K Decode が **`53.37 tok/s`** へ到達しました。）*
-- **Prefill**: PR #74〜#76 の CoopMat 32×64×32 ＋動的 `22/18` ＋256 チャンクパイプライン並列により、GPU 1 `1522 MHz` 制約下でも `seq=256` **`744.43 tok/s`**・`seq=768` **`905.01 tok/s`**・**`seq=2048` `1,173.16 tok/s`**（フルブースト時 **1,500+ tok/s 圏**）。`llama-server` CUDA（`602.9 tok/s`）を大幅に上回り、`llama-bench` CUDA（`1215.9 tok/s`）に迫る水準です。
+- *(注 1: PR #71〜#77 実測セッションでは実行中 `nvidia-smi` 上で GPU 0 が `2872 MHz` フルブーストする一方、WDDM GUI コンテキストを保持する GPU 1 が `1522 MHz` へクロック制限されていたため、同一マシン状態での PR #70〜#76 対照値と併記しています。PR #77 では `seq > indexerBudget (2048)` の Lightning Indexer（増分グループプーリング＋並列スコア算出＋4 パス IEEE-754 Radix Top-K＋Bitonic Sort）とスパース Split-K FlashDecoding を 100% GPU 完結化し、`2048/16 f16` Decode が `7.93 → 67.80 tok/s`（**8.55× peak / 8.05× avg、100% ビット一致**）、`4096/32 f16` も Prefill **`1,048.88 tok/s`**・Decode **`50.73 tok/s`**（KV 計 `105.79 MiB`）を達成しました。）*
+- **Prefill**: PR #74〜#77 の CoopMat 32×64×32 ＋動的 `22/18` ＋256 チャンクパイプライン並列＋GPU スパース Attention により、GPU 1 `1522 MHz` 制約下でも `seq=256` **`744.4 tok/s`**・`seq=768` **`905.0 tok/s`**・`seq=2048` **`1,033.7〜1,173.2 tok/s`**・**`seq=4096` `1,048.9 tok/s`**（フルブースト時 **1,400〜1,500+ tok/s 圏**）。`llama-server` CUDA（`602.9 tok/s`）を大きく上回り、4K 長文でも速度低下せず維持します。
 - **通常 Decode**: 同一クロック条件のクリーン A/B で PR #70 `50.96` → PR #71 `57.70` → PR #72 `60.04` → **PR #73 `66.80 tok/s`（`14.97 ms/tok`、2 回平均 `64.27 tok/s`、`-4.65 ms/tok` / +31.1%）**。GPU 1 が省電力クロック `1522 MHz` の状態でも、従来のフルブースト時（PR #70 `64.00 tok/s`）を上回る速度へ到達しました。
 - **投機的デコード（MTP `draft=3`）**: 検証ステップ単価は PR #72 `42.90 ms/verify` → PR #73 **`41.66 ms/verify`（-2.9%）** へ短縮（受諾率が高い定常系列では `87.85+ tok/s`、`llama.cpp` CUDA 単発の 93% 圏）。
 - **計測条件の注記**:
@@ -66,7 +67,7 @@
 
 ## 2. PR 別パフォーマンス改善履歴
 
-### 2.1 Series B: 2× RTX 5060 Ti 16 GB マルチ GPU 最適化（PR #46〜#76）
+### 2.1 Series B: 2× RTX 5060 Ti 16 GB マルチ GPU 最適化（PR #46〜#77）
 
 | PR | 日付 | Prefill `seq=64` | Prefill `seq=256` | Decode `64/64` | Decode 同期回数 | 主な変更内容 | 学習ドキュメント |
 | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
@@ -88,7 +89,8 @@
 | PR #73 | 2026-12-23 | 424.81 *(GPU 1 1522 MHz・+11.0%)* | 520.67 *(GPU 1 1522 MHz)* | **66.80** (avg **`64.27`**、`14.97 ms/tok`；同条件 PR #72 比 **+11.3% peak / +7.6% avg**、PR #70 比 **+31.1% / -4.65 ms/tok**) | 2 waits (1+1)・GPU 1 `submits=1` | 4 ワープ並列×2 列先発行 `hc_up_sigmoid_mul_mean_q8_0_4warp`＋`scaledSilu` 融合（-81 ディスパッチ）・79 箇所 `hc_stream_inject_rmsnorm` 融合（-79 `rmsnorm`）・2 列 `linear_q8_0_vec1_2col_vec4`（`[260×8192]` -20〜28%）・256 スレッド Subgroup `rmsnorm` | [47-vulkan-decode-non-moe-fusion.md](learn/47-vulkan-decode-non-moe-fusion.md) |
 | PR #74 | 2026-12-23 | 428.40 *(GPU 1 1522 MHz)* | 701.25 (avg `666.95`、`365.1 ms`；同条件 PR #73 比 +34.7% peak / +28.1% avg) | 62.10 (`768/16 f16` Split-K 有効: `49.04`) | 2 waits (1+1)・GPU 1 `submits=1` | CoopMat 32×64×32 グループ化 MoE K-Quant（`moe_group_tiles_32` + `*_coopmat32` 全 4 形式・重みレジスタ再利用）・2 段階 Split-K FlashDecoding（`validKeyCount >= 512`・FP32/FP16 KV・Wave32 ゲート） | [48-vulkan-coopmat32-and-splitk-flashdecoding.md](learn/48-vulkan-coopmat32-and-splitk-flashdecoding.md) |
 | PR #75 | 2026-12-23 | **446.69** peak (avg `429.51`、`143.3 ms`) | **744.43** peak (avg **`722.94`**、`343.9 ms`；PR #74 比 +8.4% avg) | **63.02** peak (avg `62.62`、`15.87 ms/tok`；GPU 1 `7.41 ms`) | 2 waits (1+1)・GPU 1 `submits=1` | `Qwen4MemoryProfile`＋動的マルチ GPU 層ロードバランス（`20/20 → 22/18`・GPU 0 `10.90 GiB` / GPU 1 `10.81 GiB`・末尾 `lm_head`+`MTP` 考慮・異種/3 枚/iGPU 除外対応） | [49-multi-gpu-dynamic-layer-balancing.md](learn/49-multi-gpu-dynamic-layer-balancing.md) |
-| **PR #76** | 2026-12-23 | *(PR #75 同等)* | `256`: 702.58 / `768`: **905.01** (+58.6%) / **`2048`: 1,173.16** (avg **`1,168.77`**, OOM 解消) | `1920/16 f16`: **53.37** (Split-K GPU 常駐) | チャンク毎 `kickPendingWork` パイプライン並列 | 長文チャンク Prefill（`chunkSize = 256`・中間チャンク `skipOutputHead`＋マルチ GPU パイプライン重複・O(1) ピーク VRAM・MTP チャンクウォームアップ） | [50-chunked-prefill-and-multi-gpu-pipeline.md](learn/50-chunked-prefill-and-multi-gpu-pipeline.md) |
+| PR #76 | 2026-12-23 | *(PR #75 同等)* | `256`: 702.58 / `768`: **905.01** (+58.6%) / `2048`: **1,173.16** (avg `1,168.77`, OOM 解消) | `1920/16 f16`: 53.37 / `2048/16`: 7.93 | チャンク毎 `kickPendingWork` パイプライン並列 | 長文チャンク Prefill（`chunkSize = 256`・中間チャンク `skipOutputHead`＋マルチ GPU パイプライン重複・O(1) ピーク VRAM・MTP チャンクウォームアップ） | [50-chunked-prefill-and-multi-gpu-pipeline.md](learn/50-chunked-prefill-and-multi-gpu-pipeline.md) |
+| **PR #77** | 2026-12-23 | *(PR #75 同等)* | `2048`: 1,033.7 / **`4096`: 1,048.88** (avg **`1,042.03`**) | **`2048/16 f16`: 67.80** (avg `63.87`, **8.55×**) / **`4096/32 f16`: 50.73** (avg `47.82`) | **2 waits (1+1)・長文でも同期増ゼロ** | `DeviceSparseAttentionBackend`＋GPU 完結 Lightning Indexer（増分プーリング＋並列スコア＋4 パス IEEE-754 Radix Top-K＋Bitonic Sort）＋スパース Split-K FlashDecoding（FP32/FP16 KV） | [51-gpu-long-context-sparse-attention.md](learn/51-gpu-long-context-sparse-attention.md) |
 
 ### 2.2 Series A: RTX 4070 12 GB 単機ハイブリッド最適化（PR #25〜#30）
 

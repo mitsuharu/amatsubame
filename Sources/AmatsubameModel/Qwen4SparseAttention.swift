@@ -174,7 +174,16 @@ public struct Qwen4SparseAttention: Sendable {
     let projectedTotalKVLen = pastLen + seqLen
     let useDeviceDenseKV =
       (cache != nil) && (deviceKVBox != nil) && (cache!.seqLen == 0)
-      && (projectedTotalKVLen <= indexerBudget)
+      && (indexer == nil || projectedTotalKVLen <= indexerBudget)
+    let groupBudget = max(1, indexerBudget / max(1, indexerCompressRatio))
+    let useDeviceSparseKV: Bool =
+      !useDeviceDenseKV
+      && (cache != nil) && (deviceKVBox != nil) && (cache!.seqLen == 0)
+      && (indexer != nil)
+      && (backend is any DeviceSparseAttentionBackend)
+      && (indexerCompressRatio > 0)
+      && (groupBudget <= 1024)
+      && ((indexer?.numHeads ?? 0) * (indexer?.headDim ?? 0) <= 1024)
 
     // 1. Q+Gate, K, V 線形射影
     let qGateView = try backend.allocateTensor(
@@ -275,7 +284,8 @@ public struct Qwen4SparseAttention: Sendable {
         try deviceKVBox.appendIndexerK(
           layerIndex: layerIndex,
           kNormed: idxK,
-          rowDim: indexer.numKVHeads * indexer.headDim
+          rowDim: indexer.numKVHeads * indexer.headDim,
+          compressRatio: indexerCompressRatio
         )
       }
       cache!.sparseStats.denseQueries += seqLen
@@ -291,6 +301,70 @@ public struct Qwen4SparseAttention: Sendable {
         v: appended.vView,
         pastLen: pastLen,
         scale: scale,
+        output: outView
+      )
+      attn3DView = outView
+    } else if useDeviceSparseKV, let deviceKVBox, let indexer,
+      let sparseBackend = backend as? any DeviceSparseAttentionBackend
+    {
+      // 超長コンテキスト（totalKVLen > indexerBudget）GPU 完結スパース経路:
+      // KV・Indexer K・グループプーリング・Top-K 選択・スパース Split-K Attention をすべて VRAM 上で完結する。
+      let appended = try deviceKVBox.appendKV(
+        layerIndex: layerIndex,
+        kStep: kRotated,
+        vStep: vRawView,
+        numKVHeads: numKVHeads,
+        headDim: headDim
+      )
+      let idxK = try indexer.projectKOnlyOnDevice(hiddenStates: hiddenStates, backend: backend)
+      defer { backend.release(idxK.buffer) }
+      try deviceKVBox.appendIndexerK(
+        layerIndex: layerIndex,
+        kNormed: idxK,
+        rowDim: indexer.numKVHeads * indexer.headDim,
+        compressRatio: indexerCompressRatio
+      )
+      let idxQ = try indexer.projectQOnlyOnDevice(hiddenStates: hiddenStates, backend: backend)
+      defer { backend.release(idxQ.buffer) }
+
+      guard
+        let groupKView = try deviceKVBox.indexerGroupKView(
+          layerIndex: layerIndex,
+          numKVHeads: indexer.numKVHeads,
+          headDim: indexer.headDim
+        )
+      else {
+        throw ModelError.invalidCacheState("Missing GPU indexerGroupKView for sparse attention.")
+      }
+
+      for t in 0..<seqLen {
+        let validTokens = min(pastLen + t + 1, appended.totalLen)
+        if validTokens <= indexerBudget {
+          cache!.sparseStats.denseQueries += 1
+          cache!.sparseStats.totalCandidateKVTokens += validTokens
+          cache!.sparseStats.totalSelectedKVTokens += validTokens
+        } else {
+          let completeGroups = validTokens / indexerCompressRatio
+          let selectedTokens =
+            min(groupBudget, completeGroups) * indexerCompressRatio
+            + (validTokens - completeGroups * indexerCompressRatio)
+          cache!.sparseStats.sparseQueries += 1
+          cache!.sparseStats.totalCandidateKVTokens += validTokens
+          cache!.sparseStats.totalSelectedKVTokens += selectedTokens
+        }
+      }
+
+      let outView = try backend.allocateTensor(shape: qShape)
+      try sparseBackend.sparseCausalGQAAttention(
+        q: qRotated,
+        k: appended.kView,
+        v: appended.vView,
+        indexerQ: idxQ,
+        indexerGroupK: groupKView,
+        pastLen: pastLen,
+        scale: scale,
+        budget: indexerBudget,
+        compressRatio: indexerCompressRatio,
         output: outView
       )
       attn3DView = outView

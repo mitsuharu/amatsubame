@@ -1,0 +1,77 @@
+#version 450
+
+// Qwen4 Lightning Indexer の全因果完了グループに対するスコア計算カーネル。
+// Pass 2（indexer_select_groups）と分離することで、グループ数上限を撤廃（32K〜128K+ 対応）し、
+// 共有メモリを 4 KiB のみに抑えつつ全 SM へ並列展開する。
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer IdxQBuf {
+  float idxQ[];
+};
+layout(set = 0, binding = 1) readonly buffer GroupKBuf {
+  float groupK[];
+};
+layout(set = 0, binding = 2) writeonly buffer ScoresBuf {
+  float scores[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint pastLen;
+  uint totalKVLen;
+  uint maxCompleteGroups;
+  uint idxNumHeads;
+  uint idxNumKVHeads;
+  uint idxHeadDim;
+  uint compressRatio;
+  uint qOffset;
+  uint kOffset;
+} pc;
+
+shared float sQ[1024];
+
+void main() {
+  uint qIdx = gl_WorkGroupID.y;
+  if (qIdx >= pc.seqLen) {
+    return;
+  }
+
+  uint tid = gl_LocalInvocationID.x;
+  uint qRowDim = pc.idxNumHeads * pc.idxHeadDim;
+  uint qBase = pc.qOffset + qIdx * qRowDim;
+  for (uint i = tid; i < qRowDim; i += 128u) {
+    sQ[i] = idxQ[qBase + i];
+  }
+  barrier();
+
+  uint g = gl_WorkGroupID.x * 128u + tid;
+  if (g >= pc.maxCompleteGroups) {
+    return;
+  }
+
+  uint validTokens = min(pc.pastLen + qIdx + 1u, pc.totalKVLen);
+  uint causalCompleteGroups = validTokens / pc.compressRatio;
+  uint outIdx = qIdx * pc.maxCompleteGroups + g;
+  if (g >= causalCompleteGroups) {
+    scores[outIdx] = 0.0;
+    return;
+  }
+
+  uint kGroupStride = pc.idxNumKVHeads * pc.idxHeadDim;
+  uint kGroupBase = pc.kOffset + g * kGroupStride;
+  float invScale = 1.0 / (float(pc.idxNumHeads) * sqrt(float(pc.idxHeadDim)));
+  float headSum = 0.0;
+  for (uint h = 0u; h < pc.idxNumHeads; ++h) {
+    uint kvH = h % pc.idxNumKVHeads;
+    uint qOff = h * pc.idxHeadDim;
+    uint kOff = kGroupBase + kvH * pc.idxHeadDim;
+    float dotVal = 0.0;
+    for (uint d = 0u; d < pc.idxHeadDim; ++d) {
+      dotVal += sQ[qOff + d] * groupK[kOff + d];
+    }
+    if (dotVal > 0.0) {
+      headSum += dotVal;
+    }
+  }
+  scores[outIdx] = headSum * invScale;
+}
