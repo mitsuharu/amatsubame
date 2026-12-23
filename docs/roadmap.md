@@ -218,6 +218,18 @@ RTX 5060 Ti 16 GB × 2、Qwen4-35B-A3B-UD-Q4_K_M、FP32 KV。Unsloth Desktop 同
 
 > PR #70〜#77 の一連の最適化により、2× RTX 5060 Ti 環境で **短文 Decode（`66.8 tok/s`）・MTP 投機的デコード（`87.9 tok/s`）・長文 Prefill（`seq=2048`: `1,173 tok/s` / `seq=4096`: `1,049 tok/s`）・超長文スパース Decode（`2048+`: `67.8 tok/s` / `4096+`: `50.7 tok/s`）・動的マルチ GPU 均衡配置（`22/18`, VRAM 差 `0.09 GiB`）** の主要ボトルネックをすべて解消しました。今後は単 GPU 12 GB 環境の最適化および優先度 C（Apple Silicon `MetalBackend`・他モデル対応・ネイティブ FP4・マルチモーダル）へ移行します。
 
+#### 2× RTX 5060 Ti Vulkan 同士比較（`amatsubame` vs `llama.cpp` Vulkan b13559）からの高速化ロードマップ
+
+2026-12-23 にバックエンドを Vulkan 同士で揃えて実測比較した結果（[docs/performance.md](performance.md#10-windows--rtx-5060-ti-16-gbvulkan-同士の実機比較amatsubame-pr-89-vs-llamacpp-vulkan-b13559)）、**1× RTX 5060 Ti 16 GB Vulkan では `amatsubame` が全面勝利（`pp64` 5.08×・`pp256` 2.71×・`tg64` 1.11–1.16×）**、**2× RTX 5060 Ti Vulkan の Decode も `llama.cpp` Vulkan の 85〜91%（`d=2048` では 1.21× 上回り）** に達している一方、2× GPU の **Prefill（1.6〜1.9× 差）**・**4K 長文 Decode（74.5%）**・**22 GiB モデルロード時間（43〜54 s）** に明確な改善ポイントが特定されました。
+
+| 順序 | 最適化候補 | 背景・狙い（実測根拠） | 推奨モデル |
+|---|---|---|---|
+| **1** | **長文 Prefill チャンクサイズ動的拡大（`chunkSize = 256 → 512`）** | `llama.cpp` Vulkan の `-ub 512` に対し、現状の `chunkSize = 256` では 256 エキスパート×Top-8 で平均 8 行/エキスパート止まりとなり、`coopmat32` のタイルパディング損が大きい。空き VRAM が十分な 2× GPU 環境では `512`（16 行/エキスパート）へ動的拡大し、`pp256`〜`pp4096` の Tensor Core 稼働率を引き上げる | **Neon** |
+| **2** | **`VK_NV_cooperative_matrix2`（`NV_coopmat2v`）カーネル経路の追加** | `llama.cpp` Vulkan は RTX 5060 Ti で `NV_coopmat2v`（レジスタ内変換・SMEM 迂回・大タイル）を有効化して `pp2048 = 1,719 tok/s` を達成している。Capability 判定に `VK_NV_cooperative_matrix2` を追加し、MoE K-Quant / `Q8_0` Prefill GEMM の新経路を整備する（非対応 GPU は既存の CoopMat1 経路を自動選択） | **Neon** |
+| **3** | **モデルロードの大口径 Pinned Staging リング＋マルチ GPU 並列転送化** | 2× GPU 全常駐（22 GiB）のロードが現在 `43〜54 s`（実効 ~0.4 GB/s）かかっている主因はテンソル単位の逐次同期アップロード。64〜128 MiB Pinned Staging リング＋GPU 0 / GPU 1 並列非同期転送へ刷新し、ロード時間を数秒台（~10× 高速化）へ短縮する | **Neon** |
+| **4** | **4K+ 長文スパース Decode の Lightning Indexer / Top-K 最適化** | `d=2048` では `57.83` vs `47.97 tok/s` で勝っているが、`d=4096` で `48.75` vs `65.43 tok/s` へ低下。Indexer key の FP16 化・Radix Top-K のディスパッチ集約・スパース Split-K の読み出し最適化により 4K 以降の Decode 低下を抑える | **Neon** |
+| **5** | **Decode 残存 ~1.5 ms/tok 差の縮小（K-Quant MoE GEMV 強化＋非 MoE 細長行列）** | 2× GPU `tg64` で `61.3` vs `66.7–71.1 tok/s` の残り約 10〜15% 差を詰めるため、`Q5_K`/`Q4_K`/`IQ4_XS` MoE GEMV の `vec4` ロード・レジスタ展開強化、および Prefill 側 `linear_f32`（router gate 等）の FP16/バッチ融合を進める | **Neon** |
+
 #### 単 GPU 12 GB VRAM（ハイブリッドオフロード）向け最適化（PR #84 RTX 4070 実測からの課題）
 
 Ubuntu + RTX 4070 12 GB でのクリーン実測（[docs/performance.md](performance.md#12-ubuntu-linux--rtx-4070-12-gb-単機ハイブリッド最新-main-pr-84-時点)）では、`pp64`（`252.56 tok/s`・`llama.cpp` CUDA 比 **1.77×**）と `tg16`（`39.76 tok/s`・互角）で高い性能を確認できた一方、長文 Prefill（`pp256`: `181.2` vs `llama.cpp 461.1 tok/s`、`pp2048`: `177.4` vs `742.3 tok/s`）および `tg64`（`30.7–34.3` vs `39.6–40.0 tok/s`）に明確な伸びしろが見つかりました。
