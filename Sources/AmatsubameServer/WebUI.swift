@@ -435,6 +435,19 @@ public enum WebUI {
           gap: 6px;
           flex-wrap: wrap;
         }
+        .shortcut-select {
+          background: var(--bg);
+          color: var(--text);
+          border: 1px solid var(--border);
+          border-radius: 7px;
+          padding: 4px 8px;
+          font-size: 12px;
+          cursor: pointer;
+        }
+        .shortcut-select:focus {
+          outline: none;
+          border-color: var(--accent);
+        }
         .msg-actions {
           display: flex;
           gap: 6px;
@@ -992,7 +1005,9 @@ public enum WebUI {
           flex-wrap: wrap;
         }
         button.theme-choice.active,
-        button.theme-choice.active:hover:not(:disabled) {
+        button.theme-choice.active:hover:not(:disabled),
+        button.shortcut-choice.active,
+        button.shortcut-choice.active:hover:not(:disabled) {
           background: var(--accent);
           color: var(--accent-contrast);
           border-color: transparent;
@@ -1136,6 +1151,11 @@ public enum WebUI {
                 <span id="chatSavedBadge" class="tag" style="display:none;">保存済み</span>
               </div>
               <div class="chat-toolbar-actions">
+                <select id="sendShortcutSelect" class="shortcut-select" title="チャット送信ショートカット">
+                  <option value="ctrl_enter">送信: Ctrl+Enter</option>
+                  <option value="shift_enter">送信: Shift+Enter</option>
+                  <option value="enter">送信: Enter</option>
+                </select>
                 <button id="renameSessionBtn" class="sm" type="button" disabled>タイトル編集</button>
                 <button id="regenerateBtn" class="sm" type="button" disabled>再生成</button>
                 <button id="exportMdBtn" class="sm" type="button" disabled>Markdown 出力</button>
@@ -1585,6 +1605,14 @@ public enum WebUI {
                       <button class="theme-choice" data-theme-choice="light" type="button">☀ ライト</button>
                       <button class="theme-choice" data-theme-choice="dark" type="button">☾ ダーク</button>
                       <button class="theme-choice" data-theme-choice="system" type="button">システム設定に従う</button>
+                    </div>
+                  </div>
+                  <div>
+                    <div class="section-title" style="margin-bottom:6px;">チャット送信ショートカット</div>
+                    <div class="theme-choice-row">
+                      <button class="shortcut-choice" data-shortcut-choice="ctrl_enter" type="button">Ctrl+Enter</button>
+                      <button class="shortcut-choice" data-shortcut-choice="shift_enter" type="button">Shift+Enter</button>
+                      <button class="shortcut-choice" data-shortcut-choice="enter" type="button">Enter（Shift+Enter で改行）</button>
                     </div>
                   </div>
                   <div class="field">
@@ -2221,6 +2249,9 @@ public enum WebUI {
             if (el("updateChannelSelect")) {
               el("updateChannelSelect").value = s.update_channel || "stable";
             }
+            if (s.send_shortcut) {
+              applySendShortcut(s.send_shortcut, false);
+            }
 
             if (s.engine) {
               el("engBackend").value = s.engine.backend || "auto";
@@ -2281,6 +2312,7 @@ public enum WebUI {
             },
             last_loaded_model_path: currentSession ? currentSession.loaded_model_path : null,
             update_channel: (el("updateChannelSelect") && el("updateChannelSelect").value) || (currentSettings && currentSettings.update_channel) || "stable",
+            send_shortcut: sendShortcutMode,
           };
         }
 
@@ -2874,8 +2906,73 @@ public enum WebUI {
           sendChat(val);
         });
 
+        let sendShortcutMode = "ctrl_enter";
+
+        function normalizeSendShortcut(mode) {
+          return (mode === "shift_enter" || mode === "enter" || mode === "ctrl_enter")
+            ? mode
+            : "ctrl_enter";
+        }
+
+        function applySendShortcut(mode, persist) {
+          sendShortcutMode = normalizeSendShortcut(mode);
+          const sel = el("sendShortcutSelect");
+          if (sel) sel.value = sendShortcutMode;
+          document.querySelectorAll(".shortcut-choice").forEach((b) => {
+            b.classList.toggle("active", b.dataset.shortcutChoice === sendShortcutMode);
+          });
+          const promptEl = el("prompt");
+          if (promptEl) {
+            if (sendShortcutMode === "shift_enter") {
+              promptEl.placeholder = "メッセージを入力（Shift+Enter で送信 / Enter で改行）";
+            } else if (sendShortcutMode === "enter") {
+              promptEl.placeholder = "メッセージを入力（Enter で送信 / Shift+Enter で改行）";
+            } else {
+              promptEl.placeholder = "メッセージを入力（Ctrl+Enter / Cmd+Enter で送信）";
+            }
+          }
+          try { localStorage.setItem("amatsubame-send-shortcut", sendShortcutMode); } catch (_) {}
+          if (persist && currentSettings) {
+            saveSettings(false);
+          }
+        }
+
+        (function initSendShortcut() {
+          let saved = null;
+          try { saved = localStorage.getItem("amatsubame-send-shortcut"); } catch (_) {}
+          applySendShortcut(saved || "ctrl_enter", false);
+        })();
+
+        el("sendShortcutSelect").addEventListener("change", (e) => {
+          applySendShortcut(e.target.value, true);
+          const label =
+            sendShortcutMode === "shift_enter" ? "Shift+Enter"
+            : sendShortcutMode === "enter" ? "Enter"
+            : "Ctrl+Enter";
+          showToast(`送信ショートカットを ${label} に変更しました`);
+        });
+
+        document.querySelectorAll(".shortcut-choice").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            applySendShortcut(btn.dataset.shortcutChoice, true);
+            const label =
+              sendShortcutMode === "shift_enter" ? "Shift+Enter"
+              : sendShortcutMode === "enter" ? "Enter"
+              : "Ctrl+Enter";
+            showToast(`送信ショートカットを ${label} に変更しました`);
+          });
+        });
+
         el("prompt").addEventListener("keydown", (e) => {
-          if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          if (e.isComposing || e.keyCode === 229) return;
+          if (e.key !== "Enter") return;
+          const shouldSubmit =
+            sendShortcutMode === "shift_enter"
+              ? (e.shiftKey || e.ctrlKey || e.metaKey)
+              : sendShortcutMode === "enter"
+                ? (!e.shiftKey && !e.altKey)
+                : (e.ctrlKey || e.metaKey);
+          if (shouldSubmit) {
             e.preventDefault();
             el("chatForm").requestSubmit();
           }

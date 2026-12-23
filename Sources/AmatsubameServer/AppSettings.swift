@@ -106,6 +106,13 @@ public enum UpdateChannel: String, Sendable, Codable, Equatable, CaseIterable {
   }
 }
 
+// チャット入力欄の送信ショートカット設定。
+public enum ChatSendShortcut: String, Sendable, Codable, Equatable, CaseIterable {
+  case ctrlEnter = "ctrl_enter"
+  case shiftEnter = "shift_enter"
+  case enter = "enter"
+}
+
 // ~/.amatsubame/config.json に永続化するアプリ全体設定。
 public struct AppSettings: Sendable, Codable, Equatable {
   public var modelsDirs: [String]
@@ -114,6 +121,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
   public var sampling: DefaultSamplingSettings
   public var lastLoadedModelPath: String?
   public var updateChannel: UpdateChannel
+  public var sendShortcut: ChatSendShortcut
 
   enum CodingKeys: String, CodingKey {
     case modelsDirs = "models_dirs"
@@ -122,6 +130,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
     case sampling
     case lastLoadedModelPath = "last_loaded_model_path"
     case updateChannel = "update_channel"
+    case sendShortcut = "send_shortcut"
   }
 
   public init(
@@ -130,7 +139,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
     engine: EngineLoadSettings = EngineLoadSettings(),
     sampling: DefaultSamplingSettings = DefaultSamplingSettings(),
     lastLoadedModelPath: String? = nil,
-    updateChannel: UpdateChannel = .stable
+    updateChannel: UpdateChannel = .stable,
+    sendShortcut: ChatSendShortcut = .ctrlEnter
   ) {
     let cleaned = Self.deduplicatePaths(modelsDirs)
     let fallbackDir = Self.defaultUserModelsDir()
@@ -144,6 +154,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
     self.sampling = sampling
     self.lastLoadedModelPath = lastLoadedModelPath
     self.updateChannel = updateChannel
+    self.sendShortcut = sendShortcut
   }
 
   public init(from decoder: Decoder) throws {
@@ -170,6 +181,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
       String.self, forKey: .lastLoadedModelPath)
     self.updateChannel =
       try container.decodeIfPresent(UpdateChannel.self, forKey: .updateChannel) ?? .stable
+    self.sendShortcut =
+      try container.decodeIfPresent(ChatSendShortcut.self, forKey: .sendShortcut) ?? .ctrlEnter
   }
 
   public static func defaultConfigURL() -> URL {

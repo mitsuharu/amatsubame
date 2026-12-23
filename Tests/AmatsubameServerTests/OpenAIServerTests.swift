@@ -1145,10 +1145,15 @@ struct OpenAIServerTests {
     #expect(UpdateChannel(parsing: "nightly") == .nightly)
     #expect(UpdateChannel(parsing: "unknown") == nil)
 
-    // 旧形式の config.json（update_channel なし）が既定値 .stable でデコードできることを検証する。
+    // 旧形式の config.json（update_channel / send_shortcut なし）が既定値でデコードできることを検証する。
     let legacyJSON = Data(#"{"models_dirs":["/tmp/models"],"download_dir":"/tmp/models"}"#.utf8)
     let legacyDecoded = try JSONDecoder().decode(AppSettings.self, from: legacyJSON)
     #expect(legacyDecoded.updateChannel == .stable)
+    #expect(legacyDecoded.sendShortcut == .ctrlEnter)
+
+    let shortcutJSON = Data(#"{"send_shortcut":"shift_enter"}"#.utf8)
+    let shortcutDecoded = try JSONDecoder().decode(AppSettings.self, from: shortcutJSON)
+    #expect(shortcutDecoded.sendShortcut == .shiftEnter)
 
     let transport = MockUpdateTransport()
     let updater = AppUpdateManager(transport: transport)
@@ -1424,9 +1429,11 @@ struct OpenAIServerTests {
     let (missingHead, _) = invoke(HTTPRequest(method: "GET", path: "/api/sessions/sess-demo-01"))
     #expect(missingHead.contains("404 Not Found"))
 
-    // 8. Studio HTML にセッション管理・Markdown 出力・再生成 UI 要素が含まれること
+    // 8. Studio HTML にセッション管理・Markdown 出力・再生成・送信ショートカット UI 要素が含まれること
     #expect(WebUI.indexHTML.contains("id=\"sessionList\""))
     #expect(WebUI.indexHTML.contains("id=\"exportMdBtn\""))
     #expect(WebUI.indexHTML.contains("id=\"regenerateBtn\""))
+    #expect(WebUI.indexHTML.contains("id=\"sendShortcutSelect\""))
+    #expect(WebUI.indexHTML.contains("data-shortcut-choice=\"shift_enter\""))
   }
 }
