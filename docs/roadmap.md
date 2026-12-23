@@ -90,7 +90,7 @@
 
 ---
 
-## Phase 6: DeepSeek ハーネス対応・Studio アプリ UI・マルチ GPU 徹底高速化（完了・`v0.1.2`）
+## Phase 6: DeepSeek ハーネス対応・Studio アプリ UI・簡単導入（完了・`v0.1.0`〜`v0.1.1`）
 
 > 既存 CLI（`inspect` / `run` / `bench` / `serve`）および他 PC から OpenAI 互換プロトコルで接続できるローカルサーバー機能（`--host 0.0.0.0` 等）はそのまま維持します。
 
@@ -107,6 +107,13 @@
 | **PR #45〜#47** | 完了 | **マルチ GPU モニタリング & MoE 層自動分散配置** | `nvidia-smi` / Vulkan UUID 照合、GPU 別負荷＋CPU フォールバック率可視化、Studio GPU 選択 UI、`GPUPlacement` による副 GPU への MoE 自動分散と RTX 5060 Ti × 2 実測 | `33-multi-gpu-placement.md` | **Neon** |
 | **PR #48〜#49** | 完了 | **Windows 自己更新の安全化（`amatsubame.commit`・ロールバック再起動）** | `GIT_CONFIG_*` 保護、`amatsubame.commit` による稼働バイナリ追跡、`Scripts/windows-self-update.ps1` / `windows-replace.ps1` による一時配置・停止・置換・再起動・自動復旧 | — | 標準/軽量 |
 | **PR #50〜#55** | 完了 | **アップデートチャネル（`stable`/`nightly`）・CLI `--gpus`・`v0.1.1`・マルチ GPU 設計書** | `stable`/`nightly` チャネル切替、`--gpus` 指定、`v0.1.1` リリース、`docs/design/multi-gpu-pipeline-and-mul-mat-id.md`、ドキュメント専用 PR の CI 除外 | — | 標準/軽量 |
+
+---
+
+## Phase 7: マルチ GPU 徹底高速化・超長文 GPU Sparse Attention・Prompt Caching（完了・`v0.1.2`）
+
+| PR | 状態 | タイトル / 目的 | 主な成果物 | 学習教材 (`docs/learn/`) | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
 | **PR #56〜#58** | 完了 | **マルチ GPU 連続層分割・GPU 完結 `mul_mat_id`（Step 1〜3）** | GPU 別同期・転送計測、連続層分割と KV/GDN 所有権、全 7 形式の GPU 完結間接 MoE（Decode `26.36 -> 44.30 tok/s`、同期 `84 -> 7 waits`） | `34-gpu-profile.md`, `35-gpu-stages.md`, `36-indirect-moe.md` | **Neon** |
 | **PR #59〜#61** | 完了 | **GPU `expandStreams`/PLE・5 形式 `dp4a`・GDN128 レジスタ化・カーネル融合・`VK_KHR_push_descriptor`** | Decode 同期 `7 -> 2 waits`、5 形式 `dp4a` + 融合 Gate/Up/SiLU、GDN128 4-warp×32-col レジスタ化、融合 4 カーネル＋`kickPendingWork()`（2× RTX 5060 Ti で Prefill `220.4 tok/s` / Decode `59.2 tok/s`・定常 `63.5 tok/s`） | `37-dp4a-and-fused-moe.md`, `38-vulkan-overhead-and-kernel-fusion.md` | **Neon** |
 | **PR #63〜#77** | 完了 | **Vulkan 徹底高速化シリーズ（CoopMat・Decode 融合・動的 22/18・256 チャンク・超長文 GPU Sparse Attention）** | 4 行 / 32×64×32 CoopMat MoE、`Q8_1` 直接出力 MoE、HC/RMSNorm 融合、Split-K FlashDecoding、動的マルチ GPU 層均衡配置（`22/18`）、256 チャンクパイプライン並列、4 パス IEEE-754 Radix Top-K GPU 完結長文 Sparse Attention（2× RTX 5060 Ti で Prefill `1,173 tok/s @ 2K` / `1,049 tok/s @ 4K`・Decode `66.8 tok/s`・MTP `87.9 tok/s`・超長文 Decode `67.8 tok/s` [8.55×]） | `39`〜`51`（[docs/performance.md](performance.md)） | **Neon** |
@@ -114,7 +121,7 @@
 
 ---
 
-## Phase 7+: 今後の改修プラン・優先度付きアイデア集
+## Phase 8+: アプリ体験・UI・配布改善・マルチモーダル（次期開発プラン）
 
 次の開発サイクルで効果が高い順に整理した改修候補です。
 
@@ -134,7 +141,7 @@ Windows 実機検証および PR #39〜#49 のコードレビューで洗い出�
 - **実装済み（ソースビルド方式）**: `~/.amatsubame/config.json`（`update_channel`）および `install.json` へのチャネル永続化、Studio「設定」タブでの `Stable` / `Nightly` 切替 UI、`amatsubame update --channel stable|nightly [--ref vX.Y.Z]`、`Scripts/install.sh` / `Scripts/install.ps1` / `Scripts/windows-self-update.ps1` のチャネル対応（`stable` = 安定版 SemVer タグの detached HEAD チェックアウト、`nightly` = `origin/main` 追従、Windows ロールバック共通利用）。
 - **今後の拡張（中期）**: GitHub Actions で生成する Linux / Windows プリビルドバイナリ（`.tar.gz` / `.zip` + SHA-256）を `stable` チャネルで直接差し替えられるようにし、Swift 未導入環境でも更新可能にする。
 
-#### その他の優先度 A 項目（次期 Phase 7: アプリ体験・UI・配布改善）
+#### その他の優先度 A 項目（次期 Phase 8: アプリ体験・UI・配布改善・マルチモーダル）
 1. **プレフィックス KV / SSM キャッシュ再利用（Prompt Caching）** — **完了（PR #78）**: `Qwen4PromptCache`（単一 VRAM ライブキャッシュ + `systemBoundary` pinned / `preGenerationBoundary` / 512 トークン間隔のホスト RAM チェックポイント復元）、`Qwen4ChatEngine` の 256 チャンク Prefill / Greedy 4B argmax 化、OpenAI `usage.prompt_tokens_details.cached_tokens` および `/api/metrics` `prompt_cache` 連携を実装。2× RTX 5060 Ti 実機（2,200+ tok `f16` KV）で TTFT を **`3,344 ms → 296–313 ms`（9.7〜11.3× 高速化、コールド出力と 100% 一致）** へ短縮（[52-prompt-prefix-caching.md](learn/52-prompt-prefix-caching.md)）。
 2. **会話セッション保存 & エクスポート（Studio UI）**: `~/.amatsubame/sessions/` への会話履歴永続化・サイドバー切替・タイトル編集・Markdown エクスポート・直前応答の再生成ボタン（1 PR で完結、UI スクリーンショット付き）。
 3. **Studio「モデル管理・DL」タブの探索フォルダ設定導線改善 + `amatsubame uninstall` 整備（標準/軽量）**: 「モデル管理・DL」タブ上での探索ディレクトリ表示・編集導線改善、`README.md` へのアンインストール手順明記、`amatsubame uninstall` コマンド追加。
