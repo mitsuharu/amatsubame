@@ -48,6 +48,18 @@ public struct ChatMessage: Sendable, Hashable, Codable {
   public let toolCalls: [ChatToolCall]?
   public let toolCallId: String?
   public let name: String?
+  // ユーザーメッセージに添付された各画像が占める <|image_pad|> トークン数（マージ後）。
+  public let imageTokenCounts: [Int]
+
+  enum CodingKeys: String, CodingKey {
+    case role
+    case content
+    case reasoningContent
+    case toolCalls
+    case toolCallId
+    case name
+    case imageTokenCounts
+  }
 
   public init(
     role: ChatRole,
@@ -55,7 +67,8 @@ public struct ChatMessage: Sendable, Hashable, Codable {
     reasoningContent: String? = nil,
     toolCalls: [ChatToolCall]? = nil,
     toolCallId: String? = nil,
-    name: String? = nil
+    name: String? = nil,
+    imageTokenCounts: [Int] = []
   ) {
     self.role = role
     self.content = content
@@ -63,6 +76,18 @@ public struct ChatMessage: Sendable, Hashable, Codable {
     self.toolCalls = toolCalls
     self.toolCallId = toolCallId
     self.name = name
+    self.imageTokenCounts = imageTokenCounts
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.role = try c.decode(ChatRole.self, forKey: .role)
+    self.content = try c.decode(String.self, forKey: .content)
+    self.reasoningContent = try c.decodeIfPresent(String.self, forKey: .reasoningContent)
+    self.toolCalls = try c.decodeIfPresent([ChatToolCall].self, forKey: .toolCalls)
+    self.toolCallId = try c.decodeIfPresent(String.self, forKey: .toolCallId)
+    self.name = try c.decodeIfPresent(String.self, forKey: .name)
+    self.imageTokenCounts = try c.decodeIfPresent([Int].self, forKey: .imageTokenCounts) ?? []
   }
 }
 
@@ -72,11 +97,13 @@ public struct EncodeSegment: Sendable, Hashable {
   public let text: String
   public let allowSpecial: Bool
   public let tag: String
+  public let repeatCount: Int
 
-  public init(text: String, allowSpecial: Bool, tag: String = "") {
+  public init(text: String, allowSpecial: Bool, tag: String = "", repeatCount: Int = 1) {
     self.text = text
     self.allowSpecial = allowSpecial
     self.tag = tag
+    self.repeatCount = max(1, repeatCount)
   }
 }
 
@@ -96,6 +123,9 @@ public struct Qwen4ChatEncoder: Sendable {
   public static let imEnd = "<|im_end|>"
   public static let thinkOpen = "<think>"
   public static let thinkClose = "</think>"
+  public static let visionStart = "<|vision_start|>"
+  public static let visionEnd = "<|vision_end|>"
+  public static let imagePad = "<|image_pad|>"
 
   public init() {}
 
@@ -168,7 +198,13 @@ public struct Qwen4ChatEncoder: Sendable {
       case .system, .developer:
         appendTurn(to: &segments, role: "system", content: message.content, tag: "system")
       case .user:
-        appendTurn(to: &segments, role: "user", content: message.content, tag: "user")
+        appendTurn(
+          to: &segments,
+          role: "user",
+          content: message.content,
+          imageTokenCounts: message.imageTokenCounts,
+          tag: "user"
+        )
       case .tool:
         // 公式 Qwen4 chat_template では tool 応答末尾に改行を入れて <|im_end|> で閉じる。
         appendToolTurn(to: &segments, content: message.content)
@@ -202,11 +238,19 @@ public struct Qwen4ChatEncoder: Sendable {
     public let tokens: [Int]
     public let systemBoundary: Int?
     public let preGenerationBoundary: Int?
+    // 各画像の <|image_pad|> 連続トークン範囲（入力列インデックス基準）。
+    public let visionPadRanges: [Range<Int>]
 
-    public init(tokens: [Int], systemBoundary: Int? = nil, preGenerationBoundary: Int? = nil) {
+    public init(
+      tokens: [Int],
+      systemBoundary: Int? = nil,
+      preGenerationBoundary: Int? = nil,
+      visionPadRanges: [Range<Int>] = []
+    ) {
       self.tokens = tokens
       self.systemBoundary = systemBoundary
       self.preGenerationBoundary = preGenerationBoundary
+      self.visionPadRanges = visionPadRanges
     }
   }
 
@@ -253,16 +297,27 @@ public struct Qwen4ChatEncoder: Sendable {
     var systemBoundary: Int? = nil
     var sawInitialSystem = false
     var preGenBoundary: Int? = nil
+    var visionPadRanges: [Range<Int>] = []
     for segment in segments {
       if sawInitialSystem && systemBoundary == nil && segment.tag != "system" {
         systemBoundary = ids.count
       }
-      ids.append(
-        contentsOf: tokenizer.tokenizeSegment(
-          segment.text,
-          allowSpecial: segment.allowSpecial
-        )
+      let segStart = ids.count
+      let segTokens = tokenizer.tokenizeSegment(
+        segment.text,
+        allowSpecial: segment.allowSpecial
       )
+      if segment.repeatCount == 1 {
+        ids.append(contentsOf: segTokens)
+      } else {
+        ids.reserveCapacity(ids.count + segTokens.count * segment.repeatCount)
+        for _ in 0..<segment.repeatCount {
+          ids.append(contentsOf: segTokens)
+        }
+      }
+      if segment.tag == "vision_pad" {
+        visionPadRanges.append(segStart..<ids.count)
+      }
       if segment.tag == "system" && systemBoundary == nil {
         sawInitialSystem = true
       } else if segment.tag == "gen" && preGenBoundary == nil {
@@ -280,7 +335,8 @@ public struct Qwen4ChatEncoder: Sendable {
     return RenderedPromptTokens(
       tokens: ids,
       systemBoundary: systemBoundary,
-      preGenerationBoundary: preGenBoundary
+      preGenerationBoundary: preGenBoundary,
+      visionPadRanges: visionPadRanges
     )
   }
 
@@ -300,7 +356,9 @@ public struct Qwen4ChatEncoder: Sendable {
       reasoningEffort: reasoningEffort,
       preserveThinking: preserveThinking
     )
-    return segments.map(\.text).joined()
+    return segments.map {
+      $0.repeatCount == 1 ? $0.text : String(repeating: $0.text, count: $0.repeatCount)
+    }.joined()
   }
 
   // アシスタント生成文字列から <think>...</think> と本文を分離する。
@@ -496,11 +554,24 @@ public struct Qwen4ChatEncoder: Sendable {
     to segments: inout [EncodeSegment],
     role: String,
     content: String,
+    imageTokenCounts: [Int] = [],
     tag: String
   ) {
     segments.append(
       EncodeSegment(text: "\(Self.imStart)\(role)\n", allowSpecial: true, tag: tag)
     )
+    for tokenCount in imageTokenCounts where tokenCount > 0 {
+      segments.append(EncodeSegment(text: Self.visionStart, allowSpecial: true, tag: "vision"))
+      segments.append(
+        EncodeSegment(
+          text: Self.imagePad,
+          allowSpecial: true,
+          tag: "vision_pad",
+          repeatCount: tokenCount
+        )
+      )
+      segments.append(EncodeSegment(text: Self.visionEnd, allowSpecial: true, tag: "vision"))
+    }
     if !content.isEmpty {
       segments.append(EncodeSegment(text: content, allowSpecial: false, tag: tag))
     }

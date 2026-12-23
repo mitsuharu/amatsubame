@@ -62,10 +62,31 @@ public struct ResponsesTool: Sendable, Codable, Equatable {
 public struct ResponsesInputContentPart: Sendable, Codable, Equatable {
   public let type: String?
   public let text: String?
+  public let imageURL: String?
 
-  public init(type: String? = "input_text", text: String? = nil) {
+  enum CodingKeys: String, CodingKey {
+    case type
+    case text
+    case imageURL = "image_url"
+  }
+
+  public init(type: String? = "input_text", text: String? = nil, imageURL: String? = nil) {
     self.type = type
     self.text = text
+    self.imageURL = imageURL
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    self.type = try container.decodeIfPresent(String.self, forKey: .type)
+    self.text = try container.decodeIfPresent(String.self, forKey: .text)
+    if let s = try? container.decodeIfPresent(String.self, forKey: .imageURL) {
+      self.imageURL = s
+    } else if let obj = try? container.decodeIfPresent([String: String].self, forKey: .imageURL) {
+      self.imageURL = obj["url"]
+    } else {
+      self.imageURL = nil
+    }
   }
 }
 
@@ -73,6 +94,7 @@ public struct ResponsesInputItem: Sendable, Codable, Equatable {
   public let type: String?
   public let role: String?
   public let content: String?
+  public let imageURLs: [String]
   public let id: String?
   public let callId: String?
   public let name: String?
@@ -94,6 +116,7 @@ public struct ResponsesInputItem: Sendable, Codable, Equatable {
     type: String? = nil,
     role: String? = nil,
     content: String? = nil,
+    imageURLs: [String] = [],
     id: String? = nil,
     callId: String? = nil,
     name: String? = nil,
@@ -103,6 +126,7 @@ public struct ResponsesInputItem: Sendable, Codable, Equatable {
     self.type = type
     self.role = role
     self.content = content
+    self.imageURLs = imageURLs
     self.id = id
     self.callId = callId
     self.name = name
@@ -119,26 +143,31 @@ public struct ResponsesInputItem: Sendable, Codable, Equatable {
     self.name = try container.decodeIfPresent(String.self, forKey: .name)
     self.arguments = try container.decodeIfPresent(String.self, forKey: .arguments)
 
+    var imgs: [String] = []
     if !container.contains(.content) || (try? container.decodeNil(forKey: .content)) == true {
       self.content = nil
     } else if let str = try? container.decode(String.self, forKey: .content) {
       self.content = str
     } else if let parts = try? container.decode([ResponsesInputContentPart].self, forKey: .content)
     {
-      self.content = parts.compactMap { part in
+      var texts: [String] = []
+      for part in parts {
         let kind = part.type ?? "input_text"
         if kind == "input_text" || kind == "output_text" || kind == "text"
           || kind == "summary_text" || kind == "reasoning_text"
         {
-          return part.text
+          if let t = part.text { texts.append(t) }
+        } else if kind == "input_image" || kind == "image_url" {
+          if let u = part.imageURL, !u.isEmpty { imgs.append(u) }
         }
-        return nil
-      }.joined()
+      }
+      self.content = texts.joined()
     } else if let val = try? container.decode(JSONValue.self, forKey: .content) {
       self.content = val.compactJSONString()
     } else {
       self.content = nil
     }
+    self.imageURLs = imgs
 
     if !container.contains(.output) || (try? container.decodeNil(forKey: .output)) == true {
       self.output = nil
@@ -748,7 +777,8 @@ public enum ResponsesRequestConverter {
               OpenAIChatMessage(
                 role: normalizedRole,
                 content: item.content ?? "",
-                reasoningContent: reasoning
+                reasoningContent: reasoning,
+                imageURLs: item.imageURLs
               )
             )
           default:

@@ -48,8 +48,9 @@ Studio の「エンジン・API」で計算バックエンドを `auto` また�
   - RTX 4070（12 GB VRAM）+ Ryzen 7 5700X（64 GB RAM）での `Qwen4-35B-A3B-UD-Q4_K_M` 実測: **`pp64 = 152.79 tok/s`**、**`tg16 = 37.1〜38.5 tok/s`**（単発ピーク `45.0 tok/s`）。
 - **Qwen4 固有構造へのネイティブ対応**:
   - 4 ストリーム Hyper-Connections（`hc_count=4`）、Hybrid Attention 40 層（GatedDeltaNet 30 層 + Qwen Sparse Attention 10 層）、256 エキスパート MoE（Top-8 + Shared Expert）、Engram / PLE ゼロ VRAM オフロード、MTP 投機的デコード、GGUF v3（`Q8_0` / `Q4_K` / `Q5_K` / `Q6_K` / `IQ4_NL` / `IQ4_XS`）＆ Safetensors 対応。
-- **OpenAI 互換 API & エージェントハーネス対応（Codex CLI / `dsh` / OpenCode 等）**:
-  - `/v1/models`、`/v1/chat/completions`（SSE ストリーミング・`reasoning_content`・OpenAI `tools` / `tool_calls` / `role: "tool"` / `tool_call_id` 順序整列・マルチターン履歴再生）、**`/v1/responses`（OpenAI Responses API・名前付き SSE・`function_call` / `function_call_output`・`previous_response_id` 連鎖・`GET/DELETE /v1/responses/{id}`）**、`GET /api/harness/configs`、`amatsubame harness-config`。
+- **OpenAI 互換 API & マルチモーダル・エージェントハーネス対応（Codex CLI / `dsh` / OpenCode 等）**:
+  - `/v1/models`、`/v1/chat/completions`（SSE ストリーミング・`reasoning_content`・**`image_url` マルチモーダル入力**・OpenAI `tools` / `tool_calls` / `role: "tool"` / `tool_call_id` 順序整列・マルチターン履歴再生）、**`/v1/responses`（OpenAI Responses API・名前付き SSE・`input_image`・`function_call` / `function_call_output`・`previous_response_id` 連鎖・`GET/DELETE /v1/responses/{id}`）**、`GET /api/harness/configs`、`amatsubame harness-config`。
+  - **Qwen4 マルチモーダル（Vision）対応**: 同梱または近傍の `mmproj-*.gguf` を自動検出（`--mmproj` で明示指定可）し、純 Swift 画像デコーダ（PNG / JPEG / BMP / PPM）と 27 層 ViT Vision Encoder で画像認識推論を実行。Studio チャットのドラッグ＆ドロップ・ファイル添付・ペースト、および `amatsubame run <model> --image <img.png> --prompt "..."` に対応。
 - **Studio Web アプリ & ワンコマンド導入**:
   - `amatsubame app` で待機起動＋ブラウザ自動起動。`Scripts/install.sh`（Linux/macOS）および `Scripts/install.ps1`（Windows）で CLI とデスクトップランチャーを一括導入可能。
 

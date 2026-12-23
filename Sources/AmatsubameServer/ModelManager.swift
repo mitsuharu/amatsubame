@@ -62,6 +62,7 @@ public struct ModelLoadRequest: Sendable, Codable, Equatable {
   public let path: String
   public let modelName: String?
   public let plePath: String?
+  public let mmprojPath: String?
   public let configPath: String?
   public let engine: EngineLoadSettings?
 
@@ -69,6 +70,7 @@ public struct ModelLoadRequest: Sendable, Codable, Equatable {
     case path
     case modelName = "model_name"
     case plePath = "ple_path"
+    case mmprojPath = "mmproj_path"
     case configPath = "config_path"
     case engine
   }
@@ -77,12 +79,14 @@ public struct ModelLoadRequest: Sendable, Codable, Equatable {
     path: String,
     modelName: String? = nil,
     plePath: String? = nil,
+    mmprojPath: String? = nil,
     configPath: String? = nil,
     engine: EngineLoadSettings? = nil
   ) {
     self.path = path
     self.modelName = modelName
     self.plePath = plePath
+    self.mmprojPath = mmprojPath
     self.configPath = configPath
     self.engine = engine
   }
@@ -93,6 +97,7 @@ public struct ModelSessionState: Sendable, Codable, Equatable {
   public let loadedModelId: String?
   public let loadedModelPath: String?
   public let backend: String
+  public let supportsVision: Bool
   public let loadingMessage: String?
   public let lastError: String?
   public let activeSettings: EngineLoadSettings
@@ -105,6 +110,7 @@ public struct ModelSessionState: Sendable, Codable, Equatable {
     case loadedModelId = "loaded_model_id"
     case loadedModelPath = "loaded_model_path"
     case backend
+    case supportsVision = "supports_vision"
     case loadingMessage = "loading_message"
     case lastError = "last_error"
     case activeSettings = "active_settings"
@@ -118,6 +124,7 @@ public struct ModelSessionState: Sendable, Codable, Equatable {
     loadedModelId: String?,
     loadedModelPath: String?,
     backend: String,
+    supportsVision: Bool = false,
     loadingMessage: String?,
     lastError: String?,
     activeSettings: EngineLoadSettings,
@@ -129,6 +136,7 @@ public struct ModelSessionState: Sendable, Codable, Equatable {
     self.loadedModelId = loadedModelId
     self.loadedModelPath = loadedModelPath
     self.backend = backend
+    self.supportsVision = supportsVision
     self.loadingMessage = loadingMessage
     self.lastError = lastError
     self.activeSettings = activeSettings
@@ -277,6 +285,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
     let mId = activeBackend?.modelId
     let mPath = loadedModelPath
     let bDesc = activeBackend?.backendDescription ?? "standby"
+    let hasVision = activeBackend?.supportsVision ?? false
     let lMsg = loadingMessage
     let err = lastError
     let eng = activeEngineSettings
@@ -289,6 +298,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
       loadedModelId: mId,
       loadedModelPath: mPath,
       backend: bDesc,
+      supportsVision: hasVision,
       loadingMessage: lMsg,
       lastError: err,
       activeSettings: eng,
@@ -331,6 +341,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
       path: expandedPath,
       modelName: request.modelName,
       plePath: request.plePath,
+      mmprojPath: request.mmprojPath,
       configPath: request.configPath,
       engine: resolvedSettings
     )

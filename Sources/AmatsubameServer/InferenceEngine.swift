@@ -53,6 +53,7 @@ public struct GenerationSummary: Sendable, Equatable {
 public protocol ChatInferenceBackend: Sendable {
   var modelId: String { get }
   var backendDescription: String { get }
+  var supportsVision: Bool { get }
 
   // onEvent が false を返した場合はクライアント切断・キャンセルとして即座に生成を打ち切る。
   func streamChatCompletion(
@@ -64,6 +65,8 @@ public protocol ChatInferenceBackend: Sendable {
 }
 
 extension ChatInferenceBackend {
+  public var supportsVision: Bool { false }
+
   public func metricsSnapshot() -> ServerMetricsSnapshot {
     ServerMetricsSnapshot(model: modelId, backend: backendDescription)
   }
@@ -74,8 +77,10 @@ extension ChatInferenceBackend {
 public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
   public let modelId: String
   public let backendDescription: String
+  public var supportsVision: Bool { visionEncoder != nil }
 
   private let model: Qwen4Model
+  private let visionEncoder: Qwen4VisionEncoder?
   private let tokenizer: BPETokenizer?
   private let offloadManager: OffloadManager?
   private let kvPrecision: KVStoragePrecision
@@ -104,6 +109,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
   public init(
     modelId: String,
     model: Qwen4Model,
+    visionEncoder: Qwen4VisionEncoder? = nil,
     deviceSummary: String? = nil,
     tokenizer: BPETokenizer? = nil,
     offloadManager: OffloadManager? = nil,
@@ -114,6 +120,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     self.modelId = modelId
     self.backendDescription = deviceSummary ?? model.backend.capabilities.deviceName
     self.model = model
+    self.visionEncoder = visionEncoder
     self.tokenizer = tokenizer
     self.offloadManager = offloadManager
     self.kvPrecision = kvPrecision
@@ -213,12 +220,98 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       ChatToolDefinition(name: tool.function.name, schemaJSON: tool.compactJSONString())
     }
 
+    let maxNewTokens = max(1, request.resolvedMaxTokens ?? 256)
+    let params = SamplingParameters(
+      temperature: request.temperature ?? 0.0,
+      topK: request.topK ?? 20,
+      topP: request.topP ?? 0.95,
+      minP: request.minP ?? 0.0,
+      seed: request.seed ?? 42
+    )
+    try params.validate()
+
+    let hasImages = request.messages.contains { !$0.imageURLs.isEmpty }
+    if hasImages && visionEncoder == nil {
+      throw ModelError.invalidSamplingParameter(
+        "Image input requires a vision encoder (mmproj GGUF). Place mmproj-*.gguf alongside the model or pass --mmproj."
+      )
+    }
+
+    // 事前デコード: 画像フォーマット不正・非対応 URL はロック取得前に早期エラー化する。
+    var decodedImagesByMessage: [[RGBImage]] = []
+    if hasImages {
+      decodedImagesByMessage.reserveCapacity(request.messages.count)
+      for msg in request.messages {
+        var list: [RGBImage] = []
+        list.reserveCapacity(msg.imageURLs.count)
+        for rawURL in msg.imageURLs {
+          if rawURL.lowercased().hasPrefix("data:") {
+            list.append(try ImageDecoder.decodeDataURL(rawURL))
+          } else {
+            throw ModelError.invalidSamplingParameter(
+              "Only base64 data URLs (data:image/...;base64,...) are supported for image_url in local offline mode."
+            )
+          }
+        }
+        decodedImagesByMessage.append(list)
+      }
+    }
+
+    var stopIds: Set<Int> = []
+    if let eos = model.config.eosTokenId {
+      stopIds.insert(eos)
+    }
+    if let tokenizer, let imEnd = tokenizer.specialTokens[Qwen4ChatEncoder.imEnd] {
+      stopIds.insert(imEnd)
+    }
+    let stopStrings = request.stop ?? []
+
+    inferenceLock.lock()
+    defer { inferenceLock.unlock() }
+
+    metricsLock.lock()
+    isGenerating = true
+    currentPhase = hasImages ? "vision" : "prefill"
+    activePromptTokens = 0
+    activeGeneratedTokens = 0
+    liveDecodeTokensPerSec = 0
+    metricsLock.unlock()
+
+    defer {
+      metricsLock.lock()
+      isGenerating = false
+      currentPhase = "idle"
+      metricsLock.unlock()
+    }
+
+    // Vision Encoder が GPU バックエンドを共有する可能性があるため inferenceLock 内で実行する。
+    var encodedImages: [EncodedVisionImage] = []
+    var imageCountsByMessage: [[Int]] = Array(repeating: [], count: request.messages.count)
+    if hasImages, let visionEncoder {
+      for (msgIdx, images) in decodedImagesByMessage.enumerated() {
+        var counts: [Int] = []
+        counts.reserveCapacity(images.count)
+        for img in images {
+          let encoded = try visionEncoder.encode(image: img)
+          guard visionEncoder.config.projectionDim == model.config.hiddenSize else {
+            throw ModelError.invalidSamplingParameter(
+              "Vision projection dim (\(visionEncoder.config.projectionDim)) does not match model hidden_size (\(model.config.hiddenSize))."
+            )
+          }
+          encodedImages.append(encoded)
+          counts.append(encoded.tokenCount)
+        }
+        imageCountsByMessage[msgIdx] = counts
+      }
+    }
+
     let promptTokens: [Int]
     let systemBoundary: Int?
     let preGenerationBoundary: Int?
     let startsInsideThink: Bool
+    var visionInjections: [VisionEmbeddingInjection] = []
     if let tokenizer {
-      let messages: [ChatMessage] = request.messages.map { msg in
+      let messages: [ChatMessage] = request.messages.enumerated().map { idx, msg in
         let role = ChatRole(rawValue: msg.role.lowercased()) ?? .user
         let calls = msg.toolCalls?.map { tc in
           ChatToolCall(
@@ -233,7 +326,8 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
           reasoningContent: msg.reasoningContent,
           toolCalls: calls,
           toolCallId: msg.toolCallId,
-          name: msg.name
+          name: msg.name,
+          imageTokenCounts: imageCountsByMessage[idx]
         )
       }
       let resolvedEffort = try chatEncoder.resolveReasoningEffort(
@@ -252,44 +346,65 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       promptTokens = rendered.tokens
       systemBoundary = rendered.systemBoundary
       preGenerationBoundary = rendered.preGenerationBoundary
+      if !encodedImages.isEmpty {
+        guard rendered.visionPadRanges.count == encodedImages.count else {
+          throw ModelError.invalidSamplingParameter(
+            "Vision pad range count (\(rendered.visionPadRanges.count)) mismatch with encoded images (\(encodedImages.count))."
+          )
+        }
+        for (range, encoded) in zip(rendered.visionPadRanges, encodedImages) {
+          guard range.count == encoded.tokenCount else {
+            throw ModelError.invalidSamplingParameter(
+              "Tokenizer did not encode <|image_pad|> as a single special token (expected \(encoded.tokenCount) tokens, got \(range.count))."
+            )
+          }
+          visionInjections.append(
+            VisionEmbeddingInjection(
+              startIndex: range.lowerBound,
+              tokenCount: encoded.tokenCount,
+              embeddings: encoded.embeddings
+            )
+          )
+        }
+      }
     } else {
       // トークナイザ未同梱の Tiny フィクスチャ等ではメッセージ文字列を安全にフォールバック ID 化
       startsInsideThink = false
       let joined = request.messages.map(\.content).joined(separator: "\n")
       let vocab = max(model.config.vocabSize, 1)
       let bytes = Array(joined.utf8)
-      promptTokens = bytes.isEmpty ? [1] : bytes.map { Int($0) % vocab }
-      if request.messages.count >= 2, let firstBytes = request.messages.first?.content.utf8.count,
+      var fallbackTokens: [Int] = []
+      if !encodedImages.isEmpty {
+        for encoded in encodedImages {
+          let start = fallbackTokens.count
+          fallbackTokens.append(contentsOf: repeatElement(0, count: encoded.tokenCount))
+          visionInjections.append(
+            VisionEmbeddingInjection(
+              startIndex: start,
+              tokenCount: encoded.tokenCount,
+              embeddings: encoded.embeddings
+            )
+          )
+        }
+      }
+      if bytes.isEmpty {
+        if fallbackTokens.isEmpty { fallbackTokens.append(1) }
+      } else {
+        fallbackTokens.append(contentsOf: bytes.map { Int($0) % vocab })
+      }
+      promptTokens = fallbackTokens
+      if encodedImages.isEmpty,
+        request.messages.count >= 2,
+        let firstBytes = request.messages.first?.content.utf8.count,
         firstBytes > 0, firstBytes < promptTokens.count
       {
         systemBoundary = firstBytes
       } else {
         systemBoundary = nil
       }
-      preGenerationBoundary = promptTokens.count > 1 ? promptTokens.count - 1 : nil
+      preGenerationBoundary =
+        (encodedImages.isEmpty && promptTokens.count > 1) ? promptTokens.count - 1 : nil
     }
-
-    let maxNewTokens = max(1, request.resolvedMaxTokens ?? 256)
-    let params = SamplingParameters(
-      temperature: request.temperature ?? 0.0,
-      topK: request.topK ?? 20,
-      topP: request.topP ?? 0.95,
-      minP: request.minP ?? 0.0,
-      seed: request.seed ?? 42
-    )
-    try params.validate()
-
-    var stopIds: Set<Int> = []
-    if let eos = model.config.eosTokenId {
-      stopIds.insert(eos)
-    }
-    if let tokenizer, let imEnd = tokenizer.specialTokens[Qwen4ChatEncoder.imEnd] {
-      stopIds.insert(imEnd)
-    }
-    let stopStrings = request.stop ?? []
-
-    inferenceLock.lock()
-    defer { inferenceLock.unlock() }
 
     var rng = SeededGenerator(seed: params.seed)
     var parser = ReasoningContentParser(startsInsideThink: startsInsideThink)
@@ -333,42 +448,52 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     }
 
     metricsLock.lock()
-    isGenerating = true
     currentPhase = "prefill"
     activePromptTokens = promptTokens.count
-    activeGeneratedTokens = 0
-    liveDecodeTokensPerSec = 0
     metricsLock.unlock()
-
-    defer {
-      metricsLock.lock()
-      isGenerating = false
-      currentPhase = "idle"
-      metricsLock.unlock()
-    }
 
     let isGreedy = (params.temperature == 0 || params.topK == 1)
     let prefillStart = ProcessInfo.processInfo.systemUptime
-    let (preparedCache, lookup, retainedCheckpoints) = try promptCache.prepare(
-      promptTokens: promptTokens,
-      model: model,
-      kvPrecision: kvPrecision,
-      kvPageSize: kvPageSize
-    )
-    var cache: Qwen4Cache? = preparedCache
-    let suffixTokens = Array(promptTokens[lookup.reusedTokens...])
-    let explicitBoundaries = preGenerationBoundary.map { [$0] } ?? []
-    let checkpointTargets = promptCache.planCheckpointTargets(
-      reusedTokens: lookup.reusedTokens,
-      totalPromptTokens: promptTokens.count,
-      pinnedBoundary: systemBoundary,
-      explicitBoundaries: explicitBoundaries
-    )
+    let hasVisionInjections = !visionInjections.isEmpty
+    var cache: Qwen4Cache?
+    let reusedTokens: Int
+    let retainedCheckpoints: [PromptPrefixCheckpoint]
+    let checkpointTargets: [Int]
+    let suffixTokens: [Int]
+    if hasVisionInjections {
+      // 同解像度の別画像は同一の <|image_pad|> トークン列となるため、
+      // テキスト専用 Prompt Cache の誤ヒットを防ぐ目的でキャッシュをバイパス・無効化する。
+      promptCache.invalidate()
+      cache = model.makeCache(kvPrecision: kvPrecision, kvPageSize: kvPageSize)
+      reusedTokens = 0
+      retainedCheckpoints = []
+      checkpointTargets = []
+      suffixTokens = promptTokens
+    } else {
+      let (preparedCache, lookup, kept) = try promptCache.prepare(
+        promptTokens: promptTokens,
+        model: model,
+        kvPrecision: kvPrecision,
+        kvPageSize: kvPageSize
+      )
+      cache = preparedCache
+      reusedTokens = lookup.reusedTokens
+      retainedCheckpoints = kept
+      suffixTokens = Array(promptTokens[reusedTokens...])
+      let explicitBoundaries = preGenerationBoundary.map { [$0] } ?? []
+      checkpointTargets = promptCache.planCheckpointTargets(
+        reusedTokens: reusedTokens,
+        totalPromptTokens: promptTokens.count,
+        pinnedBoundary: systemBoundary,
+        explicitBoundaries: explicitBoundaries
+      )
+    }
     let prefillOut = try model.forwardPrefillSuffix(
       suffixTokens: suffixTokens,
       cache: &cache,
       checkpointAtAbsoluteTokenCounts: checkpointTargets,
-      greedyArgmaxOnly: isGreedy
+      greedyArgmaxOnly: isGreedy,
+      embeddingInjections: visionInjections
     )
     let ttftMs = max(0, (ProcessInfo.processInfo.systemUptime - prefillStart) * 1000.0)
     let prefillTPS = ttftMs > 0 ? (Double(suffixTokens.count) / (ttftMs / 1000.0)) : 0
@@ -483,7 +608,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
 
     let finalKVCacheBytes = UInt64(cache?.totalKVCacheBytes ?? 0)
     let finalSparseStats = cache?.totalSparseAttentionStats
-    if let finalCache = cache {
+    if !hasVisionInjections, let finalCache = cache {
       // 推論ステップが例外なく完了（正常終了またはステップ間キャンセル）した場合のみ
       // プレフィックスキャッシュへ安全に返却する。
       promptCache.commit(
@@ -505,7 +630,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     let record = RequestTelemetryRecord(
       model: modelId,
       promptTokens: promptTokens.count,
-      cachedPromptTokens: lookup.reusedTokens,
+      cachedPromptTokens: reusedTokens,
       completionTokens: completionTokens,
       ttftMs: ttftMs,
       prefillTokensPerSec: prefillTPS,
@@ -584,7 +709,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
 
     return GenerationSummary(
       promptTokens: promptTokens.count,
-      cachedPromptTokens: lookup.reusedTokens,
+      cachedPromptTokens: reusedTokens,
       completionTokens: completionTokens,
       finishReason: finishReason,
       fullReasoning: fullReasoning.isEmpty ? nil : fullReasoning,

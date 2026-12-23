@@ -429,6 +429,7 @@ public struct OpenAIRouter: Sendable {
           loadedModelId: engine.modelId.isEmpty ? nil : engine.modelId,
           loadedModelPath: nil,
           backend: engine.backendDescription,
+          supportsVision: engine.supportsVision,
           loadingMessage: nil,
           lastError: nil,
           activeSettings: EngineLoadSettings(),
