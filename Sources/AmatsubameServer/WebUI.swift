@@ -1604,7 +1604,7 @@ public enum WebUI {
             <!-- Agent Harness Config Switcher (dsh / OpenCode / Continue / Aider / Cline) -->
             <div class="card">
               <div class="card-header">
-                <h3>エージェントハーネス接続設定（dsh / OpenCode / Continue / Aider / Cline）</h3>
+                <h3>エージェントハーネス接続設定（dsh / Codex CLI / OpenCode / Continue / Aider / Cline）</h3>
                 <div class="item-actions">
                   <button id="copyHarnessCmdBtn" class="sm" type="button" style="display:none;">コマンドをコピー</button>
                   <button id="copyHarnessSnippetBtn" class="sm primary" type="button">設定をコピー</button>
