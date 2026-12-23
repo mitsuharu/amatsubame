@@ -1,0 +1,107 @@
+#version 450
+
+// マルチトークン MoE の Top-K ルーティング結果（packedIds）を GPU 完結で
+// Expert ごとの最大 32 行タイル記述子へグルーピングするカーネル（CoopMat 32x64x32 用）。
+// 長文 Prefill（seqLen >= 128）で人気 Expert に 17〜32 トークンが集中した場合に、
+// 16 行タイル比で K-Quant 重み展開・VRAM 帯域読み出しをさらに最大 2 倍削減する。
+//
+// 制約: numExperts <= 256 かつ totalSlots (= seqLen * topK) <= 2048。
+// 共有メモリ使用量は 12 KiB で、Vulkan の最小保証値（16 KiB）に収まる。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer SelectionBuf {
+  uint packedIds[];
+};
+
+// tiles[0] = totalTiles
+// タイル t（0 ..< totalTiles）の記述子は 36 uint32（144 B）間隔で (t + 1) * 36 ワード目から配置:
+//   [+0] expertId, [+1] count (1..32), [+2..+33] flatSlot0..31 (= tok * topK + slotK)
+layout(set = 0, binding = 1) writeonly buffer TilesBuf {
+  uint tiles[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint topK;
+  uint numExperts;
+} pc;
+
+shared uint sCount[256];
+shared uint sSlotOff[256];
+shared uint sTileOff[256];
+shared uint sCursor[256];
+shared uint sSortedSlots[2048];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint totalSlots = pc.seqLen * pc.topK;
+
+  sCount[tid] = 0u;
+  sCursor[tid] = 0u;
+  barrier();
+
+  // 1. Expert ごとの選択スロット数をカウントする。
+  for (uint slotIdx = tid; slotIdx < totalSlots; slotIdx += 256u) {
+    uint tok = slotIdx / pc.topK;
+    uint k = slotIdx - tok * pc.topK;
+    uint eid = packedIds[tok * (pc.topK * 2u) + k];
+    if (eid < pc.numExperts) {
+      atomicAdd(sCount[eid], 1u);
+    }
+  }
+  barrier();
+
+  // 2. Expert ごとのスロット数と必要タイル数 ceil(count / 32) を Hillis-Steele スキャンで累積和する。
+  uint myCount = (tid < pc.numExperts) ? sCount[tid] : 0u;
+  uint myTiles = (myCount + 31u) >> 5u;
+  sSlotOff[tid] = myCount;
+  sTileOff[tid] = myTiles;
+  barrier();
+
+  for (uint stride = 1u; stride < 256u; stride <<= 1u) {
+    uint addSlot = (tid >= stride) ? sSlotOff[tid - stride] : 0u;
+    uint addTile = (tid >= stride) ? sTileOff[tid - stride] : 0u;
+    barrier();
+    sSlotOff[tid] += addSlot;
+    sTileOff[tid] += addTile;
+    barrier();
+  }
+
+  uint exclSlot = sSlotOff[tid] - myCount;
+  uint exclTile = sTileOff[tid] - myTiles;
+  uint totalTiles = sTileOff[255];
+  barrier();
+
+  sSlotOff[tid] = exclSlot;
+  sTileOff[tid] = exclTile;
+  barrier();
+
+  // 3. 各フラットスロットを対応 Expert の連続領域へスキャッタする。
+  for (uint slotIdx = tid; slotIdx < totalSlots; slotIdx += 256u) {
+    uint tok = slotIdx / pc.topK;
+    uint k = slotIdx - tok * pc.topK;
+    uint eid = packedIds[tok * (pc.topK * 2u) + k];
+    if (eid < pc.numExperts) {
+      uint pos = sSlotOff[eid] + atomicAdd(sCursor[eid], 1u);
+      sSortedSlots[pos] = slotIdx;
+    }
+  }
+  barrier();
+
+  // 4. タイル記述子を書き出す。
+  if (tid == 0u) {
+    tiles[0] = totalTiles;
+  }
+  if (tid < pc.numExperts && myTiles > 0u) {
+    for (uint t = 0u; t < myTiles; ++t) {
+      uint off = t * 32u;
+      uint rCount = min(32u, myCount - off);
+      uint outIdx = (exclTile + t + 1u) * 36u;
+      tiles[outIdx + 0u] = tid;
+      tiles[outIdx + 1u] = rCount;
+      for (uint r = 0u; r < 32u; ++r) {
+        tiles[outIdx + 2u + r] = (r < rCount) ? sSortedSlots[exclSlot + off + r] : 0u;
+      }
+    }
+  }
+}
