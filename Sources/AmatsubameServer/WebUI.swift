@@ -308,6 +308,175 @@ public enum WebUI {
           flex-direction: column;
           min-height: 0;
         }
+        .session-panel {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          padding-bottom: 10px;
+          border-bottom: 1px solid var(--border);
+        }
+        .session-header {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+        }
+        .session-list {
+          display: flex;
+          flex-direction: column;
+          gap: 5px;
+          max-height: 210px;
+          overflow-y: auto;
+        }
+        .session-empty {
+          font-size: 12px;
+          color: var(--muted);
+          padding: 6px 4px;
+        }
+        .session-item {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          padding: 7px 9px;
+          border-radius: 8px;
+          border: 1px solid var(--border);
+          background: var(--bg);
+          cursor: pointer;
+          transition: border-color 0.15s ease, background 0.15s ease;
+        }
+        .session-item:hover {
+          background: var(--surface-2);
+          border-color: var(--btn-hover-border);
+        }
+        .session-item.active {
+          background: var(--accent-soft);
+          border-color: var(--accent);
+        }
+        .session-item-body {
+          flex: 1;
+          min-width: 0;
+        }
+        .session-item-title {
+          font-size: 12.5px;
+          font-weight: 600;
+          color: var(--text);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .session-item-meta {
+          font-size: 11px;
+          font-family: var(--mono);
+          color: var(--muted);
+          margin-top: 2px;
+        }
+        .session-del-btn {
+          padding: 2px 6px;
+          font-size: 11px;
+          line-height: 1.3;
+          opacity: 0.65;
+          flex-shrink: 0;
+        }
+        .session-del-btn:hover { opacity: 1; }
+        details.param-panel summary {
+          cursor: pointer;
+          font-size: 12px;
+          font-weight: 700;
+          text-transform: uppercase;
+          letter-spacing: 0.05em;
+          color: var(--muted);
+          list-style: none;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          padding: 2px 0 6px;
+        }
+        details.param-panel summary::after {
+          content: "▾";
+          font-size: 12px;
+        }
+        details.param-panel:not([open]) summary::after {
+          content: "▸";
+        }
+        .param-body {
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+          padding-top: 4px;
+        }
+        .preset-row {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+        }
+        .preset-row select {
+          flex: 1;
+          min-width: 0;
+        }
+        .param-btn-grid {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          gap: 6px;
+        }
+        .param-btn-grid button {
+          padding: 6px 8px;
+          font-size: 12px;
+        }
+        .chat-toolbar {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          flex-wrap: wrap;
+          padding: 9px 18px;
+          background: var(--surface);
+          border-bottom: 1px solid var(--border);
+        }
+        .chat-toolbar-left {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          min-width: 0;
+          flex: 1;
+        }
+        .chat-session-title {
+          font-size: 13.5px;
+          font-weight: 700;
+          color: var(--text);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .chat-toolbar-actions {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          flex-wrap: wrap;
+        }
+        .shortcut-select {
+          background: var(--bg);
+          color: var(--text);
+          border: 1px solid var(--border);
+          border-radius: 7px;
+          padding: 4px 8px;
+          font-size: 12px;
+          cursor: pointer;
+        }
+        .shortcut-select:focus {
+          outline: none;
+          border-color: var(--accent);
+        }
+        .msg-actions {
+          display: flex;
+          gap: 6px;
+          margin-top: 8px;
+          padding-top: 6px;
+          border-top: 1px solid var(--border);
+        }
+        .msg-actions button {
+          padding: 3px 8px;
+          font-size: 11px;
+        }
         #messages {
           flex: 1;
           overflow-y: auto;
@@ -854,7 +1023,9 @@ public enum WebUI {
           flex-wrap: wrap;
         }
         button.theme-choice.active,
-        button.theme-choice.active:hover:not(:disabled) {
+        button.theme-choice.active:hover:not(:disabled),
+        button.shortcut-choice.active,
+        button.shortcut-choice.active:hover:not(:disabled) {
           background: var(--accent);
           color: var(--accent-contrast);
           border-color: transparent;
@@ -936,49 +1107,89 @@ public enum WebUI {
 
         <div class="workspace">
           <aside class="sidebar">
-            <div class="section-title">推論パラメータ</div>
-            <div class="field">
-              <label for="systemPrompt">System Prompt</label>
-              <textarea id="systemPrompt" placeholder="例: あなたは親切な日本語アシスタントです。"></textarea>
-            </div>
-            <div class="field">
-              <label for="reasoningEffort">Reasoning Effort (Qwen4)</label>
-              <select id="reasoningEffort">
-                <option value="high" selected>high（標準思考）</option>
-                <option value="xhigh">xhigh（深い思考）</option>
-                <option value="low">low（軽量思考）</option>
-                <option value="off">off（思考なし・高速）</option>
-              </select>
-            </div>
-            <div class="field-row">
-              <div class="field">
-                <label for="maxTokens">Max Tokens</label>
-                <input id="maxTokens" type="number" value="512" min="1" max="32768" />
+            <div class="session-panel">
+              <div class="session-header">
+                <div class="section-title" style="margin:0;">会話セッション</div>
+                <button id="newSessionBtn" class="sm primary" type="button">+ 新規</button>
               </div>
-              <div class="field">
-                <label for="temperature">Temperature</label>
-                <input id="temperature" type="number" value="0.6" min="0" max="2" step="0.05" />
+              <div id="sessionList" class="session-list">
+                <div class="session-empty">保存済みの会話はありません</div>
               </div>
             </div>
-            <div class="field-row">
-              <div class="field">
-                <label for="topP">Top-P</label>
-                <input id="topP" type="number" value="0.95" min="0" max="1" step="0.01" />
+            <details class="param-panel" open>
+              <summary>推論パラメータ</summary>
+              <div class="param-body">
+                <div class="field">
+                  <label for="samplingPresetSelect">プリセット切替</label>
+                  <div class="preset-row">
+                    <select id="samplingPresetSelect"></select>
+                    <button id="deletePresetBtn" class="sm danger" type="button" title="選択中の保存プリセットを削除" style="display:none;">削除</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="systemPrompt">System Prompt</label>
+                  <textarea id="systemPrompt" placeholder="例: あなたは親切な日本語アシスタントです。"></textarea>
+                </div>
+                <div class="field">
+                  <label for="reasoningEffort">Reasoning Effort (Qwen4)</label>
+                  <select id="reasoningEffort">
+                    <option value="high" selected>high（標準思考）</option>
+                    <option value="xhigh">xhigh（深い思考）</option>
+                    <option value="low">low（軽量思考）</option>
+                    <option value="off">off（思考なし・高速）</option>
+                  </select>
+                </div>
+                <div class="field-row">
+                  <div class="field">
+                    <label for="maxTokens">Max Tokens</label>
+                    <input id="maxTokens" type="number" value="4096" min="1" max="32768" />
+                  </div>
+                  <div class="field">
+                    <label for="temperature">Temperature</label>
+                    <input id="temperature" type="number" value="1.0" min="0" max="2" step="0.05" />
+                  </div>
+                </div>
+                <div class="field-row">
+                  <div class="field">
+                    <label for="topP">Top-P</label>
+                    <input id="topP" type="number" value="0.95" min="0" max="1" step="0.01" />
+                  </div>
+                  <div class="field">
+                    <label for="topK">Top-K</label>
+                    <input id="topK" type="number" value="20" min="0" max="1000" />
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="minP">Min-P</label>
+                  <input id="minP" type="number" value="0.0" min="0" max="1" step="0.01" />
+                </div>
+                <div class="param-btn-grid">
+                  <button id="savePresetBtn" type="button">プリセット保存</button>
+                  <button id="resetSamplingBtn" type="button">初期値に戻す</button>
+                </div>
+                <button id="saveSamplingBtn" type="button">既定値として保存</button>
+                <button id="clearBtn" type="button">現在の会話をクリア</button>
               </div>
-              <div class="field">
-                <label for="topK">Top-K</label>
-                <input id="topK" type="number" value="20" min="0" max="1000" />
-              </div>
-            </div>
-            <div class="field">
-              <label for="minP">Min-P</label>
-              <input id="minP" type="number" value="0.0" min="0" max="1" step="0.01" />
-            </div>
-            <button id="saveSamplingBtn" type="button">既定値として保存</button>
-            <button id="clearBtn" type="button">チャット履歴をクリア</button>
+            </details>
           </aside>
 
           <main class="chat-pane">
+            <div class="chat-toolbar">
+              <div class="chat-toolbar-left">
+                <span id="chatSessionTitle" class="chat-session-title">新しいチャット</span>
+                <span id="chatSavedBadge" class="tag" style="display:none;">保存済み</span>
+              </div>
+              <div class="chat-toolbar-actions">
+                <select id="sendShortcutSelect" class="shortcut-select" title="チャット送信ショートカット">
+                  <option value="ctrl_enter">送信: Ctrl+Enter</option>
+                  <option value="shift_enter">送信: Shift+Enter</option>
+                  <option value="enter">送信: Enter</option>
+                </select>
+                <button id="renameSessionBtn" class="sm" type="button" disabled>タイトル編集</button>
+                <button id="regenerateBtn" class="sm" type="button" disabled>再生成</button>
+                <button id="exportMdBtn" class="sm" type="button" disabled>Markdown 出力</button>
+              </div>
+            </div>
             <div id="messages"></div>
             <form id="chatForm" class="composer">
               <textarea id="prompt" placeholder="メッセージを入力（Ctrl+Enter / Cmd+Enter で送信）"></textarea>
@@ -1425,6 +1636,14 @@ public enum WebUI {
                       <button class="theme-choice" data-theme-choice="system" type="button">システム設定に従う</button>
                     </div>
                   </div>
+                  <div>
+                    <div class="section-title" style="margin-bottom:6px;">チャット送信ショートカット</div>
+                    <div class="theme-choice-row">
+                      <button class="shortcut-choice" data-shortcut-choice="ctrl_enter" type="button">Ctrl+Enter</button>
+                      <button class="shortcut-choice" data-shortcut-choice="shift_enter" type="button">Shift+Enter</button>
+                      <button class="shortcut-choice" data-shortcut-choice="enter" type="button">Enter（Shift+Enter で改行）</button>
+                    </div>
+                  </div>
                   <div class="field">
                     <label>ローカル設定ファイル（config.json）</label>
                     <input id="aboutConfigPathField" type="text" readonly />
@@ -1607,7 +1826,11 @@ public enum WebUI {
 
           el("metricKV").textContent =
             `${(m.kv_precision || "f32").toUpperCase()} · ${fmtMiB(m.last_kv_cache_bytes || 0)}`;
-          if (m.sparse) {
+          if (m.prompt_cache && (m.prompt_cache.hits > 0 || m.prompt_cache.cached_tokens > 0)) {
+            const reusePct = ((m.prompt_cache.token_reuse_rate || 0) * 100).toFixed(0);
+            el("metricSparse").textContent =
+              `Prompt Cache: ${m.prompt_cache.hits} hit · ${reusePct}% reuse (${m.prompt_cache.cached_tokens} tok)`;
+          } else if (m.sparse) {
             const ratio = ((m.sparse.kv_read_ratio || 1) * 100).toFixed(1);
             el("metricSparse").textContent =
               `sparse ${m.sparse.sparse_queries} / dense ${m.sparse.dense_queries} (${ratio}%)`;
@@ -2055,6 +2278,9 @@ public enum WebUI {
             if (el("updateChannelSelect")) {
               el("updateChannelSelect").value = s.update_channel || "stable";
             }
+            if (s.send_shortcut) {
+              applySendShortcut(s.send_shortcut, false);
+            }
 
             if (s.engine) {
               el("engBackend").value = s.engine.backend || "auto";
@@ -2069,16 +2295,251 @@ public enum WebUI {
 
             if (s.sampling && !settingsLoadedOnce) {
               settingsLoadedOnce = true;
-              el("systemPrompt").value = s.sampling.system_prompt || "";
-              el("reasoningEffort").value = s.sampling.reasoning_effort || "high";
-              el("maxTokens").value = String(s.sampling.max_tokens || 512);
-              el("temperature").value = String(s.sampling.temperature ?? 0.6);
-              el("topP").value = String(s.sampling.top_p ?? 0.95);
-              el("topK").value = String(s.sampling.top_k ?? 20);
-              el("minP").value = String(s.sampling.min_p ?? 0.0);
+              applySamplingValues(s.sampling, true);
             }
+            userSamplingPresets = Array.isArray(s.sampling_presets) ? s.sampling_presets : [];
+            renderSamplingPresets();
           } catch (_) {}
         }
+
+        const RECOMMENDED_SAMPLING = {
+          reasoning_effort: "high",
+          max_tokens: 4096,
+          temperature: 1.0,
+          top_p: 0.95,
+          top_k: 20,
+          min_p: 0.0,
+          system_prompt: "",
+        };
+
+        const BUILTIN_SAMPLING_PRESETS = [
+          {
+            id: "builtin:recommended",
+            name: "おすすめ（Qwen4 思考あり・標準）",
+            sampling: { ...RECOMMENDED_SAMPLING },
+            keepSystemPrompt: true,
+          },
+          {
+            id: "builtin:fast",
+            name: "高速・即答（思考なし・公式推奨）",
+            sampling: {
+              reasoning_effort: "off",
+              max_tokens: 2048,
+              temperature: 0.7,
+              top_p: 0.80,
+              top_k: 20,
+              min_p: 0.0,
+              system_prompt: "",
+            },
+            keepSystemPrompt: true,
+          },
+          {
+            id: "builtin:coding",
+            name: "コーディング・堅実（思考あり）",
+            sampling: {
+              reasoning_effort: "high",
+              max_tokens: 4096,
+              temperature: 0.6,
+              top_p: 0.95,
+              top_k: 20,
+              min_p: 0.0,
+              system_prompt: "",
+            },
+            keepSystemPrompt: true,
+          },
+          {
+            id: "builtin:deep",
+            name: "深い思考（xhigh・長文回答）",
+            sampling: {
+              reasoning_effort: "xhigh",
+              max_tokens: 8192,
+              temperature: 1.0,
+              top_p: 0.95,
+              top_k: 20,
+              min_p: 0.0,
+              system_prompt: "",
+            },
+            keepSystemPrompt: true,
+          },
+        ];
+
+        let userSamplingPresets = [];
+        let selectedPresetId = "builtin:recommended";
+
+        function readSamplingFromForm() {
+          const tempVal = parseFloat(el("temperature").value);
+          const topPVal = parseFloat(el("topP").value);
+          const topKVal = parseInt(el("topK").value, 10);
+          const minPVal = parseFloat(el("minP").value);
+          const maxTokVal = parseInt(el("maxTokens").value, 10);
+          return {
+            temperature: Number.isFinite(tempVal) ? tempVal : RECOMMENDED_SAMPLING.temperature,
+            top_p: Number.isFinite(topPVal) ? topPVal : RECOMMENDED_SAMPLING.top_p,
+            top_k: Number.isFinite(topKVal) ? topKVal : RECOMMENDED_SAMPLING.top_k,
+            min_p: Number.isFinite(minPVal) ? minPVal : RECOMMENDED_SAMPLING.min_p,
+            max_tokens: Number.isFinite(maxTokVal) && maxTokVal > 0 ? maxTokVal : RECOMMENDED_SAMPLING.max_tokens,
+            reasoning_effort: el("reasoningEffort").value || RECOMMENDED_SAMPLING.reasoning_effort,
+            system_prompt: el("systemPrompt").value || "",
+          };
+        }
+
+        function applySamplingValues(sampling, includeSystemPrompt) {
+          if (!sampling) return;
+          if (includeSystemPrompt) {
+            el("systemPrompt").value = sampling.system_prompt || "";
+          }
+          el("reasoningEffort").value = sampling.reasoning_effort || RECOMMENDED_SAMPLING.reasoning_effort;
+          el("maxTokens").value = String(sampling.max_tokens || RECOMMENDED_SAMPLING.max_tokens);
+          el("temperature").value = String(sampling.temperature ?? RECOMMENDED_SAMPLING.temperature);
+          el("topP").value = String(sampling.top_p ?? RECOMMENDED_SAMPLING.top_p);
+          el("topK").value = String(sampling.top_k ?? RECOMMENDED_SAMPLING.top_k);
+          el("minP").value = String(sampling.min_p ?? RECOMMENDED_SAMPLING.min_p);
+        }
+
+        function samplingMatches(a, b, checkSystemPrompt) {
+          if (!a || !b) return false;
+          const sameCore =
+            String(a.reasoning_effort || "high") === String(b.reasoning_effort || "high") &&
+            Number(a.max_tokens) === Number(b.max_tokens) &&
+            Math.abs(Number(a.temperature) - Number(b.temperature)) < 1e-4 &&
+            Math.abs(Number(a.top_p) - Number(b.top_p)) < 1e-4 &&
+            Number(a.top_k) === Number(b.top_k) &&
+            Math.abs(Number(a.min_p) - Number(b.min_p)) < 1e-4;
+          if (!sameCore) return false;
+          return !checkSystemPrompt || String(a.system_prompt || "") === String(b.system_prompt || "");
+        }
+
+        function detectMatchingPresetId() {
+          const cur = readSamplingFromForm();
+          for (const p of userSamplingPresets) {
+            if (samplingMatches(cur, p.sampling, true)) return "user:" + p.id;
+          }
+          for (const p of BUILTIN_SAMPLING_PRESETS) {
+            if (samplingMatches(cur, p.sampling, false)) return p.id;
+          }
+          return "custom";
+        }
+
+        function renderSamplingPresets(explicitSelected) {
+          const sel = el("samplingPresetSelect");
+          if (!sel) return;
+          const activeId = explicitSelected || detectMatchingPresetId();
+          selectedPresetId = activeId;
+          sel.innerHTML = "";
+
+          if (activeId === "custom") {
+            const customOpt = document.createElement("option");
+            customOpt.value = "custom";
+            customOpt.textContent = "カスタム（手動編集）";
+            sel.appendChild(customOpt);
+          }
+
+          const builtinGroup = document.createElement("optgroup");
+          builtinGroup.label = "公式おすすめプリセット";
+          for (const p of BUILTIN_SAMPLING_PRESETS) {
+            const opt = document.createElement("option");
+            opt.value = p.id;
+            opt.textContent = p.name;
+            builtinGroup.appendChild(opt);
+          }
+          sel.appendChild(builtinGroup);
+
+          if (userSamplingPresets.length > 0) {
+            const userGroup = document.createElement("optgroup");
+            userGroup.label = "保存済みプリセット";
+            for (const p of userSamplingPresets) {
+              const opt = document.createElement("option");
+              opt.value = "user:" + p.id;
+              opt.textContent = p.name;
+              userGroup.appendChild(opt);
+            }
+            sel.appendChild(userGroup);
+          }
+
+          sel.value = activeId;
+          const delBtn = el("deletePresetBtn");
+          if (delBtn) {
+            delBtn.style.display = activeId.startsWith("user:") ? "inline-block" : "none";
+          }
+        }
+
+        el("samplingPresetSelect").addEventListener("change", (e) => {
+          const val = e.target.value;
+          if (val.startsWith("user:")) {
+            const id = val.slice(5);
+            const found = userSamplingPresets.find((p) => p.id === id);
+            if (found) {
+              applySamplingValues(found.sampling, true);
+              renderSamplingPresets(val);
+              showToast(`プリセット「${found.name}」を適用しました`);
+            }
+          } else {
+            const found = BUILTIN_SAMPLING_PRESETS.find((p) => p.id === val);
+            if (found) {
+              applySamplingValues(found.sampling, !found.keepSystemPrompt);
+              renderSamplingPresets(val);
+              showToast(`プリセット「${found.name}」を適用しました`);
+            }
+          }
+        });
+
+        ["systemPrompt", "reasoningEffort", "maxTokens", "temperature", "topP", "topK", "minP"].forEach((id) => {
+          const node = el(id);
+          if (node) {
+            node.addEventListener("change", () => renderSamplingPresets());
+          }
+        });
+
+        el("resetSamplingBtn").addEventListener("click", () => {
+          applySamplingValues(RECOMMENDED_SAMPLING, true);
+          renderSamplingPresets("builtin:recommended");
+          showToast("推論パラメータをおすすめ初期値（Qwen4 公式推奨）に戻しました");
+        });
+
+        el("savePresetBtn").addEventListener("click", async () => {
+          let suggested = "";
+          if (selectedPresetId.startsWith("user:")) {
+            const current = userSamplingPresets.find((p) => "user:" + p.id === selectedPresetId);
+            if (current) suggested = current.name;
+          }
+          const rawName = prompt("保存するプリセット名を入力してください（同名の場合は上書き）", suggested);
+          if (rawName == null) return;
+          const name = rawName.trim();
+          if (!name) return;
+          const sampling = readSamplingFromForm();
+          const existingIdx = userSamplingPresets.findIndex((p) => p.name === name);
+          let savedId;
+          if (existingIdx >= 0) {
+            savedId = userSamplingPresets[existingIdx].id;
+            userSamplingPresets[existingIdx] = { id: savedId, name, sampling };
+          } else {
+            savedId = "preset-" + Date.now().toString(36);
+            userSamplingPresets.push({ id: savedId, name, sampling });
+          }
+          const saved = await saveSettings(false);
+          if (saved) {
+            userSamplingPresets = Array.isArray(saved.sampling_presets) ? saved.sampling_presets : userSamplingPresets;
+            renderSamplingPresets("user:" + savedId);
+            showToast(`プリセット「${name}」を保存しました`);
+          }
+        });
+
+        el("deletePresetBtn").addEventListener("click", async () => {
+          if (!selectedPresetId.startsWith("user:")) return;
+          const id = selectedPresetId.slice(5);
+          const target = userSamplingPresets.find((p) => p.id === id);
+          if (!target) return;
+          if (!confirm(`保存済みプリセット「${target.name}」を削除しますか？`)) return;
+          userSamplingPresets = userSamplingPresets.filter((p) => p.id !== id);
+          const saved = await saveSettings(false);
+          if (saved) {
+            userSamplingPresets = Array.isArray(saved.sampling_presets) ? saved.sampling_presets : [];
+            renderSamplingPresets();
+            showToast(`プリセット「${target.name}」を削除しました`);
+          }
+        });
+
+        renderSamplingPresets("builtin:recommended");
 
         function collectSettingsFromForm() {
           const dirs = el("modelsDirsInput").value
@@ -2104,17 +2565,11 @@ public enum WebUI {
               speculative: el("engSpeculative").checked,
               draft_tokens: parseInt(el("engDraftTokens").value, 10) || 3,
             },
-            sampling: {
-              temperature: parseFloat(el("temperature").value) || 0,
-              top_p: parseFloat(el("topP").value) || 0.95,
-              top_k: parseInt(el("topK").value, 10) || 20,
-              min_p: parseFloat(el("minP").value) || 0,
-              max_tokens: parseInt(el("maxTokens").value, 10) || 512,
-              reasoning_effort: el("reasoningEffort").value,
-              system_prompt: el("systemPrompt").value,
-            },
+            sampling: readSamplingFromForm(),
+            sampling_presets: userSamplingPresets,
             last_loaded_model_path: currentSession ? currentSession.loaded_model_path : null,
             update_channel: (el("updateChannelSelect") && el("updateChannelSelect").value) || (currentSettings && currentSettings.update_channel) || "stable",
+            send_shortcut: sendShortcutMode,
           };
         }
 
@@ -2231,9 +2686,259 @@ public enum WebUI {
         });
         el("copyUpdateCmdBtn").addEventListener("click", () => copyText("amatsubame update", "更新コマンド"));
 
-        // MARK: - Chat SSE Streaming
+        // MARK: - Chat Sessions & SSE Streaming
 
-        function appendMessageElement(role, initialText) {
+        let activeChatSessionId = null;
+        let activeChatSessionTitle = "新しいチャット";
+        let chatSessionsCache = [];
+
+        function formatSessionTime(epochSec) {
+          if (!epochSec) return "";
+          const d = new Date(epochSec * 1000);
+          const m = String(d.getMonth() + 1).padStart(2, "0");
+          const day = String(d.getDate()).padStart(2, "0");
+          const hh = String(d.getHours()).padStart(2, "0");
+          const mm = String(d.getMinutes()).padStart(2, "0");
+          return `${m}/${day} ${hh}:${mm}`;
+        }
+
+        function updateChatToolbarState() {
+          el("chatSessionTitle").textContent = activeChatSessionTitle || "新しいチャット";
+          const savedBadge = el("chatSavedBadge");
+          savedBadge.style.display = activeChatSessionId ? "inline-block" : "none";
+          const hasMessages = historyMessages.length > 0;
+          const canRegenerate =
+            !activeAbort &&
+            historyMessages.some((m) => m.role === "user");
+          el("renameSessionBtn").disabled = !activeChatSessionId || !!activeAbort;
+          el("regenerateBtn").disabled = !canRegenerate;
+          el("exportMdBtn").disabled = !hasMessages || !!activeAbort;
+        }
+
+        function renderSessionList() {
+          const list = el("sessionList");
+          if (!list) return;
+          if (!chatSessionsCache.length) {
+            list.innerHTML = `<div class="session-empty">保存済みの会話はありません</div>`;
+            return;
+          }
+          list.innerHTML = "";
+          for (const s of chatSessionsCache) {
+            const item = document.createElement("div");
+            item.className = "session-item" + (s.id === activeChatSessionId ? " active" : "");
+            item.innerHTML = `
+              <div class="session-item-body">
+                <div class="session-item-title">${escapeHTML(s.title)}</div>
+                <div class="session-item-meta">${s.message_count} msg · ${escapeHTML(formatSessionTime(s.updated_at))}</div>
+              </div>
+            `;
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "session-del-btn danger";
+            delBtn.title = "このセッションを削除";
+            delBtn.textContent = "×";
+            delBtn.addEventListener("click", (e) => {
+              e.stopPropagation();
+              deleteChatSession(s.id, s.title);
+            });
+            item.addEventListener("click", () => {
+              if (!activeAbort) loadChatSession(s.id);
+            });
+            item.appendChild(delBtn);
+            list.appendChild(item);
+          }
+        }
+
+        async function refreshChatSessions() {
+          try {
+            const res = await fetch("/api/sessions", { cache: "no-store" });
+            if (!res.ok) return;
+            chatSessionsCache = await res.json();
+            renderSessionList();
+          } catch (_) {}
+        }
+
+        async function persistCurrentChatSession() {
+          if (!historyMessages.length) return;
+          const payload = {
+            id: activeChatSessionId || "",
+            title: activeChatSessionId ? activeChatSessionTitle : "",
+            model_id: (currentSession && currentSession.loaded_model_id) || null,
+            system_prompt: el("systemPrompt").value || "",
+            reasoning_effort: el("reasoningEffort").value || "high",
+            messages: historyMessages.map((m) => ({
+              role: m.role,
+              content: m.content || "",
+              reasoning_content: m.reasoning_content || null,
+              created_at: m.created_at || Math.floor(Date.now() / 1000),
+            })),
+          };
+          try {
+            const endpoint = activeChatSessionId
+              ? "/api/sessions/" + encodeURIComponent(activeChatSessionId)
+              : "/api/sessions";
+            const method = activeChatSessionId ? "PUT" : "POST";
+            const res = await fetch(endpoint, {
+              method,
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            });
+            if (!res.ok) return;
+            const saved = await res.json();
+            activeChatSessionId = saved.id;
+            activeChatSessionTitle = saved.title;
+            updateChatToolbarState();
+            await refreshChatSessions();
+          } catch (_) {}
+        }
+
+        function renderAllHistoryMessages() {
+          const box = el("messages");
+          box.textContent = "";
+          if (!historyMessages.length) {
+            renderStandbyIfEmpty();
+            updateChatToolbarState();
+            return;
+          }
+          for (let i = 0; i < historyMessages.length; i++) {
+            const m = historyMessages[i];
+            const isLast = i === historyMessages.length - 1;
+            const ui = appendMessageElement(m.role, m.content || "", m.reasoning_content || "");
+            if (m.role === "assistant") {
+              attachAssistantActions(ui, m.content || "", isLast);
+            }
+          }
+          updateChatToolbarState();
+        }
+
+        async function loadChatSession(id) {
+          try {
+            const res = await fetch("/api/sessions/" + encodeURIComponent(id), { cache: "no-store" });
+            if (!res.ok) return;
+            const record = await res.json();
+            activeChatSessionId = record.id;
+            activeChatSessionTitle = record.title || "新しいチャット";
+            if (typeof record.system_prompt === "string") {
+              el("systemPrompt").value = record.system_prompt;
+            }
+            if (record.reasoning_effort) {
+              el("reasoningEffort").value = record.reasoning_effort;
+            }
+            historyMessages.length = 0;
+            for (const m of record.messages || []) {
+              historyMessages.push({
+                role: m.role,
+                content: m.content || "",
+                reasoning_content: m.reasoning_content || undefined,
+                created_at: m.created_at,
+              });
+            }
+            renderAllHistoryMessages();
+            renderSessionList();
+          } catch (err) {
+            showToast("セッション読み込みに失敗しました: " + err.message);
+          }
+        }
+
+        function startNewChatSession() {
+          if (activeAbort) return;
+          activeChatSessionId = null;
+          activeChatSessionTitle = "新しいチャット";
+          historyMessages.length = 0;
+          el("messages").textContent = "";
+          renderStandbyIfEmpty();
+          renderSessionList();
+          updateChatToolbarState();
+        }
+
+        async function renameCurrentChatSession() {
+          if (!activeChatSessionId || activeAbort) return;
+          const next = prompt("セッションタイトルを入力してください", activeChatSessionTitle);
+          if (next == null) return;
+          const trimmed = next.trim();
+          if (!trimmed) return;
+          try {
+            const res = await fetch("/api/sessions/" + encodeURIComponent(activeChatSessionId), {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ title: trimmed }),
+            });
+            if (!res.ok) return;
+            const updated = await res.json();
+            activeChatSessionTitle = updated.title;
+            updateChatToolbarState();
+            await refreshChatSessions();
+            showToast("セッション名を変更しました");
+          } catch (_) {}
+        }
+
+        async function deleteChatSession(id, title) {
+          if (activeAbort) return;
+          if (!confirm(`会話セッション「${title}」を削除しますか？`)) return;
+          try {
+            const res = await fetch("/api/sessions/" + encodeURIComponent(id), { method: "DELETE" });
+            if (!res.ok) return;
+            if (id === activeChatSessionId) {
+              startNewChatSession();
+            }
+            await refreshChatSessions();
+            showToast("セッションを削除しました");
+          } catch (_) {}
+        }
+
+        function exportCurrentSessionMarkdown() {
+          if (!historyMessages.length) return;
+          if (activeChatSessionId) {
+            const a = document.createElement("a");
+            a.href = "/api/sessions/" + encodeURIComponent(activeChatSessionId) + "/export";
+            a.download = "";
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            showToast("Markdown をエクスポートしました");
+            return;
+          }
+          const lines = ["# " + (activeChatSessionTitle || "amatsubame Chat"), ""];
+          for (const m of historyMessages) {
+            lines.push("## " + (m.role === "user" ? "User" : "Assistant"), "");
+            if (m.reasoning_content) {
+              lines.push("<details><summary>思考プロセス</summary>", "", m.reasoning_content, "", "</details>", "");
+            }
+            lines.push(m.content || "", "");
+          }
+          const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "amatsubame-chat.md";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(url);
+          showToast("Markdown をエクスポートしました");
+        }
+
+        function attachAssistantActions(ui, contentText, allowRegenerate) {
+          if (!ui || !ui.actionsBox) return;
+          ui.actionsBox.innerHTML = "";
+          const copyBtn = document.createElement("button");
+          copyBtn.type = "button";
+          copyBtn.className = "sm";
+          copyBtn.textContent = "コピー";
+          copyBtn.addEventListener("click", () => copyText(contentText, "応答テキスト"));
+          ui.actionsBox.appendChild(copyBtn);
+          if (allowRegenerate) {
+            const regenBtn = document.createElement("button");
+            regenBtn.type = "button";
+            regenBtn.className = "sm";
+            regenBtn.textContent = "再生成";
+            regenBtn.addEventListener("click", () => regenerateLastResponse());
+            ui.actionsBox.appendChild(regenBtn);
+          }
+          ui.actionsBox.style.display = "flex";
+        }
+
+        function appendMessageElement(role, initialText, initialReasoning) {
           const box = el("messages");
           const standby = box.querySelector(".standby-card");
           if (standby) standby.remove();
@@ -2248,14 +2953,16 @@ public enum WebUI {
           let reasoningBody = null;
           let reasoningBox = null;
           let toolCallsBox = null;
+          let actionsBox = null;
           if (role === "assistant") {
             reasoningBox = document.createElement("details");
             reasoningBox.className = "reasoning";
-            reasoningBox.style.display = "none";
+            reasoningBox.style.display = initialReasoning ? "block" : "none";
             const summary = document.createElement("summary");
             summary.textContent = "思考プロセス (reasoning_content)";
             reasoningBody = document.createElement("div");
             reasoningBody.className = "reasoning-body";
+            reasoningBody.textContent = initialReasoning || "";
             reasoningBox.appendChild(summary);
             reasoningBox.appendChild(reasoningBody);
             wrap.appendChild(reasoningBox);
@@ -2268,38 +2975,48 @@ public enum WebUI {
           contentDiv.textContent = initialText || "";
           wrap.appendChild(contentDiv);
 
+          if (role === "assistant") {
+            actionsBox = document.createElement("div");
+            actionsBox.className = "msg-actions";
+            actionsBox.style.display = "none";
+            wrap.appendChild(actionsBox);
+          }
+
           box.appendChild(wrap);
           box.scrollTop = box.scrollHeight;
-          return { wrap, contentDiv, reasoningBox, reasoningBody, toolCallsBox };
+          return { wrap, contentDiv, reasoningBox, reasoningBody, toolCallsBox, actionsBox };
         }
 
-        async function sendChat(text) {
-          const trimmed = text.trim();
-          if (!trimmed || activeAbort) return;
-
+        async function runAssistantCompletion() {
+          if (activeAbort) return;
           if (currentSession && currentSession.status !== "ready") {
             showToast("先にモデルを読み込んでください");
             switchTab("models");
             return;
           }
 
-          appendMessageElement("user", trimmed);
-          historyMessages.push({ role: "user", content: trimmed });
-
-          const ui = appendMessageElement("assistant", "");
+          const ui = appendMessageElement("assistant", "", "");
           const payloadMessages = [];
           const sys = el("systemPrompt").value.trim();
           if (sys) payloadMessages.push({ role: "system", content: sys });
-          for (const m of historyMessages) payloadMessages.push(m);
+          for (const m of historyMessages) {
+            payloadMessages.push({
+              role: m.role,
+              content: m.content,
+              reasoning_content: m.reasoning_content || undefined,
+            });
+          }
 
           activeAbort = new AbortController();
           el("sendBtn").disabled = true;
           el("stopBtn").disabled = false;
+          updateChatToolbarState();
 
           let fullContent = "";
           let fullReasoning = "";
 
           try {
+            const sampling = readSamplingFromForm();
             const res = await fetch("/v1/chat/completions", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
@@ -2308,12 +3025,12 @@ public enum WebUI {
                 model: (currentSession && currentSession.loaded_model_id) || "qwen4",
                 messages: payloadMessages,
                 stream: true,
-                max_tokens: parseInt(el("maxTokens").value, 10) || 512,
-                temperature: parseFloat(el("temperature").value) || 0,
-                top_p: parseFloat(el("topP").value) || 0.95,
-                top_k: parseInt(el("topK").value, 10) || 20,
-                min_p: parseFloat(el("minP").value) || 0,
-                reasoning_effort: el("reasoningEffort").value,
+                max_tokens: sampling.max_tokens,
+                temperature: sampling.temperature,
+                top_p: sampling.top_p,
+                top_k: sampling.top_k,
+                min_p: sampling.min_p,
+                reasoning_effort: sampling.reasoning_effort,
               }),
             });
 
@@ -2371,10 +3088,24 @@ public enum WebUI {
               role: "assistant",
               content: fullContent,
               reasoning_content: fullReasoning || undefined,
+              created_at: Math.floor(Date.now() / 1000),
             });
+            renderAllHistoryMessages();
+            await persistCurrentChatSession();
           } catch (err) {
             if (err.name === "AbortError") {
-              ui.contentDiv.textContent = fullContent + "\n[stopped]";
+              const stoppedText = fullContent ? fullContent + "\n[stopped]" : "[stopped]";
+              ui.contentDiv.textContent = stoppedText;
+              if (fullContent || fullReasoning) {
+                historyMessages.push({
+                  role: "assistant",
+                  content: stoppedText,
+                  reasoning_content: fullReasoning || undefined,
+                  created_at: Math.floor(Date.now() / 1000),
+                });
+                renderAllHistoryMessages();
+                await persistCurrentChatSession();
+              }
             } else {
               ui.contentDiv.textContent = "Error: " + err.message;
             }
@@ -2382,9 +3113,48 @@ public enum WebUI {
             activeAbort = null;
             el("sendBtn").disabled = false;
             el("stopBtn").disabled = true;
+            updateChatToolbarState();
             refreshStatusAndMetrics();
           }
         }
+
+        async function sendChat(text) {
+          const trimmed = text.trim();
+          if (!trimmed || activeAbort) return;
+
+          if (currentSession && currentSession.status !== "ready") {
+            showToast("先にモデルを読み込んでください");
+            switchTab("models");
+            return;
+          }
+
+          historyMessages.push({
+            role: "user",
+            content: trimmed,
+            created_at: Math.floor(Date.now() / 1000),
+          });
+          renderAllHistoryMessages();
+          await runAssistantCompletion();
+        }
+
+        async function regenerateLastResponse() {
+          if (activeAbort || !historyMessages.length) return;
+          while (historyMessages.length > 0 && historyMessages[historyMessages.length - 1].role === "assistant") {
+            historyMessages.pop();
+          }
+          if (!historyMessages.length || historyMessages[historyMessages.length - 1].role !== "user") {
+            showToast("再生成対象のユーザーメッセージがありません");
+            updateChatToolbarState();
+            return;
+          }
+          renderAllHistoryMessages();
+          await runAssistantCompletion();
+        }
+
+        el("newSessionBtn").addEventListener("click", startNewChatSession);
+        el("renameSessionBtn").addEventListener("click", renameCurrentChatSession);
+        el("regenerateBtn").addEventListener("click", regenerateLastResponse);
+        el("exportMdBtn").addEventListener("click", exportCurrentSessionMarkdown);
 
         el("chatForm").addEventListener("submit", (e) => {
           e.preventDefault();
@@ -2394,8 +3164,73 @@ public enum WebUI {
           sendChat(val);
         });
 
+        let sendShortcutMode = "ctrl_enter";
+
+        function normalizeSendShortcut(mode) {
+          return (mode === "shift_enter" || mode === "enter" || mode === "ctrl_enter")
+            ? mode
+            : "ctrl_enter";
+        }
+
+        function applySendShortcut(mode, persist) {
+          sendShortcutMode = normalizeSendShortcut(mode);
+          const sel = el("sendShortcutSelect");
+          if (sel) sel.value = sendShortcutMode;
+          document.querySelectorAll(".shortcut-choice").forEach((b) => {
+            b.classList.toggle("active", b.dataset.shortcutChoice === sendShortcutMode);
+          });
+          const promptEl = el("prompt");
+          if (promptEl) {
+            if (sendShortcutMode === "shift_enter") {
+              promptEl.placeholder = "メッセージを入力（Shift+Enter で送信 / Enter で改行）";
+            } else if (sendShortcutMode === "enter") {
+              promptEl.placeholder = "メッセージを入力（Enter で送信 / Shift+Enter で改行）";
+            } else {
+              promptEl.placeholder = "メッセージを入力（Ctrl+Enter / Cmd+Enter で送信）";
+            }
+          }
+          try { localStorage.setItem("amatsubame-send-shortcut", sendShortcutMode); } catch (_) {}
+          if (persist && currentSettings) {
+            saveSettings(false);
+          }
+        }
+
+        (function initSendShortcut() {
+          let saved = null;
+          try { saved = localStorage.getItem("amatsubame-send-shortcut"); } catch (_) {}
+          applySendShortcut(saved || "ctrl_enter", false);
+        })();
+
+        el("sendShortcutSelect").addEventListener("change", (e) => {
+          applySendShortcut(e.target.value, true);
+          const label =
+            sendShortcutMode === "shift_enter" ? "Shift+Enter"
+            : sendShortcutMode === "enter" ? "Enter"
+            : "Ctrl+Enter";
+          showToast(`送信ショートカットを ${label} に変更しました`);
+        });
+
+        document.querySelectorAll(".shortcut-choice").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            applySendShortcut(btn.dataset.shortcutChoice, true);
+            const label =
+              sendShortcutMode === "shift_enter" ? "Shift+Enter"
+              : sendShortcutMode === "enter" ? "Enter"
+              : "Ctrl+Enter";
+            showToast(`送信ショートカットを ${label} に変更しました`);
+          });
+        });
+
         el("prompt").addEventListener("keydown", (e) => {
-          if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          if (e.isComposing || e.keyCode === 229) return;
+          if (e.key !== "Enter") return;
+          const shouldSubmit =
+            sendShortcutMode === "shift_enter"
+              ? (e.shiftKey || e.ctrlKey || e.metaKey)
+              : sendShortcutMode === "enter"
+                ? (!e.shiftKey && !e.altKey)
+                : (e.ctrlKey || e.metaKey);
+          if (shouldSubmit) {
             e.preventDefault();
             el("chatForm").requestSubmit();
           }
@@ -2406,9 +3241,7 @@ public enum WebUI {
         });
 
         el("clearBtn").addEventListener("click", () => {
-          historyMessages.length = 0;
-          el("messages").textContent = "";
-          renderStandbyIfEmpty();
+          startNewChatSession();
         });
 
         // MARK: - Real-Time Performance Monitor (SVG Charts + Hardware Telemetry)
@@ -2964,7 +3797,9 @@ public enum WebUI {
             refreshAboutInfo(),
             loadPresets(),
             refreshDshConfig(),
+            refreshChatSessions(),
           ]);
+          updateChatToolbarState();
           resetMonitorPolling();
           if (location.hash === "#monitor") switchTab("monitor");
           if (location.hash === "#settings") switchTab("settings");

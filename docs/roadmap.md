@@ -143,7 +143,7 @@ Windows 実機検証および PR #39〜#49 のコードレビューで洗い出�
 
 #### その他の優先度 A 項目（次期 Phase 8: アプリ体験・UI・配布改善・マルチモーダル）
 1. **プレフィックス KV / SSM キャッシュ再利用（Prompt Caching）** — **完了（PR #78）**: `Qwen4PromptCache`（単一 VRAM ライブキャッシュ + `systemBoundary` pinned / `preGenerationBoundary` / 512 トークン間隔のホスト RAM チェックポイント復元）、`Qwen4ChatEngine` の 256 チャンク Prefill / Greedy 4B argmax 化、OpenAI `usage.prompt_tokens_details.cached_tokens` および `/api/metrics` `prompt_cache` 連携を実装。2× RTX 5060 Ti 実機（2,200+ tok `f16` KV）で TTFT を **`3,344 ms → 296–313 ms`（9.7〜11.3× 高速化、コールド出力と 100% 一致）** へ短縮（[52-prompt-prefix-caching.md](learn/52-prompt-prefix-caching.md)）。
-2. **会話セッション保存 & エクスポート（Studio UI）**: `~/.amatsubame/sessions/` への会話履歴永続化・サイドバー切替・タイトル編集・Markdown エクスポート・直前応答の再生成ボタン（1 PR で完結、UI スクリーンショット付き）。
+2. **会話セッション保存 & エクスポート（Studio UI）** — **完了（PR #80）**: `~/.amatsubame/sessions/` への会話履歴永続化（`ChatSessionStore` + `/api/sessions` CRUD & `/export`）、サイドバー一覧・切替・タイトル編集・Markdown エクスポート・直前応答の再生成・コピーボタン、および Prompt Cache 統計表示を実装。
 3. **Studio「モデル管理・DL」タブの探索フォルダ設定導線改善 + `amatsubame uninstall` 整備（標準/軽量）**: 「モデル管理・DL」タブ上での探索ディレクトリ表示・編集導線改善、`README.md` へのアンインストール手順明記、`amatsubame uninstall` コマンド追加。
 4. **Windows / Linux プリビルドバイナリ配布（GitHub Releases・`v*` タグ限定）**: `v*`（`stable`）タグ push 時のみ GitHub Actions で Linux (`x86_64`) / Windows (`x86_64`) リリースバイナリ + SHA-256 を生成し、`stable` チャネル導入・更新を Swift 不要化（配布 URL を抽象化し将来の Cloudflare R2 等への切替余地も確保、`nightly` の高頻度自動リリースは行わない）。
 5. **OpenAI Responses API（`POST /v1/responses`）対応**: OpenAI Codex CLI 等の次世代ハーネスからも直接接続可能にする。

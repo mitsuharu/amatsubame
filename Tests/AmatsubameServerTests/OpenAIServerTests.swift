@@ -1145,10 +1145,29 @@ struct OpenAIServerTests {
     #expect(UpdateChannel(parsing: "nightly") == .nightly)
     #expect(UpdateChannel(parsing: "unknown") == nil)
 
-    // 旧形式の config.json（update_channel なし）が既定値 .stable でデコードできることを検証する。
+    // 旧形式の config.json（update_channel / send_shortcut / sampling_presets なし）が既定値でデコードできることを検証する。
     let legacyJSON = Data(#"{"models_dirs":["/tmp/models"],"download_dir":"/tmp/models"}"#.utf8)
     let legacyDecoded = try JSONDecoder().decode(AppSettings.self, from: legacyJSON)
     #expect(legacyDecoded.updateChannel == .stable)
+    #expect(legacyDecoded.sendShortcut == .ctrlEnter)
+    #expect(legacyDecoded.sampling == DefaultSamplingSettings.recommended)
+    #expect(legacyDecoded.sampling.temperature == 1.0)
+    #expect(legacyDecoded.sampling.topP == 0.95)
+    #expect(legacyDecoded.sampling.topK == 20)
+    #expect(legacyDecoded.sampling.minP == 0.0)
+    #expect(legacyDecoded.sampling.maxTokens == 4096)
+    #expect(legacyDecoded.sampling.reasoningEffort == "high")
+    #expect(legacyDecoded.samplingPresets.isEmpty)
+
+    let shortcutJSON = Data(
+      #"{"send_shortcut":"shift_enter","sampling_presets":[{"id":"p1","name":"Fast","sampling":{"temperature":0.7,"top_p":0.8,"top_k":20,"min_p":0.0,"max_tokens":2048,"reasoning_effort":"off","system_prompt":"Be concise."}}]}"#
+        .utf8
+    )
+    let shortcutDecoded = try JSONDecoder().decode(AppSettings.self, from: shortcutJSON)
+    #expect(shortcutDecoded.sendShortcut == .shiftEnter)
+    #expect(shortcutDecoded.samplingPresets.count == 1)
+    #expect(shortcutDecoded.samplingPresets.first?.name == "Fast")
+    #expect(shortcutDecoded.samplingPresets.first?.sampling.reasoningEffort == "off")
 
     let transport = MockUpdateTransport()
     let updater = AppUpdateManager(transport: transport)
@@ -1323,5 +1342,115 @@ struct OpenAIServerTests {
         #expect(item == "1:\(cold2.fullContent)")
       }
     }
+  }
+
+  @Test(
+    "ChatSessionStore and /api/sessions support save, list, rename, export, delete, and traversal checks"
+  )
+  func testChatSessionsPersistenceAndEndpoints() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("amatsubame-sessions-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let store = ChatSessionStore(directoryURL: tempDir)
+    let router = OpenAIRouter(engine: MockChatEngine(), sessionStore: store)
+
+    func invoke(_ req: HTTPRequest) -> (String, Data) {
+      var collected = Data()
+      router.handle(request: req) { chunk in
+        collected.append(chunk)
+        return true
+      }
+      return splitHTTPResponse(collected) ?? ("", Data())
+    }
+
+    // 1. 初期一覧は空
+    let (list0Head, list0Body) = invoke(HTTPRequest(method: "GET", path: "/api/sessions"))
+    #expect(list0Head.contains("200 OK"))
+    let list0 = try JSONDecoder().decode([ChatSessionSummary].self, from: list0Body)
+    #expect(list0.isEmpty)
+
+    // 2. POST /api/sessions（タイトル未指定時は先頭 user 発話から自動生成）
+    let createPayload = ChatSessionRecord(
+      id: "sess-demo-01",
+      title: "",
+      modelId: "Qwen4-35B-A3B",
+      systemPrompt: "Be helpful.",
+      reasoningEffort: "high",
+      messages: [
+        StoredChatMessage(role: "user", content: "Swift 6 の Sendable について教えて"),
+        StoredChatMessage(
+          role: "assistant",
+          content: "Sendable は並行境界を安全に跨げる型を示すプロトコルです。",
+          reasoningContent: "まず定義を簡潔にまとめる。"
+        ),
+      ]
+    )
+    let (postHead, postBody) = invoke(
+      HTTPRequest(
+        method: "POST",
+        path: "/api/sessions",
+        body: try JSONEncoder().encode(createPayload)
+      )
+    )
+    #expect(postHead.contains("200 OK"))
+    let saved = try JSONDecoder().decode(ChatSessionRecord.self, from: postBody)
+    #expect(saved.id == "sess-demo-01")
+    #expect(saved.title == "Swift 6 の Sendable について教えて")
+    #expect(saved.messages.count == 2)
+
+    // 3. GET /api/sessions/<id> で復元確認
+    let (getHead, getBody) = invoke(HTTPRequest(method: "GET", path: "/api/sessions/sess-demo-01"))
+    #expect(getHead.contains("200 OK"))
+    let loaded = try JSONDecoder().decode(ChatSessionRecord.self, from: getBody)
+    #expect(loaded.messages == saved.messages)
+    #expect(loaded.systemPrompt == "Be helpful.")
+
+    // 4. PUT /api/sessions/<id>（部分ペイロードでタイトルのみ変更）
+    let renameBody = Data(#"{"title":"Swift 6 Concurrency メモ"}"#.utf8)
+    let (putHead, putBody) = invoke(
+      HTTPRequest(method: "PUT", path: "/api/sessions/sess-demo-01", body: renameBody)
+    )
+    #expect(putHead.contains("200 OK"))
+    let renamed = try JSONDecoder().decode(ChatSessionRecord.self, from: putBody)
+    #expect(renamed.title == "Swift 6 Concurrency メモ")
+    #expect(renamed.messages.count == 2)
+
+    // 5. GET /api/sessions/<id>/export で Markdown（思考プロセス details 含む）を返却
+    let (expHead, expBody) = invoke(
+      HTTPRequest(method: "GET", path: "/api/sessions/sess-demo-01/export")
+    )
+    #expect(expHead.contains("200 OK"))
+    #expect(expHead.contains("text/markdown"))
+    #expect(expHead.contains("attachment; filename="))
+    let md = String(decoding: expBody, as: UTF8.self)
+    #expect(md.contains("# Swift 6 Concurrency メモ"))
+    #expect(md.contains("## System Prompt"))
+    #expect(md.contains("## User"))
+    #expect(md.contains("## Assistant"))
+    #expect(md.contains("<summary>思考プロセス (reasoning_content)</summary>"))
+    #expect(md.contains("まず定義を簡潔にまとめる。"))
+
+    // 6. パストラバーサル ID は 400 Bad Request で拒否されること
+    let (badHead, _) = invoke(HTTPRequest(method: "GET", path: "/api/sessions/..%2Fsecret"))
+    #expect(badHead.contains("400 Bad Request"))
+    #expect(!ChatSessionStore.isValidSessionId("../secret"))
+    #expect(!ChatSessionStore.isValidSessionId(""))
+
+    // 7. DELETE /api/sessions/<id> と削除後の 404
+    let (delHead, _) = invoke(HTTPRequest(method: "DELETE", path: "/api/sessions/sess-demo-01"))
+    #expect(delHead.contains("200 OK"))
+    let (missingHead, _) = invoke(HTTPRequest(method: "GET", path: "/api/sessions/sess-demo-01"))
+    #expect(missingHead.contains("404 Not Found"))
+
+    // 8. Studio HTML にセッション管理・Markdown 出力・再生成・送信ショートカット・プリセット UI 要素が含まれること
+    #expect(WebUI.indexHTML.contains("id=\"sessionList\""))
+    #expect(WebUI.indexHTML.contains("id=\"exportMdBtn\""))
+    #expect(WebUI.indexHTML.contains("id=\"regenerateBtn\""))
+    #expect(WebUI.indexHTML.contains("id=\"sendShortcutSelect\""))
+    #expect(WebUI.indexHTML.contains("data-shortcut-choice=\"shift_enter\""))
+    #expect(WebUI.indexHTML.contains("id=\"samplingPresetSelect\""))
+    #expect(WebUI.indexHTML.contains("id=\"savePresetBtn\""))
+    #expect(WebUI.indexHTML.contains("id=\"resetSamplingBtn\""))
   }
 }
