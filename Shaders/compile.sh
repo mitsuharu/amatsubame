@@ -65,27 +65,32 @@ for src in "${GLSL_DIR}"/*.comp; do
       fmt="${fmt_pair%%:*}"
       macro="${fmt_pair##*:}"
       for mode in "" "_gate_up"; do
-        base="linear_${fmt}_moe${mode}_coopmat"
-        flags=("-D${macro}")
-        if [[ "$mode" == "_gate_up" ]]; then
-          flags+=("-DFUSED_GATE_UP")
-        fi
-        if [[ "${CHECK_MODE}" -eq 1 ]]; then
-          target="${TMP_DIR}/${base}.spv"
-        else
-          target="${OUT_DIR}/${base}.spv"
-        fi
-        glslc "${flags[@]}" --target-env=vulkan1.3 -O "${src}" -o "${target}"
-        spirv-val --target-env vulkan1.3 "${target}"
-        if [[ "${CHECK_MODE}" -eq 1 ]]; then
-          committed="${OUT_DIR}/${base}.spv"
-          if [[ ! -f "${committed}" ]]; then
-            echo "Error: Missing committed SPIR-V for ${base}. Run Shaders/compile.sh." >&2
-            exit 1
+        for mTile in "" "32"; do
+          base="linear_${fmt}_moe${mode}_coopmat${mTile}"
+          flags=("-D${macro}")
+          if [[ "$mode" == "_gate_up" ]]; then
+            flags+=("-DFUSED_GATE_UP")
           fi
-          spirv-val --target-env vulkan1.3 "${committed}"
-        fi
-        count=$((count + 1))
+          if [[ "$mTile" == "32" ]]; then
+            flags+=("-DTILE_M32")
+          fi
+          if [[ "${CHECK_MODE}" -eq 1 ]]; then
+            target="${TMP_DIR}/${base}.spv"
+          else
+            target="${OUT_DIR}/${base}.spv"
+          fi
+          glslc "${flags[@]}" --target-env=vulkan1.3 -O "${src}" -o "${target}"
+          spirv-val --target-env vulkan1.3 "${target}"
+          if [[ "${CHECK_MODE}" -eq 1 ]]; then
+            committed="${OUT_DIR}/${base}.spv"
+            if [[ ! -f "${committed}" ]]; then
+              echo "Error: Missing committed SPIR-V for ${base}. Run Shaders/compile.sh." >&2
+              exit 1
+            fi
+            spirv-val --target-env vulkan1.3 "${committed}"
+          fi
+          count=$((count + 1))
+        done
       done
     done
     continue

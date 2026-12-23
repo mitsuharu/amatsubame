@@ -1491,10 +1491,96 @@ import Foundation
         }
       }
 
-      let qAlloc = try device.lookupAllocation(for: q.buffer)
-      let kAlloc = try device.lookupAllocation(for: k.buffer)
-      let vAlloc = try device.lookupAllocation(for: v.buffer)
-      let oAlloc = try device.lookupAllocation(for: output.buffer)
+      let kvElemBytes = kvIsF16 ? 2 : 4
+      // 長コンテキスト Decode（seqLen == 1, validKeyCount >= 512）では 1 Q ヘッド=1 WG だと
+      // 全 SM を使い切れないため、KV 軸を最大 32 分割する 2 段階 Split-K FlashDecoding を使用する。
+      // subgroupSize == 32（NVIDIA / AMD RDNA Wave32）限定で有効化し、非 Wave32 環境（Lavapipe 等）は
+      // 共有メモリ版の汎用 gqa_attention へ安全にフォールバックする。
+      let validKeyCount = min(pastLen + 1, totalKVLen)
+      if seqLen == 1, validKeyCount >= 512,
+        device.capabilities.subgroupSize == 32,
+        headDim <= 256, headDim.isMultiple(of: 2),
+        k.byteOffset.isMultiple(of: 4), v.byteOffset.isMultiple(of: 4)
+      {
+        let numSplits = min(32, max(4, validKeyCount / 128))
+        let partialOutBuf = try device.allocateBuffer(
+          bytes: numQHeads * numSplits * headDim * 4,
+          usage: .storage
+        )
+        defer { device.releaseBuffer(partialOutBuf) }
+        let partialLSEBuf = try device.allocateBuffer(
+          bytes: numQHeads * numSplits * 2 * 4,
+          usage: .storage
+        )
+        defer { device.releaseBuffer(partialLSEBuf) }
+        struct SplitKStage1PC {
+          let totalKVLen: UInt32
+          let validKeyCount: UInt32
+          let numQHeads: UInt32
+          let numKVHeads: UInt32
+          let headDim: UInt32
+          let qOffset: UInt32
+          let kOffset: UInt32
+          let vOffset: UInt32
+          let scale: Float
+          let kvIsF16: UInt32
+          let numSplits: UInt32
+        }
+        struct SplitKStage2PC {
+          let numQHeads: UInt32
+          let headDim: UInt32
+          let outOffset: UInt32
+          let numSplits: UInt32
+        }
+        let stage1Pipe = try pipelines.pipeline(
+          named: "gqa_attention_splitk_stage1",
+          bindingCount: 5,
+          pushConstantSize: MemoryLayout<SplitKStage1PC>.size
+        )
+        let stage2Pipe = try pipelines.pipeline(
+          named: "gqa_attention_splitk_stage2",
+          bindingCount: 3,
+          pushConstantSize: MemoryLayout<SplitKStage2PC>.size
+        )
+        let (qVk, kVk, vVk, pOutVk, pLSEVk, oVk) = try device.lookupBuffers(
+          q.buffer, k.buffer, v.buffer, partialOutBuf, partialLSEBuf, output.buffer
+        )
+        try stage1Pipe.dispatch5(
+          qVk, kVk, vVk, pOutVk, pLSEVk,
+          pushConstants: SplitKStage1PC(
+            totalKVLen: UInt32(totalKVLen),
+            validKeyCount: UInt32(validKeyCount),
+            numQHeads: UInt32(numQHeads),
+            numKVHeads: UInt32(numKVHeads),
+            headDim: UInt32(headDim),
+            qOffset: UInt32(q.byteOffset / 4),
+            kOffset: UInt32(k.byteOffset / kvElemBytes),
+            vOffset: UInt32(v.byteOffset / kvElemBytes),
+            scale: scale,
+            kvIsF16: kvIsF16 ? 1 : 0,
+            numSplits: UInt32(numSplits)
+          ),
+          groupCountX: UInt32(numQHeads),
+          groupCountY: UInt32(numSplits),
+          writeBindingMask: (1 << 3) | (1 << 4)
+        )
+        try stage2Pipe.dispatch3(
+          pOutVk, pLSEVk, oVk,
+          pushConstants: SplitKStage2PC(
+            numQHeads: UInt32(numQHeads),
+            headDim: UInt32(headDim),
+            outOffset: UInt32(output.byteOffset / 4),
+            numSplits: UInt32(numSplits)
+          ),
+          groupCountX: UInt32(numQHeads),
+          writeBindingMask: (1 << 2)
+        )
+        return
+      }
+
+      let (qVk, kVk, vVk, oVk) = try device.lookupBuffers(
+        q.buffer, k.buffer, v.buffer, output.buffer
+      )
 
       struct GQAAttnPC {
         let seqLen: UInt32
@@ -1515,7 +1601,6 @@ import Foundation
         bindingCount: 4,
         pushConstantSize: MemoryLayout<GQAAttnPC>.size
       )
-      let kvElemBytes = kvIsF16 ? 2 : 4
       let pc = GQAAttnPC(
         seqLen: UInt32(seqLen),
         totalKVLen: UInt32(totalKVLen),
@@ -1530,11 +1615,12 @@ import Foundation
         scale: scale,
         kvIsF16: kvIsF16 ? 1 : 0
       )
-      try pipe.dispatch(
-        buffers: [qAlloc.buffer, kAlloc.buffer, vAlloc.buffer, oAlloc.buffer],
+      try pipe.dispatch4(
+        qVk, kVk, vVk, oVk,
         pushConstants: pc,
         groupCountX: UInt32(numQHeads),
-        groupCountY: UInt32(seqLen)
+        groupCountY: UInt32(seqLen),
+        writeBindingMask: (1 << 3)
       )
     }
 

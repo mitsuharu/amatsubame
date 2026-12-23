@@ -1626,5 +1626,339 @@ struct VulkanFastPathTests {
         #expect(diff < 1e-4, "Subgroup rmsnorm mismatch (group=\(groupSize)): \(diff)")
       }
     }
+
+    @Test(
+      "PR #74 CoopMat 32x64x32 MoE K-Quant (all 4 formats, fused & non-fused, skewed tiles) and Split-K FlashDecoding (FP32 & FP16 KV) match CPUBackend"
+    )
+    func coopMat32MoEAndSplitKFlashDecodingMatchCPUBackend() throws {
+      guard ProcessInfo.processInfo.environment["AMATSUBAME_RUN_VULKAN_TESTS"] == "1" else {
+        return
+      }
+      let cpu = CPUBackend()
+      let gpu = try VulkanBackend()
+
+      func makeKQuantBytes(
+        format: QuantFormat, rows: Int, inFeatures: Int, seed: Int
+      ) -> [UInt8] {
+        let blockBytes: Int
+        switch format {
+        case .ggmlQ4K: blockBytes = 144
+        case .ggmlQ5K: blockBytes = 176
+        case .ggmlQ6K: blockBytes = 210
+        case .ggmlIQ4XS: blockBytes = 136
+        default: fatalError("unsupported test format")
+        }
+        let blocksPerRow = inFeatures / 256
+        let rowBytes = blocksPerRow * blockBytes
+        var bytes = [UInt8](repeating: 0, count: rows * rowBytes)
+        for r in 0..<rows {
+          for b in 0..<blocksPerRow {
+            let base = r * rowBytes + b * blockBytes
+            let mix = seed * 31 + r * 17 + b * 7
+            switch format {
+            case .ggmlQ4K:
+              let d = Float16Bits(0.015 + Float(mix % 5) * 0.004).bitPattern
+              let dmin = Float16Bits(0.005 + Float((mix + 2) % 4) * 0.002).bitPattern
+              bytes[base] = UInt8(d & 0xFF)
+              bytes[base + 1] = UInt8(d >> 8)
+              bytes[base + 2] = UInt8(dmin & 0xFF)
+              bytes[base + 3] = UInt8(dmin >> 8)
+              for i in 0..<12 { bytes[base + 4 + i] = UInt8((mix + i * 11) & 0x3F) }
+              for i in 0..<128 { bytes[base + 16 + i] = UInt8((mix * 3 + i * 7) & 0xFF) }
+            case .ggmlQ5K:
+              let d = Float16Bits(0.014 + Float(mix % 5) * 0.003).bitPattern
+              let dmin = Float16Bits(0.004 + Float((mix + 1) % 4) * 0.002).bitPattern
+              bytes[base] = UInt8(d & 0xFF)
+              bytes[base + 1] = UInt8(d >> 8)
+              bytes[base + 2] = UInt8(dmin & 0xFF)
+              bytes[base + 3] = UInt8(dmin >> 8)
+              for i in 0..<12 { bytes[base + 4 + i] = UInt8((mix + i * 9) & 0x3F) }
+              for i in 0..<32 { bytes[base + 16 + i] = UInt8((mix + i * 13) & 0xFF) }
+              for i in 0..<128 { bytes[base + 48 + i] = UInt8((mix * 5 + i * 11) & 0xFF) }
+            case .ggmlQ6K:
+              for i in 0..<128 { bytes[base + i] = UInt8((mix + i * 7) & 0xFF) }
+              for i in 0..<64 { bytes[base + 128 + i] = UInt8((mix * 3 + i * 5) & 0xFF) }
+              for i in 0..<16 {
+                let s = Int8(((mix + i * 3) % 15) - 7)
+                bytes[base + 192 + i] = UInt8(bitPattern: s)
+              }
+              let d = Float16Bits(0.012 + Float(mix % 5) * 0.003).bitPattern
+              bytes[base + 208] = UInt8(d & 0xFF)
+              bytes[base + 209] = UInt8(d >> 8)
+            case .ggmlIQ4XS:
+              let d = Float16Bits(0.010 + Float(mix % 5) * 0.002).bitPattern
+              bytes[base] = UInt8(d & 0xFF)
+              bytes[base + 1] = UInt8(d >> 8)
+              bytes[base + 2] = UInt8((mix * 3) & 0xFF)
+              bytes[base + 3] = UInt8((mix * 5) & 0xFF)
+              for i in 0..<4 { bytes[base + 4 + i] = UInt8((mix + i * 17) & 0xFF) }
+              for i in 0..<128 { bytes[base + 8 + i] = UInt8((mix * 7 + i * 13) & 0xFF) }
+            default: break
+            }
+          }
+        }
+        return bytes
+      }
+
+      // 1. CoopMat 32x64x32 MoE（seqLen = 128, topK = 2, numExperts = 12, 非 64 倍数 outFeatures = 130）
+      //    Expert ごとの件数を 40（32+8）/ 32 / 25 / 16 / 1 / 0 と意図的に偏らせ、
+      //    32 行フルタイル・後半部分タイル（17..31）・前半のみ（<=16）・0 件の全境界を網羅する。
+      let seqLen = 128
+      let topK = 2
+      let totalSlots = seqLen * topK
+      let numExperts = 12
+      let inDim = 256
+      let outDim = 130
+
+      var slotExperts = [Int](repeating: 0, count: totalSlots)
+      let quotas = [40, 32, 25, 16, 1, 0, 24, 24, 24, 24, 23, 23]  // sum = 256
+      var cursor = 0
+      for (e, cnt) in quotas.enumerated() {
+        for _ in 0..<cnt {
+          slotExperts[cursor] = e
+          cursor += 1
+        }
+      }
+      var packedRaw = [UInt32](repeating: 0, count: seqLen * topK * 2)
+      for t in 0..<seqLen {
+        for k in 0..<topK {
+          packedRaw[t * topK * 2 + k] = UInt32(slotExperts[t * topK + k])
+          packedRaw[t * topK * 2 + topK + k] = Float(0.5).bitPattern
+        }
+      }
+      let packedBuf = try gpu.allocate(bytes: packedRaw.count * 4, usage: .storage)
+      defer { gpu.release(packedBuf) }
+      try packedRaw.withUnsafeBytes { try gpu.upload($0, to: packedBuf, offset: 0) }
+
+      let xVals: [Float] = (0..<(seqLen * inDim)).map { i in sin(Float(i) * 0.03) * 0.4 }
+      let xPerSlotVals: [Float] = (0..<(totalSlots * inDim)).map { i in cos(Float(i) * 0.02) * 0.4 }
+      let gpuX = try gpu.uploadFloat32(xVals, shape: try TensorShape([seqLen, inDim]))
+      let gpuXSlot = try gpu.uploadFloat32(
+        xPerSlotVals, shape: try TensorShape([totalSlots, inDim]))
+      let cpuX = try cpu.uploadFloat32(xVals, shape: try TensorShape([seqLen, inDim]))
+      let cpuXSlot = try cpu.uploadFloat32(
+        xPerSlotVals, shape: try TensorShape([totalSlots, inDim]))
+      defer {
+        gpu.release(gpuX.buffer)
+        gpu.release(gpuXSlot.buffer)
+        cpu.release(cpuX.buffer)
+        cpu.release(cpuXSlot.buffer)
+      }
+
+      for (fIdx, fmt) in [QuantFormat.ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlIQ4XS].enumerated() {
+        let gBytes = makeKQuantBytes(
+          format: fmt, rows: numExperts * outDim, inFeatures: inDim, seed: 50 + fIdx)
+        let uBytes = makeKQuantBytes(
+          format: fmt, rows: numExperts * outDim, inFeatures: inDim, seed: 60 + fIdx)
+        let sliceBytes = gBytes.count / numExperts
+
+        let gCpuBuf = try cpu.allocate(bytes: gBytes.count, usage: .weights)
+        let uCpuBuf = try cpu.allocate(bytes: uBytes.count, usage: .weights)
+        let gGpuBuf = try gpu.allocate(bytes: gBytes.count, usage: .weights)
+        let uGpuBuf = try gpu.allocate(bytes: uBytes.count, usage: .weights)
+        let gpuOutNonFused = try gpu.allocateTensor(shape: try TensorShape([totalSlots, outDim]))
+        let gpuOutPerSlot = try gpu.allocateTensor(shape: try TensorShape([totalSlots, outDim]))
+        let gpuOutFused = try gpu.allocateTensor(shape: try TensorShape([totalSlots, outDim]))
+        defer {
+          cpu.release(gCpuBuf)
+          cpu.release(uCpuBuf)
+          gpu.release(gGpuBuf)
+          gpu.release(uGpuBuf)
+          gpu.release(gpuOutNonFused.buffer)
+          gpu.release(gpuOutPerSlot.buffer)
+          gpu.release(gpuOutFused.buffer)
+        }
+        try gBytes.withUnsafeBytes {
+          try cpu.upload($0, to: gCpuBuf, offset: 0)
+          try gpu.upload($0, to: gGpuBuf, offset: 0)
+        }
+        try uBytes.withUnsafeBytes {
+          try cpu.upload($0, to: uCpuBuf, offset: 0)
+          try gpu.upload($0, to: uGpuBuf, offset: 0)
+        }
+        let gMat = try #require(
+          ExpertMatrix(
+            try (0..<numExperts).map { e in
+              try MatrixWeightView(
+                buffer: gGpuBuf, outFeatures: outDim, inFeatures: inDim, quantFormat: fmt,
+                byteOffset: e * sliceBytes)
+            }))
+        let uMat = try #require(
+          ExpertMatrix(
+            try (0..<numExperts).map { e in
+              try MatrixWeightView(
+                buffer: uGpuBuf, outFeatures: outDim, inFeatures: inDim, quantFormat: fmt,
+                byteOffset: e * sliceBytes)
+            }))
+
+        try gpu.linearIndirectExperts(
+          input: gpuX, perSlotInput: false, matrix: gMat, topkPacked: packedBuf, topK: topK,
+          output: gpuOutNonFused)
+        try gpu.linearIndirectExperts(
+          input: gpuXSlot, perSlotInput: true, matrix: gMat, topkPacked: packedBuf, topK: topK,
+          output: gpuOutPerSlot)
+        try gpu.linearIndirectGateUpSiLU(
+          input: gpuX, gate: gMat, up: uMat, topkPacked: packedBuf, topK: topK, output: gpuOutFused)
+
+        let actualNonFused = try gpu.downloadFloat32(gpuOutNonFused)
+        let actualPerSlot = try gpu.downloadFloat32(gpuOutPerSlot)
+        let actualFused = try gpu.downloadFloat32(gpuOutFused)
+
+        // CPU リファレンスを Expert ごとに一括計算（全 128 トークン×2 スロットを検証）
+        var expNonFused = [Float](repeating: 0, count: totalSlots * outDim)
+        var expPerSlot = [Float](repeating: 0, count: totalSlots * outDim)
+        var expFused = [Float](repeating: 0, count: totalSlots * outDim)
+        let cAllG = try cpu.allocateTensor(shape: try TensorShape([seqLen, outDim]))
+        let cAllU = try cpu.allocateTensor(shape: try TensorShape([seqLen, outDim]))
+        let cAllSlotG = try cpu.allocateTensor(shape: try TensorShape([totalSlots, outDim]))
+        defer {
+          cpu.release(cAllG.buffer)
+          cpu.release(cAllU.buffer)
+          cpu.release(cAllSlotG.buffer)
+        }
+        for e in 0..<numExperts where quotas[e] > 0 {
+          let gView = try MatrixWeightView(
+            buffer: gCpuBuf, outFeatures: outDim, inFeatures: inDim, quantFormat: fmt,
+            byteOffset: e * sliceBytes)
+          let uView = try MatrixWeightView(
+            buffer: uCpuBuf, outFeatures: outDim, inFeatures: inDim, quantFormat: fmt,
+            byteOffset: e * sliceBytes)
+          try cpu.linear(input: cpuX, weight: gView, output: cAllG)
+          try cpu.linear(input: cpuX, weight: uView, output: cAllU)
+          try cpu.linear(input: cpuXSlot, weight: gView, output: cAllSlotG)
+          let gHost = try cpu.downloadFloat32(cAllG)
+          let uHost = try cpu.downloadFloat32(cAllU)
+          let sHost = try cpu.downloadFloat32(cAllSlotG)
+          for slot in 0..<totalSlots where slotExperts[slot] == e {
+            let tok = slot / topK
+            for d in 0..<outDim {
+              let gv = gHost[tok * outDim + d]
+              let uv = uHost[tok * outDim + d]
+              expNonFused[slot * outDim + d] = gv
+              expPerSlot[slot * outDim + d] = sHost[slot * outDim + d]
+              expFused[slot * outDim + d] = (gv / (1.0 + expf(-gv))) * uv
+            }
+          }
+        }
+        let errNF = maxAbsDiff(expNonFused, actualNonFused)
+        let errPS = maxAbsDiff(expPerSlot, actualPerSlot)
+        let errFU = maxAbsDiff(expFused, actualFused)
+        let magNF = max(expNonFused.map { abs($0) }.max() ?? 1.0, 1.0)
+        let magPS = max(expPerSlot.map { abs($0) }.max() ?? 1.0, 1.0)
+        let magFU = max(expFused.map { abs($0) }.max() ?? 1.0, 1.0)
+        #expect(
+          errNF < max(Float(0.01), magNF * Float(0.002)),
+          "CoopMat32 non-fused mismatch (\(fmt)): err=\(errNF), maxMag=\(magNF)")
+        #expect(
+          errPS < max(Float(0.01), magPS * Float(0.002)),
+          "CoopMat32 perSlot mismatch (\(fmt)): err=\(errPS), maxMag=\(magPS)")
+        #expect(
+          errFU < max(Float(0.01), magFU * Float(0.004)),
+          "CoopMat32 fused Gate+Up mismatch (\(fmt)): err=\(errFU), maxMag=\(magFU)")
+      }
+
+      // 2. 2 段階 Split-K FlashDecoding（seqLen = 1, FP32 & FP16 KV, 境界・非 2 の冪・事前確保 KV）
+      struct SplitKCase {
+        let totalKVLen: Int
+        let pastLen: Int
+        let numQHeads: Int
+        let numKVHeads: Int
+        let headDim: Int
+      }
+      let cases: [SplitKCase] = [
+        .init(totalKVLen: 512, pastLen: 511, numQHeads: 8, numKVHeads: 2, headDim: 128),
+        .init(totalKVLen: 1025, pastLen: 1024, numQHeads: 16, numKVHeads: 2, headDim: 256),
+        .init(totalKVLen: 2048, pastLen: 600, numQHeads: 4, numKVHeads: 1, headDim: 256),
+        .init(totalKVLen: 4200, pastLen: 4199, numQHeads: 4, numKVHeads: 2, headDim: 128),
+      ]
+      for c in cases {
+        let qCount = c.numQHeads * c.headDim
+        let kvCount = c.totalKVLen * c.numKVHeads * c.headDim
+        let qVals: [Float] = (0..<qCount).map { i in sin(Float(i) * 0.07) * 0.6 }
+        var kVals = [Float](repeating: 0, count: kvCount)
+        var vVals = [Float](repeating: 0, count: kvCount)
+        let validCount = min(c.pastLen + 1, c.totalKVLen)
+        for pos in 0..<c.totalKVLen {
+          let rowBase = pos * c.numKVHeads * c.headDim
+          for j in 0..<(c.numKVHeads * c.headDim) {
+            if pos < validCount {
+              kVals[rowBase + j] = cos(Float(pos * 13 + j) * 0.03) * 0.5
+              vVals[rowBase + j] = sin(Float(pos * 11 + j) * 0.05) * 0.7
+            } else {
+              // 未来位置に巨大な毒値を入れ、validKeyCount 境界を超えて参照されないことを検証する。
+              kVals[rowBase + j] = 1e4
+              vVals[rowBase + j] = 1e4
+            }
+          }
+        }
+        let scale = 1.0 / sqrtf(Float(c.headDim))
+        let qShape = try TensorShape([1, c.numQHeads, c.headDim])
+        let kvShape = try TensorShape([c.totalKVLen, c.numKVHeads, c.headDim])
+
+        // 2a. FP32 KV
+        let cQ = try cpu.uploadFloat32(qVals, shape: qShape)
+        let cK = try cpu.uploadFloat32(kVals, shape: kvShape)
+        let cV = try cpu.uploadFloat32(vVals, shape: kvShape)
+        let cOut = try cpu.allocateTensor(shape: qShape)
+        let gQ = try gpu.uploadFloat32(qVals, shape: qShape)
+        let gK = try gpu.uploadFloat32(kVals, shape: kvShape)
+        let gV = try gpu.uploadFloat32(vVals, shape: kvShape)
+        let gOut = try gpu.allocateTensor(shape: qShape)
+        defer {
+          cpu.release(cQ.buffer)
+          cpu.release(cK.buffer)
+          cpu.release(cV.buffer)
+          cpu.release(cOut.buffer)
+          gpu.release(gQ.buffer)
+          gpu.release(gK.buffer)
+          gpu.release(gV.buffer)
+          gpu.release(gOut.buffer)
+        }
+        try cpu.causalGQAAttention(
+          q: cQ, k: cK, v: cV, pastLen: c.pastLen, scale: scale, output: cOut)
+        try gpu.causalGQAAttention(
+          q: gQ, k: gK, v: gV, pastLen: c.pastLen, scale: scale, output: gOut)
+        let f32Diff = maxAbsDiff(try cpu.downloadFloat32(cOut), try gpu.downloadFloat32(gOut))
+        #expect(
+          f32Diff < 2e-4,
+          "Split-K FP32 mismatch (kv=\(c.totalKVLen), past=\(c.pastLen), D=\(c.headDim)): \(f32Diff)"
+        )
+
+        // 2b. FP16 KV
+        let kF16: [UInt16] = kVals.map { Float16Bits($0).bitPattern }
+        let vF16: [UInt16] = vVals.map { Float16Bits($0).bitPattern }
+        let cKF16Buf = try cpu.allocate(bytes: kF16.count * 2, usage: .storage)
+        let cVF16Buf = try cpu.allocate(bytes: vF16.count * 2, usage: .storage)
+        let gKF16Buf = try gpu.allocate(bytes: kF16.count * 2, usage: .storage)
+        let gVF16Buf = try gpu.allocate(bytes: vF16.count * 2, usage: .storage)
+        defer {
+          cpu.release(cKF16Buf)
+          cpu.release(cVF16Buf)
+          gpu.release(gKF16Buf)
+          gpu.release(gVF16Buf)
+        }
+        try kF16.withUnsafeBytes {
+          try cpu.upload($0, to: cKF16Buf, offset: 0)
+          try gpu.upload($0, to: gKF16Buf, offset: 0)
+        }
+        try vF16.withUnsafeBytes {
+          try cpu.upload($0, to: cVF16Buf, offset: 0)
+          try gpu.upload($0, to: gVF16Buf, offset: 0)
+        }
+        let cKF16 = try TensorView(buffer: cKF16Buf, shape: kvShape, dtype: .float16)
+        let cVF16 = try TensorView(buffer: cVF16Buf, shape: kvShape, dtype: .float16)
+        let gKF16 = try TensorView(buffer: gKF16Buf, shape: kvShape, dtype: .float16)
+        let gVF16 = try TensorView(buffer: gVF16Buf, shape: kvShape, dtype: .float16)
+        try cpu.causalGQAAttention(
+          q: cQ, k: cKF16, v: cVF16, pastLen: c.pastLen, scale: scale, output: cOut)
+        try gpu.causalGQAAttention(
+          q: gQ, k: gKF16, v: gVF16, pastLen: c.pastLen, scale: scale, output: gOut)
+        let f16Diff = maxAbsDiff(try cpu.downloadFloat32(cOut), try gpu.downloadFloat32(gOut))
+        #expect(
+          f16Diff < 2e-3,
+          "Split-K FP16 mismatch (kv=\(c.totalKVLen), past=\(c.pastLen), D=\(c.headDim)): \(f16Diff)"
+        )
+      }
+    }
   #endif
 }

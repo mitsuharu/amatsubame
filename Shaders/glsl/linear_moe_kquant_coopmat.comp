@@ -51,15 +51,22 @@ layout(push_constant) uniform PushConstants {
 
 // stride=40 (80B = 16B 倍数) でパディングし共有メモリのバンクコンフリクトを回避する。
 const uint TILE_STRIDE = 40u;
+#ifdef TILE_M32
+const uint TILE_M = 32u;
+const uint TILE_DESC_STRIDE = 36u;
+#else
+const uint TILE_M = 16u;
+const uint TILE_DESC_STRIDE = 20u;
+#endif
 
-shared float16_t sA[16u * TILE_STRIDE];
+shared float16_t sA[TILE_M * TILE_STRIDE];
 shared float16_t sB[64u * TILE_STRIDE];
 #ifdef FUSED_GATE_UP
 shared float16_t sBUp[64u * TILE_STRIDE];
 #endif
 shared float sC[4][256];
-shared uint sYRow[16];
-shared uint sXBase[16];
+shared uint sYRow[TILE_M];
+shared uint sXBase[TILE_M];
 
 #if defined(FORMAT_Q4_K) || defined(FORMAT_Q5_K)
 void decodeScaleMinK4(
@@ -261,11 +268,11 @@ void main() {
   uint warpId = gl_LocalInvocationID.y;
   uint tid = warpId * 32u + laneId;
 
-  uint tileOff = (tileIdx + 1u) * 20u;
+  uint tileOff = (tileIdx + 1u) * TILE_DESC_STRIDE;
   uint expertId = tiles[tileOff + 0u];
   uint rCount = tiles[tileOff + 1u];
 
-  if (tid < 16u) {
+  if (tid < TILE_M) {
     uint yRow = (tid < rCount) ? tiles[tileOff + 2u + tid] : 0u;
     sYRow[tid] = yRow;
     uint topK = pc.inputFlags & 0x00FFFFFFu;
@@ -278,9 +285,18 @@ void main() {
   uint warpCol = warpId * 16u;
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> accGate =
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+#ifdef TILE_M32
+  bool hasSecondHalf = rCount > 16u;
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> accGate1 =
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+#endif
 #ifdef FUSED_GATE_UP
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> accUp =
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+#ifdef TILE_M32
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> accUp1 =
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+#endif
 #endif
 
   uint numSuperBlocks = pc.inFeatures >> 8u;
@@ -407,7 +423,7 @@ void main() {
     for (uint sub = 0u; sub < 8u; ++sub) {
       uint kTile = (sb << 8u) + (sub << 5u);
 
-      // 1. 入力 X[0..<rCount, kTile..+32] (FP32) を sA[16 x 40] へ FP16 格納。
+      // 1. 入力 X[0..<rCount, kTile..+32] (FP32) を sA[TILE_M x 40] へ FP16 格納。
       for (uint iter = 0u; iter < 4u; ++iter) {
         uint r = xRGroup + iter * 4u;
         float16_t v = float16_t(0.0);
@@ -417,6 +433,19 @@ void main() {
         }
         sA[r * TILE_STRIDE + xKLane] = v;
       }
+#ifdef TILE_M32
+      if (hasSecondHalf) {
+        for (uint iter = 0u; iter < 4u; ++iter) {
+          uint r = 16u + xRGroup + iter * 4u;
+          float16_t v = float16_t(0.0);
+          if (r < rCount) {
+            float xf = xData[sXBase[r] + kTile + xKLane];
+            v = float16_t(clamp(xf, -65504.0, 65504.0));
+          }
+          sA[r * TILE_STRIDE + xKLane] = v;
+        }
+      }
+#endif
 
       // 2. 重み（Gate、および FUSED_GATE_UP 時は Up も同時）を sB / sBUp へ FP16 展開。
       if (validN) {
@@ -518,6 +547,7 @@ void main() {
       barrier();
 
       // 3. Tensor Core 16x16x16 MMA × 2 ステップ (kOff = 0, 16) で累積。
+      //    TILE_M32 時は展開済み重み matB0/matB1 をレジスタ上で後半 16 行（rows 16..31）へ再利用する。
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB0;
@@ -531,12 +561,29 @@ void main() {
       accGate = coopMatMulAdd(matA0, matB0, accGate);
       accGate = coopMatMulAdd(matA1, matB1, accGate);
 
+#ifdef TILE_M32
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA2;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA3;
+      if (hasSecondHalf) {
+        coopMatLoad(matA2, sA, 16u * TILE_STRIDE + 0u,  TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matA3, sA, 16u * TILE_STRIDE + 16u, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        accGate1 = coopMatMulAdd(matA2, matB0, accGate1);
+        accGate1 = coopMatMulAdd(matA3, matB1, accGate1);
+      }
+#endif
+
 #ifdef FUSED_GATE_UP
       coopMatLoad(matB0, sBUp, warpCol * TILE_STRIDE + 0u,  TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
       coopMatLoad(matB1, sBUp, warpCol * TILE_STRIDE + 16u, TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 
       accUp = coopMatMulAdd(matA0, matB0, accUp);
       accUp = coopMatMulAdd(matA1, matB1, accUp);
+#ifdef TILE_M32
+      if (hasSecondHalf) {
+        accUp1 = coopMatMulAdd(matA2, matB0, accUp1);
+        accUp1 = coopMatMulAdd(matA3, matB1, accUp1);
+      }
+#endif
 #endif
 
       barrier();
@@ -576,6 +623,34 @@ void main() {
       yData[pc.yOffset + sYRow[lr] * pc.outFeatures + c] = (g / (1.0 + exp(-g))) * u;
     }
   }
+#ifdef TILE_M32
+  if (hasSecondHalf) {
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    coopMatStore(accGate1, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint i = 0u; i < 8u; ++i) {
+      gReg[i] = sC[warpId][laneId + i * 32u];
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    coopMatStore(accUp1, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint i = 0u; i < 8u; ++i) {
+      uint e = laneId + i * 32u;
+      uint lr = 16u + (e >> 4u);
+      uint lc = e & 15u;
+      uint c = outColBase + lc;
+      if (lr < rCount && c < pc.outFeatures) {
+        float g = gReg[i];
+        float u = sC[warpId][e];
+        yData[pc.yOffset + sYRow[lr] * pc.outFeatures + c] = (g / (1.0 + exp(-g))) * u;
+      }
+    }
+  }
+#endif
 #else
   for (uint i = 0u; i < 8u; ++i) {
     uint e = laneId + i * 32u;
@@ -586,5 +661,23 @@ void main() {
       yData[pc.yOffset + sYRow[lr] * pc.outFeatures + c] = sC[warpId][e];
     }
   }
+#ifdef TILE_M32
+  if (hasSecondHalf) {
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    coopMatStore(accGate1, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint i = 0u; i < 8u; ++i) {
+      uint e = laneId + i * 32u;
+      uint lr = 16u + (e >> 4u);
+      uint lc = e & 15u;
+      uint c = outColBase + lc;
+      if (lr < rCount && c < pc.outFeatures) {
+        yData[pc.yOffset + sYRow[lr] * pc.outFeatures + c] = sC[warpId][e];
+      }
+    }
+  }
+#endif
 #endif
 }

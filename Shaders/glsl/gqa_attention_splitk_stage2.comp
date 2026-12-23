@@ -1,0 +1,62 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// 長コンテキスト Decode（seqLen == 1）向け Split-K FlashDecoding Stage 2。
+// 各 Q ヘッドに対し、Stage 1 の最大 32 分割の (runningMax, runningSum) から
+// 数値安定なグローバル log-sum-exp 重みを算出し、部分出力を厳密結合する。
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer PartialOutBuf {
+  float partialOut[];
+};
+layout(set = 0, binding = 1) readonly buffer PartialLSEBuf {
+  float partialLSE[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutBuf {
+  float outData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint numQHeads;
+  uint headDim;
+  uint outOffset;
+  uint numSplits;
+} pc;
+
+shared float sWeight[32];
+
+void main() {
+  uint qHead = gl_WorkGroupID.x;
+  if (qHead >= pc.numQHeads) {
+    return;
+  }
+  uint tid = gl_LocalInvocationID.x;
+  uint splitBase = qHead * pc.numSplits;
+
+  float m = -3.402823466e+38;
+  float l = 0.0;
+  if (tid < pc.numSplits) {
+    uint lseIdx = (splitBase + tid) * 2u;
+    m = partialLSE[lseIdx + 0u];
+    l = partialLSE[lseIdx + 1u];
+  }
+
+  float globalMax = subgroupMax(m);
+  float w = (tid < pc.numSplits && l > 0.0) ? (l * exp(m - globalMax)) : 0.0;
+  float globalSum = subgroupAdd(w);
+  sWeight[tid] = (globalSum > 0.0) ? (w / globalSum) : 0.0;
+  memoryBarrierShared();
+  barrier();
+
+  uint outBase = pc.outOffset + qHead * pc.headDim;
+  for (uint d = tid; d < pc.headDim; d += 32u) {
+    float acc = 0.0;
+    for (uint sp = 0u; sp < pc.numSplits; ++sp) {
+      float sw = sWeight[sp];
+      if (sw > 0.0) {
+        acc += sw * partialOut[(splitBase + sp) * pc.headDim + d];
+      }
+    }
+    outData[outBase + d] = acc;
+  }
+}
