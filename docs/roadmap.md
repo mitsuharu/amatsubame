@@ -199,15 +199,16 @@ RTX 5060 Ti 16 GB × 2、Qwen4-35B-A3B-UD-Q4_K_M、FP32 KV。Unsloth Desktop 同
 | PR #72 | 382.58 tok/s / `seq=256`: 599.72 tok/s *(GPU 1 1522 MHz 制約下)* | 60.04 tok/s (avg `59.72`；同条件 PR #71 比 +4.7% avg) / Spec: `81.58 tok/s` | 16.66 ms/tok / GPU 0 `5.67–5.70 ms`・GPU 1 `8.78 ms` | 2 waits (1 + 1)・GPU 1 `submits=1` | MoE 直接 `Q8_1` 出力 `gate_up_q81_dp4a`（16 ワープ × 2 列）・5 ウェーブ並列 Decode MoE（160 バリア削減）・`AsyncStageHandoffBackend`・`IQ4_XS` レジスタ LUT（`docs/learn/46`） |
 | PR #73 | 424.81 tok/s (`f16`: 422.35) *(GPU 1 1522 MHz 制約下・+11.0%)* | **66.80 tok/s** (avg **`64.27`**；同条件 PR #72 比 **+11.3% peak / +7.6% avg**、PR #70 比 **+31.1% / -4.65 ms/tok**) | **14.97 ms/tok / GPU 0 `5.20–5.22 ms` (-8.4%)・GPU 1 `7.98–8.01 ms` (-9.0%)** | 2 waits (1 + 1)・GPU 1 `submits=1` | 4 ワープ並列×2 列先発行 `hc_up_sigmoid_mul_mean_q8_0_4warp`＋`scaledSilu` 融合（-81 ディスパッチ）・79 箇所 `hc_stream_inject_rmsnorm` 融合（-79 `rmsnorm`）・2 列 `linear_q8_0_vec1_2col_vec4`・256 スレッド Subgroup `rmsnorm`（`docs/learn/47`） |
 | PR #74 | 428.40 tok/s / `seq=256`: 701.25 tok/s (avg `666.95`；同条件 PR #73 比 +34.7% peak / +28.1% avg) | 62.10 tok/s (`768/16 f16` Split-K 有効: `49.04 tok/s`) | GPU 0 Prefill `163.62 → 110.13 ms` (-32.7%)・Split-K `< 0.06 ms/層` | 2 waits (1 + 1)・GPU 1 `submits=1` | CoopMat 32×64×32 グループ化 MoE K-Quant（`moe_group_tiles_32` + `*_coopmat32` 全 4 形式・重みレジスタ再利用）・2 段階 Split-K FlashDecoding（`validKeyCount >= 512`・FP32/FP16 KV・Wave32 ゲート）（`docs/learn/48`） |
-| **PR #75（現在 `main`）** | **446.69 tok/s** peak / **`seq=256`: 744.43 tok/s** peak (avg **`722.94`**；PR #74 比 **+8.4% avg**) | **63.02 tok/s** peak (avg `62.62`) | GPU 0 `5.67 ms` (`10.90 GiB`) / GPU 1 `7.41 ms` (`10.81 GiB`・`-0.57 ms`・空き VRAM `+1.01 GiB`) | **2 waits (1 + 1)・GPU 1 `submits=1`** | `Qwen4MemoryProfile`＋動的マルチ GPU 層ロードバランス（`20/20 → 22/18`・末尾 `lm_head`+`MTP` 考慮・異種/3 枚/iGPU 除外対応）（`docs/learn/49`） |
+| PR #75 | **446.69 tok/s** peak / `seq=256`: **744.43 tok/s** peak (avg `722.94`；PR #74 比 +8.4% avg) | **63.02 tok/s** peak (avg `62.62`) | GPU 0 `5.67 ms` (`10.90 GiB`) / GPU 1 `7.41 ms` (`10.81 GiB`・`-0.57 ms`・空き VRAM `+1.01 GiB`) | 2 waits (1 + 1)・GPU 1 `submits=1` | `Qwen4MemoryProfile`＋動的マルチ GPU 層ロードバランス（`20/20 → 22/18`・末尾 `lm_head`+`MTP` 考慮・異種/3 枚/iGPU 除外対応）（`docs/learn/49`） |
+| **PR #76（現在 `main`）** | `seq=768`: **905.01 tok/s** (+58.6%) / **`seq=2048`: 1,173.16 tok/s** (avg **`1,168.77`**, OOM 解消) | `1920/16 f16`: **53.37 tok/s** (Split-K GPU 常駐) | チャンク毎 GPU 0 / GPU 1 並列重複（`[256, 8192] = 8 MiB` ステージング）・O(1) ピーク VRAM | チャンク毎 `kickPendingWork` パイプライン並列 | 長文チャンク Prefill（`chunkSize = 256`・中間 `skipOutputHead`・MTP チャンクウォームアップ・`cache == nil` 安全ガード）（`docs/learn/50`） |
 
-**次期 Vulkan 高速化ロードマップ（PR #75 時点の実測ボトルネック起点・ROI 順）**
+**次期 Vulkan 高速化ロードマップ（PR #76 時点の実測ボトルネック起点・ROI 順）**
 
-> PR #75 でマルチ GPU の動的層ロードバランス（`20/20 → 22/18`、GPU 0 `10.90 GiB` / GPU 1 `10.81 GiB`、`seq=256` Prefill **`744.43 tok/s`**）が完了しました。残る最優先候補を以下に整理します。
+> PR #76 で長文 Prefill チャンク分割＋マルチ GPU パイプライン並列（`seq=768`: **`905.0 tok/s`**、`seq=2048`: **`1,173.2 tok/s`**、OOM 解消）が完了しました。同時に `seq=2048` 超過時（`> indexerBudget`）に GPU KV キャッシュがホスト CPU へ移行し Decode が `53.4 → 7.9 tok/s` へ落ち込むことが実測で判明しました。残る最優先候補を以下に整理します。
 
-| 順序 | 次期 PR 候補 | 対象・ボトルネック根拠（2× RTX 5060 Ti PR #75 実測） | 目標効果 | 推奨モデル |
+| 順序 | 次期 PR 候補 | 対象・ボトルネック根拠（2× RTX 5060 Ti PR #76 実測） | 目標効果 | 推奨モデル |
 | --- | --- | --- | --- | --- |
-| **1** | **長文 Prefill チャンク分割（`chunkSize = 256`）** | PR #74〜#75 実測で `seq=768` は `totalSlots = 6144 > 2048` により CoopMat 32 タイルへ入れず `dp4a_id` へ低下し、`seq=2048` では一括中間バッファが残り VRAM を超過した。256 トークン単位のチャンク Prefill 化で中間メモリを定数化しつつ全チャンクで CoopMat 32×64×32 を維持 | `seq >= 512..8192+` Prefill の VRAM OOM 解消 & 全長文で **700〜850 tok/s** 維持 | **Neon** |
+| **1** | **超長文（`seq > 2048`）GPU 完結 KV / Lightning Indexer Sparse Attention** | `1920/16 f16` では GPU 常駐 Split-K で **`53.37 tok/s`** を維持するが、`2048/16` の Decode 1 トークン目（`2049 > indexerBudget`）でホスト CPU へ KV 移行が走り **`7.93 tok/s`（`126 ms/tok`）** へ急落する。`AttentionDeviceKVBox` 上で `> 2048` の密/スパース GQA（および GPU Lightning Indexer Top-K 選択）を完結させる | `4K〜32K+` 超長文 Decode を **`7.9 → 50〜60 tok/s`（6〜7× 高速化）** | **Neon** |
 
 > **引き続き優先度 C / 将来検討とする項目**:
 > - **GPU 間 P2P 直接転送（Vulkan External Memory）**: 連続層分割後の Decode で GPU 間を跨ぐデータは 1 トークンあたり 32 KB × 1 回のみ（ホスト Pinned 経由でも 10 µs 未満）であり、Windows GeForce WDDM 上での複雑性に対して効果が小さいため保留。

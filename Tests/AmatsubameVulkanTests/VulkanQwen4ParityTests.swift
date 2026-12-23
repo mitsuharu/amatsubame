@@ -962,4 +962,58 @@ struct VulkanQwen4ParityTests {
       )
     }
   }
+
+  @Test(
+    "PR #76 Chunked Prefill (multi-GPU kickPendingWork pipelining + MTP warmup) matches CPUBackend on Vulkan",
+    .enabled(if: isVulkanModelParityEnabled())
+  )
+  func testChunkedPrefillMultiGPUVulkanParity() throws {
+    let fixtureDir = tinyQwen4FixtureDirectory()
+    let config = try Qwen4Config.decode(
+      from: try Data(contentsOf: fixtureDir.appendingPathComponent("config.json"))
+    )
+    let store = try SafetensorsWeightStore(
+      url: fixtureDir.appendingPathComponent("model.safetensors")
+    )
+
+    let cpu = CPUBackend()
+    let primary = try VulkanBackend(enableValidation: true)
+    let secondary = try VulkanBackend(enableValidation: true)
+    let cpuModel = try Qwen4Model(config: config, from: store, backend: cpu)
+    let splitModel = try Qwen4Model(
+      config: config, from: store, backend: primary,
+      layerBackends: [2: secondary, 3: secondary])
+
+    let eosId = config.eosTokenId ?? 2
+    let prompt: [Int] = (0..<17).map { i in
+      i == 7 ? eosId : ((i * 13 + 5) % config.vocabSize)
+    }
+
+    var cpuCache: Qwen4Cache? = cpuModel.makeCache()
+    var gpuCache: Qwen4Cache? = splitModel.makeCache()
+    let cpuLogits = try cpuModel.forwardLastTokenLogits(
+      inputIds: prompt, cache: &cpuCache, prefillChunkSize: .max)
+    let gpuLogits = try splitModel.forwardLastTokenLogits(
+      inputIds: prompt, cache: &gpuCache, prefillChunkSize: 5)
+    #expect(gpuCache?.processedTokens == prompt.count)
+    #expect(maxAbsError(cpuLogits, gpuLogits) < 1e-4)
+
+    let nextTok = zip(cpuLogits.indices, cpuLogits).max(by: { $0.1 < $1.1 })?.0 ?? 0
+    let cpuDec = try cpuModel.forwardLastTokenLogits(inputIds: [nextTok], cache: &cpuCache)
+    let gpuDec = try splitModel.forwardLastTokenLogits(inputIds: [nextTok], cache: &gpuCache)
+    #expect(maxAbsError(cpuDec, gpuDec) < 1e-4)
+
+    let cpuGen = try cpuModel.generate(
+      promptTokens: prompt, maxNewTokens: 4, parameters: .greedy, prefillChunkSize: .max)
+    let gpuGen = try splitModel.generate(
+      promptTokens: prompt, maxNewTokens: 4, parameters: .greedy, prefillChunkSize: 5)
+    #expect(gpuGen == cpuGen)
+
+    var specCache: Qwen4Cache? = nil
+    let (specTokens, _) = try splitModel.generateSpeculative(
+      promptTokens: prompt, maxNewTokens: 4, parameters: .greedy,
+      speculativeConfig: SpeculativeConfig(draftTokens: 2),
+      prefillChunkSize: 5, finalCache: &specCache)
+    #expect(specTokens == cpuGen)
+  }
 }

@@ -427,6 +427,12 @@ public struct Qwen4Model: Sendable {
     )
   }
 
+  /// 長文 Prefill 時の既定チャンク長。
+  /// - CoopMat 32x64x32 MoE グルーピング上限（totalSlots = 256 * topK(8) = 2048）へ一致させる
+  /// - マルチ GPU ステージ間転送（[256, 8192] FP32 = 8 MiB）を Vulkan スロット別ステージング上限（16 MiB）内に収め、
+  ///   GPU 0 / GPU 1 間の非同期チャンクパイプライン重複と O(1) ピーク VRAM を両立する
+  public static let defaultPrefillChunkSize: Int = 256
+
   internal func forwardDetailedInternal(
     inputIds: [Int],
     cache: inout Qwen4Cache?,
@@ -434,7 +440,8 @@ public struct Qwen4Model: Sendable {
     keepHiddenOnDevice: Bool,
     captureStepSnapshots: Bool,
     lastTokenOnly: Bool = false,
-    greedyArgmaxOnly: Bool = false
+    greedyArgmaxOnly: Bool = false,
+    skipOutputHead: Bool = false
   ) throws -> ForwardDetailedDeviceOutput {
     guard !inputIds.isEmpty else {
       throw ModelError.invalidInputShape(
@@ -710,7 +717,7 @@ public struct Qwen4Model: Sendable {
         } else {
           nextHCForFuse = nil
         }
-      } else if seqLen == 1 || !lastTokenOnly {
+      } else if !skipOutputHead && (seqLen == 1 || !lastTokenOnly) {
         nextHCForFuse = finalMixer
       } else {
         nextHCForFuse = nil
@@ -746,6 +753,46 @@ public struct Qwen4Model: Sendable {
     }
 
     cache?.recordProcessed(tokens: seqLen)
+
+    if skipOutputHead {
+      let backend = owner
+      if let n = precomputedNormed {
+        backend.release(n.buffer)
+        precomputedNormed = nil
+      }
+      let capturedHyperView: TensorView?
+      if captureFinalHyperHidden && keepHiddenOnDevice {
+        keepHidden = true
+        capturedHyperView = hiddenStates
+      } else {
+        capturedHyperView = nil
+        keepHidden = true
+        backend.release(hiddenStates.buffer)
+        // 中間チャンクを非同期投入して次スロットへ切り替えることで、
+        // マルチ GPU では次チャンクの GPU 0 実行と現チャンクの GPU 1 実行を並列重複させつつ、
+        // 完了スロットの中間スクラッチバッファを自動的にプールへ回収する。
+        try backend.kickPendingWork()
+      }
+      if profile {
+        let total = (BackendProfileCounters.seconds - t0) * 1000.0
+        let msg =
+          "[profile chunk seq=\(seqLen)] total=\(String(format: "%.1f", total))ms "
+          + "ple=\(String(format: "%.1f", tPLE)) "
+          + "hc=\(String(format: "%.1f", tHC)) "
+          + "gdn=\(String(format: "%.1f", tGDN)) "
+          + "attn=\(String(format: "%.1f", tAttn)) "
+          + "moe=\(String(format: "%.1f", tMoE)) "
+          + "xfer=\(String(format: "%.1f", tXfer))\n"
+        FileHandle.standardError.write(Data(msg.utf8))
+      }
+      return ForwardDetailedDeviceOutput(
+        logits: [],
+        greedyTokenIds: [],
+        finalHyperHidden: nil,
+        finalHyperHiddenView: capturedHyperView,
+        stepSnapshots: snapshots
+      )
+    }
 
     // 3. 最終 Hyper-Connection 集約 -> LM Head（lastTokenOnly 時は最終トークン 1 行のみ計算）
     //    capturedHyper のダウンロードを lmHead 実行後に回すことで、最終層 MoE と lmHead の間の
@@ -859,8 +906,30 @@ public struct Qwen4Model: Sendable {
 
   public func forwardLastTokenLogits(
     inputIds: [Int],
-    cache: inout Qwen4Cache?
+    cache: inout Qwen4Cache?,
+    prefillChunkSize: Int = Qwen4Model.defaultPrefillChunkSize
   ) throws -> [Float] {
+    if cache != nil, prefillChunkSize > 0, inputIds.count > prefillChunkSize {
+      var offset = 0
+      while offset < inputIds.count {
+        let end = min(offset + prefillChunkSize, inputIds.count)
+        let isLast = end == inputIds.count
+        let detailed = try forwardDetailedInternal(
+          inputIds: Array(inputIds[offset..<end]),
+          cache: &cache,
+          captureFinalHyperHidden: false,
+          keepHiddenOnDevice: false,
+          captureStepSnapshots: false,
+          lastTokenOnly: true,
+          greedyArgmaxOnly: false,
+          skipOutputHead: !isLast
+        )
+        if isLast {
+          return detailed.logits
+        }
+        offset = end
+      }
+    }
     let detailed = try forwardDetailed(
       inputIds: inputIds,
       cache: &cache,
@@ -875,8 +944,34 @@ public struct Qwen4Model: Sendable {
   // 248,320 語彙（約 970 KB）の全ロジット転送と CPU 走査を 4 バイト転送へ削減する。
   public func forwardLastTokenGreedy(
     inputIds: [Int],
-    cache: inout Qwen4Cache?
+    cache: inout Qwen4Cache?,
+    prefillChunkSize: Int = Qwen4Model.defaultPrefillChunkSize
   ) throws -> Int {
+    if cache != nil, prefillChunkSize > 0, inputIds.count > prefillChunkSize {
+      var offset = 0
+      while offset < inputIds.count {
+        let end = min(offset + prefillChunkSize, inputIds.count)
+        let isLast = end == inputIds.count
+        let detailed = try forwardDetailedInternal(
+          inputIds: Array(inputIds[offset..<end]),
+          cache: &cache,
+          captureFinalHyperHidden: false,
+          keepHiddenOnDevice: false,
+          captureStepSnapshots: false,
+          lastTokenOnly: true,
+          greedyArgmaxOnly: isLast,
+          skipOutputHead: !isLast
+        )
+        if isLast {
+          guard let tokenId = detailed.greedyTokenIds.first else {
+            throw ModelError.invalidSamplingParameter(
+              "forwardLastTokenGreedy returned no token id.")
+          }
+          return tokenId
+        }
+        offset = end
+      }
+    }
     let detailed = try forwardDetailedInternal(
       inputIds: inputIds,
       cache: &cache,
@@ -900,6 +995,7 @@ public struct Qwen4Model: Sendable {
     stopTokenIds: Set<Int> = [],
     kvPrecision: KVStoragePrecision = .float32,
     kvPageSize: Int = 16,
+    prefillChunkSize: Int = Qwen4Model.defaultPrefillChunkSize,
     onToken: ((Int) -> Void)? = nil
   ) throws -> [Int] {
     guard maxNewTokens > 0 else { return [] }
@@ -910,7 +1006,8 @@ public struct Qwen4Model: Sendable {
     generated.reserveCapacity(maxNewTokens)
 
     if parameters.temperature == 0 || parameters.topK == 1 {
-      var nextToken = try forwardLastTokenGreedy(inputIds: promptTokens, cache: &cache)
+      var nextToken = try forwardLastTokenGreedy(
+        inputIds: promptTokens, cache: &cache, prefillChunkSize: prefillChunkSize)
       for step in 0..<maxNewTokens {
         generated.append(nextToken)
         onToken?(nextToken)
@@ -925,7 +1022,8 @@ public struct Qwen4Model: Sendable {
     var generator = SeededGenerator(seed: parameters.seed)
 
     // Prefill フェーズ
-    var logits = try forwardLastTokenLogits(inputIds: promptTokens, cache: &cache)
+    var logits = try forwardLastTokenLogits(
+      inputIds: promptTokens, cache: &cache, prefillChunkSize: prefillChunkSize)
 
     // Decode フェーズ
     for step in 0..<maxNewTokens {
@@ -958,6 +1056,7 @@ public struct Qwen4Model: Sendable {
     stopTokenIds: Set<Int> = [],
     kvPrecision: KVStoragePrecision = .float32,
     kvPageSize: Int = 16,
+    prefillChunkSize: Int = Qwen4Model.defaultPrefillChunkSize,
     finalCache: inout Qwen4Cache?,
     onToken: ((Int) -> Void)? = nil
   ) throws -> (tokens: [Int], metrics: SpeculativeMetrics) {
@@ -1003,51 +1102,89 @@ public struct Qwen4Model: Sendable {
       var mtpDrafter = Qwen4MTPDrafter(mtp: mtp, backend: outputBackend)
       mtpDrafter.reset()
 
-      let prefillOut = try forwardDetailedInternal(
-        inputIds: promptTokens,
-        cache: &cache,
-        captureFinalHyperHidden: true,
-        keepHiddenOnDevice: true,
-        captureStepSnapshots: false,
-        lastTokenOnly: true,
-        greedyArgmaxOnly: isGreedy
-      )
-      guard let promptHiddenView = prefillOut.finalHyperHiddenView else {
-        throw ModelError.invalidCacheState("Missing finalHyperHiddenView from prefill.")
-      }
       var currentHyperHolder: TensorView? = nil
       defer {
         if let holder = currentHyperHolder {
           outputBackend.release(holder.buffer)
         }
       }
+      var currentHyperSliceOpt: TensorView? = nil
+      var prefillOut: ForwardDetailedDeviceOutput? = nil
 
-      var currentHyperSlice: TensorView
-      do {
-        defer { outputBackend.release(promptHiddenView.buffer) }
-        try mtpDrafter.warmUpDevice(
-          promptTokens: promptTokens,
-          promptHyperHiddenView: promptHiddenView,
-          model: self
+      let chunkLimit = prefillChunkSize > 0 ? prefillChunkSize : promptTokens.count
+      var offset = 0
+      while offset < promptTokens.count {
+        let end = min(offset + chunkLimit, promptTokens.count)
+        let isLast = end == promptTokens.count
+        let chunkLen = end - offset
+        let chunkOut = try forwardDetailedInternal(
+          inputIds: Array(promptTokens[offset..<end]),
+          cache: &cache,
+          captureFinalHyperHidden: true,
+          keepHiddenOnDevice: true,
+          captureStepSnapshots: false,
+          lastTokenOnly: true,
+          greedyArgmaxOnly: isLast && isGreedy,
+          skipOutputHead: !isLast
         )
-        // Prefill 全体の大きな hiddenStates（例: 2 MB）を即座に解放できるよう、末尾 1 行（32 KB）だけ退避する。
-        let lastRowShape = try TensorShape([1, hcWidth])
-        let lastRowSrc = try TensorView(
-          buffer: promptHiddenView.buffer,
-          shape: lastRowShape,
-          dtype: .float32,
-          byteOffset: promptHiddenView.byteOffset + (promptTokens.count - 1) * hcWidth * 4
+        guard let chunkHiddenView = chunkOut.finalHyperHiddenView else {
+          throw ModelError.invalidCacheState("Missing finalHyperHiddenView from prefill.")
+        }
+        if !isLast {
+          do {
+            defer { outputBackend.release(chunkHiddenView.buffer) }
+            try mtpDrafter.warmUpChunkDevice(
+              chunkHiddenView: chunkHiddenView,
+              nextTokenIds: Array(promptTokens[(offset + 1)...end]),
+              model: self
+            )
+          }
+          try outputBackend.kickPendingWork()
+        } else {
+          do {
+            defer { outputBackend.release(chunkHiddenView.buffer) }
+            if chunkLen >= 2 {
+              let prefixView = try TensorView(
+                buffer: chunkHiddenView.buffer,
+                shape: try TensorShape([chunkLen - 1, hcWidth]),
+                dtype: .float32,
+                byteOffset: chunkHiddenView.byteOffset
+              )
+              try mtpDrafter.warmUpChunkDevice(
+                chunkHiddenView: prefixView,
+                nextTokenIds: Array(promptTokens[(offset + 1)..<end]),
+                model: self
+              )
+            }
+            // Prefill 全体の大きな hiddenStates を即座に解放できるよう、末尾 1 行（32 KB）だけ退避する。
+            let lastRowShape = try TensorShape([1, hcWidth])
+            let lastRowSrc = try TensorView(
+              buffer: chunkHiddenView.buffer,
+              shape: lastRowShape,
+              dtype: .float32,
+              byteOffset: chunkHiddenView.byteOffset + (chunkLen - 1) * hcWidth * 4
+            )
+            let savedLast = try outputBackend.allocateTensor(shape: lastRowShape)
+            try outputBackend.copyTensorSlice(
+              srcK: lastRowSrc,
+              srcV: nil,
+              dstK: savedLast.buffer,
+              dstV: nil,
+              dstElementOffset: 0
+            )
+            currentHyperHolder = savedLast
+            currentHyperSliceOpt = savedLast
+          }
+          prefillOut = chunkOut
+        }
+        offset = end
+      }
+      guard let prefillOut, var currentHyperSlice = currentHyperSliceOpt else {
+        throw ModelError.invalidInputShape(
+          component: "Qwen4Model.generateSpeculative",
+          expected: "non-empty promptTokens",
+          actual: "[]"
         )
-        let savedLast = try outputBackend.allocateTensor(shape: lastRowShape)
-        try outputBackend.copyTensorSlice(
-          srcK: lastRowSrc,
-          srcV: nil,
-          dstK: savedLast.buffer,
-          dstV: nil,
-          dstElementOffset: 0
-        )
-        currentHyperHolder = savedLast
-        currentHyperSlice = savedLast
       }
 
       var currentToken: Int

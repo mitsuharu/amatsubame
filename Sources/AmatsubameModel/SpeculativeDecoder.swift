@@ -429,6 +429,29 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
     committedCacheLength = cache?.processedTokens ?? 0
   }
 
+  // 長文チャンク Prefill 時に、各チャンクの hidden 状態と対応する次トークン列で
+  // MTP KV キャッシュを逐次ウォームアップする（O(1) ピーク VRAM 維持用）。
+  internal mutating func warmUpChunkDevice(
+    chunkHiddenView: TensorView,
+    nextTokenIds: [Int],
+    model: Qwen4Model
+  ) throws {
+    guard !nextTokenIds.isEmpty else { return }
+    _ = try mtp.forwardDevice(
+      hyperHiddenView: chunkHiddenView,
+      nextTokenIds: nextTokenIds,
+      embedTokens: model.embedTokens,
+      lmHead: model.lmHead,
+      cache: &cache,
+      backend: model.outputBackend,
+      embedBackend: model.backend,
+      skipLogits: true,
+      greedyArgmax: false,
+      captureFinalHyperHidden: false
+    )
+    committedCacheLength = cache?.processedTokens ?? 0
+  }
+
   internal mutating func proposeDevice(
     currentToken: Int,
     currentHyperHiddenView: TensorView,
