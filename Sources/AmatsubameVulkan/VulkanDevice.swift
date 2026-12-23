@@ -1303,6 +1303,49 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       return (a0.buffer, a1.buffer, a2.buffer, a3.buffer, a4.buffer)
     }
 
+    internal func lookupBuffers(
+      _ b0: DeviceBuffer,
+      _ b1: DeviceBuffer,
+      _ b2: DeviceBuffer,
+      _ b3: DeviceBuffer,
+      _ b4: DeviceBuffer,
+      _ b5: DeviceBuffer
+    ) throws -> (VkBuffer, VkBuffer, VkBuffer, VkBuffer, VkBuffer, VkBuffer) {
+      guard b0.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b0.id)
+      }
+      guard b1.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b1.id)
+      }
+      guard b2.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b2.id)
+      }
+      guard b3.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b3.id)
+      }
+      guard b4.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b4.id)
+      }
+      guard b5.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b5.id)
+      }
+      bufferLock.lock()
+      let a0 = allocations[b0.id]
+      let a1 = allocations[b1.id]
+      let a2 = allocations[b2.id]
+      let a3 = allocations[b3.id]
+      let a4 = allocations[b4.id]
+      let a5 = allocations[b5.id]
+      bufferLock.unlock()
+      guard let a0 else { throw VulkanError.invalidBufferHandle(id: b0.id) }
+      guard let a1 else { throw VulkanError.invalidBufferHandle(id: b1.id) }
+      guard let a2 else { throw VulkanError.invalidBufferHandle(id: b2.id) }
+      guard let a3 else { throw VulkanError.invalidBufferHandle(id: b3.id) }
+      guard let a4 else { throw VulkanError.invalidBufferHandle(id: b4.id) }
+      guard let a5 else { throw VulkanError.invalidBufferHandle(id: b5.id) }
+      return (a0.buffer, a1.buffer, a2.buffer, a3.buffer, a4.buffer, a5.buffer)
+    }
+
     // MARK: - バッチコマンド記録・フラッシュ（queueLock 保護）
 
     private func insertFullPipelineBarrier(cmd: VkCommandBuffer, includeTransfer: Bool = false) {

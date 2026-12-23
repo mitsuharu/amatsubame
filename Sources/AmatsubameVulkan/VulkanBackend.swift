@@ -477,6 +477,46 @@ import Foundation
             groupCountY: tiledGroupsY,
             groupCountZ: tiledGroupsZ
           )
+        } else if selectedKernel == .baselineQ80,
+          rows == 1,
+          outFeatures >= 128,
+          outFeatures <= 512,
+          inDim.isMultiple(of: 64),
+          weight.byteOffset.isMultiple(of: 4),
+          input.byteOffset.isMultiple(of: 16),
+          device.capabilities.subgroupSize == 32
+        {
+          // 小 outFeatures（例: [260x8192]・[512x2048]）では 2 列/WG・8 ワープ経路で入力 x を 2 倍再利用しつつ
+          // SM ワープ占有率を最適化する（[512x2048] は 256 WG × 8 ワープ = 2048 ワープで単一イテレーション化）。
+          let colPairs = (outFeatures + 1) / 2
+          let tiledColStride = min(colPairs, 32768)
+          let tiledGroupsX = UInt32(tiledColStride)
+          let tiledGroupsY = UInt32((colPairs + tiledColStride - 1) / tiledColStride)
+          let pipe = try pipelines.pipeline(
+            named: "linear_q8_0_vec1_2col_vec4",
+            bindingCount: 3,
+            pushConstantSize: MemoryLayout<LinearQuantPC>.size
+          )
+          let pc = LinearQuantPC(
+            rows: 1,
+            outFeatures: UInt32(outFeatures),
+            inFeatures: UInt32(inDim),
+            xOffset: UInt32(input.byteOffset / 4),
+            wByteOffset: UInt32(weight.byteOffset),
+            yOffset: UInt32(output.byteOffset / 4),
+            outColStride: UInt32(tiledColStride)
+          )
+          try pipe.dispatch3(
+            xBuf,
+            wBuf,
+            yBuf,
+            pushConstants: pc,
+            groupCountX: tiledGroupsX,
+            groupCountY: tiledGroupsY,
+            groupCountZ: 1,
+            timingLabel: device.isGPUTimingEnabled
+              ? "linear_q8_0_vec1_2col_vec4[\(outFeatures)x\(inDim)]" : nil
+          )
         } else if selectedKernel == .baselineQ80, rows == 1, outFeatures <= 512 {
           let useVec4 = input.byteOffset.isMultiple(of: 16)
           let pipeName = useVec4 ? "linear_q8_0_vec1_vec4" : "linear_q8_0_vec1"
@@ -1069,22 +1109,40 @@ import Foundation
       hcCount: Int,
       output: TensorView
     ) throws {
-      try requireFloat32(downAct, operation: "hyperConnectionUpSigmoidMulMean.downAct")
+      try hyperConnectionUpSigmoidMulMean(
+        downInput: downAct,
+        downScale: 0.0,
+        upWeight: upWeight,
+        normed: normed,
+        hcCount: hcCount,
+        output: output
+      )
+    }
+
+    public func hyperConnectionUpSigmoidMulMean(
+      downInput: TensorView,
+      downScale: Float,
+      upWeight: MatrixWeightView,
+      normed: TensorView,
+      hcCount: Int,
+      output: TensorView
+    ) throws {
+      try requireFloat32(downInput, operation: "hyperConnectionUpSigmoidMulMean.downInput")
       try requireFloat32(normed, operation: "hyperConnectionUpSigmoidMulMean.normed")
       try requireFloat32(output, operation: "hyperConnectionUpSigmoidMulMean.output")
-      guard downAct.shape.rank == 2, normed.shape.rank == 2, output.shape.rank == 2 else {
+      guard downInput.shape.rank == 2, normed.shape.rank == 2, output.shape.rank == 2 else {
         throw BackendError.shapeMismatch(
           operation: "hyperConnectionUpSigmoidMulMean",
           expected: "rank-2 tensors",
-          actual: "downAct=\(downAct.shape), normed=\(normed.shape), out=\(output.shape)"
+          actual: "downInput=\(downInput.shape), normed=\(normed.shape), out=\(output.shape)"
         )
       }
       let seqLen = output.shape.dimensions[0]
       let hiddenSize = output.shape.dimensions[1]
-      let inDim = downAct.shape.dimensions[1]
+      let inDim = downInput.shape.dimensions[1]
       let hcWidth = hcCount * hiddenSize
       guard hcCount > 0,
-        downAct.shape.dimensions == [seqLen, inDim],
+        downInput.shape.dimensions == [seqLen, inDim],
         normed.shape.dimensions == [seqLen, hcWidth],
         upWeight.outFeatures == hcWidth,
         upWeight.inFeatures == inDim
@@ -1092,28 +1150,28 @@ import Foundation
         throw BackendError.shapeMismatch(
           operation: "hyperConnectionUpSigmoidMulMean",
           expected:
-            "downAct=[\(seqLen), \(inDim)], up=[\(hcWidth), \(inDim)], normed=[\(seqLen), \(hcWidth)]",
+            "downInput=[\(seqLen), \(inDim)], up=[\(hcWidth), \(inDim)], normed=[\(seqLen), \(hcWidth)]",
           actual:
-            "downAct=\(downAct.shape), up=[\(upWeight.outFeatures), \(upWeight.inFeatures)], normed=\(normed.shape)"
+            "downInput=\(downInput.shape), up=[\(upWeight.outFeatures), \(upWeight.inFeatures)], normed=\(normed.shape)"
         )
       }
       if seqLen == 0 || hiddenSize == 0 { return }
 
-      // Decode / MTP 検証（seqLen <= 4）の Q8_0 重みでは up 射影と sigmoid * normed 平均を
-      // 共有メモリゼロ・barrier ゼロの 1 カーネルへ融合し、81 回の upRaw 確保・バリア・ディスパッチを撤廃する。
-      // Prefill（seqLen >= 16）では Cooperative Matrix Tensor Core 経路の方が高速なため通常経路へ委ねる。
+      // Decode / MTP 検証（seqLen <= 4）の Q8_0 重みでは scaledSilu + up 射影 + sigmoid * normed 平均を
+      // 1 カーネルへ完全融合する。hcCount == 4 && inDim == 256 では 4 ストリーム並列（1 ワープ/ストリーム）で
+      // 直列ループによるメモリ待機を解消して GDDR7 帯域を飽和させる。
       if seqLen <= 4,
         upWeight.quantFormat == .ggmlQ80,
         device.capabilities.subgroupSize == 32,
         inDim >= 64,
         inDim.isMultiple(of: 64),
         upWeight.byteOffset.isMultiple(of: 4),
-        downAct.byteOffset.isMultiple(of: 16),
+        downInput.byteOffset.isMultiple(of: 16),
         normed.byteOffset.isMultiple(of: 4),
         output.byteOffset.isMultiple(of: 4)
       {
         let (xBuf, wBuf, nBuf, yBuf) = try device.lookupBuffers(
-          downAct.buffer,
+          downInput.buffer,
           upWeight.buffer,
           normed.buffer,
           output.buffer
@@ -1127,9 +1185,14 @@ import Foundation
           let wByteOffset: UInt32
           let normedOffset: UInt32
           let yOffset: UInt32
+          let downScale: Float
         }
+        let useStreamParallel = (hcCount == 4 && inDim == 256)
+        let pipeName =
+          useStreamParallel
+          ? "hc_up_sigmoid_mul_mean_q8_0_4warp" : "hc_up_sigmoid_mul_mean_q8_0"
         let pipe = try pipelines.pipeline(
-          named: "hc_up_sigmoid_mul_mean_q8_0",
+          named: pipeName,
           bindingCount: 4,
           pushConstantSize: MemoryLayout<HCUpSigmoidPC>.size
         )
@@ -1138,22 +1201,25 @@ import Foundation
           hcCount: UInt32(hcCount),
           hiddenSize: UInt32(hiddenSize),
           inFeatures: UInt32(inDim),
-          xVec4Offset: UInt32(downAct.byteOffset / 16),
+          xVec4Offset: UInt32(downInput.byteOffset / 16),
           wByteOffset: UInt32(upWeight.byteOffset),
           normedOffset: UInt32(normed.byteOffset / 4),
-          yOffset: UInt32(output.byteOffset / 4)
+          yOffset: UInt32(output.byteOffset / 4),
+          downScale: downScale
         )
+        let groupsX =
+          useStreamParallel ? UInt32((hiddenSize + 1) / 2) : UInt32((hiddenSize + 3) / 4)
         try pipe.dispatch4(
           xBuf,
           wBuf,
           nBuf,
           yBuf,
           pushConstants: pc,
-          groupCountX: UInt32((hiddenSize + 3) / 4),
+          groupCountX: groupsX,
           groupCountY: UInt32(seqLen),
           writeBindingMask: (1 << 3),
           timingLabel: device.isGPUTimingEnabled
-            ? "hc_up_sigmoid_mul_mean_q8_0[\(hcWidth)x\(inDim)]" : nil
+            ? "\(pipeName)[\(hcWidth)x\(inDim)]" : nil
         )
         dispatcher.recordDispatch(.baselineQ80)
         return
@@ -1161,7 +1227,14 @@ import Foundation
 
       let upRaw = try allocateTensor(shape: normed.shape)
       defer { release(upRaw.buffer) }
-      try linear(input: downAct, weight: upWeight, output: upRaw)
+      if downScale > 0.0 {
+        let downAct = try allocateTensor(shape: downInput.shape)
+        defer { release(downAct.buffer) }
+        try scaledSilu(input: downInput, scale: downScale, output: downAct)
+        try linear(input: downAct, weight: upWeight, output: upRaw)
+      } else {
+        try linear(input: downInput, weight: upWeight, output: upRaw)
+      }
       try hyperConnectionSigmoidMulMean(
         logits: upRaw,
         normed: normed,
@@ -1244,10 +1317,12 @@ import Foundation
       let hcWidth = hcCount * hiddenSize
       if seqLen == 0 || hcWidth == 0 { return }
 
-      let rAlloc = try device.lookupAllocation(for: residual.buffer)
-      let bAlloc = try device.lookupAllocation(for: blockOutput.buffer)
-      let wAlloc = try device.lookupAllocation(for: injectionWeights.buffer)
-      let oAlloc = try device.lookupAllocation(for: output.buffer)
+      let (rBuf, bBuf, wBuf, oBuf) = try device.lookupBuffers(
+        residual.buffer,
+        blockOutput.buffer,
+        injectionWeights.buffer,
+        output.buffer
+      )
 
       struct HCInjectPC {
         let seqLen: UInt32
@@ -1276,11 +1351,109 @@ import Foundation
         preScale: preScale,
         postScale: postScale
       )
-      try pipe.dispatch(
-        buffers: [rAlloc.buffer, bAlloc.buffer, wAlloc.buffer, oAlloc.buffer],
+      try pipe.dispatch4(
+        rBuf,
+        bBuf,
+        wBuf,
+        oBuf,
         pushConstants: pc,
         groupCountX: UInt32((hcWidth + 255) / 256),
-        groupCountY: UInt32(seqLen)
+        groupCountY: UInt32(seqLen),
+        writeBindingMask: (1 << 3)
+      )
+    }
+
+    public func hyperConnectionStreamInjectAndRMSNorm(
+      residual: TensorView,
+      blockOutput: TensorView,
+      injectionWeights: TensorView,
+      preScale: Float,
+      postScale: Float,
+      normWeight: TensorView,
+      eps: Float,
+      weightOffset: Float,
+      outResidual: TensorView,
+      outNormed: TensorView
+    ) throws {
+      try requireMatchingFloat32(
+        residual, outResidual, operation: "hyperConnectionStreamInjectAndRMSNorm.residual")
+      try requireMatchingFloat32(
+        residual, outNormed, operation: "hyperConnectionStreamInjectAndRMSNorm.normed")
+      try requireFloat32(blockOutput, operation: "hyperConnectionStreamInjectAndRMSNorm.block")
+      try requireFloat32(
+        injectionWeights, operation: "hyperConnectionStreamInjectAndRMSNorm.weights")
+      let seqLen = blockOutput.shape.dimensions[0]
+      let hiddenSize = blockOutput.shape.dimensions[1]
+      let hcCount = injectionWeights.shape.dimensions[1]
+      let hcWidth = hcCount * hiddenSize
+      guard normWeight.shape.dimensions == [hcWidth] else {
+        throw BackendError.shapeMismatch(
+          operation: "hyperConnectionStreamInjectAndRMSNorm.normWeight",
+          expected: "[\(hcWidth)]",
+          actual: "\(normWeight.shape)"
+        )
+      }
+      if seqLen == 0 || hcWidth == 0 { return }
+
+      let normWMode = try dtypeMode(
+        normWeight.dtype, operation: "hyperConnectionStreamInjectAndRMSNorm.normWeight")
+      let (rBuf, bBuf, iwBuf, nwBuf, orBuf, onBuf) = try device.lookupBuffers(
+        residual.buffer,
+        blockOutput.buffer,
+        injectionWeights.buffer,
+        normWeight.buffer,
+        outResidual.buffer,
+        outNormed.buffer
+      )
+
+      struct HCInjectRMSNormPC {
+        let seqLen: UInt32
+        let hcCount: UInt32
+        let hiddenSize: UInt32
+        let resOffset: UInt32
+        let blockOffset: UInt32
+        let injectWeightOffset: UInt32
+        let normWByteOffset: UInt32
+        let outResOffset: UInt32
+        let outNormedOffset: UInt32
+        let normWDtypeMode: UInt32
+        let preScale: Float
+        let postScale: Float
+        let eps: Float
+        let normWeightOffset: Float
+      }
+      let pipe = try pipelines.pipeline(
+        named: "hc_stream_inject_rmsnorm",
+        bindingCount: 6,
+        pushConstantSize: MemoryLayout<HCInjectRMSNormPC>.size
+      )
+      let pc = HCInjectRMSNormPC(
+        seqLen: UInt32(seqLen),
+        hcCount: UInt32(hcCount),
+        hiddenSize: UInt32(hiddenSize),
+        resOffset: UInt32(residual.byteOffset / 4),
+        blockOffset: UInt32(blockOutput.byteOffset / 4),
+        injectWeightOffset: UInt32(injectionWeights.byteOffset / 4),
+        normWByteOffset: UInt32(normWeight.byteOffset),
+        outResOffset: UInt32(outResidual.byteOffset / 4),
+        outNormedOffset: UInt32(outNormed.byteOffset / 4),
+        normWDtypeMode: normWMode,
+        preScale: preScale,
+        postScale: postScale,
+        eps: eps,
+        normWeightOffset: weightOffset
+      )
+      try pipe.dispatch6(
+        rBuf,
+        bBuf,
+        iwBuf,
+        nwBuf,
+        orBuf,
+        onBuf,
+        pushConstants: pc,
+        groupCountX: UInt32(hcCount),
+        groupCountY: UInt32(seqLen),
+        writeBindingMask: (1 << 4) | (1 << 5)
       )
     }
 

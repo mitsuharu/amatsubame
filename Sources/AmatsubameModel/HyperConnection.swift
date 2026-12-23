@@ -158,8 +158,10 @@ public struct HyperConnection: Sendable {
   }
 
   // hyperInput: [seqLen, hcCount * hiddenSize] -> mixedInput: [seqLen, hiddenSize]
+  // precomputedNormed を渡した場合（直前の combineAndNorm で同時計算済み）、RMSNorm をスキップする。
   public func mix(
     hyperInput: TensorView,
+    precomputedNormed: TensorView? = nil,
     deferInjectActivation: Bool = false,
     backend: any ComputeBackend
   ) throws -> HyperConnectionMixResult {
@@ -173,17 +175,28 @@ public struct HyperConnection: Sendable {
     let seqLen = hyperInput.shape.dimensions[0]
     let invHcCount: Float = 1.0 / Float(hcCount)
 
-    // 1. ストリーム独立のグループ RMSNorm（1.0 + weight）
-    let normed = try backend.allocateTensor(shape: hyperInput.shape)
-    defer { backend.release(normed.buffer) }
-    try backend.rmsNorm(
-      input: hyperInput,
-      weight: hcNorm,
-      eps: rmsNormEps,
-      weightOffset: normWeightOffset,
-      groupSize: hiddenSize,
-      output: normed
-    )
+    // 1. ストリーム独立のグループ RMSNorm（直前 combineAndNorm から渡されていれば再利用）
+    let normed: TensorView
+    let ownsNormed: Bool
+    if let precomputedNormed {
+      normed = precomputedNormed
+      ownsNormed = false
+    } else {
+      let allocated = try backend.allocateTensor(shape: hyperInput.shape)
+      try backend.rmsNorm(
+        input: hyperInput,
+        weight: hcNorm,
+        eps: rmsNormEps,
+        weightOffset: normWeightOffset,
+        groupSize: hiddenSize,
+        output: allocated
+      )
+      normed = allocated
+      ownsNormed = true
+    }
+    defer {
+      if ownsNormed { backend.release(normed.buffer) }
+    }
 
     // 2. 低ランク混合重みと残差注入重みの線形射影
     //    Decode (seqLen == 1) かつ結合重みがある場合は 1 回の linear で [1, 260] を一括計算し、
@@ -236,13 +249,7 @@ public struct HyperConnection: Sendable {
       }
     }
 
-    // 3. 融合単項カーネル: SiLU(downRaw / hcCount)。
-    //    deferInjectActivation == true 時は 2 * sigmoid(injectRaw / hcCount) を combine の
-    //    hc_stream_inject カーネルへ融合し、層あたり 2 ディスパッチ・2 バリアを削減する。
-    let downAct = try backend.allocateTensor(shape: downRaw.shape)
-    defer { backend.release(downAct.buffer) }
-    try backend.scaledSilu(input: downRaw, scale: invHcCount, output: downAct)
-
+    // 3. 残差注入重みの活性化（deferInjectActivation == true 時は combine 側へ融合してスキップ）
     let injectionWeights: TensorView?
     let rawLogitsMode: Bool
     if let injectRaw {
@@ -265,12 +272,15 @@ public struct HyperConnection: Sendable {
       rawLogitsMode = false
     }
 
-    // 4. up 射影 + sigmoid * normed ストリーム平均（Decode/MTP の Q8_0 時は 1 カーネルへ完全融合）
+    // 4. scaledSilu(downRaw / hcCount) + up 射影 + sigmoid * normed ストリーム平均
+    //    Decode/MTP の Q8_0 時は 1 カーネル（4 ストリーム並列）へ完全融合し、
+    //    81 回の downAct 確保・scaledSilu ディスパッチ・フルバリアを撤廃する。
     do {
       let mixedInput = try backend.allocateTensor(shape: try TensorShape([seqLen, hiddenSize]))
       do {
         try backend.hyperConnectionUpSigmoidMulMean(
-          downAct: downAct,
+          downInput: downRaw,
+          downScale: invHcCount,
           upWeight: inputMixWeightUp,
           normed: normed,
           hcCount: hcCount,
@@ -350,5 +360,66 @@ public struct HyperConnection: Sendable {
       )
     }
     return output
+  }
+
+  // 残差注入と次段 HyperConnection のグループ RMSNorm を 1 カーネルへ融合して同時出力する。
+  public func combineAndNorm(
+    hyperInput: TensorView,
+    blockOutput: TensorView,
+    injectionWeights: TensorView,
+    isRawLogits: Bool = false,
+    nextHyperConnection: HyperConnection,
+    backend: any ComputeBackend
+  ) throws -> (residual: TensorView, normed: TensorView) {
+    guard hyperInput.shape.rank == 2, hyperInput.shape.dimensions[1] == hcWidth else {
+      throw ModelError.invalidInputShape(
+        component: "HyperConnection.combineAndNorm.hyperInput",
+        expected: "[seqLen, \(hcWidth)]",
+        actual: "\(hyperInput.shape)"
+      )
+    }
+    let seqLen = hyperInput.shape.dimensions[0]
+    guard blockOutput.shape.dimensions == [seqLen, hiddenSize] else {
+      throw ModelError.invalidInputShape(
+        component: "HyperConnection.combineAndNorm.blockOutput",
+        expected: "[\(seqLen), \(hiddenSize)]",
+        actual: "\(blockOutput.shape)"
+      )
+    }
+    guard injectionWeights.shape.dimensions == [seqLen, hcCount] else {
+      throw ModelError.invalidInputShape(
+        component: "HyperConnection.combineAndNorm.injectionWeights",
+        expected: "[\(seqLen), \(hcCount)]",
+        actual: "\(injectionWeights.shape)"
+      )
+    }
+
+    let outResidual = try backend.allocateTensor(shape: hyperInput.shape)
+    let outNormed: TensorView
+    do {
+      outNormed = try backend.allocateTensor(shape: hyperInput.shape)
+    } catch {
+      backend.release(outResidual.buffer)
+      throw error
+    }
+    do {
+      try backend.hyperConnectionStreamInjectAndRMSNorm(
+        residual: hyperInput,
+        blockOutput: blockOutput,
+        injectionWeights: injectionWeights,
+        preScale: isRawLogits ? (1.0 / Float(hcCount)) : 1.0,
+        postScale: isRawLogits ? 2.0 : 0.0,
+        normWeight: nextHyperConnection.hcNorm,
+        eps: nextHyperConnection.rmsNormEps,
+        weightOffset: nextHyperConnection.normWeightOffset,
+        outResidual: outResidual,
+        outNormed: outNormed
+      )
+      return (outResidual, outNormed)
+    } catch {
+      backend.release(outResidual.buffer)
+      backend.release(outNormed.buffer)
+      throw error
+    }
   }
 }

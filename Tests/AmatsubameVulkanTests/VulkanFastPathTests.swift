@@ -1428,5 +1428,203 @@ struct VulkanFastPathTests {
       let err = maxAbsDiff(expected, actual)
       #expect(err < 1e-5, "AsyncStageHandoff mismatch: err=\(err)")
     }
+
+    @Test(
+      "PR #73 Decode non-MoE fused kernels (4-warp HC Up+scaledSiLU, Inject+RMSNorm, Q8_0 vec1 2-col, subgroup RMSNorm) match CPUBackend"
+    )
+    func decodeNonMoEFusedKernelsMatchCPUBackend() throws {
+      guard ProcessInfo.processInfo.environment["AMATSUBAME_RUN_VULKAN_TESTS"] == "1" else {
+        return
+      }
+      let cpu = CPUBackend()
+      let gpu = try VulkanBackend()
+
+      func makeQ80Bytes(rows: Int, inFeatures: Int, seed: Int) -> [UInt8] {
+        let blocksPerRow = inFeatures / 32
+        let rowBytes = blocksPerRow * 34
+        var bytes = [UInt8](repeating: 0, count: rows * rowBytes)
+        for r in 0..<rows {
+          for b in 0..<blocksPerRow {
+            let base = r * rowBytes + b * 34
+            let mix = (r * 29 + b * 17 + seed * 13) & 0x7FFF
+            let scale = Float16Bits(0.015 + Float(mix % 7) * 0.004).bitPattern
+            bytes[base] = UInt8(scale & 0xFF)
+            bytes[base + 1] = UInt8(scale >> 8)
+            for i in 0..<32 {
+              let q = Int8(((mix + i * 11) % 23) - 11)
+              bytes[base + 2 + i] = UInt8(bitPattern: q)
+            }
+          }
+        }
+        return bytes
+      }
+
+      // 1. 4-warp HC Up + fused scaledSiLU (hcCount=4, inDim=256) on seqLen=1 & seqLen=3
+      for (seqLen, hiddenSize, downScale) in [
+        (1, 512, Float(0.25)),
+        (3, 259, Float(0.25)),
+        (1, 256, Float(0.0)),
+      ] {
+        let hcCount = 4
+        let inDim = 256
+        let hcWidth = hcCount * hiddenSize
+        let downVals: [Float] = (0..<(seqLen * inDim)).map { i in sin(Float(i) * 0.07) * 1.8 }
+        let normedVals: [Float] = (0..<(seqLen * hcWidth)).map { i in cos(Float(i) * 0.03) * 0.9 }
+        let wBytes = makeQ80Bytes(rows: hcWidth, inFeatures: inDim, seed: hiddenSize)
+
+        let cDown = try cpu.uploadFloat32(downVals, shape: try TensorShape([seqLen, inDim]))
+        let cNorm = try cpu.uploadFloat32(normedVals, shape: try TensorShape([seqLen, hcWidth]))
+        let cWBuf = try cpu.allocate(bytes: wBytes.count, usage: .weights)
+        let cOut = try cpu.allocateTensor(shape: try TensorShape([seqLen, hiddenSize]))
+        let gDown = try gpu.uploadFloat32(downVals, shape: try TensorShape([seqLen, inDim]))
+        let gNorm = try gpu.uploadFloat32(normedVals, shape: try TensorShape([seqLen, hcWidth]))
+        let gWBuf = try gpu.allocate(bytes: wBytes.count, usage: .weights)
+        let gOut = try gpu.allocateTensor(shape: try TensorShape([seqLen, hiddenSize]))
+        defer {
+          cpu.release(cDown.buffer)
+          cpu.release(cNorm.buffer)
+          cpu.release(cWBuf)
+          cpu.release(cOut.buffer)
+          gpu.release(gDown.buffer)
+          gpu.release(gNorm.buffer)
+          gpu.release(gWBuf)
+          gpu.release(gOut.buffer)
+        }
+        try wBytes.withUnsafeBytes {
+          try cpu.upload($0, to: cWBuf, offset: 0)
+          try gpu.upload($0, to: gWBuf, offset: 0)
+        }
+        let cW = try MatrixWeightView(
+          buffer: cWBuf, outFeatures: hcWidth, inFeatures: inDim, quantFormat: .ggmlQ80)
+        let gW = try MatrixWeightView(
+          buffer: gWBuf, outFeatures: hcWidth, inFeatures: inDim, quantFormat: .ggmlQ80)
+        try cpu.hyperConnectionUpSigmoidMulMean(
+          downInput: cDown, downScale: downScale, upWeight: cW, normed: cNorm,
+          hcCount: hcCount, output: cOut)
+        try gpu.hyperConnectionUpSigmoidMulMean(
+          downInput: gDown, downScale: downScale, upWeight: gW, normed: gNorm,
+          hcCount: hcCount, output: gOut)
+        let diff = maxAbsDiff(try cpu.downloadFloat32(cOut), try gpu.downloadFloat32(gOut))
+        #expect(
+          diff < 2e-4,
+          "4-warp HC Up+scaledSiLU mismatch (seq=\(seqLen), H=\(hiddenSize), s=\(downScale)): \(diff)"
+        )
+      }
+
+      // 2. Fused hc_stream_inject_rmsnorm (register-cached <=2048 & fallback >2048, raw/pre-activated)
+      for (seqLen, hiddenSize, postScale) in [
+        (1, 2048, Float(2.0)),
+        (4, 256, Float(2.0)),
+        (1, 2304, Float(0.0)),
+      ] {
+        let hcCount = 4
+        let hcWidth = hcCount * hiddenSize
+        let resVals: [Float] = (0..<(seqLen * hcWidth)).map { i in sin(Float(i) * 0.02) * 0.8 }
+        let blkVals: [Float] = (0..<(seqLen * hiddenSize)).map { i in cos(Float(i) * 0.05) * 0.6 }
+        let injVals: [Float] = (0..<(seqLen * hcCount)).map { i in sin(Float(i) * 0.3) * 1.2 }
+        let nwVals: [Float] = (0..<hcWidth).map { i in 0.9 + sin(Float(i) * 0.04) * 0.1 }
+
+        let cRes = try cpu.uploadFloat32(resVals, shape: try TensorShape([seqLen, hcWidth]))
+        let cBlk = try cpu.uploadFloat32(blkVals, shape: try TensorShape([seqLen, hiddenSize]))
+        let cInj = try cpu.uploadFloat32(injVals, shape: try TensorShape([seqLen, hcCount]))
+        let cNW = try cpu.uploadFloat32(nwVals, shape: try TensorShape([hcWidth]))
+        let cOutRes = try cpu.allocateTensor(shape: cRes.shape)
+        let cOutNorm = try cpu.allocateTensor(shape: cRes.shape)
+
+        let gRes = try gpu.uploadFloat32(resVals, shape: try TensorShape([seqLen, hcWidth]))
+        let gBlk = try gpu.uploadFloat32(blkVals, shape: try TensorShape([seqLen, hiddenSize]))
+        let gInj = try gpu.uploadFloat32(injVals, shape: try TensorShape([seqLen, hcCount]))
+        let gNW = try gpu.uploadFloat32(nwVals, shape: try TensorShape([hcWidth]))
+        let gOutRes = try gpu.allocateTensor(shape: gRes.shape)
+        let gOutNorm = try gpu.allocateTensor(shape: gRes.shape)
+        defer {
+          cpu.release(cRes.buffer)
+          cpu.release(cBlk.buffer)
+          cpu.release(cInj.buffer)
+          cpu.release(cNW.buffer)
+          cpu.release(cOutRes.buffer)
+          cpu.release(cOutNorm.buffer)
+          gpu.release(gRes.buffer)
+          gpu.release(gBlk.buffer)
+          gpu.release(gInj.buffer)
+          gpu.release(gNW.buffer)
+          gpu.release(gOutRes.buffer)
+          gpu.release(gOutNorm.buffer)
+        }
+        let preScale: Float = postScale > 0.0 ? 0.25 : 1.0
+        try cpu.hyperConnectionStreamInjectAndRMSNorm(
+          residual: cRes, blockOutput: cBlk, injectionWeights: cInj,
+          preScale: preScale, postScale: postScale, normWeight: cNW,
+          eps: 1e-6, weightOffset: 1.0, outResidual: cOutRes, outNormed: cOutNorm)
+        try gpu.hyperConnectionStreamInjectAndRMSNorm(
+          residual: gRes, blockOutput: gBlk, injectionWeights: gInj,
+          preScale: preScale, postScale: postScale, normWeight: gNW,
+          eps: 1e-6, weightOffset: 1.0, outResidual: gOutRes, outNormed: gOutNorm)
+        let resDiff = maxAbsDiff(
+          try cpu.downloadFloat32(cOutRes), try gpu.downloadFloat32(gOutRes))
+        let normDiff = maxAbsDiff(
+          try cpu.downloadFloat32(cOutNorm), try gpu.downloadFloat32(gOutNorm))
+        #expect(resDiff < 1e-5, "Inject+RMSNorm residual diff (H=\(hiddenSize)): \(resDiff)")
+        #expect(normDiff < 1e-4, "Inject+RMSNorm normed diff (H=\(hiddenSize)): \(normDiff)")
+      }
+
+      // 3. Q8_0 vec1 2-col ([260x2048], wide-K [260x4096], [512x2048], and odd boundary [131x256])
+      for (outF, inF) in [(260, 2048), (260, 4096), (512, 2048), (131, 256)] {
+        let xVals: [Float] = (0..<inF).map { i in cos(Float(i) * 0.04) * 0.7 }
+        let wBytes = makeQ80Bytes(rows: outF, inFeatures: inF, seed: outF)
+        let cX = try cpu.uploadFloat32(xVals, shape: try TensorShape([1, inF]))
+        let cWBuf = try cpu.allocate(bytes: wBytes.count, usage: .weights)
+        let cY = try cpu.allocateTensor(shape: try TensorShape([1, outF]))
+        let gX = try gpu.uploadFloat32(xVals, shape: try TensorShape([1, inF]))
+        let gWBuf = try gpu.allocate(bytes: wBytes.count, usage: .weights)
+        let gY = try gpu.allocateTensor(shape: try TensorShape([1, outF]))
+        defer {
+          cpu.release(cX.buffer)
+          cpu.release(cWBuf)
+          cpu.release(cY.buffer)
+          gpu.release(gX.buffer)
+          gpu.release(gWBuf)
+          gpu.release(gY.buffer)
+        }
+        try wBytes.withUnsafeBytes {
+          try cpu.upload($0, to: cWBuf, offset: 0)
+          try gpu.upload($0, to: gWBuf, offset: 0)
+        }
+        let cW = try MatrixWeightView(
+          buffer: cWBuf, outFeatures: outF, inFeatures: inF, quantFormat: .ggmlQ80)
+        let gW = try MatrixWeightView(
+          buffer: gWBuf, outFeatures: outF, inFeatures: inF, quantFormat: .ggmlQ80)
+        try cpu.linear(input: cX, weight: cW, output: cY)
+        try gpu.linear(input: gX, weight: gW, output: gY)
+        let diff = maxAbsDiff(try cpu.downloadFloat32(cY), try gpu.downloadFloat32(gY))
+        #expect(diff < 5e-4, "Q8_0 vec1 2-col mismatch [\(outF)x\(inF)]: \(diff)")
+      }
+
+      // 4. Subgroup-accelerated rmsnorm.comp (small=128, cached=2048, fallback=2304)
+      for groupSize in [128, 2048, 2304] {
+        let xVals: [Float] = (0..<(2 * groupSize)).map { i in sin(Float(i) * 0.05) * 1.5 }
+        let wVals: [Float] = (0..<groupSize).map { i in 0.8 + cos(Float(i) * 0.03) * 0.2 }
+        let cX = try cpu.uploadFloat32(xVals, shape: try TensorShape([2, groupSize]))
+        let cW = try cpu.uploadFloat32(wVals, shape: try TensorShape([groupSize]))
+        let cY = try cpu.allocateTensor(shape: cX.shape)
+        let gX = try gpu.uploadFloat32(xVals, shape: try TensorShape([2, groupSize]))
+        let gW = try gpu.uploadFloat32(wVals, shape: try TensorShape([groupSize]))
+        let gY = try gpu.allocateTensor(shape: gX.shape)
+        defer {
+          cpu.release(cX.buffer)
+          cpu.release(cW.buffer)
+          cpu.release(cY.buffer)
+          gpu.release(gX.buffer)
+          gpu.release(gW.buffer)
+          gpu.release(gY.buffer)
+        }
+        try cpu.rmsNorm(
+          input: cX, weight: cW, eps: 1e-6, weightOffset: 1.0, groupSize: groupSize, output: cY)
+        try gpu.rmsNorm(
+          input: gX, weight: gW, eps: 1e-6, weightOffset: 1.0, groupSize: groupSize, output: gY)
+        let diff = maxAbsDiff(try cpu.downloadFloat32(cY), try gpu.downloadFloat32(gY))
+        #expect(diff < 1e-4, "Subgroup rmsnorm mismatch (group=\(groupSize)): \(diff)")
+      }
+    }
   #endif
 }

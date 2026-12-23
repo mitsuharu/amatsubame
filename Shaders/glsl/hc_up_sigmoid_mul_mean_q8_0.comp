@@ -3,14 +3,17 @@
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
 // Hyper-Connections 融合カーネル:
-//   up[t, s, d] = dot(downAct[t, :], W_up[s * hiddenSize + d, :])   (W_up は GGML Q8_0)
+//   act[t, k]   = (downScale > 0) ? SiLU(down[t, k] * downScale) : down[t, k]
+//   up[t, s, d] = dot(act[t, :], W_up[s * hiddenSize + d, :])   (W_up は GGML Q8_0)
 //   y[t, d]     = mean_{s=0..<hcCount}(sigmoid(up[t, s, d]) * normed[t, s * hiddenSize + d])
 //
-// 1 ワープ（32 レーン）で 1 出力次元 d の全 hcCount ストリームを連続計算することで:
-// - 中間 upRaw バッファ（[seqLen, 8192] = 32 KB × 81 回/tok）の確保・書込・再読込を完全撤廃
-// - linear_q8_0 と hc_sigmoid_mul_reduce 間の 81 回のディスパッチ・フルパイプラインバリアを撤廃
-// - inFeatures == 256（Qwen4-35B-A3B の hcLowrank）時は vec4 128-bit ロードした入力 x0/x1 を
-//   低レジスタ圧のままレジスタ常駐で全ストリームへ再利用（共有メモリ 0・barrier() 0 で最大 SM 占有率）
+// - STREAM_PARALLEL 定義時（hcCount == 4 && inFeatures == 256 専用）:
+//   1 Workgroup（4 ワープ = 128 スレッド）で隣接 2 出力次元 (d0, d1) × 4 ストリーム（s = 0..3）を
+//   4 ワープ並列で同時計算する（1024 WG = 4096 ワープ）。
+//   重みロードを先発行してから applyDownAct（SFU exp）を実行してメモリアクセス遅延の裏へ隠蔽し、
+//   2 列で入力 x を再利用することで SFU 命令数も半減させる。
+// - 通常版（任意 hcCount / inFeatures 対応）:
+//   1 ワープが 1 出力次元 d の全ストリームを処理する（共有メモリ 0・barrier() 0）。
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InputBuf {
@@ -35,7 +38,13 @@ layout(push_constant) uniform PushConstants {
   uint wByteOffset;
   uint normedOffset;
   uint yOffset;
+  float downScale;
 } pc;
+
+#ifdef STREAM_PARALLEL
+shared float sStreamVal0[4];
+shared float sStreamVal1[4];
+#endif
 
 vec4 unpackI8x4(uint word) {
   int iw = int(word);
@@ -47,6 +56,14 @@ vec4 unpackI8x4(uint word) {
   );
 }
 
+vec4 applyDownAct(vec4 raw) {
+  if (pc.downScale > 0.0) {
+    vec4 s = raw * pc.downScale;
+    return s / (vec4(1.0) + exp(-s));
+  }
+  return raw;
+}
+
 void main() {
   uint t = gl_WorkGroupID.y;
   if (t >= pc.seqLen) {
@@ -54,27 +71,93 @@ void main() {
   }
   uint laneId = gl_LocalInvocationID.x;
   uint subRow = gl_LocalInvocationID.y;
+  uint pairBaseLane = laneId & ~7u;
+  uint nextLane = min(laneId + 1u, pairBaseLane + 7u);
+  uint wBaseWord = pc.wByteOffset >> 2u;
+  uint xVecBase = pc.xVec4Offset + t * (pc.inFeatures >> 2u);
+
+#ifdef STREAM_PARALLEL
+  uint d0 = gl_WorkGroupID.x * 2u;
+  if (d0 >= pc.hiddenSize) {
+    return;
+  }
+  uint d1 = d0 + 1u;
+  bool hasD1 = d1 < pc.hiddenSize;
+  uint s = subRow;
+  uint pairIdx = laneId >> 3u;
+  uint qIdx = laneId & 7u;
+
+  // 重みロード（連続する d0 / d1 行 = 計 544 B）を先に発行し、
+  // GDDR7 レイテンシの裏で入力 x の読み込みと SiLU（SFU exp）を重ねて実行する。
+  uint rowWord0 = wBaseWord + (s * pc.hiddenSize + d0) * 68u + pairIdx * 17u;
+  uint u0a = wU32[rowWord0 + qIdx];
+  uint w8a = wU32[rowWord0 + 8u];
+  uint u2a = wU32[rowWord0 + 9u + qIdx];
+
+  uint u0b = 0u;
+  uint w8b = 0u;
+  uint u2b = 0u;
+  if (hasD1) {
+    uint rowWord1 = rowWord0 + 68u;
+    u0b = wU32[rowWord1 + qIdx];
+    w8b = wU32[rowWord1 + 8u];
+    u2b = wU32[rowWord1 + 9u + qIdx];
+  }
+
+  uint xPairVec = xVecBase + (pairIdx << 4u) + qIdx;
+  vec4 x0 = applyDownAct(xData4[xPairVec]);
+  vec4 x1 = applyDownAct(xData4[xPairVec + 8u]);
+
+  float d0a = unpackHalf2x16(subgroupShuffle(u0a, pairBaseLane)).x;
+  uint nextU0a = subgroupShuffle(u0a, nextLane);
+  uint u1a = (qIdx == 7u) ? w8a : nextU0a;
+  vec4 w0a = unpackI8x4((u0a >> 16u) | (u1a << 16u));
+  float d1a = unpackHalf2x16(w8a >> 16u).x;
+  vec4 w1a = unpackI8x4(u2a);
+  float valA = subgroupAdd(d0a * dot(x0, w0a) + d1a * dot(x1, w1a));
+
+  float d0b = unpackHalf2x16(subgroupShuffle(u0b, pairBaseLane)).x;
+  uint nextU0b = subgroupShuffle(u0b, nextLane);
+  uint u1b = (qIdx == 7u) ? w8b : nextU0b;
+  vec4 w0b = unpackI8x4((u0b >> 16u) | (u1b << 16u));
+  float d1b = unpackHalf2x16(w8b >> 16u).x;
+  vec4 w1b = unpackI8x4(u2b);
+  float valB = subgroupAdd(d0b * dot(x0, w0b) + d1b * dot(x1, w1b));
+
+  if (laneId == 0u) {
+    uint normedBase = pc.normedOffset + (t * 4u + s) * pc.hiddenSize;
+    sStreamVal0[s] = (1.0 / (1.0 + exp(-valA))) * normedData[normedBase + d0];
+    if (hasD1) {
+      sStreamVal1[s] = (1.0 / (1.0 + exp(-valB))) * normedData[normedBase + d1];
+    }
+  }
+  barrier();
+
+  if (s == 0u && laneId == 0u) {
+    uint yBase = pc.yOffset + t * pc.hiddenSize;
+    float total0 = ((sStreamVal0[0] + sStreamVal0[1]) + sStreamVal0[2]) + sStreamVal0[3];
+    yData[yBase + d0] = total0 * 0.25;
+    if (hasD1) {
+      float total1 = ((sStreamVal1[0] + sStreamVal1[1]) + sStreamVal1[2]) + sStreamVal1[3];
+      yData[yBase + d1] = total1 * 0.25;
+    }
+  }
+#else
   uint d = gl_WorkGroupID.x * 4u + subRow;
   if (d >= pc.hiddenSize) {
     return;
   }
-
   uint numPairs = pc.inFeatures >> 6u;
   uint rowWords = numPairs * 17u;
-  uint wBaseWord = pc.wByteOffset >> 2u;
-  uint xVecBase = pc.xVec4Offset + t * (pc.inFeatures >> 2u);
   uint normedBase = pc.normedOffset + t * (pc.hcCount * pc.hiddenSize) + d;
-  uint pairBaseLane = laneId & ~7u;
-  uint nextLane = min(laneId + 1u, pairBaseLane + 7u);
-
   float streamSum = 0.0;
 
   if (pc.inFeatures == 256u) {
     uint pairIdx = laneId >> 3u;
     uint qIdx = laneId & 7u;
     uint xPairVec = xVecBase + (pairIdx << 4u) + qIdx;
-    vec4 x0 = xData4[xPairVec];
-    vec4 x1 = xData4[xPairVec + 8u];
+    vec4 x0 = applyDownAct(xData4[xPairVec]);
+    vec4 x1 = applyDownAct(xData4[xPairVec + 8u]);
 
     uint pairOffsetWords = pairIdx * 17u;
     uint rowWord = wBaseWord + d * rowWords + pairOffsetWords;
@@ -126,8 +209,8 @@ void main() {
         vec4 w1 = unpackI8x4(u2);
 
         uint xPairVec = xVecBase + (pairIdx << 4u) + qIdx;
-        vec4 x0 = xData4[xPairVec];
-        vec4 x1 = xData4[xPairVec + 8u];
+        vec4 x0 = applyDownAct(xData4[xPairVec]);
+        vec4 x1 = applyDownAct(xData4[xPairVec + 8u]);
 
         acc += d0 * dot(x0, w0) + d1 * dot(x1, w1);
       }
@@ -143,4 +226,5 @@ void main() {
   if (laneId == 0u) {
     yData[pc.yOffset + t * pc.hiddenSize + d] = streamSum / float(pc.hcCount);
   }
+#endif
 }

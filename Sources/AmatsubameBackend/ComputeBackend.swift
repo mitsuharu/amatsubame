@@ -193,6 +193,15 @@ public protocol ComputeBackend: Sendable {
     output: TensorView
   ) throws
 
+  func hyperConnectionUpSigmoidMulMean(
+    downInput: TensorView,
+    downScale: Float,
+    upWeight: MatrixWeightView,
+    normed: TensorView,
+    hcCount: Int,
+    output: TensorView
+  ) throws
+
   func hyperConnectionStreamMean(
     weighted: TensorView,
     hcCount: Int,
@@ -213,6 +222,19 @@ public protocol ComputeBackend: Sendable {
     preScale: Float,
     postScale: Float,
     output: TensorView
+  ) throws
+
+  func hyperConnectionStreamInjectAndRMSNorm(
+    residual: TensorView,
+    blockOutput: TensorView,
+    injectionWeights: TensorView,
+    preScale: Float,
+    postScale: Float,
+    normWeight: TensorView,
+    eps: Float,
+    weightOffset: Float,
+    outResidual: TensorView,
+    outNormed: TensorView
   ) throws
 
   func hyperConnectionExpandStreams(
@@ -745,6 +767,36 @@ extension ComputeBackend {
     )
   }
 
+  public func hyperConnectionUpSigmoidMulMean(
+    downInput: TensorView,
+    downScale: Float,
+    upWeight: MatrixWeightView,
+    normed: TensorView,
+    hcCount: Int,
+    output: TensorView
+  ) throws {
+    if downScale > 0.0 {
+      let downAct = try allocateTensor(shape: downInput.shape)
+      defer { release(downAct.buffer) }
+      try scaledSilu(input: downInput, scale: downScale, output: downAct)
+      try hyperConnectionUpSigmoidMulMean(
+        downAct: downAct,
+        upWeight: upWeight,
+        normed: normed,
+        hcCount: hcCount,
+        output: output
+      )
+    } else {
+      try hyperConnectionUpSigmoidMulMean(
+        downAct: downInput,
+        upWeight: upWeight,
+        normed: normed,
+        hcCount: hcCount,
+        output: output
+      )
+    }
+  }
+
   public func moeReduceWeighted(
     accum: TensorView,
     expertOutputs: [TensorView],
@@ -827,6 +879,37 @@ extension ComputeBackend {
     try outValues.withUnsafeBytes { raw in
       try upload(raw, to: output.buffer, offset: output.byteOffset)
     }
+  }
+
+  public func hyperConnectionStreamInjectAndRMSNorm(
+    residual: TensorView,
+    blockOutput: TensorView,
+    injectionWeights: TensorView,
+    preScale: Float,
+    postScale: Float,
+    normWeight: TensorView,
+    eps: Float,
+    weightOffset: Float,
+    outResidual: TensorView,
+    outNormed: TensorView
+  ) throws {
+    let hiddenSize = blockOutput.shape.dimensions[1]
+    try hyperConnectionStreamInject(
+      residual: residual,
+      blockOutput: blockOutput,
+      injectionWeights: injectionWeights,
+      preScale: preScale,
+      postScale: postScale,
+      output: outResidual
+    )
+    try rmsNorm(
+      input: outResidual,
+      weight: normWeight,
+      eps: eps,
+      weightOffset: weightOffset,
+      groupSize: hiddenSize,
+      output: outNormed
+    )
   }
 
   public func sigmoidScaleRows(

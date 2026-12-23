@@ -1,8 +1,11 @@
 #version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 
 // RMSNorm（標準 / Qwen4 (weightOffset + weight) / グループ分割対応）。
-// 1 Workgroup = 1 正規化グループ（groupSize 要素）を共有メモリ木構造リダクションで処理する。
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+// 1 Workgroup（256 スレッド = 8 ワープ）で 1 正規化グループ（groupSize 要素）を処理する。
+// groupSize <= 2048 では入力をレジスタへキャッシュして 2 回目の VRAM 読込を省き、
+// subgroupSize == 32 環境では 1 回の barrier() のみで高速リダクションを完結させる。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InputBuf {
   float xData[];
@@ -26,7 +29,8 @@ layout(push_constant) uniform PushConstants {
   float weightOffset;
 } pc;
 
-shared float sdata[64];
+shared float sWarp[8];
+shared float sdata[256];
 
 float loadWeight(uint elemIdx) {
   if (pc.wDtypeMode == 0u) {
@@ -43,6 +47,27 @@ float loadWeight(uint elemIdx) {
   return unpackHalf2x16(bits16).x;
 }
 
+float reduceSum256(float partial, uint tid) {
+  if (gl_SubgroupSize == 32u) {
+    float wSum = subgroupAdd(partial);
+    if ((tid & 31u) == 0u) {
+      sWarp[tid >> 5u] = wSum;
+    }
+    barrier();
+    return ((sWarp[0] + sWarp[1]) + (sWarp[2] + sWarp[3]))
+         + ((sWarp[4] + sWarp[5]) + (sWarp[6] + sWarp[7]));
+  }
+  sdata[tid] = partial;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      sdata[tid] += sdata[tid + stride];
+    }
+    barrier();
+  }
+  return sdata[0];
+}
+
 void main() {
   uint groupsPerRow = pc.rowWidth / pc.groupSize;
   uint groupIdx = gl_WorkGroupID.x;
@@ -56,25 +81,39 @@ void main() {
   uint base = row * pc.rowWidth + groupOffset;
   uint tid = gl_LocalInvocationID.x;
 
-  float partial = 0.0;
-  for (uint i = tid; i < pc.groupSize; i += 64u) {
-    float v = xData[pc.xOffset + base + i];
-    partial += v * v;
-  }
-
-  sdata[tid] = partial;
-  barrier();
-
-  for (uint stride = 32u; stride > 0u; stride >>= 1u) {
-    if (tid < stride) {
-      sdata[tid] += sdata[tid + stride];
+  if (pc.groupSize <= 2048u) {
+    float cached[8];
+    float partial = 0.0;
+    uint c = 0u;
+    for (uint i = tid; i < pc.groupSize; i += 256u) {
+      float v = xData[pc.xOffset + base + i];
+      cached[c] = v;
+      c += 1u;
+      partial += v * v;
     }
-    barrier();
-  }
 
-  float invRms = inversesqrt(sdata[0] / float(pc.groupSize) + pc.eps);
-  for (uint i = tid; i < pc.groupSize; i += 64u) {
-    float scale = pc.weightOffset + loadWeight(groupOffset + i);
-    yData[pc.yOffset + base + i] = xData[pc.xOffset + base + i] * invRms * scale;
+    float sumSq = reduceSum256(partial, tid);
+    float invRms = inversesqrt(sumSq / float(pc.groupSize) + pc.eps);
+
+    uint idx = 0u;
+    for (uint i = tid; i < pc.groupSize; i += 256u) {
+      float scale = pc.weightOffset + loadWeight(groupOffset + i);
+      yData[pc.yOffset + base + i] = cached[idx] * invRms * scale;
+      idx += 1u;
+    }
+  } else {
+    float partial = 0.0;
+    for (uint i = tid; i < pc.groupSize; i += 256u) {
+      float v = xData[pc.xOffset + base + i];
+      partial += v * v;
+    }
+
+    float sumSq = reduceSum256(partial, tid);
+    float invRms = inversesqrt(sumSq / float(pc.groupSize) + pc.eps);
+
+    for (uint i = tid; i < pc.groupSize; i += 256u) {
+      float scale = pc.weightOffset + loadWeight(groupOffset + i);
+      yData[pc.yOffset + base + i] = xData[pc.xOffset + base + i] * invRms * scale;
+    }
   }
 }
