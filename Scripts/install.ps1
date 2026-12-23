@@ -15,17 +15,33 @@ param(
   [string]$TargetRef = '',
   [switch]$StageOnly,
   [switch]$SkipBuild,
+  [switch]$Prebuilt,
+  [string]$ReleaseBaseUrl = "",
   [switch]$InstallDependencies,
+  [switch]$NoPathUpdate,
+  [switch]$NoShortcut,
   [switch]$Uninstall,
   [int]$WaitForPid = 0
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$MetaDir = Join-Path $env:USERPROFILE ".amatsubame"
+$MetaDir = if (-not [string]::IsNullOrWhiteSpace($env:AMATSUBAME_HOME)) { $env:AMATSUBAME_HOME } else { Join-Path $env:USERPROFILE ".amatsubame" }
 $MetaFile = Join-Path $MetaDir "install.json"
 $StartMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
 $ShortcutPath = Join-Path $StartMenuDir "amatsubame Studio.lnk"
+if ([string]::IsNullOrWhiteSpace($ReleaseBaseUrl)) {
+  $ReleaseBaseUrl = if (-not [string]::IsNullOrWhiteSpace($env:AMATSUBAME_RELEASE_BASE_URL)) {
+    $env:AMATSUBAME_RELEASE_BASE_URL
+  } else {
+    "https://github.com/mitsuharu/amatsubame/releases/download"
+  }
+}
+$ReleaseLatestApi = if (-not [string]::IsNullOrWhiteSpace($env:AMATSUBAME_RELEASE_LATEST_URL)) {
+  $env:AMATSUBAME_RELEASE_LATEST_URL
+} else {
+  "https://api.github.com/repos/mitsuharu/amatsubame/releases/latest"
+}
 
 if ($StageOnly -and (-not $Update -or -not $PSBoundParameters.ContainsKey('InstallDir'))) {
   throw '一時配置には -Update と -InstallDir が必要です。'
@@ -53,13 +69,23 @@ if ($Uninstall) {
   Write-Host "amatsubame をアンインストールしています..."
   $ExePath = Join-Path $InstallDir "amatsubame.exe"
   if (Test-Path $InstallDir) {
+    $DllManifest = Join-Path $InstallDir "amatsubame.runtime-dlls.txt"
+    if (Test-Path $DllManifest) {
+      foreach ($dllName in (Get-Content -LiteralPath $DllManifest -ErrorAction SilentlyContinue)) {
+        $trimmed = $dllName.Trim()
+        if ($trimmed -and ($trimmed -notmatch '[\\/]')) {
+          Remove-Item -LiteralPath (Join-Path $InstallDir $trimmed) -Force -ErrorAction SilentlyContinue
+        }
+      }
+      Remove-Item -LiteralPath $DllManifest -Force -ErrorAction SilentlyContinue
+    }
     Remove-Item -LiteralPath (Join-Path $InstallDir 'amatsubame.commit') -ErrorAction SilentlyContinue
     Remove-Item -Path $ExePath -Force -ErrorAction SilentlyContinue
     Remove-Item -Path (Join-Path $InstallDir "amatsubame.ico") -Force -ErrorAction SilentlyContinue
     Remove-Item -Path (Join-Path $InstallDir "amatsubame_AmatsubameVulkan.bundle") -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -Path (Join-Path $InstallDir "amatsubame_AmatsubameVulkan.resources") -Recurse -Force -ErrorAction SilentlyContinue
   }
-  if (Test-Path $ShortcutPath) {
+  if (-not $NoShortcut -and (Test-Path $ShortcutPath)) {
     Remove-Item -Path $ShortcutPath -Force -ErrorAction SilentlyContinue
   }
   if (Test-Path $MetaFile) {
@@ -72,8 +98,114 @@ if ($Uninstall) {
   exit 0
 }
 
+function Download-ReleaseFile {
+  param(
+    [Parameter(Mandatory = $true)][string]$Uri,
+    [Parameter(Mandatory = $true)][string]$OutFile
+  )
+  if ($Uri -match '^file://') {
+    $localPath = ([System.Uri]$Uri).LocalPath
+    if (-not (Test-Path -LiteralPath $localPath)) {
+      throw "ローカルリリースファイルが見つかりません: $localPath"
+    }
+    Copy-Item -LiteralPath $localPath -Destination $OutFile -Force
+  } else {
+    Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing
+  }
+}
+
+$InstallMode = "source"
+$ResolvedReleaseTag = ""
+$SrcIconOverride = ""
+
 Push-Location $RepoRoot
 try {
+  if ($Prebuilt) {
+    if (-not [string]::IsNullOrWhiteSpace($TargetRef)) {
+      if ($TargetRef -notmatch '^v\d+\.\d+\.\d+$') {
+        throw "不正なリリースタグ指定です: $TargetRef"
+      }
+      $ResolvedReleaseTag = $TargetRef
+    } else {
+      Write-Host "[1/3] 最新の安定版リリースを確認しています..."
+      $latest = Invoke-RestMethod -Uri $ReleaseLatestApi -Headers @{ Accept = "application/vnd.github+json"; "User-Agent" = "amatsubame-installer" }
+      $ResolvedReleaseTag = [string]$latest.tag_name
+      if ($ResolvedReleaseTag -notmatch '^v\d+\.\d+\.\d+$') {
+        throw "最新安定版リリースタグを取得できませんでした。-TargetRef vX.Y.Z で明示指定してください。"
+      }
+    }
+
+    $ArchiveName = "amatsubame-$ResolvedReleaseTag-windows-x86_64.zip"
+    $BaseTrimmed = $ReleaseBaseUrl.TrimEnd("/")
+    $ArchiveUri = "$BaseTrimmed/$ResolvedReleaseTag/$ArchiveName"
+    $SumsUri = "$BaseTrimmed/$ResolvedReleaseTag/SHA256SUMS.txt"
+
+    $DlTmp = Join-Path ([IO.Path]::GetTempPath()) ("amatsubame-dl-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $DlTmp | Out-Null
+    try {
+      $ArchiveFile = Join-Path $DlTmp $ArchiveName
+      $SumsFile = Join-Path $DlTmp "SHA256SUMS.txt"
+      Write-Host "[1/3] プリビルドアーカイブを取得しています ($ArchiveName)..."
+      Download-ReleaseFile -Uri $ArchiveUri -OutFile $ArchiveFile
+      Download-ReleaseFile -Uri $SumsUri -OutFile $SumsFile
+
+      $ExpectedSha = ""
+      foreach ($line in (Get-Content -LiteralPath $SumsFile)) {
+        if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
+          if ($Matches[2] -eq $ArchiveName) {
+            $ExpectedSha = $Matches[1].ToLowerInvariant()
+            break
+          }
+        }
+      }
+      if (-not $ExpectedSha) {
+        throw "SHA256SUMS.txt に $ArchiveName の有効なハッシュが見つかりません。"
+      }
+      $ActualSha = (Get-FileHash -LiteralPath $ArchiveFile -Algorithm SHA256).Hash.ToLowerInvariant()
+      if ($ActualSha -ne $ExpectedSha) {
+        throw "SHA-256 チェックサムが一致しません（expected=$ExpectedSha, actual=$ActualSha）。"
+      }
+      Write-Host "  SHA-256 検証 OK ($($ActualSha.Substring(0, 16))...)"
+
+      $ExtractDir = Join-Path $DlTmp "extract"
+      Expand-Archive -LiteralPath $ArchiveFile -DestinationPath $ExtractDir -Force
+      if (-not (Test-Path (Join-Path $ExtractDir "amatsubame.exe"))) {
+        throw "展開したアーカイブ内に amatsubame.exe が見つかりません。"
+      }
+
+      Write-Host "[2/3] バイナリ・ランタイム DLL・シェーダーバンドルを $InstallDir へ配置しています..."
+      New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+      Copy-Item -LiteralPath (Join-Path $ExtractDir "amatsubame.exe") -Destination (Join-Path $InstallDir "amatsubame.exe") -Force
+
+      foreach ($dll in (Get-ChildItem -Path $ExtractDir -Filter "*.dll" -File)) {
+        Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $InstallDir $dll.Name) -Force
+      }
+      foreach ($metaItem in @("amatsubame.commit", "amatsubame.runtime-dlls.txt")) {
+        $srcMeta = Join-Path $ExtractDir $metaItem
+        if (Test-Path $srcMeta) {
+          Copy-Item -LiteralPath $srcMeta -Destination (Join-Path $InstallDir $metaItem) -Force
+        }
+      }
+      foreach ($BundleName in @("amatsubame_AmatsubameVulkan.bundle", "amatsubame_AmatsubameVulkan.resources")) {
+        $SrcBundle = Join-Path $ExtractDir $BundleName
+        if (Test-Path $SrcBundle) {
+          $DstBundle = Join-Path $InstallDir $BundleName
+          if (Test-Path $DstBundle) { Remove-Item -Path $DstBundle -Recurse -Force }
+          Copy-Item -Path $SrcBundle -Destination $DstBundle -Recurse -Force
+        }
+      }
+      if (Test-Path (Join-Path $ExtractDir "amatsubame.ico")) {
+        Copy-Item -LiteralPath (Join-Path $ExtractDir "amatsubame.ico") -Destination (Join-Path $InstallDir "amatsubame.ico") -Force
+        $SrcIconOverride = Join-Path $InstallDir "amatsubame.ico"
+      }
+      $InstallMode = "prebuilt"
+    }
+    finally {
+      if (Test-Path $DlTmp) {
+        Remove-Item -LiteralPath $DlTmp -Recurse -Force -ErrorAction SilentlyContinue
+      }
+    }
+  } else {
   if ($Update) {
     . "$PSScriptRoot\windows-update.ps1"
     Assert-GitConfigEnvironment ([Environment]::GetEnvironmentVariables())
@@ -149,41 +281,50 @@ try {
   if ($Revision -match '^[0-9a-f]{40}$') {
     Set-Content -LiteralPath (Join-Path $InstallDir 'amatsubame.commit') -Value $Revision -Encoding Ascii
   }
+  }
   if ($StageOnly) { return }
 
   # ユーザー環境変数 PATH へ追加（未登録の場合のみ）
-  $CurrentUserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-  if (-not $CurrentUserPath) { $CurrentUserPath = "" }
-  $Entries = $CurrentUserPath -split ";" | Where-Object { $_ -ne "" }
-  if ($Entries -notcontains $InstallDir) {
-    $NewPath = ($Entries + $InstallDir) -join ";"
-    [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
-    Write-Host "ユーザー PATH に $InstallDir を追加しました（新しいターミナルから有効）。"
+  if (-not $NoPathUpdate) {
+    $CurrentUserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    if (-not $CurrentUserPath) { $CurrentUserPath = "" }
+    $Entries = $CurrentUserPath -split ";" | Where-Object { $_ -ne "" }
+    if ($Entries -notcontains $InstallDir) {
+      $NewPath = ($Entries + $InstallDir) -join ";"
+      [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
+      Write-Host "ユーザー PATH に $InstallDir を追加しました（新しいターミナルから有効）。"
+    }
   }
 
-  Write-Host "[3/3] スタートメニューへ amatsubame Studio ショートカットを作成しています..."
-  $HostArg = if ($Lan) { "0.0.0.0" } else { "127.0.0.1" }
-  $ArgsStr = "app --host $HostArg --port $Port"
-  if ($ModelsDir -ne "") {
-    $ArgsStr = "$ArgsStr --models-dir `"$ModelsDir`""
-  }
-
-  $SrcIcon = Join-Path $RepoRoot "Assets\Icons\amatsubame.ico"
   $DstIcon = Join-Path $InstallDir "amatsubame.ico"
-  if (Test-Path $SrcIcon) {
-    Copy-Item -Path $SrcIcon -Destination $DstIcon -Force
+  if (-not $SrcIconOverride) {
+    $SrcIcon = Join-Path $RepoRoot "Assets\Icons\amatsubame.ico"
+    if (Test-Path $SrcIcon) {
+      Copy-Item -Path $SrcIcon -Destination $DstIcon -Force
+    }
   }
 
-  $WshShell = New-Object -ComObject WScript.Shell
-  $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
-  $Shortcut.TargetPath = Join-Path $InstallDir "amatsubame.exe"
-  $Shortcut.Arguments = $ArgsStr
-  $Shortcut.WorkingDirectory = $env:USERPROFILE
-  $Shortcut.Description = "amatsubame Studio — Local Qwen4 LLM Inference & OpenAI Server"
-  if (Test-Path $DstIcon) {
-    $Shortcut.IconLocation = "$DstIcon,0"
+  if (-not $NoShortcut) {
+    Write-Host "[3/3] スタートメニューへ amatsubame Studio ショートカットを作成しています..."
+    $HostArg = if ($Lan) { "0.0.0.0" } else { "127.0.0.1" }
+    $ArgsStr = "app --host $HostArg --port $Port"
+    if ($ModelsDir -ne "") {
+      $ArgsStr = "$ArgsStr --models-dir `"$ModelsDir`""
+    }
+
+    $WshShell = New-Object -ComObject WScript.Shell
+    $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
+    $Shortcut.TargetPath = Join-Path $InstallDir "amatsubame.exe"
+    $Shortcut.Arguments = $ArgsStr
+    $Shortcut.WorkingDirectory = $env:USERPROFILE
+    $Shortcut.Description = "amatsubame Studio — Local Qwen4 LLM Inference & OpenAI Server"
+    if (Test-Path $DstIcon) {
+      $Shortcut.IconLocation = "$DstIcon,0"
+    }
+    $Shortcut.Save()
+  } else {
+    Write-Host "[3/3] インストール完了（ショートカット作成をスキップ）"
   }
-  $Shortcut.Save()
 
   New-Item -ItemType Directory -Force -Path $MetaDir | Out-Null
   @{
@@ -193,6 +334,8 @@ try {
     port           = $Port
     lan            = [bool]$Lan
     update_channel = $Channel
+    install_mode   = $InstallMode
+    release_tag    = $ResolvedReleaseTag
   } | ConvertTo-Json | Set-Content -Path $MetaFile -Encoding UTF8
 
   Write-Host ""

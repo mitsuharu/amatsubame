@@ -36,6 +36,10 @@ jobs:
       - name: Test Ubuntu installer
         run: bash Scripts/test-ubuntu-dependencies.sh
 
+      # リリースアーカイブ生成・SHA-256 検証・--prebuilt 導入・--uninstall 往復を検証する。
+      - name: Test prebuilt Linux release flow
+        run: bash Scripts/test-prebuilt-release.sh
+
       # PR #15 以降で CVulkan / AmatsubameVulkan とソフトウェア Vulkan（Lavapipe）テストを
       # 実機 GPU なしの CI 上で毎回検証するため、Vulkan 開発ヘッダと Lavapipe ICD を導入する。
       - name: Install Vulkan & Lavapipe dependencies
@@ -80,6 +84,11 @@ jobs:
       - name: Test Windows installer
         shell: powershell
         run: .\Scripts\test-windows-dependencies.ps1
+
+      # リリースアーカイブ生成・SHA-256 検証・-Prebuilt 導入・-Uninstall 往復を検証する。
+      - name: Test prebuilt Windows release flow
+        shell: powershell
+        run: .\Scripts\test-prebuilt-release.ps1
 
       - name: Install Swift 6.4.3
         uses: compnerd/gha-setup-swift@9ff1ee4c44888c5817fc14d1b257ac8cabb4935f # v0.5.1

@@ -69,6 +69,9 @@ Ubuntu では通常ユーザーで `./Scripts/install.sh --update-path` を実�
 > **macOS についての補足**: 現在 macOS は Xcode 26 / Swift 6 でのビルドおよび **`CPUBackend` のみ**動作します（GPU 加速は未実装）。Apple Silicon 向けの `MetalBackend`・Unified Memory 最適化・`.app` バンドル対応は [docs/roadmap.md](docs/roadmap.md) の Phase 8+（優先度 C）で計画しています。
 
 ```sh
+# プリビルド安定版を導入（Swift ビルド環境不要・SHA-256 検証付き・x86_64 Linux）
+./Scripts/install.sh --prebuilt --update-path
+# ソースからビルドして導入する場合:
 ./Scripts/install.sh --update-path
 # 既存のモデルフォルダを最初から登録したい場合:
 ./Scripts/install.sh --models-dir /mnt/data/llm-models --update-path
@@ -89,12 +92,17 @@ amatsubame dsh-config --host 127.0.0.1 --port 8080  # DeepSeek ハーネス (~/.
 初回は通常どおり次のコマンドを実行します。C++ ビルドツールと Windows SDK、Swift、Vulkan SDK の不足分が表示されたら、`y` を入力すると [winget](https://learn.microsoft.com/ja-jp/windows/package-manager/winget/) で順に導入します。管理者権限や使用許諾の確認が表示される場合があります。導入後は環境変数を読み直し、再検出に成功するとビルドに進みます。
 
 ```powershell
+# プリビルド安定版を導入（Swift / Visual Studio Build Tools 不要・SHA-256 検証付き・x86_64 Windows）
+.\Scripts\install.ps1 -Prebuilt
+# ソースからビルドして導入する場合:
 .\Scripts\install.ps1
 # スクリプトの導入確認を省略する場合
 .\Scripts\install.ps1 -InstallDependencies
 # モデルディレクトリ指定・LAN 公開を有効にする場合:
 .\Scripts\install.ps1 -ModelsDir "D:\llm-models" -Lan
 ```
+
+> プリビルドバイナリは安定版タグ（`vX.Y.Z`）のリリース時に GitHub Releases へ公開されます（`SHA256SUMS.txt` で検証）。ミラー先や別ストレージを利用する場合は環境変数 `AMATSUBAME_RELEASE_BASE_URL` でダウンロードベース URL を差し替えられます。
 
 スタートメニューに **「amatsubame Studio」** ショートカットが作成され、新しいターミナルから `amatsubame` コマンドが利用可能になります。
 
