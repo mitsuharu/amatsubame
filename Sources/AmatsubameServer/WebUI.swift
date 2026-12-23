@@ -404,6 +404,24 @@ public enum WebUI {
           gap: 10px;
           padding-top: 4px;
         }
+        .preset-row {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+        }
+        .preset-row select {
+          flex: 1;
+          min-width: 0;
+        }
+        .param-btn-grid {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          gap: 6px;
+        }
+        .param-btn-grid button {
+          padding: 6px 8px;
+          font-size: 12px;
+        }
         .chat-toolbar {
           display: flex;
           align-items: center;
@@ -1102,6 +1120,13 @@ public enum WebUI {
               <summary>推論パラメータ</summary>
               <div class="param-body">
                 <div class="field">
+                  <label for="samplingPresetSelect">プリセット切替</label>
+                  <div class="preset-row">
+                    <select id="samplingPresetSelect"></select>
+                    <button id="deletePresetBtn" class="sm danger" type="button" title="選択中の保存プリセットを削除" style="display:none;">削除</button>
+                  </div>
+                </div>
+                <div class="field">
                   <label for="systemPrompt">System Prompt</label>
                   <textarea id="systemPrompt" placeholder="例: あなたは親切な日本語アシスタントです。"></textarea>
                 </div>
@@ -1117,11 +1142,11 @@ public enum WebUI {
                 <div class="field-row">
                   <div class="field">
                     <label for="maxTokens">Max Tokens</label>
-                    <input id="maxTokens" type="number" value="512" min="1" max="32768" />
+                    <input id="maxTokens" type="number" value="4096" min="1" max="32768" />
                   </div>
                   <div class="field">
                     <label for="temperature">Temperature</label>
-                    <input id="temperature" type="number" value="0.6" min="0" max="2" step="0.05" />
+                    <input id="temperature" type="number" value="1.0" min="0" max="2" step="0.05" />
                   </div>
                 </div>
                 <div class="field-row">
@@ -1137,6 +1162,10 @@ public enum WebUI {
                 <div class="field">
                   <label for="minP">Min-P</label>
                   <input id="minP" type="number" value="0.0" min="0" max="1" step="0.01" />
+                </div>
+                <div class="param-btn-grid">
+                  <button id="savePresetBtn" type="button">プリセット保存</button>
+                  <button id="resetSamplingBtn" type="button">初期値に戻す</button>
                 </div>
                 <button id="saveSamplingBtn" type="button">既定値として保存</button>
                 <button id="clearBtn" type="button">現在の会話をクリア</button>
@@ -2266,16 +2295,251 @@ public enum WebUI {
 
             if (s.sampling && !settingsLoadedOnce) {
               settingsLoadedOnce = true;
-              el("systemPrompt").value = s.sampling.system_prompt || "";
-              el("reasoningEffort").value = s.sampling.reasoning_effort || "high";
-              el("maxTokens").value = String(s.sampling.max_tokens || 512);
-              el("temperature").value = String(s.sampling.temperature ?? 0.6);
-              el("topP").value = String(s.sampling.top_p ?? 0.95);
-              el("topK").value = String(s.sampling.top_k ?? 20);
-              el("minP").value = String(s.sampling.min_p ?? 0.0);
+              applySamplingValues(s.sampling, true);
             }
+            userSamplingPresets = Array.isArray(s.sampling_presets) ? s.sampling_presets : [];
+            renderSamplingPresets();
           } catch (_) {}
         }
+
+        const RECOMMENDED_SAMPLING = {
+          reasoning_effort: "high",
+          max_tokens: 4096,
+          temperature: 1.0,
+          top_p: 0.95,
+          top_k: 20,
+          min_p: 0.0,
+          system_prompt: "",
+        };
+
+        const BUILTIN_SAMPLING_PRESETS = [
+          {
+            id: "builtin:recommended",
+            name: "おすすめ（Qwen4 思考あり・標準）",
+            sampling: { ...RECOMMENDED_SAMPLING },
+            keepSystemPrompt: true,
+          },
+          {
+            id: "builtin:fast",
+            name: "高速・即答（思考なし・公式推奨）",
+            sampling: {
+              reasoning_effort: "off",
+              max_tokens: 2048,
+              temperature: 0.7,
+              top_p: 0.80,
+              top_k: 20,
+              min_p: 0.0,
+              system_prompt: "",
+            },
+            keepSystemPrompt: true,
+          },
+          {
+            id: "builtin:coding",
+            name: "コーディング・堅実（思考あり）",
+            sampling: {
+              reasoning_effort: "high",
+              max_tokens: 4096,
+              temperature: 0.6,
+              top_p: 0.95,
+              top_k: 20,
+              min_p: 0.0,
+              system_prompt: "",
+            },
+            keepSystemPrompt: true,
+          },
+          {
+            id: "builtin:deep",
+            name: "深い思考（xhigh・長文回答）",
+            sampling: {
+              reasoning_effort: "xhigh",
+              max_tokens: 8192,
+              temperature: 1.0,
+              top_p: 0.95,
+              top_k: 20,
+              min_p: 0.0,
+              system_prompt: "",
+            },
+            keepSystemPrompt: true,
+          },
+        ];
+
+        let userSamplingPresets = [];
+        let selectedPresetId = "builtin:recommended";
+
+        function readSamplingFromForm() {
+          const tempVal = parseFloat(el("temperature").value);
+          const topPVal = parseFloat(el("topP").value);
+          const topKVal = parseInt(el("topK").value, 10);
+          const minPVal = parseFloat(el("minP").value);
+          const maxTokVal = parseInt(el("maxTokens").value, 10);
+          return {
+            temperature: Number.isFinite(tempVal) ? tempVal : RECOMMENDED_SAMPLING.temperature,
+            top_p: Number.isFinite(topPVal) ? topPVal : RECOMMENDED_SAMPLING.top_p,
+            top_k: Number.isFinite(topKVal) ? topKVal : RECOMMENDED_SAMPLING.top_k,
+            min_p: Number.isFinite(minPVal) ? minPVal : RECOMMENDED_SAMPLING.min_p,
+            max_tokens: Number.isFinite(maxTokVal) && maxTokVal > 0 ? maxTokVal : RECOMMENDED_SAMPLING.max_tokens,
+            reasoning_effort: el("reasoningEffort").value || RECOMMENDED_SAMPLING.reasoning_effort,
+            system_prompt: el("systemPrompt").value || "",
+          };
+        }
+
+        function applySamplingValues(sampling, includeSystemPrompt) {
+          if (!sampling) return;
+          if (includeSystemPrompt) {
+            el("systemPrompt").value = sampling.system_prompt || "";
+          }
+          el("reasoningEffort").value = sampling.reasoning_effort || RECOMMENDED_SAMPLING.reasoning_effort;
+          el("maxTokens").value = String(sampling.max_tokens || RECOMMENDED_SAMPLING.max_tokens);
+          el("temperature").value = String(sampling.temperature ?? RECOMMENDED_SAMPLING.temperature);
+          el("topP").value = String(sampling.top_p ?? RECOMMENDED_SAMPLING.top_p);
+          el("topK").value = String(sampling.top_k ?? RECOMMENDED_SAMPLING.top_k);
+          el("minP").value = String(sampling.min_p ?? RECOMMENDED_SAMPLING.min_p);
+        }
+
+        function samplingMatches(a, b, checkSystemPrompt) {
+          if (!a || !b) return false;
+          const sameCore =
+            String(a.reasoning_effort || "high") === String(b.reasoning_effort || "high") &&
+            Number(a.max_tokens) === Number(b.max_tokens) &&
+            Math.abs(Number(a.temperature) - Number(b.temperature)) < 1e-4 &&
+            Math.abs(Number(a.top_p) - Number(b.top_p)) < 1e-4 &&
+            Number(a.top_k) === Number(b.top_k) &&
+            Math.abs(Number(a.min_p) - Number(b.min_p)) < 1e-4;
+          if (!sameCore) return false;
+          return !checkSystemPrompt || String(a.system_prompt || "") === String(b.system_prompt || "");
+        }
+
+        function detectMatchingPresetId() {
+          const cur = readSamplingFromForm();
+          for (const p of userSamplingPresets) {
+            if (samplingMatches(cur, p.sampling, true)) return "user:" + p.id;
+          }
+          for (const p of BUILTIN_SAMPLING_PRESETS) {
+            if (samplingMatches(cur, p.sampling, false)) return p.id;
+          }
+          return "custom";
+        }
+
+        function renderSamplingPresets(explicitSelected) {
+          const sel = el("samplingPresetSelect");
+          if (!sel) return;
+          const activeId = explicitSelected || detectMatchingPresetId();
+          selectedPresetId = activeId;
+          sel.innerHTML = "";
+
+          if (activeId === "custom") {
+            const customOpt = document.createElement("option");
+            customOpt.value = "custom";
+            customOpt.textContent = "カスタム（手動編集）";
+            sel.appendChild(customOpt);
+          }
+
+          const builtinGroup = document.createElement("optgroup");
+          builtinGroup.label = "公式おすすめプリセット";
+          for (const p of BUILTIN_SAMPLING_PRESETS) {
+            const opt = document.createElement("option");
+            opt.value = p.id;
+            opt.textContent = p.name;
+            builtinGroup.appendChild(opt);
+          }
+          sel.appendChild(builtinGroup);
+
+          if (userSamplingPresets.length > 0) {
+            const userGroup = document.createElement("optgroup");
+            userGroup.label = "保存済みプリセット";
+            for (const p of userSamplingPresets) {
+              const opt = document.createElement("option");
+              opt.value = "user:" + p.id;
+              opt.textContent = p.name;
+              userGroup.appendChild(opt);
+            }
+            sel.appendChild(userGroup);
+          }
+
+          sel.value = activeId;
+          const delBtn = el("deletePresetBtn");
+          if (delBtn) {
+            delBtn.style.display = activeId.startsWith("user:") ? "inline-block" : "none";
+          }
+        }
+
+        el("samplingPresetSelect").addEventListener("change", (e) => {
+          const val = e.target.value;
+          if (val.startsWith("user:")) {
+            const id = val.slice(5);
+            const found = userSamplingPresets.find((p) => p.id === id);
+            if (found) {
+              applySamplingValues(found.sampling, true);
+              renderSamplingPresets(val);
+              showToast(`プリセット「${found.name}」を適用しました`);
+            }
+          } else {
+            const found = BUILTIN_SAMPLING_PRESETS.find((p) => p.id === val);
+            if (found) {
+              applySamplingValues(found.sampling, !found.keepSystemPrompt);
+              renderSamplingPresets(val);
+              showToast(`プリセット「${found.name}」を適用しました`);
+            }
+          }
+        });
+
+        ["systemPrompt", "reasoningEffort", "maxTokens", "temperature", "topP", "topK", "minP"].forEach((id) => {
+          const node = el(id);
+          if (node) {
+            node.addEventListener("change", () => renderSamplingPresets());
+          }
+        });
+
+        el("resetSamplingBtn").addEventListener("click", () => {
+          applySamplingValues(RECOMMENDED_SAMPLING, true);
+          renderSamplingPresets("builtin:recommended");
+          showToast("推論パラメータをおすすめ初期値（Qwen4 公式推奨）に戻しました");
+        });
+
+        el("savePresetBtn").addEventListener("click", async () => {
+          let suggested = "";
+          if (selectedPresetId.startsWith("user:")) {
+            const current = userSamplingPresets.find((p) => "user:" + p.id === selectedPresetId);
+            if (current) suggested = current.name;
+          }
+          const rawName = prompt("保存するプリセット名を入力してください（同名の場合は上書き）", suggested);
+          if (rawName == null) return;
+          const name = rawName.trim();
+          if (!name) return;
+          const sampling = readSamplingFromForm();
+          const existingIdx = userSamplingPresets.findIndex((p) => p.name === name);
+          let savedId;
+          if (existingIdx >= 0) {
+            savedId = userSamplingPresets[existingIdx].id;
+            userSamplingPresets[existingIdx] = { id: savedId, name, sampling };
+          } else {
+            savedId = "preset-" + Date.now().toString(36);
+            userSamplingPresets.push({ id: savedId, name, sampling });
+          }
+          const saved = await saveSettings(false);
+          if (saved) {
+            userSamplingPresets = Array.isArray(saved.sampling_presets) ? saved.sampling_presets : userSamplingPresets;
+            renderSamplingPresets("user:" + savedId);
+            showToast(`プリセット「${name}」を保存しました`);
+          }
+        });
+
+        el("deletePresetBtn").addEventListener("click", async () => {
+          if (!selectedPresetId.startsWith("user:")) return;
+          const id = selectedPresetId.slice(5);
+          const target = userSamplingPresets.find((p) => p.id === id);
+          if (!target) return;
+          if (!confirm(`保存済みプリセット「${target.name}」を削除しますか？`)) return;
+          userSamplingPresets = userSamplingPresets.filter((p) => p.id !== id);
+          const saved = await saveSettings(false);
+          if (saved) {
+            userSamplingPresets = Array.isArray(saved.sampling_presets) ? saved.sampling_presets : [];
+            renderSamplingPresets();
+            showToast(`プリセット「${target.name}」を削除しました`);
+          }
+        });
+
+        renderSamplingPresets("builtin:recommended");
 
         function collectSettingsFromForm() {
           const dirs = el("modelsDirsInput").value
@@ -2301,15 +2565,8 @@ public enum WebUI {
               speculative: el("engSpeculative").checked,
               draft_tokens: parseInt(el("engDraftTokens").value, 10) || 3,
             },
-            sampling: {
-              temperature: parseFloat(el("temperature").value) || 0,
-              top_p: parseFloat(el("topP").value) || 0.95,
-              top_k: parseInt(el("topK").value, 10) || 20,
-              min_p: parseFloat(el("minP").value) || 0,
-              max_tokens: parseInt(el("maxTokens").value, 10) || 512,
-              reasoning_effort: el("reasoningEffort").value,
-              system_prompt: el("systemPrompt").value,
-            },
+            sampling: readSamplingFromForm(),
+            sampling_presets: userSamplingPresets,
             last_loaded_model_path: currentSession ? currentSession.loaded_model_path : null,
             update_channel: (el("updateChannelSelect") && el("updateChannelSelect").value) || (currentSettings && currentSettings.update_channel) || "stable",
             send_shortcut: sendShortcutMode,
@@ -2759,6 +3016,7 @@ public enum WebUI {
           let fullReasoning = "";
 
           try {
+            const sampling = readSamplingFromForm();
             const res = await fetch("/v1/chat/completions", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
@@ -2767,12 +3025,12 @@ public enum WebUI {
                 model: (currentSession && currentSession.loaded_model_id) || "qwen4",
                 messages: payloadMessages,
                 stream: true,
-                max_tokens: parseInt(el("maxTokens").value, 10) || 512,
-                temperature: parseFloat(el("temperature").value) || 0,
-                top_p: parseFloat(el("topP").value) || 0.95,
-                top_k: parseInt(el("topK").value, 10) || 20,
-                min_p: parseFloat(el("minP").value) || 0,
-                reasoning_effort: el("reasoningEffort").value,
+                max_tokens: sampling.max_tokens,
+                temperature: sampling.temperature,
+                top_p: sampling.top_p,
+                top_k: sampling.top_k,
+                min_p: sampling.min_p,
+                reasoning_effort: sampling.reasoning_effort,
               }),
             });
 

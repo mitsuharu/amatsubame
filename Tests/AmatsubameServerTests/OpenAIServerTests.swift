@@ -1145,15 +1145,29 @@ struct OpenAIServerTests {
     #expect(UpdateChannel(parsing: "nightly") == .nightly)
     #expect(UpdateChannel(parsing: "unknown") == nil)
 
-    // 旧形式の config.json（update_channel / send_shortcut なし）が既定値でデコードできることを検証する。
+    // 旧形式の config.json（update_channel / send_shortcut / sampling_presets なし）が既定値でデコードできることを検証する。
     let legacyJSON = Data(#"{"models_dirs":["/tmp/models"],"download_dir":"/tmp/models"}"#.utf8)
     let legacyDecoded = try JSONDecoder().decode(AppSettings.self, from: legacyJSON)
     #expect(legacyDecoded.updateChannel == .stable)
     #expect(legacyDecoded.sendShortcut == .ctrlEnter)
+    #expect(legacyDecoded.sampling == DefaultSamplingSettings.recommended)
+    #expect(legacyDecoded.sampling.temperature == 1.0)
+    #expect(legacyDecoded.sampling.topP == 0.95)
+    #expect(legacyDecoded.sampling.topK == 20)
+    #expect(legacyDecoded.sampling.minP == 0.0)
+    #expect(legacyDecoded.sampling.maxTokens == 4096)
+    #expect(legacyDecoded.sampling.reasoningEffort == "high")
+    #expect(legacyDecoded.samplingPresets.isEmpty)
 
-    let shortcutJSON = Data(#"{"send_shortcut":"shift_enter"}"#.utf8)
+    let shortcutJSON = Data(
+      #"{"send_shortcut":"shift_enter","sampling_presets":[{"id":"p1","name":"Fast","sampling":{"temperature":0.7,"top_p":0.8,"top_k":20,"min_p":0.0,"max_tokens":2048,"reasoning_effort":"off","system_prompt":"Be concise."}}]}"#
+        .utf8
+    )
     let shortcutDecoded = try JSONDecoder().decode(AppSettings.self, from: shortcutJSON)
     #expect(shortcutDecoded.sendShortcut == .shiftEnter)
+    #expect(shortcutDecoded.samplingPresets.count == 1)
+    #expect(shortcutDecoded.samplingPresets.first?.name == "Fast")
+    #expect(shortcutDecoded.samplingPresets.first?.sampling.reasoningEffort == "off")
 
     let transport = MockUpdateTransport()
     let updater = AppUpdateManager(transport: transport)
@@ -1429,11 +1443,14 @@ struct OpenAIServerTests {
     let (missingHead, _) = invoke(HTTPRequest(method: "GET", path: "/api/sessions/sess-demo-01"))
     #expect(missingHead.contains("404 Not Found"))
 
-    // 8. Studio HTML にセッション管理・Markdown 出力・再生成・送信ショートカット UI 要素が含まれること
+    // 8. Studio HTML にセッション管理・Markdown 出力・再生成・送信ショートカット・プリセット UI 要素が含まれること
     #expect(WebUI.indexHTML.contains("id=\"sessionList\""))
     #expect(WebUI.indexHTML.contains("id=\"exportMdBtn\""))
     #expect(WebUI.indexHTML.contains("id=\"regenerateBtn\""))
     #expect(WebUI.indexHTML.contains("id=\"sendShortcutSelect\""))
     #expect(WebUI.indexHTML.contains("data-shortcut-choice=\"shift_enter\""))
+    #expect(WebUI.indexHTML.contains("id=\"samplingPresetSelect\""))
+    #expect(WebUI.indexHTML.contains("id=\"savePresetBtn\""))
+    #expect(WebUI.indexHTML.contains("id=\"resetSamplingBtn\""))
   }
 }

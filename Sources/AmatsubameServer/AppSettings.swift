@@ -70,12 +70,16 @@ public struct DefaultSamplingSettings: Sendable, Codable, Equatable {
     case systemPrompt = "system_prompt"
   }
 
+  // Qwen4-35B-A3B 公式 Thinking モード推奨値（temperature=1.0, top_p=0.95, top_k=20, min_p=0.0）に、
+  // <think> 思考＋回答が途中切れしない max_tokens=4096 を組み合わせた既定値。
+  public static let recommended = DefaultSamplingSettings()
+
   public init(
-    temperature: Float = 0.6,
+    temperature: Float = 1.0,
     topP: Float = 0.95,
     topK: Int = 20,
     minP: Float = 0.0,
-    maxTokens: Int = 512,
+    maxTokens: Int = 4096,
     reasoningEffort: String = "high",
     systemPrompt: String = ""
   ) {
@@ -86,6 +90,23 @@ public struct DefaultSamplingSettings: Sendable, Codable, Equatable {
     self.maxTokens = max(1, maxTokens)
     self.reasoningEffort = reasoningEffort
     self.systemPrompt = systemPrompt
+  }
+}
+
+// ユーザーが名前を付けて保存・切替できる推論パラメータプリセット。
+public struct SamplingPreset: Sendable, Codable, Equatable {
+  public var id: String
+  public var name: String
+  public var sampling: DefaultSamplingSettings
+
+  public init(
+    id: String = UUID().uuidString.lowercased(),
+    name: String,
+    sampling: DefaultSamplingSettings
+  ) {
+    self.id = id
+    self.name = name
+    self.sampling = sampling
   }
 }
 
@@ -119,6 +140,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
   public var downloadDir: String
   public var engine: EngineLoadSettings
   public var sampling: DefaultSamplingSettings
+  public var samplingPresets: [SamplingPreset]
   public var lastLoadedModelPath: String?
   public var updateChannel: UpdateChannel
   public var sendShortcut: ChatSendShortcut
@@ -128,6 +150,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
     case downloadDir = "download_dir"
     case engine
     case sampling
+    case samplingPresets = "sampling_presets"
     case lastLoadedModelPath = "last_loaded_model_path"
     case updateChannel = "update_channel"
     case sendShortcut = "send_shortcut"
@@ -138,6 +161,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
     downloadDir: String? = nil,
     engine: EngineLoadSettings = EngineLoadSettings(),
     sampling: DefaultSamplingSettings = DefaultSamplingSettings(),
+    samplingPresets: [SamplingPreset] = [],
     lastLoadedModelPath: String? = nil,
     updateChannel: UpdateChannel = .stable,
     sendShortcut: ChatSendShortcut = .ctrlEnter
@@ -152,6 +176,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
     }
     self.engine = engine
     self.sampling = sampling
+    self.samplingPresets = samplingPresets
     self.lastLoadedModelPath = lastLoadedModelPath
     self.updateChannel = updateChannel
     self.sendShortcut = sendShortcut
@@ -177,6 +202,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
     self.sampling =
       try container.decodeIfPresent(DefaultSamplingSettings.self, forKey: .sampling)
       ?? DefaultSamplingSettings()
+    self.samplingPresets =
+      try container.decodeIfPresent([SamplingPreset].self, forKey: .samplingPresets) ?? []
     self.lastLoadedModelPath = try container.decodeIfPresent(
       String.self, forKey: .lastLoadedModelPath)
     self.updateChannel =
@@ -292,6 +319,18 @@ public final class AppSettingsStore: @unchecked Sendable {
     sanitized.engine.kvPageSize = max(1, sanitized.engine.kvPageSize)
     sanitized.engine.draftTokens = max(1, sanitized.engine.draftTokens)
     sanitized.sampling.maxTokens = max(1, sanitized.sampling.maxTokens)
+    sanitized.samplingPresets = newSettings.samplingPresets.compactMap { preset in
+      let trimmedName = preset.name.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmedName.isEmpty else { return nil }
+      var cleanedSampling = preset.sampling
+      cleanedSampling.maxTokens = max(1, cleanedSampling.maxTokens)
+      let trimmedId = preset.id.trimmingCharacters(in: .whitespacesAndNewlines)
+      return SamplingPreset(
+        id: trimmedId.isEmpty ? UUID().uuidString.lowercased() : trimmedId,
+        name: trimmedName,
+        sampling: cleanedSampling
+      )
+    }
 
     let encoder = JSONEncoder()
     if #available(macOS 10.15, *) {
