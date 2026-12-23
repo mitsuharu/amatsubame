@@ -551,6 +551,35 @@ public enum WebUI {
           color: var(--muted);
           margin-top: 2px;
         }
+        .session-search {
+          width: 100%;
+          background: var(--bg);
+          color: var(--text);
+          border: 1px solid var(--border);
+          border-radius: 7px;
+          padding: 6px 9px;
+          font-size: 12px;
+        }
+        .session-search:focus {
+          outline: none;
+          border-color: var(--accent);
+        }
+        .session-item.pinned {
+          border-color: rgba(56, 189, 248, 0.45);
+        }
+        .session-pin-btn {
+          padding: 2px 5px;
+          font-size: 11px;
+          line-height: 1.3;
+          opacity: 0.55;
+          flex-shrink: 0;
+        }
+        .session-pin-btn.active {
+          opacity: 1;
+          border-color: var(--accent);
+          color: var(--accent);
+        }
+        .session-pin-btn:hover { opacity: 1; }
         .session-del-btn {
           padding: 2px 6px;
           font-size: 11px;
@@ -713,7 +742,185 @@ public enum WebUI {
           align-self: flex-start;
           background: var(--surface);
           width: 100%;
+          white-space: normal;
         }
+        .md-body {
+          line-height: 1.68;
+          font-size: 14px;
+          word-break: break-word;
+        }
+        .md-body > *:first-child { margin-top: 0; }
+        .md-body > *:last-child { margin-bottom: 0; }
+        .md-body p { margin: 0 0 10px; }
+        .md-body h1, .md-body h2, .md-body h3, .md-body h4 {
+          margin: 14px 0 8px;
+          line-height: 1.35;
+          font-weight: 700;
+        }
+        .md-body h1 { font-size: 18px; }
+        .md-body h2 { font-size: 16px; }
+        .md-body h3 { font-size: 15px; }
+        .md-body h4 { font-size: 14px; color: var(--muted); }
+        .md-body ul, .md-body ol {
+          margin: 0 0 10px;
+          padding-left: 22px;
+        }
+        .md-body li { margin: 3px 0; }
+        .md-body blockquote {
+          margin: 8px 0 10px;
+          padding: 6px 12px;
+          border-left: 3px solid var(--accent);
+          background: var(--bg);
+          color: var(--muted);
+          border-radius: 0 6px 6px 0;
+        }
+        .md-body hr {
+          border: none;
+          border-top: 1px solid var(--border);
+          margin: 12px 0;
+        }
+        .md-body code.md-inline {
+          font-family: var(--mono);
+          font-size: 12.5px;
+          background: var(--bg);
+          border: 1px solid var(--border);
+          padding: 1px 5px;
+          border-radius: 5px;
+          color: var(--code-text);
+        }
+        .md-body a {
+          color: var(--accent);
+          text-decoration: underline;
+        }
+        .md-code-block {
+          margin: 10px 0;
+          border: 1px solid var(--border);
+          border-radius: 8px;
+          overflow: hidden;
+          background: var(--bg);
+        }
+        .md-code-header {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          padding: 5px 10px;
+          background: var(--surface-2);
+          border-bottom: 1px solid var(--border);
+          font-family: var(--mono);
+          font-size: 11px;
+          color: var(--muted);
+        }
+        .md-code-header button {
+          padding: 2px 8px;
+          font-size: 11px;
+        }
+        .md-code-block pre {
+          margin: 0;
+          padding: 10px 12px;
+          overflow-x: auto;
+          font-family: var(--mono);
+          font-size: 12.5px;
+          line-height: 1.55;
+          color: var(--code-text);
+          white-space: pre;
+        }
+        .md-table-wrap {
+          overflow-x: auto;
+          margin: 10px 0;
+        }
+        .md-body table {
+          border-collapse: collapse;
+          width: 100%;
+          font-size: 13px;
+        }
+        .md-body th, .md-body td {
+          border: 1px solid var(--border);
+          padding: 6px 10px;
+          text-align: left;
+        }
+        .md-body th {
+          background: var(--surface-2);
+          font-weight: 700;
+        }
+        .msg-edit-box {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          min-width: 280px;
+        }
+        .msg-edit-box textarea {
+          width: 100%;
+          min-height: 76px;
+          background: var(--bg);
+          color: var(--text);
+          border: 1px solid var(--accent);
+          border-radius: 7px;
+          padding: 8px 10px;
+          font-family: var(--sans);
+          font-size: 13.5px;
+          resize: vertical;
+        }
+        .msg-edit-actions {
+          display: flex;
+          gap: 6px;
+          justify-content: flex-end;
+        }
+        .context-meter-bar {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          flex-wrap: wrap;
+          padding: 6px 18px;
+          background: var(--metrics-bg);
+          border-top: 1px solid var(--border);
+          font-family: var(--mono);
+          font-size: 11.5px;
+          color: var(--muted);
+        }
+        .context-meter-left {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        .context-meter-track {
+          width: 120px;
+          height: 6px;
+          background: var(--surface-3);
+          border-radius: 999px;
+          overflow: hidden;
+        }
+        .context-meter-fill {
+          height: 100%;
+          width: 0%;
+          background: var(--accent);
+          border-radius: 999px;
+          transition: width 0.2s ease, background 0.2s ease;
+        }
+        .context-meter-fill.warn { background: var(--warn); }
+        .context-meter-fill.danger { background: var(--danger); }
+        .text-attachments-bar {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 8px;
+          padding: 8px 18px 0;
+          background: var(--surface);
+          border-top: 1px solid var(--border);
+        }
+        .text-file-chip {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          padding: 4px 8px;
+          border-radius: 8px;
+          background: var(--surface-2);
+          border: 1px solid var(--border);
+          font-family: var(--mono);
+          font-size: 11.5px;
+          color: var(--text);
+        }
+        .text-file-chip small { color: var(--muted); }
         .msg-role {
           font-size: 11px;
           font-family: var(--mono);
@@ -1357,6 +1564,7 @@ public enum WebUI {
                 <div class="section-title" style="margin:0;">会話セッション</div>
                 <button id="newSessionBtn" class="sm primary" type="button">+ 新規</button>
               </div>
+              <input id="sessionSearchInput" class="session-search" type="search" placeholder="会話を検索..." />
               <div id="sessionList" class="session-list">
                 <div class="session-empty">保存済みの会話はありません</div>
               </div>
@@ -1370,6 +1578,17 @@ public enum WebUI {
                     <select id="samplingPresetSelect"></select>
                     <button id="deletePresetBtn" class="sm danger" type="button" title="選択中の保存プリセットを削除" style="display:none;">削除</button>
                   </div>
+                </div>
+                <div class="field">
+                  <label for="systemPromptTemplateSelect">System Prompt テンプレート</label>
+                  <select id="systemPromptTemplateSelect">
+                    <option value="">カスタム / 未選択</option>
+                    <option value="general">汎用アシスタント（親切・簡潔）</option>
+                    <option value="code_review">コードレビュー・設計相談</option>
+                    <option value="translate_ja">日本語翻訳・自然な文章校正</option>
+                    <option value="summarize">長文要約・箇条書き整理</option>
+                    <option value="strict_json">厳密 JSON 出力</option>
+                  </select>
                 </div>
                 <div class="field">
                   <label for="systemPrompt">System Prompt</label>
@@ -1437,11 +1656,24 @@ public enum WebUI {
               </div>
             </div>
             <div id="messages"></div>
+            <div id="contextMeterBar" class="context-meter-bar">
+              <div class="context-meter-left">
+                <span id="contextMeterText">コンテキスト: ~0 / 32,768 tok (0.0%)</span>
+                <div class="context-meter-track">
+                  <div id="contextMeterFill" class="context-meter-fill"></div>
+                </div>
+                <span id="contextSparseTag" class="tag">Dense (&lt;2,048)</span>
+              </div>
+              <span id="contextCacheText">Prompt Cache: 待機中</span>
+            </div>
             <div id="imageAttachmentsBar" class="image-attachments-bar" style="display:none;"></div>
+            <div id="textAttachmentsBar" class="text-attachments-bar" style="display:none;"></div>
             <form id="chatForm" class="composer">
               <input id="imageFileInput" type="file" accept="image/*" multiple style="display:none;" />
+              <input id="textFileInput" type="file" accept=".txt,.md,.markdown,.swift,.py,.js,.ts,.tsx,.jsx,.json,.yaml,.yml,.toml,.csv,.log,.c,.cc,.cpp,.h,.hpp,.rs,.go,.java,.kt,.rb,.php,.html,.css,.sql,.xml,.sh,.bash,.ps1,.zsh" multiple style="display:none;" />
               <button id="attachImageBtn" type="button" title="画像を添付（ドラッグ&ドロップ・クリップボード貼り付けにも対応）">画像添付</button>
-              <textarea id="prompt" placeholder="メッセージを入力（Ctrl+Enter / Cmd+Enter で送信・画像ドロップ対応）"></textarea>
+              <button id="attachTextFileBtn" type="button" title="テキスト・コードファイルを添付（ドラッグ&ドロップにも対応）">ファイル</button>
+              <textarea id="prompt" placeholder="メッセージを入力（Ctrl+Enter / Cmd+Enter で送信・画像/ファイルドロップ対応）"></textarea>
               <button id="sendBtn" class="primary" type="submit">送信</button>
               <button id="stopBtn" class="danger" type="button" disabled>停止</button>
             </form>
@@ -2219,6 +2451,8 @@ public enum WebUI {
             const reusePct = ((m.prompt_cache.token_reuse_rate || 0) * 100).toFixed(0);
             el("metricSparse").textContent =
               `Prompt Cache: ${m.prompt_cache.hits} hit · ${reusePct}% reuse (${m.prompt_cache.cached_tokens} tok)`;
+            lastPromptCacheSummary = `${m.prompt_cache.hits} hit · ${reusePct}% reuse`;
+            updateContextMeter();
           } else if (m.sparse) {
             const ratio = ((m.sparse.kv_read_ratio || 1) * 100).toFixed(1);
             el("metricSparse").textContent =
@@ -3225,8 +3459,329 @@ public enum WebUI {
 
         let activeChatSessionId = null;
         let activeChatSessionTitle = "新しいチャット";
+        let activeChatSessionPinned = false;
         let chatSessionsCache = [];
         let pendingImages = [];
+        let pendingTextFiles = [];
+        let lastPromptCacheSummary = "待機中";
+
+        const SYSTEM_PROMPT_TEMPLATES = {
+          general: "あなたは親切で正確な日本語アシスタントです。結論を先に述べ、要点を簡潔に分かりやすく回答してください。",
+          code_review: "あなたは経験豊富なシニアソフトウェアエンジニアです。バグ・エッジケース・並行処理の安全性・保守性・パフォーマンスの観点から具体的な改善案と修正コード例を提示してください。",
+          translate_ja: "あなたは技術文書と自然な日本語表現に長けた翻訳者です。原文の意図と専門用語の正確さを保ちつつ、読みやすい日本語へ翻訳・校正してください。",
+          summarize: "与えられた文章や資料を、結論・重要ポイント（箇条書き）・次のアクションの順に簡潔に要約してください。",
+          strict_json: "必ず有効な JSON オブジェクトのみを出力してください。Markdown のコードフェンスや前置き・補足説明は一切含めないでください。",
+        };
+
+        if (el("systemPromptTemplateSelect")) {
+          el("systemPromptTemplateSelect").addEventListener("change", (e) => {
+            const key = e.target.value;
+            if (key && SYSTEM_PROMPT_TEMPLATES[key]) {
+              el("systemPrompt").value = SYSTEM_PROMPT_TEMPLATES[key];
+              updateContextMeter();
+              showToast("System Prompt テンプレートを適用しました");
+            }
+          });
+        }
+
+        function estimateTokensRough(text) {
+          if (!text) return 0;
+          let cjk = 0;
+          let other = 0;
+          for (let i = 0; i < text.length; i++) {
+            const code = text.charCodeAt(i);
+            if (code >= 0x2e80) cjk += 1;
+            else other += 1;
+          }
+          return Math.ceil(cjk * 0.95 + other / 3.8);
+        }
+
+        function updateContextMeter() {
+          const textEl = el("contextMeterText");
+          const fillEl = el("contextMeterFill");
+          const sparseEl = el("contextSparseTag");
+          const cacheEl = el("contextCacheText");
+          if (!textEl || !fillEl) return;
+
+          const budget = 32768;
+          let total = estimateTokensRough(el("systemPrompt") ? el("systemPrompt").value : "");
+          for (const m of historyMessages) {
+            total += estimateTokensRough(m.content || "") + 6;
+            if (Array.isArray(m.images)) total += m.images.length * 256;
+          }
+          total += estimateTokensRough(el("prompt") ? el("prompt").value : "");
+          total += pendingImages.length * 256;
+          for (const f of pendingTextFiles) {
+            total += estimateTokensRough(f.content || "") + 16;
+          }
+          const pct = Math.min(100, (total / budget) * 100);
+          textEl.textContent = `コンテキスト: ~${total.toLocaleString()} / ${budget.toLocaleString()} tok (${pct.toFixed(1)}%)`;
+          fillEl.style.width = `${pct.toFixed(1)}%`;
+          fillEl.className = "context-meter-fill" + (pct >= 80 ? " danger" : pct >= 45 ? " warn" : "");
+          if (sparseEl) {
+            if (total >= 2048) {
+              sparseEl.textContent = "Sparse Active (≥2,048)";
+              sparseEl.className = "tag ok";
+            } else {
+              sparseEl.textContent = "Dense (<2,048)";
+              sparseEl.className = "tag";
+            }
+          }
+          if (cacheEl) {
+            cacheEl.textContent = "Prompt Cache: " + lastPromptCacheSummary;
+          }
+        }
+
+        function renderInlineMarkdown(rawLine) {
+          let s = escapeHTML(rawLine);
+          const codeSpans = [];
+          s = s.replace(/`([^`]+)`/g, (_, code) => {
+            const token = `\u0000CODE${codeSpans.length}\u0000`;
+            codeSpans.push(`<code class="md-inline">${code}</code>`);
+            return token;
+          });
+          s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
+            return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+          });
+          s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+          s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
+          s = s.replace(/(^|[^\*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+          s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)] || "");
+          return s;
+        }
+
+        function renderMarkdownInto(container, markdownText) {
+          container.innerHTML = "";
+          const text = String(markdownText || "").replace(/\r\n/g, "\n");
+          if (!text) return;
+          const lines = text.split("\n");
+          let i = 0;
+
+          function isTableRow(line) {
+            const t = line.trim();
+            return t.startsWith("|") && t.endsWith("|") && t.includes("|");
+          }
+          function isTableSep(line) {
+            const t = line.trim();
+            return /^\|[\s:|\-]+\|$/.test(t) && t.includes("-");
+          }
+          function parseTableCells(line) {
+            return line.trim().slice(1, -1).split("|").map((c) => c.trim());
+          }
+
+          while (i < lines.length) {
+            const line = lines[i];
+            const trimmed = line.trim();
+            if (!trimmed) {
+              i++;
+              continue;
+            }
+            // Fenced code block
+            const fenceMatch = trimmed.match(/^`{3,}(.*)$/);
+            if (fenceMatch) {
+              const lang = (fenceMatch[1] || "").trim() || "text";
+              i++;
+              const codeLines = [];
+              while (i < lines.length && !/^`{3,}\s*$/.test(lines[i].trim())) {
+                codeLines.push(lines[i]);
+                i++;
+              }
+              if (i < lines.length) i++;
+              const rawCode = codeLines.join("\n");
+              const block = document.createElement("div");
+              block.className = "md-code-block";
+              const hdr = document.createElement("div");
+              hdr.className = "md-code-header";
+              const langSpan = document.createElement("span");
+              langSpan.textContent = lang;
+              const copyBtn = document.createElement("button");
+              copyBtn.type = "button";
+              copyBtn.className = "sm";
+              copyBtn.textContent = "コピー";
+              copyBtn.addEventListener("click", () => copyText(rawCode, "コード"));
+              hdr.append(langSpan, copyBtn);
+              const pre = document.createElement("pre");
+              const codeEl = document.createElement("code");
+              codeEl.textContent = rawCode;
+              pre.appendChild(codeEl);
+              block.append(hdr, pre);
+              container.appendChild(block);
+              continue;
+            }
+            // Heading
+            const headMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+            if (headMatch) {
+              const lvl = headMatch[1].length;
+              const h = document.createElement("h" + lvl);
+              h.innerHTML = renderInlineMarkdown(headMatch[2]);
+              container.appendChild(h);
+              i++;
+              continue;
+            }
+            // Horizontal rule
+            if (/^(\-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+              container.appendChild(document.createElement("hr"));
+              i++;
+              continue;
+            }
+            // Table
+            if (i + 1 < lines.length && isTableRow(line) && isTableSep(lines[i + 1])) {
+              const headers = parseTableCells(line);
+              i += 2;
+              const rows = [];
+              while (i < lines.length && isTableRow(lines[i])) {
+                rows.push(parseTableCells(lines[i]));
+                i++;
+              }
+              const wrap = document.createElement("div");
+              wrap.className = "md-table-wrap";
+              const tbl = document.createElement("table");
+              const thead = document.createElement("thead");
+              const trH = document.createElement("tr");
+              for (const cell of headers) {
+                const th = document.createElement("th");
+                th.innerHTML = renderInlineMarkdown(cell);
+                trH.appendChild(th);
+              }
+              thead.appendChild(trH);
+              const tbody = document.createElement("tbody");
+              for (const row of rows) {
+                const tr = document.createElement("tr");
+                for (let c = 0; c < headers.length; c++) {
+                  const td = document.createElement("td");
+                  td.innerHTML = renderInlineMarkdown(row[c] || "");
+                  tr.appendChild(td);
+                }
+                tbody.appendChild(tr);
+              }
+              tbl.append(thead, tbody);
+              wrap.appendChild(tbl);
+              container.appendChild(wrap);
+              continue;
+            }
+            // Blockquote
+            if (trimmed.startsWith(">")) {
+              const qLines = [];
+              while (i < lines.length && lines[i].trim().startsWith(">")) {
+                qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+                i++;
+              }
+              const bq = document.createElement("blockquote");
+              bq.innerHTML = qLines.map(renderInlineMarkdown).join("<br/>");
+              container.appendChild(bq);
+              continue;
+            }
+            // Unordered list
+            if (/^[-*+]\s+/.test(trimmed)) {
+              const ul = document.createElement("ul");
+              while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
+                const li = document.createElement("li");
+                li.innerHTML = renderInlineMarkdown(lines[i].trim().replace(/^[-*+]\s+/, ""));
+                ul.appendChild(li);
+                i++;
+              }
+              container.appendChild(ul);
+              continue;
+            }
+            // Ordered list
+            if (/^\d+\.\s+/.test(trimmed)) {
+              const ol = document.createElement("ol");
+              while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+                const li = document.createElement("li");
+                li.innerHTML = renderInlineMarkdown(lines[i].trim().replace(/^\d+\.\s+/, ""));
+                ol.appendChild(li);
+                i++;
+              }
+              container.appendChild(ol);
+              continue;
+            }
+            // Paragraph
+            const pLines = [];
+            while (
+              i < lines.length &&
+              lines[i].trim() &&
+              !/^`{3,}/.test(lines[i].trim()) &&
+              !/^#{1,4}\s+/.test(lines[i].trim()) &&
+              !/^[-*+]\s+/.test(lines[i].trim()) &&
+              !/^\d+\.\s+/.test(lines[i].trim()) &&
+              !lines[i].trim().startsWith(">") &&
+              !(i + 1 < lines.length && isTableRow(lines[i]) && isTableSep(lines[i + 1]))
+            ) {
+              pLines.push(lines[i]);
+              i++;
+            }
+            const p = document.createElement("p");
+            p.innerHTML = pLines.map(renderInlineMarkdown).join("<br/>");
+            container.appendChild(p);
+          }
+        }
+
+        function renderPendingTextFilesBar() {
+          const bar = el("textAttachmentsBar");
+          if (!bar) return;
+          if (!pendingTextFiles.length) {
+            bar.style.display = "none";
+            bar.textContent = "";
+            updateContextMeter();
+            return;
+          }
+          bar.style.display = "flex";
+          bar.textContent = "";
+          pendingTextFiles.forEach((item, idx) => {
+            const chip = document.createElement("span");
+            chip.className = "text-file-chip";
+            const name = document.createElement("span");
+            name.textContent = item.name;
+            const sz = document.createElement("small");
+            sz.textContent = fmtSize(item.size);
+            const rm = document.createElement("button");
+            rm.type = "button";
+            rm.className = "image-thumb-remove danger";
+            rm.title = "この添付ファイルを削除";
+            rm.textContent = "×";
+            rm.addEventListener("click", () => {
+              pendingTextFiles.splice(idx, 1);
+              renderPendingTextFilesBar();
+            });
+            chip.append(name, sz, rm);
+            bar.appendChild(chip);
+          });
+          updateContextMeter();
+        }
+
+        const TEXT_FILE_EXTS = new Set([
+          "txt", "md", "markdown", "swift", "py", "js", "ts", "tsx", "jsx", "json",
+          "yaml", "yml", "toml", "csv", "log", "c", "cc", "cpp", "h", "hpp", "rs",
+          "go", "java", "kt", "rb", "php", "html", "css", "sql", "xml", "sh", "bash", "ps1", "zsh",
+        ]);
+
+        async function addTextFiles(fileList) {
+          const files = Array.from(fileList || []).filter((f) => {
+            if (!f) return false;
+            if (f.type && f.type.startsWith("image/")) return false;
+            const ext = (f.name.split(".").pop() || "").toLowerCase();
+            return TEXT_FILE_EXTS.has(ext) || (f.type && f.type.startsWith("text/"));
+          });
+          if (!files.length) return;
+          for (const file of files) {
+            if (pendingTextFiles.length >= 6) {
+              showToast("テキストファイルは 1 メッセージあたり最大 6 件まで添付できます");
+              break;
+            }
+            if (file.size > 256 * 1024) {
+              showToast(`${file.name} は 256 KB を超えているためスキップしました`);
+              continue;
+            }
+            try {
+              const content = await file.text();
+              const ext = (file.name.split(".").pop() || "").toLowerCase();
+              pendingTextFiles.push({ name: file.name, ext, size: file.size, content });
+            } catch (err) {
+              showToast((file.name || "ファイル") + ": 読み込みに失敗しました");
+            }
+          }
+          renderPendingTextFilesBar();
+        }
 
         function renderPendingImagesBar() {
           const bar = el("imageAttachmentsBar");
@@ -3319,6 +3874,7 @@ public enum WebUI {
             }
           }
           renderPendingImagesBar();
+          updateContextMeter();
           if (currentSession && currentSession.status === "ready" && !currentSession.supports_vision) {
             showToast("現在のモデルには mmproj が読み込まれていません（送信前に mmproj-*.gguf 付きモデルを読み込んでください）");
           }
@@ -3350,20 +3906,38 @@ public enum WebUI {
         function renderSessionList() {
           const list = el("sessionList");
           if (!list) return;
-          if (!chatSessionsCache.length) {
-            list.innerHTML = `<div class="session-empty">保存済みの会話はありません</div>`;
+          const query = (el("sessionSearchInput") ? el("sessionSearchInput").value : "").trim().toLowerCase();
+          const filtered = query
+            ? chatSessionsCache.filter((s) =>
+                (s.title || "").toLowerCase().includes(query) ||
+                (s.preview || "").toLowerCase().includes(query) ||
+                (s.model_id || "").toLowerCase().includes(query)
+              )
+            : chatSessionsCache;
+          if (!filtered.length) {
+            list.innerHTML = `<div class="session-empty">${query ? "一致する会話がありません" : "保存済みの会話はありません"}</div>`;
             return;
           }
           list.innerHTML = "";
-          for (const s of chatSessionsCache) {
+          for (const s of filtered) {
             const item = document.createElement("div");
-            item.className = "session-item" + (s.id === activeChatSessionId ? " active" : "");
+            item.className = "session-item" + (s.id === activeChatSessionId ? " active" : "") + (s.pinned ? " pinned" : "");
+            const pinMark = s.pinned ? "📌 " : "";
             item.innerHTML = `
               <div class="session-item-body">
-                <div class="session-item-title">${escapeHTML(s.title)}</div>
+                <div class="session-item-title">${pinMark}${escapeHTML(s.title)}</div>
                 <div class="session-item-meta">${s.message_count} msg · ${escapeHTML(formatSessionTime(s.updated_at))}</div>
               </div>
             `;
+            const pinBtn = document.createElement("button");
+            pinBtn.type = "button";
+            pinBtn.className = "session-pin-btn" + (s.pinned ? " active" : "");
+            pinBtn.title = s.pinned ? "ピン留め解除" : "上部にピン留め";
+            pinBtn.textContent = "📌";
+            pinBtn.addEventListener("click", (e) => {
+              e.stopPropagation();
+              togglePinChatSession(s.id, !s.pinned);
+            });
             const delBtn = document.createElement("button");
             delBtn.type = "button";
             delBtn.className = "session-del-btn danger";
@@ -3376,9 +3950,28 @@ public enum WebUI {
             item.addEventListener("click", () => {
               if (!activeAbort) loadChatSession(s.id);
             });
-            item.appendChild(delBtn);
+            item.append(pinBtn, delBtn);
             list.appendChild(item);
           }
+        }
+
+        async function togglePinChatSession(id, pinned) {
+          if (activeAbort) return;
+          try {
+            const res = await fetch("/api/sessions/" + encodeURIComponent(id), {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ pinned }),
+            });
+            if (!res.ok) return;
+            if (id === activeChatSessionId) activeChatSessionPinned = pinned;
+            await refreshChatSessions();
+            showToast(pinned ? "会話を上部にピン留めしました" : "ピン留めを解除しました");
+          } catch (_) {}
+        }
+
+        if (el("sessionSearchInput")) {
+          el("sessionSearchInput").addEventListener("input", renderSessionList);
         }
 
         async function refreshChatSessions() {
@@ -3398,10 +3991,12 @@ public enum WebUI {
             model_id: (currentSession && currentSession.loaded_model_id) || null,
             system_prompt: el("systemPrompt").value || "",
             reasoning_effort: el("reasoningEffort").value || "high",
+            pinned: activeChatSessionPinned,
             messages: historyMessages.map((m) => ({
               role: m.role,
               content: m.content || "",
               reasoning_content: m.reasoning_content || null,
+              reasoning_duration_sec: typeof m.reasoning_duration_sec === "number" ? m.reasoning_duration_sec : null,
               images: (Array.isArray(m.images) && m.images.length > 0) ? m.images : null,
               created_at: m.created_at || Math.floor(Date.now() / 1000),
             })),
@@ -3431,17 +4026,93 @@ public enum WebUI {
           if (!historyMessages.length) {
             renderStandbyIfEmpty();
             updateChatToolbarState();
+            updateContextMeter();
             return;
           }
           for (let i = 0; i < historyMessages.length; i++) {
             const m = historyMessages[i];
             const isLast = i === historyMessages.length - 1;
-            const ui = appendMessageElement(m.role, m.content || "", m.reasoning_content || "", m.images || []);
+            const ui = appendMessageElement(
+              m.role,
+              m.content || "",
+              m.reasoning_content || "",
+              m.images || [],
+              m.reasoning_duration_sec
+            );
             if (m.role === "assistant") {
-              attachAssistantActions(ui, m.content || "", isLast);
+              attachAssistantActions(ui, m.content || "", isLast, i);
+            } else if (m.role === "user") {
+              attachUserActions(ui, i);
             }
           }
           updateChatToolbarState();
+          updateContextMeter();
+        }
+
+        async function deleteMessageAt(index) {
+          if (activeAbort || index < 0 || index >= historyMessages.length) return;
+          historyMessages.splice(index, 1);
+          renderAllHistoryMessages();
+          if (historyMessages.length > 0) {
+            await persistCurrentChatSession();
+          }
+          showToast("メッセージを削除しました");
+        }
+
+        function startEditUserMessage(ui, index) {
+          if (activeAbort || index < 0 || index >= historyMessages.length) return;
+          const orig = historyMessages[index];
+          const editBox = document.createElement("div");
+          editBox.className = "msg-edit-box";
+          const ta = document.createElement("textarea");
+          ta.value = orig.content || "";
+          const row = document.createElement("div");
+          row.className = "msg-edit-actions";
+          const cancelBtn = document.createElement("button");
+          cancelBtn.type = "button";
+          cancelBtn.className = "sm";
+          cancelBtn.textContent = "キャンセル";
+          cancelBtn.addEventListener("click", () => renderAllHistoryMessages());
+          const saveBtn = document.createElement("button");
+          saveBtn.type = "button";
+          saveBtn.className = "sm primary";
+          saveBtn.textContent = "保存して再生成";
+          saveBtn.addEventListener("click", async () => {
+            const updatedText = ta.value.trim();
+            if (!updatedText && !(orig.images && orig.images.length)) return;
+            historyMessages[index] = {
+              ...orig,
+              content: updatedText,
+            };
+            historyMessages.splice(index + 1);
+            renderAllHistoryMessages();
+            await runAssistantCompletion();
+          });
+          row.append(cancelBtn, saveBtn);
+          editBox.append(ta, row);
+          ui.contentDiv.innerHTML = "";
+          ui.contentDiv.appendChild(editBox);
+          if (ui.actionsBox) ui.actionsBox.style.display = "none";
+          ta.focus();
+        }
+
+        function attachUserActions(ui, index) {
+          if (!ui || !ui.actionsBox) return;
+          ui.actionsBox.innerHTML = "";
+          const editBtn = document.createElement("button");
+          editBtn.type = "button";
+          editBtn.className = "sm";
+          editBtn.textContent = "編集して再送信";
+          editBtn.disabled = !!activeAbort;
+          editBtn.addEventListener("click", () => startEditUserMessage(ui, index));
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "sm danger";
+          delBtn.textContent = "削除";
+          delBtn.disabled = !!activeAbort;
+          delBtn.addEventListener("click", () => deleteMessageAt(index));
+          ui.actionsBox.append(editBtn, delBtn);
+          ui.actionsBox.style.display = "flex";
         }
 
         async function loadChatSession(id) {
@@ -3451,6 +4122,7 @@ public enum WebUI {
             const record = await res.json();
             activeChatSessionId = record.id;
             activeChatSessionTitle = record.title || "新しいチャット";
+            activeChatSessionPinned = Boolean(record.pinned);
             if (typeof record.system_prompt === "string") {
               el("systemPrompt").value = record.system_prompt;
             }
@@ -3463,6 +4135,7 @@ public enum WebUI {
                 role: m.role,
                 content: m.content || "",
                 reasoning_content: m.reasoning_content || undefined,
+                reasoning_duration_sec: typeof m.reasoning_duration_sec === "number" ? m.reasoning_duration_sec : undefined,
                 images: (Array.isArray(m.images) && m.images.length > 0) ? m.images : undefined,
                 created_at: m.created_at,
               });
@@ -3478,13 +4151,17 @@ public enum WebUI {
           if (activeAbort) return;
           activeChatSessionId = null;
           activeChatSessionTitle = "新しいチャット";
+          activeChatSessionPinned = false;
           historyMessages.length = 0;
           pendingImages = [];
+          pendingTextFiles = [];
           renderPendingImagesBar();
+          renderPendingTextFilesBar();
           el("messages").textContent = "";
           renderStandbyIfEmpty();
           renderSessionList();
           updateChatToolbarState();
+          updateContextMeter();
         }
 
         async function renameCurrentChatSession() {
@@ -3558,7 +4235,7 @@ public enum WebUI {
           ]);
         }
 
-        function attachAssistantActions(ui, contentText, allowRegenerate) {
+        function attachAssistantActions(ui, contentText, allowRegenerate, index) {
           if (!ui || !ui.actionsBox) return;
           ui.actionsBox.innerHTML = "";
           const copyBtn = document.createElement("button");
@@ -3575,10 +4252,25 @@ public enum WebUI {
             regenBtn.addEventListener("click", () => regenerateLastResponse());
             ui.actionsBox.appendChild(regenBtn);
           }
+          if (typeof index === "number") {
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "sm danger";
+            delBtn.textContent = "削除";
+            delBtn.addEventListener("click", () => deleteMessageAt(index));
+            ui.actionsBox.appendChild(delBtn);
+          }
           ui.actionsBox.style.display = "flex";
         }
 
-        function appendMessageElement(role, initialText, initialReasoning, initialImages) {
+        function formatReasoningSummaryLabel(durationSec) {
+          if (typeof durationSec === "number" && Number.isFinite(durationSec) && durationSec > 0) {
+            return `思考プロセス (${durationSec.toFixed(1)} 秒)`;
+          }
+          return "思考プロセス (reasoning_content)";
+        }
+
+        function appendMessageElement(role, initialText, initialReasoning, initialImages, reasoningDurationSec) {
           const box = el("messages");
           const standby = box.querySelector(".standby-card");
           if (standby) standby.remove();
@@ -3608,6 +4300,7 @@ public enum WebUI {
           let phaseStatusText = null;
           let reasoningBody = null;
           let reasoningBox = null;
+          let reasoningSummary = null;
           let toolCallsBox = null;
           let actionsBox = null;
           if (role === "assistant") {
@@ -3623,12 +4316,12 @@ public enum WebUI {
             reasoningBox = document.createElement("details");
             reasoningBox.className = "reasoning";
             reasoningBox.style.display = initialReasoning ? "block" : "none";
-            const summary = document.createElement("summary");
-            summary.textContent = "思考プロセス (reasoning_content)";
+            reasoningSummary = document.createElement("summary");
+            reasoningSummary.textContent = formatReasoningSummaryLabel(reasoningDurationSec);
             reasoningBody = document.createElement("div");
             reasoningBody.className = "reasoning-body";
             reasoningBody.textContent = initialReasoning || "";
-            reasoningBox.appendChild(summary);
+            reasoningBox.appendChild(reasoningSummary);
             reasoningBox.appendChild(reasoningBody);
             wrap.appendChild(reasoningBox);
 
@@ -3637,15 +4330,18 @@ public enum WebUI {
           }
 
           const contentDiv = document.createElement("div");
-          contentDiv.textContent = initialText || "";
+          if (role === "assistant") {
+            contentDiv.className = "md-body";
+            if (initialText) renderMarkdownInto(contentDiv, initialText);
+          } else {
+            contentDiv.textContent = initialText || "";
+          }
           wrap.appendChild(contentDiv);
 
-          if (role === "assistant") {
-            actionsBox = document.createElement("div");
-            actionsBox.className = "msg-actions";
-            actionsBox.style.display = "none";
-            wrap.appendChild(actionsBox);
-          }
+          actionsBox = document.createElement("div");
+          actionsBox.className = "msg-actions";
+          actionsBox.style.display = "none";
+          wrap.appendChild(actionsBox);
 
           box.appendChild(wrap);
           box.scrollTop = box.scrollHeight;
@@ -3655,6 +4351,7 @@ public enum WebUI {
             phaseStatusBox,
             phaseStatusText,
             reasoningBox,
+            reasoningSummary,
             reasoningBody,
             toolCallsBox,
             actionsBox,
@@ -3706,6 +4403,8 @@ public enum WebUI {
 
           let fullContent = "";
           let fullReasoning = "";
+          let reasoningStartedAt = null;
+          let reasoningDurationSec = null;
 
           try {
             const sampling = readSamplingFromForm();
@@ -3756,7 +4455,14 @@ public enum WebUI {
                   const delta = parsed.choices && parsed.choices[0] && parsed.choices[0].delta;
                   if (!delta) continue;
                   if (delta.reasoning_content) {
-                    if (ui.phaseStatusText) ui.phaseStatusText.textContent = "思考中...";
+                    if (reasoningStartedAt == null) reasoningStartedAt = performance.now();
+                    reasoningDurationSec = (performance.now() - reasoningStartedAt) / 1000.0;
+                    if (ui.phaseStatusText) {
+                      ui.phaseStatusText.textContent = `思考中 (${reasoningDurationSec.toFixed(1)} 秒)...`;
+                    }
+                    if (ui.reasoningSummary) {
+                      ui.reasoningSummary.textContent = formatReasoningSummaryLabel(reasoningDurationSec);
+                    }
                     fullReasoning += delta.reasoning_content;
                     ui.reasoningBox.style.display = "block";
                     ui.reasoningBody.textContent = fullReasoning;
@@ -3773,7 +4479,7 @@ public enum WebUI {
                   if (delta.content) {
                     if (ui.phaseStatusBox) ui.phaseStatusBox.style.display = "none";
                     fullContent += delta.content;
-                    ui.contentDiv.textContent = fullContent;
+                    renderMarkdownInto(ui.contentDiv, fullContent);
                   }
                   el("messages").scrollTop = el("messages").scrollHeight;
                 }
@@ -3783,6 +4489,7 @@ public enum WebUI {
               role: "assistant",
               content: fullContent,
               reasoning_content: fullReasoning || undefined,
+              reasoning_duration_sec: reasoningDurationSec != null ? Number(reasoningDurationSec.toFixed(2)) : undefined,
               created_at: Math.floor(Date.now() / 1000),
             });
             renderAllHistoryMessages();
@@ -3790,12 +4497,13 @@ public enum WebUI {
           } catch (err) {
             if (err.name === "AbortError") {
               const stoppedText = fullContent ? fullContent + "\n[stopped]" : "[stopped]";
-              ui.contentDiv.textContent = stoppedText;
+              renderMarkdownInto(ui.contentDiv, stoppedText);
               if (fullContent || fullReasoning) {
                 historyMessages.push({
                   role: "assistant",
                   content: stoppedText,
                   reasoning_content: fullReasoning || undefined,
+                  reasoning_duration_sec: reasoningDurationSec != null ? Number(reasoningDurationSec.toFixed(2)) : undefined,
                   created_at: Math.floor(Date.now() / 1000),
                 });
                 renderAllHistoryMessages();
@@ -3816,7 +4524,7 @@ public enum WebUI {
 
         async function sendChat(text) {
           const trimmed = text.trim();
-          if ((!trimmed && pendingImages.length === 0) || activeAbort) return;
+          if ((!trimmed && pendingImages.length === 0 && pendingTextFiles.length === 0) || activeAbort) return;
 
           if (currentSession && currentSession.status !== "ready") {
             showToast("先にモデルを読み込んでください");
@@ -3825,12 +4533,22 @@ public enum WebUI {
           }
 
           const attachedURLs = pendingImages.map((item) => item.dataUrl);
+          const attachedTexts = pendingTextFiles.map((f) => {
+            const lang = f.ext || "text";
+            return `### 添付ファイル: ${f.name}\n\`\`\`${lang}\n${f.content}\n\`\`\``;
+          });
           pendingImages = [];
+          pendingTextFiles = [];
           renderPendingImagesBar();
+          renderPendingTextFilesBar();
+
+          const composedContent = attachedTexts.length > 0
+            ? attachedTexts.join("\n\n") + (trimmed ? "\n\n" + trimmed : "")
+            : trimmed;
 
           historyMessages.push({
             role: "user",
-            content: trimmed,
+            content: composedContent,
             images: attachedURLs.length > 0 ? attachedURLs : undefined,
             created_at: Math.floor(Date.now() / 1000),
           });
@@ -3872,6 +4590,17 @@ public enum WebUI {
           addImageFiles(e.target.files);
           e.target.value = "";
         });
+        if (el("attachTextFileBtn") && el("textFileInput")) {
+          el("attachTextFileBtn").addEventListener("click", () => {
+            el("textFileInput").click();
+          });
+          el("textFileInput").addEventListener("change", (e) => {
+            addTextFiles(e.target.files);
+            e.target.value = "";
+          });
+        }
+        el("prompt").addEventListener("input", updateContextMeter);
+        el("systemPrompt").addEventListener("input", updateContextMeter);
         el("prompt").addEventListener("paste", (e) => {
           const items = e.clipboardData && e.clipboardData.items;
           if (!items) return;
@@ -3903,6 +4632,7 @@ public enum WebUI {
             chatPaneEl.classList.remove("drag-over");
             if (e.dataTransfer && e.dataTransfer.files) {
               addImageFiles(e.dataTransfer.files);
+              addTextFiles(e.dataTransfer.files);
             }
           });
         }

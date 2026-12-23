@@ -2468,4 +2468,80 @@ struct OpenAIServerTests {
     #expect(WebUI.indexHTML.contains("msg-phase-status"))
     #expect(WebUI.indexHTML.contains("white-space: nowrap;"))
   }
+
+  @Test(
+    "Studio productivity: session pinning sort order, reasoning_duration_sec, Markdown/context/template/file-attach UI"
+  )
+  func testStudioProductivityFeatures() throws {
+    let tmp = FileManager.default.temporaryDirectory
+      .appendingPathComponent("amatsubame-prod-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let store = ChatSessionStore(directoryURL: tmp.appendingPathComponent("sessions"))
+    let router = OpenAIRouter(engine: MockChatEngine(), sessionStore: store)
+    func invoke(_ req: HTTPRequest) -> (String, Data) {
+      var collected = Data()
+      router.handle(request: req) { chunk in
+        collected.append(chunk)
+        return true
+      }
+      return splitHTTPResponse(collected) ?? ("", Data())
+    }
+
+    // 1. 2 件保存し、古い方を PUT {"pinned": true} でピン留めすると一覧の先頭へ来ること
+    _ = try store.save(
+      ChatSessionRecord(
+        id: "sess-old",
+        title: "古い重要セッション",
+        messages: [
+          StoredChatMessage(role: "user", content: "hi"),
+          StoredChatMessage(
+            role: "assistant",
+            content: "hello",
+            reasoningContent: "step 1",
+            reasoningDurationSec: 2.4
+          ),
+        ]
+      )
+    )
+    _ = try store.save(
+      ChatSessionRecord(
+        id: "sess-new",
+        title: "新しいセッション",
+        messages: [StoredChatMessage(role: "user", content: "latest")],
+        updatedAt: Int(Date().timeIntervalSince1970) + 10
+      )
+    )
+
+    let (pinHead, pinBody) = invoke(
+      HTTPRequest(
+        method: "PUT",
+        path: "/api/sessions/sess-old",
+        body: Data(#"{"pinned":true}"#.utf8)
+      )
+    )
+    #expect(pinHead.contains("200 OK"))
+    let pinnedRecord = try JSONDecoder().decode(ChatSessionRecord.self, from: pinBody)
+    #expect(pinnedRecord.pinned == true)
+    #expect(pinnedRecord.messages[1].reasoningDurationSec == 2.4)
+
+    let (listHead, listBody) = invoke(HTTPRequest(method: "GET", path: "/api/sessions"))
+    #expect(listHead.contains("200 OK"))
+    let summaries = try JSONDecoder().decode([ChatSessionSummary].self, from: listBody)
+    #expect(summaries.count == 2)
+    #expect(summaries[0].id == "sess-old")
+    #expect(summaries[0].pinned == true)
+    #expect(summaries[1].id == "sess-new")
+    #expect(summaries[1].pinned == false)
+
+    // 2. Studio HTML に Markdown 描画・コンテキストメーター・検索・ファイル添付・テンプレ要素が含まれること
+    #expect(WebUI.indexHTML.contains("id=\"sessionSearchInput\""))
+    #expect(WebUI.indexHTML.contains("id=\"systemPromptTemplateSelect\""))
+    #expect(WebUI.indexHTML.contains("id=\"contextMeterBar\""))
+    #expect(WebUI.indexHTML.contains("id=\"attachTextFileBtn\""))
+    #expect(WebUI.indexHTML.contains("id=\"textAttachmentsBar\""))
+    #expect(WebUI.indexHTML.contains("function renderMarkdownInto("))
+    #expect(WebUI.indexHTML.contains("編集して再送信"))
+  }
 }
