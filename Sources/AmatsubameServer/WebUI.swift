@@ -1218,6 +1218,10 @@ public enum WebUI {
                   <option value="5000">5 秒</option>
                   <option value="0">一時停止</option>
                 </select>
+                <button id="monExportPngBtn" class="sm primary" type="button" title="X（旧 Twitter）等のシェアに最適な 16:9 パフォーマンスカードを PNG 保存">PNG 保存 (X 用)</button>
+                <button id="monCopyReportBtn" class="sm" type="button" title="GitHub Issue へそのまま貼れる診断レポート（Markdown）をコピー">Issue 用コピー</button>
+                <button id="monExportMdBtn" class="sm" type="button" title="診断レポートを Markdown ファイルで保存">MD 保存</button>
+                <button id="monExportJsonBtn" class="sm" type="button" title="時系列ログ込みの詳細診断レポートを JSON 保存">JSON 保存</button>
                 <button id="monClearBtn" class="sm" type="button">グラフ履歴クリア</button>
               </div>
             </div>
@@ -1319,6 +1323,7 @@ public enum WebUI {
                       <th>時刻</th>
                       <th>モデル</th>
                       <th>Prompt</th>
+                      <th>Cached</th>
                       <th>Output</th>
                       <th>TTFT</th>
                       <th>Prefill</th>
@@ -1327,7 +1332,7 @@ public enum WebUI {
                     </tr>
                   </thead>
                   <tbody id="monRequestsBody">
-                    <tr><td colspan="8" style="color:var(--muted);">まだ推論リクエストがありません。チャットや外部ハーネスから推論を実行するとここに記録されます。</td></tr>
+                    <tr><td colspan="9" style="color:var(--muted);">まだ推論リクエストがありません。チャットや外部ハーネスから推論を実行するとここに記録されます。</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -3492,16 +3497,21 @@ public enum WebUI {
           const tbody = el("monRequestsBody");
           const reqs = m.recent_requests || [];
           if (!reqs.length) {
-            tbody.innerHTML = `<tr><td colspan="8" style="color:var(--muted);">まだ推論リクエストがありません。チャットや外部ハーネスから推論を実行するとここに記録されます。</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="9" style="color:var(--muted);">まだ推論リクエストがありません。チャットや外部ハーネスから推論を実行するとここに記録されます。</td></tr>`;
           } else {
             tbody.innerHTML = reqs.map((r) => {
               const dt = new Date((r.timestamp_epoch_sec || 0) * 1000);
               const timeStr = dt.toTimeString().slice(0, 8);
               const reasonClass = r.finish_reason === "stop" || r.finish_reason === "tool_calls" ? "ok" : "warn";
+              const cachedVal = r.cached_prompt_tokens || 0;
+              const cachedCell = cachedVal > 0
+                ? `<span style="color:var(--ok); font-weight:600;">${cachedVal}</span>`
+                : `<span style="color:var(--muted);">0</span>`;
               return `<tr>
                 <td>${escapeHTML(timeStr)}</td>
                 <td>${escapeHTML(r.model)}</td>
                 <td>${r.prompt_tokens}</td>
+                <td>${cachedCell}</td>
                 <td>${r.completion_tokens}</td>
                 <td>${(r.ttft_ms || 0).toFixed(1)} ms</td>
                 <td>${(r.prefill_tokens_per_sec || 0).toFixed(1)} tok/s</td>
@@ -3785,6 +3795,428 @@ public enum WebUI {
               showToast("モニターのグラフ履歴をクリアしました");
             }
           } catch (_) {}
+        });
+
+        function formatExportStamp() {
+          const d = new Date();
+          const p = (n) => String(n).padStart(2, "0");
+          return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+        }
+
+        function drawRoundedRect(ctx, x, y, w, h, r) {
+          ctx.beginPath();
+          ctx.moveTo(x + r, y);
+          ctx.arcTo(x + w, y, x + w, y + h, r);
+          ctx.arcTo(x + w, y + h, x, y + h, r);
+          ctx.arcTo(x, y + h, x, y, r);
+          ctx.arcTo(x, y, x + w, y, r);
+          ctx.closePath();
+        }
+
+        function drawCanvasChart(ctx, box, title, legendItems, history, seriesList, fixedMaxY, pal) {
+          drawRoundedRect(ctx, box.x, box.y, box.w, box.h, 14);
+          ctx.fillStyle = pal.surface;
+          ctx.fill();
+          ctx.strokeStyle = pal.border;
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+
+          ctx.fillStyle = pal.text;
+          ctx.font = "700 15px system-ui, -apple-system, sans-serif";
+          ctx.fillText(title, box.x + 18, box.y + 28);
+
+          let lx = box.x + box.w - 18;
+          ctx.font = "600 12px ui-monospace, Consolas, monospace";
+          for (let i = legendItems.length - 1; i >= 0; i--) {
+            const item = legendItems[i];
+            const tw = ctx.measureText(item.label).width;
+            lx -= tw;
+            ctx.fillStyle = pal.muted;
+            ctx.fillText(item.label, lx, box.y + 27);
+            lx -= 14;
+            ctx.beginPath();
+            ctx.arc(lx + 4, box.y + 23, 4.5, 0, Math.PI * 2);
+            ctx.fillStyle = item.color;
+            ctx.fill();
+            lx -= 14;
+          }
+
+          const padL = 52;
+          const padR = 16;
+          const padT = 44;
+          const padB = 26;
+          const px = box.x + padL;
+          const py = box.y + padT;
+          const pw = box.w - padL - padR;
+          const ph = box.h - padT - padB;
+
+          let maxVal = fixedMaxY || 1;
+          if (!fixedMaxY) {
+            let obs = 0;
+            for (const s of seriesList) {
+              for (const pt of history) {
+                const v = s.get(pt);
+                if (typeof v === "number" && Number.isFinite(v) && v > obs) obs = v;
+              }
+            }
+            maxVal = obs > 0 ? obs * 1.18 : 10;
+          }
+
+          ctx.font = "500 11px ui-monospace, Consolas, monospace";
+          ctx.textAlign = "right";
+          for (let i = 0; i <= 4; i++) {
+            const frac = i / 4;
+            const gy = py + ph * (1 - frac);
+            ctx.strokeStyle = pal.grid;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(px, gy);
+            ctx.lineTo(px + pw, gy);
+            ctx.stroke();
+
+            const val = maxVal * frac;
+            const lbl = val >= 100 ? val.toFixed(0) : val.toFixed(1);
+            ctx.fillStyle = pal.muted;
+            ctx.fillText(lbl, px - 8, gy + 4);
+          }
+          ctx.textAlign = "left";
+
+          const n = history.length;
+          if (n === 0) {
+            ctx.fillStyle = pal.muted;
+            ctx.font = "500 13px system-ui, sans-serif";
+            ctx.textAlign = "center";
+            ctx.fillText("データ収集中...", px + pw / 2, py + ph / 2);
+            ctx.textAlign = "left";
+            return;
+          }
+
+          const xFor = (idx) => (n <= 1 ? px + pw : px + (idx / (n - 1)) * pw);
+          const yFor = (v) => py + ph * (1 - Math.max(0, Math.min(maxVal, v)) / maxVal);
+
+          for (const s of seriesList) {
+            const pts = [];
+            for (let i = 0; i < n; i++) {
+              const v = s.get(history[i]);
+              if (typeof v === "number" && Number.isFinite(v)) {
+                pts.push([xFor(i), yFor(v)]);
+              }
+            }
+            if (!pts.length) continue;
+            if (s.fill && pts.length >= 2) {
+              ctx.beginPath();
+              ctx.moveTo(pts[0][0], py + ph);
+              for (const [x, y] of pts) ctx.lineTo(x, y);
+              ctx.lineTo(pts[pts.length - 1][0], py + ph);
+              ctx.closePath();
+              ctx.fillStyle = s.fill;
+              ctx.fill();
+            }
+            ctx.beginPath();
+            pts.forEach(([x, y], idx) => (idx === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+            ctx.strokeStyle = s.color;
+            ctx.lineWidth = 2.4;
+            ctx.lineJoin = "round";
+            ctx.lineCap = "round";
+            ctx.stroke();
+
+            const last = pts[pts.length - 1];
+            ctx.beginPath();
+            ctx.arc(last[0], last[1], 3.8, 0, Math.PI * 2);
+            ctx.fillStyle = s.color;
+            ctx.fill();
+          }
+        }
+
+        async function exportMonitorPNG() {
+          if (!lastMonitorData) {
+            await refreshMonitor();
+          }
+          const data = lastMonitorData;
+          if (!data || !data.metrics) {
+            showToast("モニターデータを取得できませんでした");
+            return;
+          }
+
+          const m = data.metrics;
+          const hw = data.hardware || {};
+          const hist = data.history || [];
+          const isLight = (document.documentElement.getAttribute("data-theme") || "dark") === "light";
+          const pal = isLight
+            ? {
+                bg: "#f3f6fb",
+                bgGrad: "#e9f0fa",
+                surface: "#ffffff",
+                border: "#d5dfec",
+                text: "#0f172a",
+                muted: "#52657d",
+                accent: "#0284c7",
+                ok: "#059669",
+                warn: "#d97706",
+                purple: "#7c3aed",
+                grid: "#e2e8f0",
+                pillBg: "#edf2f9",
+              }
+            : {
+                bg: "#0b111c",
+                bgGrad: "#111a2b",
+                surface: "#152033",
+                border: "#25344d",
+                text: "#f1f5f9",
+                muted: "#94a3b8",
+                accent: "#38bdf8",
+                ok: "#34d399",
+                warn: "#fbbf24",
+                purple: "#a78bfa",
+                grid: "#223047",
+                pillBg: "#1b2940",
+              };
+
+          const W = 1200;
+          const H = 675;
+          const scale = 2;
+          const canvas = document.createElement("canvas");
+          canvas.width = W * scale;
+          canvas.height = H * scale;
+          const ctx = canvas.getContext("2d");
+          ctx.scale(scale, scale);
+
+          // Background gradient
+          const grad = ctx.createLinearGradient(0, 0, W, H);
+          grad.addColorStop(0, pal.bg);
+          grad.addColorStop(1, pal.bgGrad);
+          ctx.fillStyle = grad;
+          ctx.fillRect(0, 0, W, H);
+
+          // Top Brand Header
+          const iconImg = await new Promise((resolve) => {
+            const img = new Image();
+            img.onload = () => resolve(img);
+            img.onerror = () => resolve(null);
+            img.src = "/icon.png";
+          });
+          if (iconImg) {
+            ctx.save();
+            drawRoundedRect(ctx, 32, 24, 44, 44, 10);
+            ctx.clip();
+            ctx.drawImage(iconImg, 32, 24, 44, 44);
+            ctx.restore();
+          }
+
+          const verText = (el("aboutVersionTag") && el("aboutVersionTag").textContent) || "v0.1.2";
+          ctx.fillStyle = pal.text;
+          ctx.font = "800 24px system-ui, -apple-system, sans-serif";
+          ctx.fillText("amatsubame Studio", 88, 46);
+          ctx.fillStyle = pal.muted;
+          ctx.font = "600 13px ui-monospace, Consolas, monospace";
+          const modelLabel = m.model || "Standby (No model loaded)";
+          const backendLabel = m.backend || "-";
+          ctx.fillText(`${verText}  ·  ${modelLabel}  ·  ${backendLabel}`, 88, 66);
+
+          const nowStr = new Date().toLocaleString("ja-JP", { hour12: false });
+          ctx.textAlign = "right";
+          ctx.fillStyle = pal.muted;
+          ctx.font = "600 12.5px ui-monospace, Consolas, monospace";
+          ctx.fillText(nowStr, W - 32, 46);
+          ctx.fillStyle = pal.accent;
+          ctx.fillText(`KV: ${(m.kv_precision || "f32").toUpperCase()} · ${m.kernel_tier || "vulkan"}`, W - 32, 66);
+          ctx.textAlign = "left";
+
+          // 4 Hero KPI Cards
+          const liveDec = m.is_generating ? (m.live_decode_tokens_per_sec || 0) : (m.last_decode_tokens_per_sec || 0);
+          const peakDec = m.peak_decode_tokens_per_sec || liveDec;
+          const prefTPS = m.last_prefill_tokens_per_sec || 0;
+          const ttftMs = m.last_ttft_ms || 0;
+          const devices = hw.gpus || (hw.gpu ? [{ index: 0, ...hw.gpu }] : []);
+
+          let gpuMain = "CPU Mode";
+          let gpuSub = `${hw.cpu_core_count || 0} CPU threads`;
+          if (devices.length > 0) {
+            const first = devices[0];
+            const shortName = (first.name || "GPU").replace(/^NVIDIA GeForce\s+/i, "");
+            gpuMain = devices.length > 1 ? `${devices.length}× ${shortName}` : shortName;
+            const totalUsed = devices.reduce((a, g) => a + (g.vram_used_bytes || 0), 0);
+            const totalCap = devices.reduce((a, g) => a + (g.vram_total_bytes || 0), 0);
+            const maxTemp = devices.reduce((a, g) => Math.max(a, g.temperature_c || 0), 0);
+            const sumPower = devices.reduce((a, g) => a + (g.power_watts || 0), 0);
+            gpuSub = `VRAM ${fmtSize(totalUsed)} / ${fmtSize(totalCap)}`
+              + (sumPower > 0 ? ` · ${sumPower.toFixed(0)}W` : "")
+              + (maxTemp > 0 ? ` · ${maxTemp.toFixed(0)}°C` : "");
+          }
+
+          let cacheMain = `${(m.kv_precision || "f32").toUpperCase()} · ${fmtMiB(m.last_kv_cache_bytes || 0)}`;
+          let cacheSub = `Requests: ${m.total_requests || 0} · Out: ${m.total_completion_tokens || 0} tok`;
+          if (m.prompt_cache && m.prompt_cache.hits > 0) {
+            const reuse = ((m.prompt_cache.token_reuse_rate || 0) * 100).toFixed(0);
+            cacheSub = `Prompt Cache: ${m.prompt_cache.hits} hit (${reuse}% reuse)`;
+          } else if (m.offload) {
+            const hit = ((m.offload.hit_rate || 0) * 100).toFixed(1);
+            cacheSub = `MoE Cache ${hit}% · CPU fallback ${m.offload.cpu_fallbacks || 0}`;
+          }
+
+          const kpis = [
+            {
+              label: "DECODE SPEED",
+              value: `${liveDec.toFixed(2)} tok/s`,
+              sub: `Peak: ${peakDec.toFixed(2)} tok/s`,
+              color: pal.accent,
+            },
+            {
+              label: "PREFILL / TTFT",
+              value: `${prefTPS.toFixed(1)} tok/s`,
+              sub: `TTFT: ${ttftMs.toFixed(1)} ms`,
+              color: pal.ok,
+            },
+            {
+              label: "GPU HARDWARE",
+              value: gpuMain,
+              sub: gpuSub,
+              color: pal.warn,
+            },
+            {
+              label: "KV & CACHE",
+              value: cacheMain,
+              sub: cacheSub,
+              color: pal.purple,
+            },
+          ];
+
+          const cardGap = 16;
+          const cardW = (W - 64 - cardGap * 3) / 4;
+          const cardY = 88;
+          const cardH = 114;
+          kpis.forEach((k, i) => {
+            const cx = 32 + i * (cardW + cardGap);
+            drawRoundedRect(ctx, cx, cardY, cardW, cardH, 14);
+            ctx.fillStyle = pal.surface;
+            ctx.fill();
+            ctx.strokeStyle = pal.border;
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+
+            ctx.fillStyle = pal.muted;
+            ctx.font = "700 11px ui-monospace, Consolas, monospace";
+            ctx.fillText(k.label, cx + 16, cardY + 26);
+
+            ctx.fillStyle = k.color;
+            const valFontSize = k.value.length > 16 ? 20 : 25;
+            ctx.font = `800 ${valFontSize}px ui-monospace, Consolas, monospace`;
+            ctx.fillText(k.value, cx + 16, cardY + 64, cardW - 32);
+
+            ctx.fillStyle = pal.muted;
+            ctx.font = "500 12px ui-monospace, Consolas, monospace";
+            ctx.fillText(k.sub, cx + 16, cardY + 94, cardW - 32);
+          });
+
+          // 2 Live Time-Series Charts
+          const chartY = 222;
+          const chartH = 388;
+          const chartW = (W - 64 - 18) / 2;
+          drawCanvasChart(
+            ctx,
+            { x: 32, y: chartY, w: chartW, h: chartH },
+            "推論スループット推移 (tok/s)",
+            [
+              { color: pal.accent, label: `Decode ${liveDec.toFixed(1)}` },
+              { color: pal.ok, label: `Prefill ${prefTPS.toFixed(0)}` },
+            ],
+            hist,
+            [
+              { color: pal.ok, fill: "rgba(52, 211, 153, 0.14)", get: (p) => p.prefill_tps },
+              { color: pal.accent, fill: "rgba(56, 189, 248, 0.20)", get: (p) => p.decode_tps },
+            ],
+            null,
+            pal
+          );
+
+          const selGpuIdx = el("monGpuSelect") ? el("monGpuSelect").value : "0";
+          const targetGpu = devices.find((g) => String(g.index) === selGpuIdx) || devices[0];
+          const gpuHist = hist.map((p) => ({
+            t: p.t,
+            ...(p.gpus ? p.gpus.find((g) => String(g.index) === String(targetGpu?.index ?? 0)) : {}),
+          }));
+          const gpuTitle = targetGpu ? `GPU ${targetGpu.index ?? 0} 推移 (%)` : "GPU / CPU 推移 (%)";
+          drawCanvasChart(
+            ctx,
+            { x: 32 + chartW + 18, y: chartY, w: chartW, h: chartH },
+            gpuTitle,
+            targetGpu
+              ? [
+                  { color: pal.accent, label: `Util ${formatReading(targetGpu.utilization_percent, "%")}` },
+                  { color: pal.warn, label: `VRAM ${formatReading(vramPercent(targetGpu), "%")}` },
+                  { color: pal.purple, label: `Power ${formatReading(powerPercent(targetGpu), "%")}` },
+                ]
+              : [
+                  { color: pal.purple, label: `CPU ${hw.cpu_usage_percent != null ? hw.cpu_usage_percent.toFixed(0) + "%" : "--"}` },
+                ],
+            targetGpu ? gpuHist : hist,
+            targetGpu
+              ? [
+                  { color: pal.accent, fill: "rgba(56, 189, 248, 0.16)", get: (g) => g.utilization_percent },
+                  { color: pal.warn, fill: null, get: vramPercent },
+                  { color: pal.purple, fill: null, get: powerPercent },
+                ]
+              : [
+                  { color: pal.purple, fill: "rgba(167, 139, 250, 0.18)", get: (p) => p.cpu_util },
+                ],
+            100,
+            pal
+          );
+
+          // Footer
+          ctx.fillStyle = pal.muted;
+          ctx.font = "600 13px ui-monospace, Consolas, monospace";
+          ctx.fillText("Swift 6 + Vulkan Local LLM Inference Engine  ·  github.com/mitsuharu/amatsubame", 32, H - 24);
+          ctx.textAlign = "right";
+          const rssBytes = hw.process_rss_bytes || m.host_rss_bytes || 0;
+          ctx.fillText(
+            `RAM ${hw.ram_used_bytes != null ? fmtSize(hw.ram_used_bytes) : "--"} / ${fmtSize(hw.ram_total_bytes || 0)} · RSS ${rssBytes ? fmtSize(rssBytes) : "--"}`,
+            W - 32,
+            H - 24
+          );
+          ctx.textAlign = "left";
+
+          const dataUrl = canvas.toDataURL("image/png");
+          const a = document.createElement("a");
+          a.href = dataUrl;
+          a.download = `amatsubame-monitor-${formatExportStamp()}.png`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          showToast("X シェア用 PNG（16:9・2400×1350）を保存しました");
+        }
+
+        el("monExportPngBtn").addEventListener("click", exportMonitorPNG);
+
+        el("monCopyReportBtn").addEventListener("click", async () => {
+          try {
+            const res = await fetch("/api/monitor/report?format=markdown&download=0", { cache: "no-store" });
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            const md = await res.text();
+            await copyText(md, "GitHub Issue 用診断レポート");
+          } catch (err) {
+            showToast("診断レポート取得に失敗しました: " + err.message);
+          }
+        });
+
+        el("monExportMdBtn").addEventListener("click", () => {
+          const a = document.createElement("a");
+          a.href = "/api/monitor/report?format=markdown&download=1";
+          a.download = "";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          showToast("診断レポート（Markdown）を保存しました");
+        });
+
+        el("monExportJsonBtn").addEventListener("click", () => {
+          const a = document.createElement("a");
+          a.href = "/api/monitor/report?format=json&download=1";
+          a.download = "";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          showToast("詳細診断レポート（JSON）を保存しました");
         });
 
         // Initial Bootstrap
