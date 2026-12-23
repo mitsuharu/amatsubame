@@ -329,6 +329,57 @@ public struct OpenAIRouter: Sendable {
         jsonResponse(statusCode: 200, statusText: "OK", payload: dashboard).serialize()
       )
 
+    case "/api/monitor/report":
+      guard request.method == "GET" else {
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
+        return
+      }
+      let params = request.queryParameters
+      let format = (params["format"] ?? "markdown").lowercased()
+      let asDownload = params["download"] != "0"
+      let metrics = engine.metricsSnapshot()
+      let hardware = telemetryCollector.sample()
+      let dashboard = monitorRecorder.record(metrics: metrics, hardware: hardware)
+      let cfgPath =
+        sessionManager?.settingsStore.configURL.path ?? AppSettings.defaultConfigURL().path
+      let savedChannel = sessionManager?.settingsStore.current().updateChannel ?? .stable
+      let about = updateManager.aboutInfo(configPath: cfgPath, updateChannel: savedChannel)
+      let bundle = DiagnosticReportBuilder.build(
+        dashboard: dashboard,
+        about: about,
+        sessionState: sessionManager?.sessionState()
+      )
+      if format == "json" {
+        let encoder = JSONEncoder()
+        if #available(macOS 10.15, *) {
+          encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        } else {
+          encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        }
+        let data = (try? encoder.encode(bundle)) ?? Data("{}".utf8)
+        var headers = [("Content-Type", "application/json; charset=utf-8")]
+        if asDownload {
+          let filename = DiagnosticReportBuilder.reportFilename(
+            format: "json", epochSec: bundle.generatedAtEpochSec)
+          headers.append(("Content-Disposition", "attachment; filename=\"\(filename)\""))
+        }
+        headers.append(contentsOf: corsHeaders())
+        let resp = HTTPResponse(statusCode: 200, statusText: "OK", headers: headers, body: data)
+        _ = writeChunk(resp.serialize())
+      } else {
+        let md = DiagnosticReportBuilder.renderMarkdown(bundle)
+        var headers = [("Content-Type", "text/markdown; charset=utf-8")]
+        if asDownload {
+          let filename = DiagnosticReportBuilder.reportFilename(
+            format: "markdown", epochSec: bundle.generatedAtEpochSec)
+          headers.append(("Content-Disposition", "attachment; filename=\"\(filename)\""))
+        }
+        headers.append(contentsOf: corsHeaders())
+        let resp = HTTPResponse(
+          statusCode: 200, statusText: "OK", headers: headers, body: Data(md.utf8))
+        _ = writeChunk(resp.serialize())
+      }
+
     case "/api/status":
       guard request.method == "GET" else {
         _ = writeChunk(methodNotAllowed("Use GET.").serialize())

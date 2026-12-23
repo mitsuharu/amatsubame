@@ -1,3 +1,4 @@
+import AmatsubameBackend
 import AmatsubameCPU
 import AmatsubameCore
 import AmatsubameModel
@@ -1452,5 +1453,152 @@ struct OpenAIServerTests {
     #expect(WebUI.indexHTML.contains("id=\"samplingPresetSelect\""))
     #expect(WebUI.indexHTML.contains("id=\"savePresetBtn\""))
     #expect(WebUI.indexHTML.contains("id=\"resetSamplingBtn\""))
+  }
+
+  @Test(
+    "Monitor diagnostic report (/api/monitor/report) generates Markdown/JSON, redacts paths, and detects anomalies"
+  )
+  func testMonitorDiagnosticReportEndpointsAndAnalysis() throws {
+    // 1. ホームパス自動マスク（Windows / Unix 双方）
+    let redactedWin = DiagnosticReportBuilder.redactHomePaths(
+      #"Failed to open C:\Users\alice\models\qwen4.gguf"#,
+      homePath: #"C:\Users\alice"#
+    )
+    #expect(redactedWin == #"Failed to open ~\models\qwen4.gguf"#)
+    let redactedUnix = DiagnosticReportBuilder.redactHomePaths(
+      "Failed to open /home/alice/models/qwen4.gguf",
+      homePath: "/home/alice"
+    )
+    #expect(redactedUnix == "Failed to open ~/models/qwen4.gguf")
+
+    // 2. 自動診断メモ（CPU フォールバック・高温・VRAM 逼迫・直近エラー）
+    let hotGpu = GPUHardwareMetrics(
+      name: "RTX 5060 Ti",
+      index: 0,
+      utilizationPercent: 99,
+      vramUsedBytes: 15_500_000_000,
+      vramTotalBytes: 16_000_000_000,
+      temperatureC: 87.0,
+      powerWatts: 175.0,
+      powerLimitWatts: 180.0
+    )
+    let hw = SystemHardwareSnapshot(
+      cpuUsagePercent: 42.5,
+      cpuCoreCount: 16,
+      ramUsedBytes: 12_000_000_000,
+      ramTotalBytes: 64_000_000_000,
+      processRSSBytes: 2_500_000_000,
+      gpus: [hotGpu]
+    )
+    let offloadStats = OffloadStats(
+      cacheHits: 90,
+      cacheMisses: 10,
+      evictions: 4,
+      cpuFallbacks: 12,
+      bytesTransferredToVRAM: 128 * 1024 * 1024,
+      currentResidentSlabs: 200,
+      currentPinnedSlabs: 16,
+      slabCapacity: 256
+    )
+    let sampleMetrics = ServerMetricsSnapshot(
+      model: "Qwen4-35B-A3B",
+      backend: "Vulkan RTX 5060 Ti",
+      kernelTier: "cooperative_matrix",
+      kvPrecision: "f16",
+      lastKVCacheBytes: 52 * 1024 * 1024,
+      totalRequests: 2,
+      totalPromptTokens: 2200,
+      totalCompletionTokens: 64,
+      lastTTFTMs: 312.0,
+      lastPrefillTokensPerSec: 1042.0,
+      lastDecodeTokensPerSec: 66.8,
+      peakDecodeTokensPerSec: 67.8,
+      offload: ServerOffloadMetrics(from: offloadStats),
+      promptCache: ServerPromptCacheMetrics(
+        from: PromptCacheStats(
+          hits: 1,
+          misses: 1,
+          liveHits: 1,
+          checkpointHits: 0,
+          totalReusedTokens: 2100,
+          totalPromptTokens: 2200,
+          cachedTokenCount: 2200,
+          checkpointCount: 3,
+          checkpointBytes: 190 * 1024 * 1024
+        )
+      ),
+      recentRequests: [
+        RequestTelemetryRecord(
+          model: "Qwen4-35B-A3B",
+          promptTokens: 2200,
+          cachedPromptTokens: 2100,
+          completionTokens: 32,
+          ttftMs: 312.0,
+          prefillTokensPerSec: 1042.0,
+          decodeTokensPerSec: 66.8,
+          finishReason: "stop"
+        )
+      ]
+    )
+    let notes = DiagnosticReportBuilder.analyzeDiagnostics(
+      metrics: sampleMetrics,
+      hardware: hw,
+      lastError: "OOM near /home/alice/model.gguf"
+    )
+    #expect(notes.contains { $0.contains("CPU フォールバック") })
+    #expect(notes.contains { $0.contains("温度が高め") })
+    #expect(notes.contains { $0.contains("VRAM 使用率") })
+    #expect(notes.contains { $0.contains("直近エラー") })
+
+    let bundle = DiagnosticReportBundle(
+      app: DiagnosticAppInfo(version: "0.1.2", commit: "abcdef123456"),
+      session: nil,
+      metrics: sampleMetrics,
+      hardware: hw,
+      dmaMBPerSec: 12.5,
+      diagnostics: notes,
+      history: []
+    )
+    let renderedMd = DiagnosticReportBuilder.renderMarkdown(bundle)
+    #expect(renderedMd.contains("# amatsubame 診断レポート"))
+    #expect(renderedMd.contains("RTX 5060 Ti"))
+    #expect(renderedMd.contains("Prompt Cache"))
+    #expect(renderedMd.contains("| Qwen4-35B-A3B | 2200 | 2100 | 32 |"))
+
+    // 3. HTTP ルーター経由で Markdown / JSON 両形式を取得できること
+    let router = OpenAIRouter(engine: MockChatEngine())
+    func invoke(_ req: HTTPRequest) -> (String, Data) {
+      var collected = Data()
+      router.handle(request: req) { chunk in
+        collected.append(chunk)
+        return true
+      }
+      return splitHTTPResponse(collected) ?? ("", Data())
+    }
+
+    let (mdHead, mdBody) = invoke(
+      HTTPRequest(method: "GET", path: "/api/monitor/report?format=markdown&download=1")
+    )
+    #expect(mdHead.contains("200 OK"))
+    #expect(mdHead.contains("text/markdown"))
+    #expect(mdHead.contains("attachment; filename=\"amatsubame-diagnostic-"))
+    let mdText = String(decoding: mdBody, as: UTF8.self)
+    #expect(mdText.contains("# amatsubame 診断レポート"))
+
+    let (jsonHead, jsonBody) = invoke(
+      HTTPRequest(method: "GET", path: "/api/monitor/report?format=json&download=0")
+    )
+    #expect(jsonHead.contains("200 OK"))
+    #expect(jsonHead.contains("application/json"))
+    #expect(!jsonHead.contains("Content-Disposition"))
+    let decoded = try JSONDecoder().decode(DiagnosticReportBundle.self, from: jsonBody)
+    #expect(decoded.app.version == AmatsubameInfo.version)
+    #expect(!decoded.diagnostics.isEmpty)
+
+    // 4. モニタータブ UI に PNG / Issue コピー / MD / JSON 出力ボタンが存在すること
+    #expect(WebUI.indexHTML.contains("id=\"monExportPngBtn\""))
+    #expect(WebUI.indexHTML.contains("id=\"monCopyReportBtn\""))
+    #expect(WebUI.indexHTML.contains("id=\"monExportMdBtn\""))
+    #expect(WebUI.indexHTML.contains("id=\"monExportJsonBtn\""))
   }
 }
