@@ -959,39 +959,6 @@ struct AmatsubameCLI {
     return urls
   }
 
-  private static func computeExpertSlabMetrics(
-    config: Qwen4Config,
-    store: any WeightStore
-  ) -> (maxSlabBytes: Int, totalExpertBytes: UInt64) {
-    var maxSlab = 0
-    var totalBytes: UInt64 = 0
-    var prefixes: [String] = (0..<config.numHiddenLayers).map {
-      "model.language_model.layers.\($0).mlp.experts"
-    }
-    if let mtp = config.mtp {
-      for i in 0..<mtp.numHiddenLayers {
-        prefixes.append("mtp.layers.\(i).mlp.experts")
-      }
-    }
-    for prefix in prefixes {
-      guard let downMeta = store.metadata(for: "\(prefix).down_proj") else { continue }
-      let downSlice = downMeta.byteLength / config.numExperts
-      if let guMeta = store.metadata(for: "\(prefix).gate_up_proj") {
-        let guSlice = guMeta.byteLength / config.numExperts
-        maxSlab = max(maxSlab, guSlice + downSlice)
-        totalBytes += UInt64(guMeta.byteLength + downMeta.byteLength)
-      } else if let gMeta = store.metadata(for: "\(prefix).gate_proj"),
-        let uMeta = store.metadata(for: "\(prefix).up_proj")
-      {
-        let gSlice = gMeta.byteLength / config.numExperts
-        let uSlice = uMeta.byteLength / config.numExperts
-        maxSlab = max(maxSlab, gSlice + uSlice + downSlice)
-        totalBytes += UInt64(gMeta.byteLength + uMeta.byteLength + downMeta.byteLength)
-      }
-    }
-    return (maxSlab, totalBytes)
-  }
-
   private static func loadModelAndConfig(
     path: String,
     plePath: String?,
@@ -1030,15 +997,14 @@ struct AmatsubameCLI {
       ggufStore = nil
     }
 
-    let expertMetrics = computeExpertSlabMetrics(config: config, store: store)
+    let memoryProfile = Qwen4MemoryProfile.measure(config: config, store: store)
     var placement: GPUPlacement?
     let explicit = studioSettings?.gpuUUIDs
     if studioSettings != nil, backendName != "cpu" {
       let devices = SystemTelemetryCollector.shared.sample(minIntervalSec: 0).gpus
       placement = GPUPlacement(
         devices: devices, selected: explicit, layerCount: config.numHiddenLayers,
-        expertBytes: expertMetrics.totalExpertBytes,
-        maxLayerBytes: UInt64(expertMetrics.maxSlabBytes) * UInt64(config.numExperts))
+        memoryProfile: memoryProfile)
       if explicit != nil && placement == nil {
         throw ModelError.invalidSamplingParameter("選択した GPU が見つかりません。エンジン設定を確認してください。")
       }
@@ -1073,22 +1039,37 @@ struct AmatsubameCLI {
 
     var secondary: [Int: any ComputeBackend] = [:]
     var gpuLabels: [String] = []
-    if let placement, let index = placement.primary.index {
-      gpuLabels.append("GPU \(index)")
-      for (device, layers) in placement.secondaryLayers {
-        guard let uuid = device.uuid, let number = device.index else { continue }
-        let worker = try VulkanBackend(preference: .deviceUUID(uuid))
-        for layer in layers { secondary[layer] = worker }
-        gpuLabels.append("GPU \(number) (\(layers.lowerBound)..<\(layers.upperBound) 層)")
+    if let placement {
+      for (stageIdx, stage) in placement.stages.enumerated() {
+        guard let number = stage.gpu.index else { continue }
+        let gib = Double(stage.estimatedWeightBytes) / (1024 * 1024 * 1024)
+        let weightTag =
+          stage.estimatedWeightBytes > 0 ? ", \(formatFixed2(gib)) GiB" : ""
+        if stageIdx == 0 {
+          if placement.stages.count > 1 {
+            gpuLabels.append(
+              "GPU \(number) (\(stage.layers.lowerBound)..<\(stage.layers.upperBound) 層\(weightTag))"
+            )
+          } else {
+            gpuLabels.append("GPU \(number)")
+          }
+        } else {
+          guard let uuid = stage.gpu.uuid else { continue }
+          let worker = try VulkanBackend(preference: .deviceUUID(uuid))
+          for layer in stage.layers { secondary[layer] = worker }
+          gpuLabels.append(
+            "GPU \(number) (\(stage.layers.lowerBound)..<\(stage.layers.upperBound) 層\(weightTag))"
+          )
+        }
       }
     }
     var resolvedSlabCount = offloadSlabs
     // 実モデル（例: 20 GB MoE）を 12 GB VRAM GPU で動かす際、--offload-slabs 未指定でも
     // VRAM 超過を防いで自動的に安全スラブ数を計算する。
     if resolvedSlabCount == nil, placement?.fullyResident != true,
-      expertMetrics.maxSlabBytes > 0,
+      memoryProfile.maxExpertSlabBytes > 0,
       backend.capabilities.vramBytes > 0,
-      expertMetrics.totalExpertBytes
+      memoryProfile.totalExpertBytes
         > min(backend.capabilities.vramBytes / 2, placement?.primaryBudget ?? .max)
     {
       let reserveForResidentAndKV: UInt64 = 4_500_000_000
@@ -1104,15 +1085,15 @@ struct AmatsubameCLI {
           64,
           Int(
             min(availableForSlabs, placement?.primaryBudget ?? .max)
-              / UInt64(expertMetrics.maxSlabBytes)))
+              / UInt64(memoryProfile.maxExpertSlabBytes)))
       )
       resolvedSlabCount = autoSlabs
     }
 
     var offloadManager: OffloadManager?
     var offloadContext: MoEOffloadContext?
-    if let slabCount = resolvedSlabCount, expertMetrics.maxSlabBytes > 0 {
-      let slabBytes = expertMetrics.maxSlabBytes
+    if let slabCount = resolvedSlabCount, memoryProfile.maxExpertSlabBytes > 0 {
+      let slabBytes = memoryProfile.maxExpertSlabBytes
       let strategy: ExpertMissStrategy
       switch missStrategyName {
       case "dma": strategy = .dmaToVRAM

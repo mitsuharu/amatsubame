@@ -5,6 +5,20 @@ public struct GPULayerStage: Sendable {
   public let gpu: GPUHardwareMetrics
   public let layers: Range<Int>
   public let usesOffload: Bool
+  /// このステージ GPU に常駐する重みバイト見積り（先頭は `headBytes`、末尾は `tailBytes` を含む）。
+  public let estimatedWeightBytes: UInt64
+
+  public init(
+    gpu: GPUHardwareMetrics,
+    layers: Range<Int>,
+    usesOffload: Bool,
+    estimatedWeightBytes: UInt64 = 0
+  ) {
+    self.gpu = gpu
+    self.layers = layers
+    self.usesOffload = usesOffload
+    self.estimatedWeightBytes = estimatedWeightBytes
+  }
 }
 
 public struct GPUPlacement: Sendable {
@@ -49,28 +63,94 @@ public struct GPUPlacement: Sendable {
   }
 
   public init?(
-    devices: [GPUHardwareMetrics], selected: [String]?, layerCount: Int,
-    expertBytes: UInt64, maxLayerBytes: UInt64
+    devices: [GPUHardwareMetrics],
+    selected: [String]?,
+    layerCount: Int,
+    memoryProfile: Qwen4MemoryProfile
+  ) {
+    self.init(
+      devices: devices,
+      selected: selected,
+      layerCount: layerCount,
+      expertBytes: memoryProfile.totalExpertBytes,
+      maxLayerBytes: memoryProfile.maxLayerResidentBytes,
+      layerBytes: memoryProfile.layerResidentBytes,
+      headBytes: memoryProfile.headResidentBytes,
+      tailBytes: memoryProfile.tailResidentBytes
+    )
+  }
+
+  public init?(
+    devices: [GPUHardwareMetrics],
+    selected: [String]?,
+    layerCount: Int,
+    expertBytes: UInt64,
+    maxLayerBytes: UInt64,
+    layerBytes: [UInt64]? = nil,
+    headBytes: UInt64 = 0,
+    tailBytes: UInt64 = 0
   ) {
     let allowed = selected.map { Set($0) }
-    func free(_ gpu: GPUHardwareMetrics) -> UInt64 {
+    func freeVRAM(_ gpu: GPUHardwareMetrics) -> UInt64 {
       let total = gpu.vramTotalBytes ?? 0
       return total - min(total, gpu.vramUsedBytes ?? 0)
     }
     let candidates = devices.filter { gpu in
       guard let id = gpu.uuid else { return false }
       return allowed?.contains(id) ?? true
-    }.sorted { free($0) > free($1) }
+    }.sorted { freeVRAM($0) > freeVRAM($1) }
     guard let first = candidates.first else { return nil }
     primary = first
     let count = max(0, layerCount)
-    let available = free(first)
+    let available = freeVRAM(first)
     primaryBudget = available > 4_500_000_000 ? available - 4_500_000_000 : available / 3
-    // 各デバイスに KV・作業領域・最終射影用の余裕を残す。
+
+    // 正確な層別バイト見積り（および末尾 lm_head/finalMixer/MTP バイト数）が渡された場合は、
+    // 均等割ではなく「実常駐バイト数 + 末尾オーバーヘッド」に基づき各 GPU の空き VRAM 比率へ均衡配置する。
+    if let exactLayers = layerBytes, exactLayers.count == count, count > 0,
+      exactLayers.contains(where: { $0 > 0 })
+    {
+      // `tailBytes`（lm_head + finalMixer + MTP）を末尾ステージ予算から明示控除するため、
+      // 各 GPU 共通のワークスペース予備は KV + Prefill/Decode スクラッチ + ドライバ余裕の 2 GiB とする。
+      // （末尾 GPU は実質 `2 GiB + tailBytes` ≒ 3.1 GiB を確保する安全側設計。）
+      let workspaceReserve: UInt64 =
+        tailBytes > 0 ? (2 * 1024 * 1024 * 1024) : (3 * 1024 * 1024 * 1024)
+      let totalLayerBytes = exactLayers.reduce(0, +)
+      let totalModelBytes = headBytes &+ totalLayerBytes &+ tailBytes
+      let primaryUsable =
+        available > workspaceReserve ? available - workspaceReserve : 0
+
+      var plan: [GPULayerStage] = []
+      if count > 2 && candidates.count > 1 && totalModelBytes > primaryUsable {
+        plan = Self.planWeightedStages(
+          candidates: candidates,
+          layerBytes: exactLayers,
+          headBytes: headBytes,
+          tailBytes: tailBytes,
+          workspaceReserve: workspaceReserve,
+          freeVRAM: freeVRAM
+        )
+      }
+      if plan.isEmpty {
+        plan = [
+          GPULayerStage(
+            gpu: first,
+            layers: 0..<count,
+            usesOffload: totalModelBytes > primaryUsable,
+            estimatedWeightBytes: totalModelBytes
+          )
+        ]
+      }
+      stages = plan
+      secondaryLayers = plan.dropFirst().map { ($0.gpu, $0.layers) }
+      return
+    }
+
+    // レガシー経路（層別バイト見積りなし: 均等な最大層サイズ近似で従来互換の分割を維持）。
     let reserve: UInt64 = 3 * 1024 * 1024 * 1024
     let perLayer = maxLayerBytes.addingReportingOverflow(55_000_000)
     func capacity(_ gpu: GPUHardwareMetrics) -> Int {
-      let bytes = free(gpu)
+      let bytes = freeVRAM(gpu)
       guard bytes > reserve, !perLayer.overflow else { return 0 }
       return Int(min(UInt64(count), (bytes - reserve) / perLayer.partialValue))
     }
@@ -86,24 +166,209 @@ public struct GPUPlacement: Sendable {
           allocation = max(minimum, remaining - (budget - slots))
         } else {
           allocation = max(
-            minimum, min(slots, Int((Double(remaining) * Double(slots) / Double(budget)).rounded()))
+            minimum,
+            min(slots, Int((Double(remaining) * Double(slots) / Double(budget)).rounded()))
           )
         }
         budget -= slots
         if allocation == 0 { continue }
         let start = count - remaining
+        let estBytes: UInt64
+        if perLayer.overflow {
+          estBytes = 0
+        } else {
+          estBytes =
+            perLayer.partialValue.multipliedReportingOverflow(by: UInt64(allocation)).partialValue
+        }
         plan.append(
           GPULayerStage(
-            gpu: gpu, layers: start..<(start + allocation), usesOffload: allocation > slots))
+            gpu: gpu,
+            layers: start..<(start + allocation),
+            usesOffload: allocation > slots,
+            estimatedWeightBytes: estBytes
+          )
+        )
         remaining -= allocation
       }
     }
     if plan.isEmpty {
       plan = [
-        GPULayerStage(gpu: first, layers: 0..<count, usesOffload: expertBytes > primaryBudget)
+        GPULayerStage(
+          gpu: first,
+          layers: 0..<count,
+          usesOffload: expertBytes > primaryBudget,
+          estimatedWeightBytes: expertBytes
+        )
       ]
     }
     stages = plan
     secondaryLayers = plan.dropFirst().map { ($0.gpu, $0.layers) }
+  }
+
+  /// 層別常駐バイト数と先頭/末尾オーバーヘッドを用いて、連続層ステージを全 GPU 間で均衡分割する。
+  ///
+  /// - 全層が選択 GPU 群に収まる場合: 各 GPU の利用可能 VRAM（`free - workspaceReserve`）比に比例する
+  ///   総常駐バイト目標（末尾 GPU は `tailBytes` 込み）へ最も近づく連続境界を探索する。
+  /// - 総 VRAM を超える場合: 副 GPU 群（末尾から前方へ）を溢れない範囲で最大限常駐パックし、
+  ///   残りの先頭層を主 GPU（オフロード担当）へ割り当てる。
+  private static func planWeightedStages(
+    candidates: [GPUHardwareMetrics],
+    layerBytes: [UInt64],
+    headBytes: UInt64,
+    tailBytes: UInt64,
+    workspaceReserve: UInt64,
+    freeVRAM: (GPUHardwareMetrics) -> UInt64
+  ) -> [GPULayerStage] {
+    let count = layerBytes.count
+    // 末尾 GPU が `tailBytes + 最終層` すら収容できない極小デバイス（iGPU 等）は分割対象から除外する。
+    let lastLayerBytes = layerBytes[count - 1]
+    var active: [GPUHardwareMetrics] = candidates
+    while active.count > 1 {
+      let tailFree = freeVRAM(active[active.count - 1])
+      let tailUsable = tailFree > workspaceReserve ? tailFree - workspaceReserve : 0
+      if tailUsable >= tailBytes &+ lastLayerBytes {
+        break
+      }
+      active.removeLast()
+    }
+    let stageCount = active.count
+    guard stageCount > 1 else { return [] }
+
+    // 累積和 prefix[i] = sum(layerBytes[0..<i])
+    var prefix = [UInt64](repeating: 0, count: count + 1)
+    for i in 0..<count {
+      prefix[i + 1] = prefix[i] &+ layerBytes[i]
+    }
+    let totalLayerBytes = prefix[count]
+    let totalModelBytes = headBytes &+ totalLayerBytes &+ tailBytes
+
+    let rawUsable: [UInt64] = active.map { gpu in
+      let f = freeVRAM(gpu)
+      return f > workspaceReserve ? f - workspaceReserve : 0
+    }
+    var layerCap = rawUsable
+    layerCap[0] = rawUsable[0] > headBytes ? rawUsable[0] - headBytes : 0
+    layerCap[stageCount - 1] =
+      rawUsable[stageCount - 1] > tailBytes ? rawUsable[stageCount - 1] - tailBytes : 0
+
+    let totalLayerCap = layerCap.reduce(0, +)
+    let sumRawUsable = rawUsable.reduce(0, +)
+
+    // 1. 全層常駐が可能な場合: 各 GPU の空き VRAM 比率へ総常駐バイト（head/tail 込み）を均衡させる。
+    if totalLayerBytes <= totalLayerCap, sumRawUsable > 0 {
+      var targetLayerBytes = [Double](repeating: 0, count: stageCount)
+      for k in 0..<stageCount {
+        let targetTotal =
+          Double(totalModelBytes) * Double(rawUsable[k]) / Double(sumRawUsable)
+        let headExtra = k == 0 ? Double(headBytes) : 0.0
+        let tailExtra = k == stageCount - 1 ? Double(tailBytes) : 0.0
+        let extra = headExtra + tailExtra
+        targetLayerBytes[k] = max(0.0, targetTotal - extra)
+      }
+
+      var suffixCap = [UInt64](repeating: 0, count: stageCount + 1)
+      for k in stride(from: stageCount - 1, through: 0, by: -1) {
+        suffixCap[k] = suffixCap[k + 1] &+ layerCap[k]
+      }
+
+      var result: [GPULayerStage] = []
+      var start = 0
+      var residentOK = true
+      for k in 0..<(stageCount - 1) {
+        let remainingStages = stageCount - 1 - k
+        let minStep = (k == 0) ? min(2, count - remainingStages) : 1
+        let lowerBound = start + minStep
+        let upperBound = count - remainingStages
+        guard lowerBound <= upperBound else {
+          residentOK = false
+          break
+        }
+
+        var bestEnd: Int?
+        var bestErr = Double.infinity
+        for end in lowerBound...upperBound {
+          let segBytes = prefix[end] - prefix[start]
+          if segBytes > layerCap[k] {
+            break
+          }
+          let remBytes = totalLayerBytes - prefix[end]
+          if remBytes > suffixCap[k + 1] {
+            continue
+          }
+          let err = abs(Double(segBytes) - targetLayerBytes[k])
+          if err < bestErr {
+            bestErr = err
+            bestEnd = end
+          }
+        }
+        guard let chosenEnd = bestEnd else {
+          residentOK = false
+          break
+        }
+        let segBytes = prefix[chosenEnd] - prefix[start]
+        let extra = (k == 0) ? headBytes : 0
+        result.append(
+          GPULayerStage(
+            gpu: active[k],
+            layers: start..<chosenEnd,
+            usesOffload: false,
+            estimatedWeightBytes: segBytes &+ extra
+          )
+        )
+        start = chosenEnd
+      }
+      if residentOK && start < count {
+        let lastSegBytes = totalLayerBytes - prefix[start]
+        if lastSegBytes <= layerCap[stageCount - 1] {
+          result.append(
+            GPULayerStage(
+              gpu: active[stageCount - 1],
+              layers: start..<count,
+              usesOffload: false,
+              estimatedWeightBytes: lastSegBytes &+ tailBytes
+            )
+          )
+          return result
+        }
+      }
+    }
+
+    // 2. 総 VRAM 超過（または離散層粒度の都合で完全常駐不可）の場合:
+    //    副 GPU 群（末尾から前方へ）を常駐上限内で最大パックし、残余の先頭層を主 GPU（オフロード）へ回す。
+    var secondaryReversed: [GPULayerStage] = []
+    var cursor = count
+    for k in stride(from: stageCount - 1, through: 1, by: -1) {
+      let cap = layerCap[k]
+      var acc: UInt64 = 0
+      let stageEnd = cursor
+      while cursor > 2 {
+        let nextBytes = layerBytes[cursor - 1]
+        if acc &+ nextBytes > cap {
+          break
+        }
+        acc &+= nextBytes
+        cursor -= 1
+      }
+      if cursor < stageEnd {
+        let extra = (k == stageCount - 1) ? tailBytes : 0
+        secondaryReversed.append(
+          GPULayerStage(
+            gpu: active[k],
+            layers: cursor..<stageEnd,
+            usesOffload: false,
+            estimatedWeightBytes: acc &+ extra
+          )
+        )
+      }
+    }
+    guard !secondaryReversed.isEmpty else { return [] }
+    let primaryLayerBytes = prefix[cursor]
+    let primaryStage = GPULayerStage(
+      gpu: active[0],
+      layers: 0..<cursor,
+      usesOffload: primaryLayerBytes > layerCap[0],
+      estimatedWeightBytes: primaryLayerBytes &+ headBytes
+    )
+    return [primaryStage] + secondaryReversed.reversed()
   }
 }
