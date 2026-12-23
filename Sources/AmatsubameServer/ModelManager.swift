@@ -1,3 +1,4 @@
+import AmatsubameModel
 import Foundation
 
 #if canImport(Darwin)
@@ -19,6 +20,8 @@ public struct LocalModelEntry: Sendable, Codable, Equatable {
   public let architecture: String?
   public let isSupported: Bool
   public let isLoaded: Bool
+  public let hasVision: Bool
+  public let mmprojPath: String?
 
   enum CodingKeys: String, CodingKey {
     case id
@@ -31,6 +34,8 @@ public struct LocalModelEntry: Sendable, Codable, Equatable {
     case architecture
     case isSupported = "is_supported"
     case isLoaded = "is_loaded"
+    case hasVision = "has_vision"
+    case mmprojPath = "mmproj_path"
   }
 
   public init(
@@ -43,7 +48,9 @@ public struct LocalModelEntry: Sendable, Codable, Equatable {
     quantHint: String? = nil,
     architecture: String? = nil,
     isSupported: Bool = true,
-    isLoaded: Bool = false
+    isLoaded: Bool = false,
+    hasVision: Bool = false,
+    mmprojPath: String? = nil
   ) {
     self.id = id
     self.name = name
@@ -55,6 +62,24 @@ public struct LocalModelEntry: Sendable, Codable, Equatable {
     self.architecture = architecture
     self.isSupported = isSupported
     self.isLoaded = isLoaded
+    self.hasVision = hasVision
+    self.mmprojPath = mmprojPath
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.id = try c.decode(String.self, forKey: .id)
+    self.name = try c.decode(String.self, forKey: .name)
+    self.path = try c.decode(String.self, forKey: .path)
+    self.format = try c.decode(String.self, forKey: .format)
+    self.fileCount = try c.decode(Int.self, forKey: .fileCount)
+    self.totalBytes = try c.decode(UInt64.self, forKey: .totalBytes)
+    self.quantHint = try c.decodeIfPresent(String.self, forKey: .quantHint)
+    self.architecture = try c.decodeIfPresent(String.self, forKey: .architecture)
+    self.isSupported = try c.decodeIfPresent(Bool.self, forKey: .isSupported) ?? true
+    self.isLoaded = try c.decodeIfPresent(Bool.self, forKey: .isLoaded) ?? false
+    self.hasVision = try c.decodeIfPresent(Bool.self, forKey: .hasVision) ?? false
+    self.mmprojPath = try c.decodeIfPresent(String.self, forKey: .mmprojPath)
   }
 }
 
@@ -99,6 +124,7 @@ public struct ModelSessionState: Sendable, Codable, Equatable {
   public let backend: String
   public let supportsVision: Bool
   public let loadingMessage: String?
+  public let loadingProgress: Double?
   public let lastError: String?
   public let activeSettings: EngineLoadSettings
   public let serverHost: String
@@ -112,6 +138,7 @@ public struct ModelSessionState: Sendable, Codable, Equatable {
     case backend
     case supportsVision = "supports_vision"
     case loadingMessage = "loading_message"
+    case loadingProgress = "loading_progress"
     case lastError = "last_error"
     case activeSettings = "active_settings"
     case serverHost = "server_host"
@@ -126,6 +153,7 @@ public struct ModelSessionState: Sendable, Codable, Equatable {
     backend: String,
     supportsVision: Bool = false,
     loadingMessage: String?,
+    loadingProgress: Double? = nil,
     lastError: String?,
     activeSettings: EngineLoadSettings,
     serverHost: String,
@@ -138,6 +166,7 @@ public struct ModelSessionState: Sendable, Codable, Equatable {
     self.backend = backend
     self.supportsVision = supportsVision
     self.loadingMessage = loadingMessage
+    self.loadingProgress = loadingProgress
     self.lastError = lastError
     self.activeSettings = activeSettings
     self.serverHost = serverHost
@@ -169,14 +198,21 @@ public enum ModelSessionError: Error, Sendable, Equatable, CustomStringConvertib
 // MARK: - 動的モデルセッション＆ダウンロードマネージャ
 
 public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendable {
+  public typealias LoadProgressHandler = @Sendable (_ progress: Double, _ message: String) -> Void
   public typealias BackendLoader =
     @Sendable (_ request: ModelLoadRequest, _ settings: EngineLoadSettings) throws ->
     any ChatInferenceBackend
+  public typealias ProgressBackendLoader =
+    @Sendable (
+      _ request: ModelLoadRequest,
+      _ settings: EngineLoadSettings,
+      _ reportProgress: @escaping LoadProgressHandler
+    ) throws -> any ChatInferenceBackend
 
   public let settingsStore: AppSettingsStore
   public let hfTransport: any HuggingFaceTransport
 
-  private let loader: BackendLoader?
+  private let loader: ProgressBackendLoader?
   private let stateLock = NSLock()
   private let downloadLock = NSLock()
 
@@ -184,6 +220,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
   private var loadedModelPath: String?
   private var status: String = "idle"
   private var loadingMessage: String?
+  private var loadingProgress: Double?
   private var lastError: String?
   private var activeEngineSettings: EngineLoadSettings
   private var serverHost: String
@@ -208,11 +245,18 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
     hfTransport: any HuggingFaceTransport = DefaultHuggingFaceTransport(),
     serverHost: String = "127.0.0.1",
     serverPort: UInt16 = 8080,
-    loader: BackendLoader? = nil
+    loader: BackendLoader? = nil,
+    progressLoader: ProgressBackendLoader? = nil
   ) {
     self.settingsStore = settingsStore
     self.hfTransport = hfTransport
-    self.loader = loader
+    if let progressLoader {
+      self.loader = progressLoader
+    } else if let loader {
+      self.loader = { req, eng, _ in try loader(req, eng) }
+    } else {
+      self.loader = nil
+    }
     self.activeBackend = initialBackend
     self.loadedModelPath = initialModelPath
     self.status = initialBackend == nil ? "idle" : "ready"
@@ -287,6 +331,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
     let bDesc = activeBackend?.backendDescription ?? "standby"
     let hasVision = activeBackend?.supportsVision ?? false
     let lMsg = loadingMessage
+    let lProg = loadingProgress
     let err = lastError
     let eng = activeEngineSettings
     let host = serverHost
@@ -300,6 +345,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
       backend: bDesc,
       supportsVision: hasVision,
       loadingMessage: lMsg,
+      loadingProgress: lProg,
       lastError: err,
       activeSettings: eng,
       serverHost: host,
@@ -315,6 +361,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
     loadedModelPath = nil
     status = "idle"
     loadingMessage = nil
+    loadingProgress = nil
     lastError = nil
     stateLock.unlock()
     return sessionState()
@@ -357,6 +404,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
     status = "loading"
     loadingMessage =
       "Loading \(URL(fileURLWithPath: expandedPath).lastPathComponent) (\(resolvedSettings.backend))..."
+    loadingProgress = 0.02
     lastError = nil
     activeEngineSettings = resolvedSettings
     stateLock.unlock()
@@ -364,12 +412,24 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
     let work: @Sendable () -> Void = { [weak self] in
       guard let self else { return }
       do {
-        let newBackend = try loader(normalizedReq, resolvedSettings)
+        let modelLeaf = URL(fileURLWithPath: expandedPath).lastPathComponent
+        let progressCallback: LoadProgressHandler = { [weak self] frac, detail in
+          guard let self else { return }
+          let clamped = min(0.99, max(0.0, frac))
+          self.stateLock.lock()
+          if self.status == "loading" {
+            self.loadingProgress = clamped
+            self.loadingMessage = "Loading \(modelLeaf): \(detail)"
+          }
+          self.stateLock.unlock()
+        }
+        let newBackend = try loader(normalizedReq, resolvedSettings, progressCallback)
         self.stateLock.lock()
         self.activeBackend = newBackend
         self.loadedModelPath = expandedPath
         self.status = "ready"
         self.loadingMessage = nil
+        self.loadingProgress = nil
         self.lastError = nil
         self.activeEngineSettings = resolvedSettings
         self.stateLock.unlock()
@@ -384,6 +444,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
         self.loadedModelPath = nil
         self.status = "error"
         self.loadingMessage = nil
+        self.loadingProgress = nil
         self.lastError = "\(error)"
         self.stateLock.unlock()
       }
@@ -452,35 +513,43 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
       }
 
       if !ggufFiles.isEmpty && depth > 0 {
-        let sortedGGUFs = ggufFiles.sorted { $0.lastPathComponent < $1.lastPathComponent }
-        let total = sortedGGUFs.reduce(UInt64(0)) { acc, file in
+        let mainGGUFs = ggufFiles.filter {
+          !$0.lastPathComponent.lowercased().contains("mmproj")
+        }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        if mainGGUFs.isEmpty { return }
+        let total = mainGGUFs.reduce(UInt64(0)) { acc, file in
           acc + Self.fileSize(at: file)
         }
         let canonical = dirURL.standardizedFileURL.path
         let name = dirURL.lastPathComponent
-        let arch = Self.peekGGUFArchitecture(at: sortedGGUFs[0])
+        let arch = Self.peekGGUFArchitecture(at: mainGGUFs[0])
+        let mmprojURL = Qwen4VisionEncoder.discoverMMProjURL(near: dirURL)
         addEntry(
           LocalModelEntry(
             id: canonical,
             name: name,
             path: canonical,
             format: "gguf",
-            fileCount: sortedGGUFs.count,
+            fileCount: mainGGUFs.count,
             totalBytes: total,
             quantHint: Self.extractQuantHint(from: name)
-              ?? Self.extractQuantHint(from: sortedGGUFs[0].lastPathComponent),
+              ?? Self.extractQuantHint(from: mainGGUFs[0].lastPathComponent),
             architecture: arch,
             isSupported: Self.isSupportedArchitecture(arch),
-            isLoaded: canonical == currentLoadedPath
+            isLoaded: canonical == currentLoadedPath,
+            hasVision: mmprojURL != nil,
+            mmprojPath: mmprojURL?.path
           )
         )
         return
       } else if !ggufFiles.isEmpty && depth == 0 {
-        // ルートモデルディレクトリ直下に置かれた単体 GGUF ファイル
+        // ルートモデルディレクトリ直下に置かれた単体 GGUF ファイル（mmproj 専用ファイルは除外）
         for file in ggufFiles.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+          if file.lastPathComponent.lowercased().contains("mmproj") { continue }
           let canonical = file.standardizedFileURL.path
           let name = file.deletingPathExtension().lastPathComponent
           let arch = Self.peekGGUFArchitecture(at: file)
+          let mmprojURL = Qwen4VisionEncoder.discoverMMProjURL(near: file)
           addEntry(
             LocalModelEntry(
               id: canonical,
@@ -492,7 +561,9 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
               quantHint: Self.extractQuantHint(from: name),
               architecture: arch,
               isSupported: Self.isSupportedArchitecture(arch),
-              isLoaded: canonical == currentLoadedPath
+              isLoaded: canonical == currentLoadedPath,
+              hasVision: mmprojURL != nil,
+              mmprojPath: mmprojURL?.path
             )
           )
         }
@@ -505,6 +576,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
         let canonical = dirURL.standardizedFileURL.path
         let name = dirURL.lastPathComponent
         let arch = Self.peekConfigArchitecture(at: dirURL.appendingPathComponent("config.json"))
+        let mmprojURL = Qwen4VisionEncoder.discoverMMProjURL(near: dirURL)
         addEntry(
           LocalModelEntry(
             id: canonical,
@@ -516,7 +588,9 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
             quantHint: Self.extractQuantHint(from: name),
             architecture: arch,
             isSupported: Self.isSupportedArchitecture(arch),
-            isLoaded: canonical == currentLoadedPath
+            isLoaded: canonical == currentLoadedPath,
+            hasVision: mmprojURL != nil,
+            mmprojPath: mmprojURL?.path
           )
         )
         return

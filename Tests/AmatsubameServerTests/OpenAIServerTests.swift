@@ -2383,4 +2383,89 @@ struct OpenAIServerTests {
     #expect(WebUI.indexHTML.contains("id=\"imageFileInput\""))
     #expect(WebUI.indexHTML.contains("id=\"imageAttachmentsBar\""))
   }
+
+  @Test(
+    "Studio UI polish: session image persistence, mmproj discovery in local scan, loading progress, and lightbox/sidebar HTML"
+  )
+  func testStudioUIPolishAndVisionUX() throws {
+    let tmp = FileManager.default.temporaryDirectory
+      .appendingPathComponent("amatsubame-polish-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    // 1. StoredChatMessage.images の永続化・復元・Markdown 出力・画像のみタイトル推定
+    let sessionStore = ChatSessionStore(directoryURL: tmp.appendingPathComponent("sessions"))
+    let imgDataURL = "data:image/png;base64,iVBORw0KGgo="
+    let saved = try sessionStore.save(
+      ChatSessionRecord(
+        id: "sess-vision-01",
+        title: "",
+        messages: [
+          StoredChatMessage(role: "user", content: "", images: [imgDataURL]),
+          StoredChatMessage(role: "assistant", content: "赤い円が見えます。"),
+        ]
+      )
+    )
+    #expect(saved.title == "画像チャット (1 枚)")
+    let reloaded = try #require(try sessionStore.load(id: "sess-vision-01"))
+    #expect(reloaded.messages[0].images == [imgDataURL])
+    #expect(reloaded.messages[1].images == nil)
+    let md = ChatSessionStore.exportMarkdown(reloaded)
+    #expect(md.contains("_[添付画像 × 1]_"))
+    #expect(!md.contains("iVBORw0KGgo="))
+
+    // 2. scanLocalModels が近傍の mmproj-*.gguf を自動検出し、単体 mmproj は LLM 一覧から除外すること
+    let modelsRoot = tmp.appendingPathComponent("models", isDirectory: true)
+    let modelSubdir = modelsRoot.appendingPathComponent("Qwen4-Test-Q4", isDirectory: true)
+    try FileManager.default.createDirectory(at: modelSubdir, withIntermediateDirectories: true)
+    let mainGGUF = modelSubdir.appendingPathComponent("Qwen4-Test-Q4.gguf")
+    let mmprojGGUF = modelsRoot.appendingPathComponent("mmproj-F16.gguf")
+    try Data(repeating: 0, count: 16).write(to: mainGGUF)
+    try Data(repeating: 0, count: 16).write(to: mmprojGGUF)
+
+    let settingsStore = AppSettingsStore(
+      configURL: tmp.appendingPathComponent("config.json"),
+      extraModelsDirs: [modelsRoot.path]
+    )
+    final class ProgressBox: @unchecked Sendable {
+      let lock = NSLock()
+      var value: Double? = nil
+    }
+    let progressBox = ProgressBox()
+    let manager = ModelSessionManager(
+      settingsStore: settingsStore,
+      progressLoader: { _, _, reportProgress in
+        reportProgress(0.45, "Layer 18/40 loaded")
+        progressBox.lock.lock()
+        progressBox.value = 0.45
+        progressBox.lock.unlock()
+        return MockChatEngine()
+      }
+    )
+    let scanned = manager.scanLocalModels()
+    #expect(scanned.count == 1)
+    #expect(scanned[0].name == "Qwen4-Test-Q4")
+    #expect(scanned[0].hasVision == true)
+    #expect(scanned[0].mmprojPath?.hasSuffix("mmproj-F16.gguf") == true)
+
+    // 3. progressLoader が loadingProgress を報告し完了後にクリアすること
+    let loadedState = try manager.loadModel(
+      request: ModelLoadRequest(path: modelSubdir.path),
+      asyncLoad: false
+    )
+    #expect(loadedState.status == "ready")
+    #expect(loadedState.loadingProgress == nil)
+    progressBox.lock.lock()
+    let seenProg = progressBox.value
+    progressBox.lock.unlock()
+    #expect(seenProg == 0.45)
+
+    // 4. Studio HTML に UI ポリッシュ要素（ライトボックス・サイドバートグル・進捗バー・mmproj 入力欄・フェーズ表示）が含まれること
+    #expect(WebUI.indexHTML.contains("id=\"imageLightbox\""))
+    #expect(WebUI.indexHTML.contains("id=\"sidebarToggleBtn\""))
+    #expect(WebUI.indexHTML.contains("id=\"globalBannerProgressRow\""))
+    #expect(WebUI.indexHTML.contains("id=\"manualMmprojPath\""))
+    #expect(WebUI.indexHTML.contains("msg-phase-status"))
+    #expect(WebUI.indexHTML.contains("white-space: nowrap;"))
+  }
 }

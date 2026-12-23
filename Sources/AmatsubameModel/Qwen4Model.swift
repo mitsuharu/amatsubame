@@ -215,7 +215,8 @@ public struct Qwen4Model: Sendable {
     backend: any ComputeBackend,
     secondaryMoEBackends: [Int: any ComputeBackend] = [:],
     layerBackends: [Int: any ComputeBackend] = [:],
-    moeOffloadContext: MoEOffloadContext? = nil
+    moeOffloadContext: MoEOffloadContext? = nil,
+    onProgress: (@Sendable (_ completed: Int, _ total: Int, _ detail: String) -> Void)? = nil
   ) throws {
     try config.validate()
     self.config = config
@@ -253,6 +254,8 @@ public struct Qwen4Model: Sendable {
       )
     }
 
+    let progressTotal = config.numHiddenLayers + 2
+    onProgress?(0, progressTotal, "Embedding & config initialized")
     var loadedLayers: [Qwen4DecoderLayer] = []
     loadedLayers.reserveCapacity(config.numHiddenLayers)
     for layerIndex in 0..<config.numHiddenLayers {
@@ -268,8 +271,14 @@ public struct Qwen4Model: Sendable {
             ? moeOffloadContext : nil
         )
       )
+      onProgress?(
+        layerIndex + 1,
+        progressTotal,
+        "Layer \(layerIndex + 1)/\(config.numHiddenLayers) loaded"
+      )
     }
     self.layers = loadedLayers
+    onProgress?(config.numHiddenLayers + 1, progressTotal, "Loading LM Head & MTP...")
     // 各連続 GPU ステージの早期 kick 位置を初期化時に前計算し、推論ループ内の毎層走査を省く。
     // 先頭 2 層完了時点で GPU へ非同期投入することで、残り層の CPU コマンド記録を GPU 実行と最大限重複させる。
     var kickFlags = [Bool](repeating: false, count: loadedLayers.count)

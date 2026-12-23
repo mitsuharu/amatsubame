@@ -726,7 +726,7 @@ struct AmatsubameCLI {
       initialEngineOverrides: initialEngineOverride
     )
 
-    let backendLoader: ModelSessionManager.BackendLoader = { req, eng in
+    let backendLoader: ModelSessionManager.ProgressBackendLoader = { req, eng, reportProgress in
       let resolvedKV = KVStoragePrecision(rawValue: eng.kvPrecision.lowercased()) ?? .float32
       let loaded = try loadModelAndConfig(
         path: req.path,
@@ -735,8 +735,13 @@ struct AmatsubameCLI {
         backendName: eng.backend.lowercased(),
         studioSettings: eng,
         offloadSlabs: eng.offloadSlabs,
-        missStrategyName: eng.missStrategy.lowercased()
+        missStrategyName: eng.missStrategy.lowercased(),
+        onProgress: { completed, total, detail in
+          let frac = total > 0 ? (Double(completed) / Double(total)) * 0.90 : 0.1
+          reportProgress(frac, detail)
+        }
       )
+      reportProgress(0.92, "Loading tokenizer & vision encoder...")
       let dirURL = URL(fileURLWithPath: req.path)
       let tokenizer = try? loadTokenizer(from: dirURL, ggufStore: loaded.ggufStore)
       let visionEncoder = try loadVisionEncoderIfAvailable(
@@ -744,6 +749,7 @@ struct AmatsubameCLI {
         explicitMMProjPath: req.mmprojPath,
         loaded: loaded
       )
+      reportProgress(0.99, "Finalizing inference engine...")
       let resolvedId = req.modelName ?? dirURL.lastPathComponent
       return Qwen4ChatEngine(
         modelId: resolvedId,
@@ -761,7 +767,7 @@ struct AmatsubameCLI {
       settingsStore: settingsStore,
       serverHost: host,
       serverPort: port,
-      loader: backendLoader
+      progressLoader: backendLoader
     )
 
     if let path = modelPath {
@@ -1202,7 +1208,8 @@ struct AmatsubameCLI {
     backendName: String,
     studioSettings: EngineLoadSettings? = nil,
     offloadSlabs: Int?,
-    missStrategyName: String
+    missStrategyName: String,
+    onProgress: (@Sendable (_ completed: Int, _ total: Int, _ detail: String) -> Void)? = nil
   ) throws -> LoadedModel {
     let url = URL(fileURLWithPath: path)
     var isDir: ObjCBool = false
@@ -1359,7 +1366,8 @@ struct AmatsubameCLI {
       from: store,
       backend: backend,
       layerBackends: secondary,
-      moeOffloadContext: offloadContext
+      moeOffloadContext: offloadContext,
+      onProgress: onProgress
     )
     return LoadedModel(
       deviceSummary: gpuLabels.isEmpty ? nil : gpuLabels.joined(separator: " + "),

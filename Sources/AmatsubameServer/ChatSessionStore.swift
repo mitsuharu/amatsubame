@@ -18,12 +18,14 @@ public struct StoredChatMessage: Sendable, Codable, Equatable {
   public var role: String
   public var content: String
   public var reasoningContent: String?
+  public var images: [String]?
   public var createdAt: Int
 
   enum CodingKeys: String, CodingKey {
     case role
     case content
     case reasoningContent = "reasoning_content"
+    case images
     case createdAt = "created_at"
   }
 
@@ -31,11 +33,13 @@ public struct StoredChatMessage: Sendable, Codable, Equatable {
     role: String,
     content: String,
     reasoningContent: String? = nil,
+    images: [String]? = nil,
     createdAt: Int = Int(Date().timeIntervalSince1970)
   ) {
     self.role = role
     self.content = content
     self.reasoningContent = reasoningContent
+    self.images = (images?.isEmpty == false) ? images : nil
     self.createdAt = createdAt
   }
 
@@ -44,6 +48,8 @@ public struct StoredChatMessage: Sendable, Codable, Equatable {
     self.role = try c.decode(String.self, forKey: .role)
     self.content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
     self.reasoningContent = try c.decodeIfPresent(String.self, forKey: .reasoningContent)
+    let rawImages = try c.decodeIfPresent([String].self, forKey: .images)
+    self.images = (rawImages?.isEmpty == false) ? rawImages : nil
     self.createdAt =
       try c.decodeIfPresent(Int.self, forKey: .createdAt) ?? Int(Date().timeIntervalSince1970)
   }
@@ -185,6 +191,9 @@ public final class ChatSessionStore: @unchecked Sendable {
         .trimmingCharacters(in: .whitespacesAndNewlines)
       if !cleaned.isEmpty {
         return cleaned.count > 40 ? String(cleaned.prefix(40)) + "…" : cleaned
+      }
+      if let imgs = firstUser.images, !imgs.isEmpty {
+        return "画像チャット (\(imgs.count) 枚)"
       }
     }
     return "新しいチャット"
@@ -356,6 +365,10 @@ public final class ChatSessionStore: @unchecked Sendable {
         lines.append(reasoning)
         lines.append("")
         lines.append("</details>")
+        lines.append("")
+      }
+      if let imgs = msg.images, !imgs.isEmpty {
+        lines.append("_[添付画像 × \(imgs.count)]_")
         lines.append("")
       }
       lines.append(msg.content)
