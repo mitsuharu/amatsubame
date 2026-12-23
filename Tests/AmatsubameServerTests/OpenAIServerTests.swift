@@ -942,7 +942,9 @@ struct OpenAIServerTests {
     #expect(head.contains("200 OK"))
     let bundle = try JSONDecoder().decode(HarnessConfigBundle.self, from: body)
     #expect(bundle.baseURL == "http://192.168.10.5:8080/v1")
-    #expect(bundle.harnesses.map(\.id) == ["dsh", "opencode", "continue", "aider", "cline"])
+    #expect(
+      bundle.harnesses.map(\.id) == ["dsh", "codex", "opencode", "continue", "aider", "cline"]
+    )
     let oc = try #require(bundle.entry(for: "opencode"))
     #expect(oc.snippet.contains("https://opencode.ai/config.json"))
     #expect(oc.snippet.contains("@ai-sdk/openai-compatible"))
@@ -1611,5 +1613,336 @@ struct OpenAIServerTests {
     #expect(WebUI.indexHTML.contains("id=\"openFolderSettingsBtn\""))
     #expect(WebUI.indexHTML.contains("id=\"editDownloadDirBtn\""))
     #expect(WebUI.indexHTML.contains("id=\"quickSaveDownloadDirBtn\""))
+  }
+
+  private final class RecordingResponsesMockEngine: ChatInferenceBackend, @unchecked Sendable {
+    let modelId = "Qwen4-35B-A3B"
+    let backendDescription = "Mock Backend"
+    private let lock = NSLock()
+    private(set) var recordedRequests: [ChatCompletionRequest] = []
+    private let nextPieces: [String]
+    private let cachedTokens: Int
+
+    init(
+      pieces: [String] = ["<think>", "Plan.", "</think>", "Done!"],
+      cachedTokens: Int = 8
+    ) {
+      self.nextPieces = pieces
+      self.cachedTokens = cachedTokens
+    }
+
+    func streamChatCompletion(
+      request: ChatCompletionRequest,
+      onEvent: (GenerationEvent) throws -> Bool
+    ) throws -> GenerationSummary {
+      lock.lock()
+      recordedRequests.append(request)
+      lock.unlock()
+
+      let activeTools = (request.toolChoice == .string("none")) ? [] : (request.tools ?? [])
+      var parser = ReasoningContentParser(startsInsideThink: false)
+      var toolParser = ToolCallStreamParser(tools: activeTools)
+      var reasoning = ""
+      var content = ""
+      var toolCalls: [OpenAIToolCall] = []
+      var emitted = 0
+
+      func emitContent(_ text: String) throws {
+        if !activeTools.isEmpty {
+          for tc in toolParser.push(text) {
+            if let c = tc.content {
+              content += c
+              emitted += 1
+              _ = try onEvent(GenerationEvent(contentDelta: c))
+            }
+            if let call = tc.toolCall {
+              let idx = toolCalls.count
+              toolCalls.append(call)
+              emitted += 1
+              let delta = OpenAIToolCallDelta(
+                index: idx,
+                id: call.id,
+                type: call.type,
+                function: OpenAIFunctionCallDelta(
+                  name: call.function.name,
+                  arguments: call.function.arguments
+                )
+              )
+              _ = try onEvent(GenerationEvent(toolCallDelta: delta))
+            }
+          }
+        } else {
+          content += text
+          emitted += 1
+          _ = try onEvent(GenerationEvent(contentDelta: text))
+        }
+      }
+
+      for piece in nextPieces {
+        for chunk in parser.push(piece) {
+          if let r = chunk.reasoning {
+            reasoning += r
+            emitted += 1
+            _ = try onEvent(GenerationEvent(reasoningDelta: r))
+          }
+          if let c = chunk.content {
+            try emitContent(c)
+          }
+        }
+      }
+      for chunk in parser.flush() {
+        if let r = chunk.reasoning {
+          reasoning += r
+          emitted += 1
+          _ = try onEvent(GenerationEvent(reasoningDelta: r))
+        }
+        if let c = chunk.content {
+          try emitContent(c)
+        }
+      }
+      if !activeTools.isEmpty {
+        for tc in toolParser.flush() {
+          if let c = tc.content {
+            content += c
+            emitted += 1
+            _ = try onEvent(GenerationEvent(contentDelta: c))
+          }
+          if let call = tc.toolCall {
+            let idx = toolCalls.count
+            toolCalls.append(call)
+            emitted += 1
+            let delta = OpenAIToolCallDelta(
+              index: idx,
+              id: call.id,
+              type: call.type,
+              function: OpenAIFunctionCallDelta(
+                name: call.function.name,
+                arguments: call.function.arguments
+              )
+            )
+            _ = try onEvent(GenerationEvent(toolCallDelta: delta))
+          }
+        }
+      }
+
+      return GenerationSummary(
+        promptTokens: 20,
+        cachedPromptTokens: cachedTokens,
+        completionTokens: emitted,
+        finishReason: toolCalls.isEmpty ? "stop" : "tool_calls",
+        fullReasoning: reasoning.isEmpty ? nil : reasoning,
+        fullContent: content,
+        toolCalls: toolCalls
+      )
+    }
+  }
+
+  @Test(
+    "OpenAI Responses API (/v1/responses) supports non-streaming, named SSE, tool calls, previous_response_id, and Codex config"
+  )
+  func testOpenAIResponsesAPIEndpoints() throws {
+    // 1. ResponsesRequestConverter: developer role / input_text / function_call + output / flat tool / reasoning effort
+    let convertJSON = Data(
+      """
+      {
+        "model": "Qwen4-35B-A3B",
+        "instructions": "You are a concise assistant.",
+        "reasoning": {"effort": "none"},
+        "max_output_tokens": 512,
+        "tools": [
+          {
+            "type": "function",
+            "name": "get_weather",
+            "description": "Fetch weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+          }
+        ],
+        "tool_choice": {"type": "function", "name": "get_weather"},
+        "input": [
+          {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Use metric."}]},
+          {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Tokyo?"}]},
+          {"type": "function_call", "call_id": "call_w1", "name": "get_weather", "arguments": "{\\"city\\":\\"Tokyo\\"}"},
+          {"type": "function_call_output", "call_id": "call_w1", "output": "{\\"temp_c\\":21}"}
+        ]
+      }
+      """.utf8
+    )
+    let decodedReq = try JSONDecoder().decode(ResponsesRequest.self, from: convertJSON)
+    let converted = ResponsesRequestConverter.convert(request: decodedReq)
+    #expect(converted.messages.count == 5)
+    #expect(converted.messages[0].role == "system")
+    #expect(converted.messages[0].content == "You are a concise assistant.")
+    #expect(converted.messages[1].role == "system")
+    #expect(converted.messages[1].content == "Use metric.")
+    #expect(converted.messages[2].role == "user")
+    #expect(converted.messages[3].role == "assistant")
+    #expect(converted.messages[3].toolCalls?.first?.id == "call_w1")
+    #expect(converted.messages[4].role == "tool")
+    #expect(converted.messages[4].toolCallId == "call_w1")
+    #expect(converted.tools?.first?.function.name == "get_weather")
+    #expect(converted.reasoningEffort == "off")
+    #expect(converted.enableThinking == false)
+    #expect(converted.resolvedMaxTokens == 512)
+
+    // 2. Non-streaming POST /v1/responses + GET/DELETE + previous_response_id multi-turn chaining
+    let engine = RecordingResponsesMockEngine(
+      pieces: ["<think>", "Step 1.", "</think>", "Hello", " world!"],
+      cachedTokens: 12
+    )
+    let router = OpenAIRouter(engine: engine)
+    func invoke(_ req: HTTPRequest) -> (String, Data) {
+      var collected = Data()
+      router.handle(request: req) { chunk in
+        collected.append(chunk)
+        return true
+      }
+      return splitHTTPResponse(collected) ?? ("", Data())
+    }
+
+    let turn1Body = Data(
+      #"{"model":"Qwen4-35B-A3B","instructions":"Be brief.","input":"Say hi"}"#.utf8
+    )
+    let (h1, b1) = invoke(HTTPRequest(method: "POST", path: "/v1/responses", body: turn1Body))
+    #expect(h1.contains("200 OK"))
+    let resp1 = try JSONDecoder().decode(ResponsesObject.self, from: b1)
+    #expect(resp1.id.hasPrefix("resp_"))
+    #expect(resp1.object == "response")
+    #expect(resp1.status == "completed")
+    #expect(resp1.outputText == "Hello world!")
+    #expect(resp1.output.count == 2)
+    #expect(resp1.output[0].type == "reasoning")
+    #expect(resp1.output[1].type == "message")
+    #expect(resp1.usage?.inputTokens == 20)
+    #expect(resp1.usage?.inputTokensDetails.cachedTokens == 12)
+
+    // GET /v1/responses/<id>
+    let (getHead, getBody) = invoke(
+      HTTPRequest(method: "GET", path: "/v1/responses/\(resp1.id)")
+    )
+    #expect(getHead.contains("200 OK"))
+    let fetched = try JSONDecoder().decode(ResponsesObject.self, from: getBody)
+    #expect(fetched.id == resp1.id)
+    #expect(fetched.outputText == "Hello world!")
+
+    // Turn 2 with previous_response_id chains prior system + user + assistant messages
+    let turn2Body = Data(
+      """
+      {"model":"Qwen4-35B-A3B","previous_response_id":"\(resp1.id)","input":"Follow up"}
+      """.utf8
+    )
+    let (h2, b2) = invoke(HTTPRequest(method: "POST", path: "/v1/responses", body: turn2Body))
+    #expect(h2.contains("200 OK"))
+    let resp2 = try JSONDecoder().decode(ResponsesObject.self, from: b2)
+    #expect(resp2.previousResponseId == resp1.id)
+    #expect(engine.recordedRequests.count == 2)
+    let turn2Msgs = engine.recordedRequests[1].messages
+    #expect(turn2Msgs.count == 4)
+    #expect(turn2Msgs[0].role == "system")
+    #expect(turn2Msgs[1].content == "Say hi")
+    #expect(turn2Msgs[2].role == "assistant")
+    #expect(turn2Msgs[2].content == "Hello world!")
+    #expect(turn2Msgs[3].content == "Follow up")
+
+    // DELETE /v1/responses/<id> -> 200, then subsequent GET & previous_response_id -> 404
+    let (delHead, delBody) = invoke(
+      HTTPRequest(method: "DELETE", path: "/v1/responses/\(resp1.id)")
+    )
+    #expect(delHead.contains("200 OK"))
+    let deleted = try JSONDecoder().decode(DeleteResponseObject.self, from: delBody)
+    #expect(deleted.deleted)
+    let (missingHead, _) = invoke(HTTPRequest(method: "GET", path: "/v1/responses/\(resp1.id)"))
+    #expect(missingHead.contains("404 Not Found"))
+    let (missingPrevHead, _) = invoke(
+      HTTPRequest(method: "POST", path: "/v1/responses", body: turn2Body)
+    )
+    #expect(missingPrevHead.contains("404 Not Found"))
+
+    // Error & method validation
+    let (wrongMethodHead, _) = invoke(HTTPRequest(method: "GET", path: "/v1/responses"))
+    #expect(wrongMethodHead.contains("405 Method Not Allowed"))
+    let (emptyInputHead, _) = invoke(
+      HTTPRequest(method: "POST", path: "/v1/responses", body: Data("{}".utf8))
+    )
+    #expect(emptyInputHead.contains("400 Bad Request"))
+
+    // 3. Streaming SSE (stream: true) with reasoning + content + tool call
+    let toolEngine = RecordingResponsesMockEngine(
+      pieces: [
+        "<think>", "Need weather.", "</think>",
+        "Checking now.",
+        "<tool_call>",
+        "<function=get_weather><parameter=city>Tokyo</parameter></function>",
+        "</tool_call>",
+      ],
+      cachedTokens: 6
+    )
+    let toolRouter = OpenAIRouter(engine: toolEngine)
+    let streamReqBody = Data(
+      """
+      {
+        "model": "Qwen4-35B-A3B",
+        "stream": true,
+        "tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object"}}],
+        "input": "Weather in Tokyo?"
+      }
+      """.utf8
+    )
+    var rawStream = Data()
+    toolRouter.handle(
+      request: HTTPRequest(method: "POST", path: "/v1/responses", body: streamReqBody)
+    ) { chunk in
+      rawStream.append(chunk)
+      return true
+    }
+    let (sHead, sBody) = try #require(splitHTTPResponse(rawStream))
+    #expect(sHead.contains("text/event-stream"))
+    let sseText = String(decoding: sBody, as: UTF8.self)
+    #expect(sseText.contains("event: response.created\n"))
+    #expect(sseText.contains("event: response.in_progress\n"))
+    #expect(sseText.contains("event: response.reasoning_text.delta\n"))
+    #expect(sseText.contains("event: response.output_text.delta\n"))
+    #expect(sseText.contains("event: response.function_call_arguments.delta\n"))
+    #expect(sseText.contains("event: response.function_call_arguments.done\n"))
+    #expect(sseText.contains("event: response.output_item.done\n"))
+    #expect(sseText.contains("event: response.completed\n"))
+
+    // sequence_number が厳密に単調増加し、最終 response.completed に全出力が含まれること
+    let frames = sseText.components(separatedBy: "\n\n").filter {
+      !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    var lastSeq = -1
+    var completedResp: ResponsesObject? = nil
+    for frame in frames {
+      let lines = frame.components(separatedBy: "\n")
+      guard let dataLine = lines.first(where: { $0.hasPrefix("data: ") }) else { continue }
+      let payload = Data(dataLine.dropFirst(6).utf8)
+      if let obj = try JSONSerialization.jsonObject(with: payload) as? [String: Any],
+        let seq = obj["sequence_number"] as? Int
+      {
+        #expect(seq > lastSeq)
+        lastSeq = seq
+      }
+      if lines.first == "event: response.completed" {
+        let ev = try JSONDecoder().decode(ResponsesLifecycleEvent.self, from: payload)
+        completedResp = ev.response
+      }
+    }
+    let finalResp = try #require(completedResp)
+    #expect(finalResp.status == "completed")
+    #expect(finalResp.outputText == "Checking now.")
+    #expect(finalResp.output.contains { $0.type == "reasoning" })
+    #expect(finalResp.output.contains { $0.type == "message" })
+    #expect(finalResp.output.contains { $0.type == "function_call" && $0.name == "get_weather" })
+    #expect(finalResp.usage?.inputTokensDetails.cachedTokens == 6)
+
+    // 4. OpenAI Codex CLI ハーネス設定（wire_api = "responses"）が含まれること
+    let bundle = HarnessConfigBundle.generate(
+      host: "127.0.0.1",
+      port: 8080,
+      modelId: "Qwen4-35B-A3B"
+    )
+    let codex = try #require(bundle.entry(for: "codex"))
+    #expect(codex.snippet.contains(#"wire_api = "responses""#))
+    #expect(codex.snippet.contains(#"base_url = "http://127.0.0.1:8080/v1""#))
   }
 }

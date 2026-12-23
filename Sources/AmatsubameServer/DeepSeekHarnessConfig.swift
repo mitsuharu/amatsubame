@@ -244,7 +244,30 @@ public struct HarnessConfigBundle: Sendable, Codable, Equatable {
         "aider --openai-api-base \"\(escapedURL)\" --openai-api-key local --model \"openai/\(escapedModel)\""
     )
 
-    // 5. Cline / Roo Code (VS Code)
+    // 5. OpenAI Codex CLI (Responses API: wire_api = "responses")
+    let codexTOML = """
+      # ~/.codex/config.toml
+      model = "\(escapedModel)"
+      model_provider = "amatsubame"
+
+      [model_providers.amatsubame]
+      name = "Amatsubame Local"
+      base_url = "\(escapedURL)"
+      wire_api = "responses"
+      env_key = "AMATSUBAME_API_KEY"
+      """
+    let codexEntry = HarnessConfigEntry(
+      id: "codex",
+      name: "OpenAI Codex CLI",
+      configPath: "~/.codex/config.toml",
+      format: "toml",
+      description:
+        "OpenAI Codex CLI から Responses API（POST /v1/responses）経由でローカル推論モデルへ直接接続する設定です。",
+      snippet: codexTOML,
+      command: "export AMATSUBAME_API_KEY=local && codex"
+    )
+
+    // 6. Cline / Roo Code (VS Code)
     let clineSnippet = """
       API Provider : OpenAI Compatible
       Base URL     : \(baseURL)
@@ -265,7 +288,7 @@ public struct HarnessConfigBundle: Sendable, Codable, Equatable {
       baseURL: baseURL,
       modelId: model,
       curlExample: dsh.curlExample,
-      harnesses: [dshEntry, opencodeEntry, continueEntry, aiderEntry, clineEntry]
+      harnesses: [dshEntry, codexEntry, opencodeEntry, continueEntry, aiderEntry, clineEntry]
     )
   }
 

@@ -101,7 +101,7 @@ struct AmatsubameCLI {
         amatsubame serve [model-dir-or-gguf] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--open] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K]
         amatsubame app [model-dir-or-gguf] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--no-open] [--gpus all|<uuid1,uuid2>]
         amatsubame dsh-config [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
-        amatsubame harness-config [dsh|opencode|continue|aider|cline] [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
+        amatsubame harness-config [dsh|codex|opencode|continue|aider|cline] [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
         amatsubame update [--channel stable|nightly] [--ref <vX.Y.Z>] [--repo <source-repo-dir>]
         amatsubame uninstall [--repo <source-repo-dir>] [--yes]
         amatsubame --version
@@ -692,7 +692,7 @@ struct AmatsubameCLI {
       }
     }
     print(
-      "  OpenAI API: GET /v1/models, POST /v1/chat/completions, GET /health, GET /api/harness/dsh-config"
+      "  OpenAI API: GET /v1/models, POST /v1/chat/completions, POST /v1/responses, GET /health, GET /api/harness/dsh-config"
     )
 
     if openBrowser {

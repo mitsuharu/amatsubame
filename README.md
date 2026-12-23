@@ -48,8 +48,8 @@ Studio の「エンジン・API」で計算バックエンドを `auto` また�
   - RTX 4070（12 GB VRAM）+ Ryzen 7 5700X（64 GB RAM）での `Qwen4-35B-A3B-UD-Q4_K_M` 実測: **`pp64 = 152.79 tok/s`**、**`tg16 = 37.1〜38.5 tok/s`**（単発ピーク `45.0 tok/s`）。
 - **Qwen4 固有構造へのネイティブ対応**:
   - 4 ストリーム Hyper-Connections（`hc_count=4`）、Hybrid Attention 40 層（GatedDeltaNet 30 層 + Qwen Sparse Attention 10 層）、256 エキスパート MoE（Top-8 + Shared Expert）、Engram / PLE ゼロ VRAM オフロード、MTP 投機的デコード、GGUF v3（`Q8_0` / `Q4_K` / `Q5_K` / `Q6_K` / `IQ4_NL` / `IQ4_XS`）＆ Safetensors 対応。
-- **DeepSeek ハーネス（`dsh`）完全互換 OpenAI API サーバー**:
-  - `/v1/models`、`/v1/chat/completions`（SSE ストリーミング・`reasoning_content`・OpenAI `tools` / `tool_calls` / `role: "tool"` / `tool_call_id` 順序整列・マルチターン履歴再生）、`GET /api/harness/dsh-config`、`amatsubame dsh-config`。
+- **OpenAI 互換 API & エージェントハーネス対応（Codex CLI / `dsh` / OpenCode 等）**:
+  - `/v1/models`、`/v1/chat/completions`（SSE ストリーミング・`reasoning_content`・OpenAI `tools` / `tool_calls` / `role: "tool"` / `tool_call_id` 順序整列・マルチターン履歴再生）、**`/v1/responses`（OpenAI Responses API・名前付き SSE・`function_call` / `function_call_output`・`previous_response_id` 連鎖・`GET/DELETE /v1/responses/{id}`）**、`GET /api/harness/configs`、`amatsubame harness-config`。
 - **Studio Web アプリ & ワンコマンド導入**:
   - `amatsubame app` で待機起動＋ブラウザ自動起動。`Scripts/install.sh`（Linux/macOS）および `Scripts/install.ps1`（Windows）で CLI とデスクトップランチャーを一括導入可能。
 
@@ -117,15 +117,16 @@ amatsubame uninstall                  # 確認プロンプト付きでアンイ�
 .\Scripts\install.ps1 -Uninstall      # Windows PowerShell
 ```
 
-## エージェントハーネスとの連携（dsh / OpenCode / Continue / Aider / Cline）
+## エージェントハーネスとの連携（dsh / Codex CLI / OpenCode / Continue / Aider / Cline）
 
-`amatsubame` は OpenAI 互換 API（`/v1/chat/completions`、`tools` / `tool_calls` / `role: "tool"` / `reasoning_content`）に対応しているため、ハーネス本体を組み込むのではなく、お使いのハーネスの設定ファイルを編集するだけで接続できます。
+`amatsubame` は OpenAI 互換 API（`/v1/chat/completions` および **OpenAI Responses API `/v1/responses`**、`tools` / `tool_calls` / `role: "tool"` / `reasoning_content`）に対応しているため、ハーネス本体を組み込むのではなく、お使いのハーネスの設定ファイルを編集するだけで接続できます。
 
 1. `amatsubame app` または `amatsubame serve --host 0.0.0.0` を起動し、モデルを読み込みます。
-2. Studio UI の **「エンジン・API / ハーネス」** タブから対象ハーネス（**DeepSeek Harness (`dsh`) / OpenCode / Continue / Aider / Cline・Roo Code**）を選んで設定をコピーするか、CLI で出力します。
+2. Studio UI の **「エンジン・API」** タブから対象ハーネス（**DeepSeek Harness (`dsh`) / OpenAI Codex CLI / OpenCode / Continue / Aider / Cline・Roo Code**）を選んで設定をコピーするか、CLI で出力します。
 
 ```sh
 amatsubame harness-config dsh       # ~/.dsh/settings.yaml 用
+amatsubame harness-config codex     # ~/.codex/config.toml 用（wire_api = "responses"）
 amatsubame harness-config opencode  # opencode.json / ~/.config/opencode/opencode.json 用
 amatsubame harness-config continue  # ~/.continue/config.yaml 用
 amatsubame harness-config aider     # Aider 起動コマンド
