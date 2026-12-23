@@ -90,6 +90,35 @@ for src in "${GLSL_DIR}"/*.comp; do
     done
     continue
   fi
+  if [[ "$name" == "linear_moe_gate_up_q81_dp4a" ]]; then
+    for fmt_pair in \
+      "q4_k:FORMAT_Q4_K" \
+      "q5_k:FORMAT_Q5_K" \
+      "q6_k:FORMAT_Q6_K" \
+      "iq4_xs:FORMAT_IQ4_XS"
+    do
+      fmt="${fmt_pair%%:*}"
+      macro="${fmt_pair##*:}"
+      base="linear_${fmt}_moe_gate_up_q81_dp4a"
+      if [[ "${CHECK_MODE}" -eq 1 ]]; then
+        target="${TMP_DIR}/${base}.spv"
+      else
+        target="${OUT_DIR}/${base}.spv"
+      fi
+      glslc "-D${macro}" --target-env=vulkan1.3 -O "${src}" -o "${target}"
+      spirv-val --target-env vulkan1.3 "${target}"
+      if [[ "${CHECK_MODE}" -eq 1 ]]; then
+        committed="${OUT_DIR}/${base}.spv"
+        if [[ ! -f "${committed}" ]]; then
+          echo "Error: Missing committed SPIR-V for ${base}. Run Shaders/compile.sh." >&2
+          exit 1
+        fi
+        spirv-val --target-env vulkan1.3 "${committed}"
+      fi
+      count=$((count + 1))
+    done
+    continue
+  fi
   variants=("")
   case "$name" in
     linear_f32|linear_q4_k|linear_q5_k|linear_q6_k|linear_iq4_nl|linear_iq4_xs) variants+=("_id") ;;

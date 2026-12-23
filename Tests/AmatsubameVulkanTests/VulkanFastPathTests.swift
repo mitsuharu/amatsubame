@@ -1027,4 +1027,406 @@ struct VulkanFastPathTests {
     #expect(cpuIds == [12345, cols - 1, 0])
     #expect(gpuIds == cpuIds)
   }
+
+  #if canImport(CVulkan)
+    @Test(
+      "PR #72 Decode MoE direct Q8_1 gate_up + dp4a_id down (Q4_K/Q5_K/Q6_K/IQ4_XS) and 5-wave overlapped forwardIndirectMoEDecode match CPUBackend"
+    )
+    func decodeMoEDirectQ81AndFiveWaveOverlapParity() throws {
+      guard ProcessInfo.processInfo.environment["AMATSUBAME_RUN_VULKAN_TESTS"] == "1" else {
+        return
+      }
+      let cpu = CPUBackend()
+      let gpu = try VulkanBackend()
+      guard gpu.device.integerDotProduct4x8Enabled, gpu.device.capabilities.subgroupSize == 32
+      else {
+        return
+      }
+
+      func makeKQuantBytes(
+        format: QuantFormat, rows: Int, inFeatures: Int, seed: Int
+      ) throws -> [UInt8] {
+        let blockBytes: Int
+        switch format {
+        case .ggmlQ4K: blockBytes = 144
+        case .ggmlQ5K: blockBytes = 176
+        case .ggmlQ6K: blockBytes = 210
+        case .ggmlIQ4XS: blockBytes = 136
+        default: fatalError("unsupported test format")
+        }
+        let blocksPerRow = inFeatures / 256
+        let rowBytes = blocksPerRow * blockBytes
+        var bytes = [UInt8](repeating: 0, count: rows * rowBytes)
+        for r in 0..<rows {
+          for b in 0..<blocksPerRow {
+            let base = r * rowBytes + b * blockBytes
+            let mix = seed * 31 + r * 17 + b * 7
+            switch format {
+            case .ggmlQ4K:
+              let d = Float16Bits(0.015 + Float(mix % 5) * 0.004).bitPattern
+              let dmin = Float16Bits(0.005 + Float((mix + 2) % 4) * 0.002).bitPattern
+              bytes[base] = UInt8(d & 0xFF)
+              bytes[base + 1] = UInt8(d >> 8)
+              bytes[base + 2] = UInt8(dmin & 0xFF)
+              bytes[base + 3] = UInt8(dmin >> 8)
+              for i in 0..<12 { bytes[base + 4 + i] = UInt8((mix + i * 11) & 0x3F) }
+              for i in 0..<128 { bytes[base + 16 + i] = UInt8((mix * 3 + i * 7) & 0xFF) }
+            case .ggmlQ5K:
+              let d = Float16Bits(0.014 + Float(mix % 5) * 0.003).bitPattern
+              let dmin = Float16Bits(0.004 + Float((mix + 1) % 4) * 0.002).bitPattern
+              bytes[base] = UInt8(d & 0xFF)
+              bytes[base + 1] = UInt8(d >> 8)
+              bytes[base + 2] = UInt8(dmin & 0xFF)
+              bytes[base + 3] = UInt8(dmin >> 8)
+              for i in 0..<12 { bytes[base + 4 + i] = UInt8((mix + i * 9) & 0x3F) }
+              for i in 0..<32 { bytes[base + 16 + i] = UInt8((mix + i * 13) & 0xFF) }
+              for i in 0..<128 { bytes[base + 48 + i] = UInt8((mix * 5 + i * 11) & 0xFF) }
+            case .ggmlQ6K:
+              for i in 0..<128 { bytes[base + i] = UInt8((mix + i * 7) & 0xFF) }
+              for i in 0..<64 { bytes[base + 128 + i] = UInt8((mix * 3 + i * 5) & 0xFF) }
+              for i in 0..<16 {
+                let s = Int8(((mix + i * 3) % 15) - 7)
+                bytes[base + 192 + i] = UInt8(bitPattern: s)
+              }
+              let d = Float16Bits(0.012 + Float(mix % 5) * 0.003).bitPattern
+              bytes[base + 208] = UInt8(d & 0xFF)
+              bytes[base + 209] = UInt8(d >> 8)
+            case .ggmlIQ4XS:
+              let d = Float16Bits(0.010 + Float(mix % 5) * 0.002).bitPattern
+              bytes[base] = UInt8(d & 0xFF)
+              bytes[base + 1] = UInt8(d >> 8)
+              bytes[base + 2] = UInt8((mix * 3) & 0xFF)
+              bytes[base + 3] = UInt8((mix * 5) & 0xFF)
+              for i in 0..<4 { bytes[base + 4 + i] = UInt8((mix + i * 17) & 0xFF) }
+              for i in 0..<128 { bytes[base + 8 + i] = UInt8((mix * 7 + i * 13) & 0xFF) }
+            default: break
+            }
+          }
+        }
+        return bytes
+      }
+
+      // 1. 全 4 K-Quant 形式（Q4_K / Q5_K / Q6_K / IQ4_XS）× 2 形状（numBlocks==2 特化経路 + 非16倍数出力幅 & numBlocks==1 一般経路）
+      let formats: [QuantFormat] = [.ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlIQ4XS]
+      let shapes: [(inDim: Int, inter: Int, outDim: Int, numExperts: Int, topK: Int)] = [
+        (512, 512, 260, 6, 4),
+        (256, 256, 130, 5, 3),
+      ]
+      for (sIdx, s) in shapes.enumerated() {
+        for (fIdx, fmt) in formats.enumerated() {
+          let xVals: [Float] = (0..<s.inDim).map { i in
+            sin(Float(i + sIdx * 11 + fIdx * 7) * 0.05) * 0.4
+          }
+          let gBytes = try makeKQuantBytes(
+            format: fmt, rows: s.numExperts * s.inter, inFeatures: s.inDim, seed: 10 + fIdx)
+          let uBytes = try makeKQuantBytes(
+            format: fmt, rows: s.numExperts * s.inter, inFeatures: s.inDim, seed: 20 + fIdx)
+          let dBytes = try makeKQuantBytes(
+            format: fmt, rows: s.numExperts * s.outDim, inFeatures: s.inter, seed: 30 + fIdx)
+          let gSlice = gBytes.count / s.numExperts
+          let uSlice = uBytes.count / s.numExperts
+          let dSlice = dBytes.count / s.numExperts
+
+          let gCpuBuf = try cpu.allocate(bytes: gBytes.count, usage: .weights)
+          let uCpuBuf = try cpu.allocate(bytes: uBytes.count, usage: .weights)
+          let dCpuBuf = try cpu.allocate(bytes: dBytes.count, usage: .weights)
+          let gGpuBuf = try gpu.allocate(bytes: gBytes.count, usage: .weights)
+          let uGpuBuf = try gpu.allocate(bytes: uBytes.count, usage: .weights)
+          let dGpuBuf = try gpu.allocate(bytes: dBytes.count, usage: .weights)
+          defer {
+            cpu.release(gCpuBuf)
+            cpu.release(uCpuBuf)
+            cpu.release(dCpuBuf)
+            gpu.release(gGpuBuf)
+            gpu.release(uGpuBuf)
+            gpu.release(dGpuBuf)
+          }
+          try gBytes.withUnsafeBytes {
+            try cpu.upload($0, to: gCpuBuf, offset: 0)
+            try gpu.upload($0, to: gGpuBuf, offset: 0)
+          }
+          try uBytes.withUnsafeBytes {
+            try cpu.upload($0, to: uCpuBuf, offset: 0)
+            try gpu.upload($0, to: uGpuBuf, offset: 0)
+          }
+          try dBytes.withUnsafeBytes {
+            try cpu.upload($0, to: dCpuBuf, offset: 0)
+            try gpu.upload($0, to: dGpuBuf, offset: 0)
+          }
+
+          let gViews = try (0..<s.numExperts).map { e in
+            try MatrixWeightView(
+              buffer: gGpuBuf, outFeatures: s.inter, inFeatures: s.inDim, quantFormat: fmt,
+              byteOffset: e * gSlice)
+          }
+          let uViews = try (0..<s.numExperts).map { e in
+            try MatrixWeightView(
+              buffer: uGpuBuf, outFeatures: s.inter, inFeatures: s.inDim, quantFormat: fmt,
+              byteOffset: e * uSlice)
+          }
+          let dViews = try (0..<s.numExperts).map { e in
+            try MatrixWeightView(
+              buffer: dGpuBuf, outFeatures: s.outDim, inFeatures: s.inter, quantFormat: fmt,
+              byteOffset: e * dSlice)
+          }
+          let gateMat = try #require(ExpertMatrix(gViews))
+          let upMat = try #require(ExpertMatrix(uViews))
+          let downMat = try #require(ExpertMatrix(dViews))
+
+          let chosen = Array(0..<s.topK).map { (s.numExperts - 1 - $0) % s.numExperts }
+          var packedRaw = [UInt32](repeating: 0, count: s.topK * 2)
+          for k in 0..<s.topK {
+            packedRaw[k] = UInt32(chosen[k])
+            packedRaw[s.topK + k] = (Float(1.0) / Float(s.topK)).bitPattern
+          }
+          let packedBuf = try gpu.allocate(bytes: packedRaw.count * 4, usage: .storage)
+          defer { gpu.release(packedBuf) }
+          try packedRaw.withUnsafeBytes { try gpu.upload($0, to: packedBuf, offset: 0) }
+
+          let gpuX = try gpu.uploadFloat32(xVals, shape: try TensorShape([1, s.inDim]))
+          defer { gpu.release(gpuX.buffer) }
+          let gpuOut = try gpu.allocateTensor(shape: try TensorShape([s.topK, s.outDim]))
+          defer { gpu.release(gpuOut.buffer) }
+
+          let usedFast = try gpu.linearIndirectGateUpDownQ81Decode(
+            input: gpuX, gate: gateMat, up: upMat, down: downMat,
+            topkPacked: packedBuf, topK: s.topK, output: gpuOut)
+          #expect(usedFast)
+          let gpuResult = try gpu.downloadFloat32(gpuOut)
+
+          let cpuX = try cpu.uploadFloat32(xVals, shape: try TensorShape([1, s.inDim]))
+          defer { cpu.release(cpuX.buffer) }
+          var cpuResult: [Float] = []
+          cpuResult.reserveCapacity(s.topK * s.outDim)
+          for e in chosen {
+            let gView = try MatrixWeightView(
+              buffer: gCpuBuf, outFeatures: s.inter, inFeatures: s.inDim, quantFormat: fmt,
+              byteOffset: e * gSlice)
+            let uView = try MatrixWeightView(
+              buffer: uCpuBuf, outFeatures: s.inter, inFeatures: s.inDim, quantFormat: fmt,
+              byteOffset: e * uSlice)
+            let dView = try MatrixWeightView(
+              buffer: dCpuBuf, outFeatures: s.outDim, inFeatures: s.inter, quantFormat: fmt,
+              byteOffset: e * dSlice)
+            let gOut = try cpu.allocateTensor(shape: try TensorShape([1, s.inter]))
+            let uOut = try cpu.allocateTensor(shape: try TensorShape([1, s.inter]))
+            let actOut = try cpu.allocateTensor(shape: try TensorShape([1, s.inter]))
+            let dOut = try cpu.allocateTensor(shape: try TensorShape([1, s.outDim]))
+            defer {
+              cpu.release(gOut.buffer)
+              cpu.release(uOut.buffer)
+              cpu.release(actOut.buffer)
+              cpu.release(dOut.buffer)
+            }
+            try cpu.linear(input: cpuX, weight: gView, output: gOut)
+            try cpu.linear(input: cpuX, weight: uView, output: uOut)
+            try cpu.siluMul(gate: gOut, up: uOut, output: actOut)
+            try cpu.linear(input: actOut, weight: dView, output: dOut)
+            cpuResult.append(contentsOf: try cpu.downloadFloat32(dOut))
+          }
+
+          let err = maxAbsDiff(cpuResult, gpuResult)
+          let maxMag = max(cpuResult.map { abs($0) }.max() ?? 1.0, 1.0)
+          let tol = max(Float(0.08), maxMag * Float(0.05))
+          #expect(
+            err < tol,
+            "Decode MoE Q8_1 mismatch (fmt=\(fmt), in=\(s.inDim), inter=\(s.inter), out=\(s.outDim)): err=\(err), tol=\(tol)"
+          )
+        }
+      }
+
+      // 2. 5 ウェーブ並列 forwardIndirectMoEDecode（Shared Expert + Routed Q4_K/Q5_K、実モデル同等の inter=512）の
+      //    既存 dp4a GPU 経路（linearIndirectGateUpSiLU + linearIndirectExperts）との厳密一致を検証
+      let hiddenDim = 512
+      let sharedI = 128
+      let routedI = 512
+      let numE = 6
+      let kTop = 2
+      let xVals: [Float] = (0..<hiddenDim).map { i in cos(Float(i) * 0.06) * 0.5 }
+      let routerWVals: [Float] = (0..<(numE * hiddenDim)).map { i in sin(Float(i) * 0.03) * 0.2 }
+      let sGateVals: [Float] = (0..<(sharedI * hiddenDim)).map { i in cos(Float(i) * 0.04) * 0.15 }
+      let sUpVals: [Float] = (0..<(sharedI * hiddenDim)).map { i in sin(Float(i) * 0.05) * 0.15 }
+      let sDownVals: [Float] = (0..<(hiddenDim * sharedI)).map { i in cos(Float(i) * 0.07) * 0.15 }
+      let sExpGateVals: [Float] = (0..<hiddenDim).map { i in sin(Float(i) * 0.09) * 0.1 }
+
+      let rGateBytes = try makeKQuantBytes(
+        format: .ggmlQ4K, rows: numE * routedI, inFeatures: hiddenDim, seed: 41)
+      let rUpBytes = try makeKQuantBytes(
+        format: .ggmlQ4K, rows: numE * routedI, inFeatures: hiddenDim, seed: 42)
+      let rDownBytes = try makeKQuantBytes(
+        format: .ggmlQ5K, rows: numE * hiddenDim, inFeatures: routedI, seed: 43)
+
+      func uploadF32Matrix(
+        _ vals: [Float], out: Int, `in`: Int, onto b: any ComputeBackend
+      ) throws -> MatrixWeightView {
+        let buf = try b.allocate(bytes: vals.count * 4, usage: .weights)
+        try vals.withUnsafeBytes { try b.upload($0, to: buf, offset: 0) }
+        return try MatrixWeightView(
+          buffer: buf, outFeatures: out, inFeatures: `in`, quantFormat: .none(.float32))
+      }
+
+      let gRouter = try uploadF32Matrix(routerWVals, out: numE, in: hiddenDim, onto: gpu)
+      let gSGate = try uploadF32Matrix(sGateVals, out: sharedI, in: hiddenDim, onto: gpu)
+      let gSUp = try uploadF32Matrix(sUpVals, out: sharedI, in: hiddenDim, onto: gpu)
+      let gSDown = try uploadF32Matrix(sDownVals, out: hiddenDim, in: sharedI, onto: gpu)
+      let gSEGate = try uploadF32Matrix(sExpGateVals, out: 1, in: hiddenDim, onto: gpu)
+      let gRGateBuf = try gpu.allocate(bytes: rGateBytes.count, usage: .weights)
+      let gRUpBuf = try gpu.allocate(bytes: rUpBytes.count, usage: .weights)
+      let gRDownBuf = try gpu.allocate(bytes: rDownBytes.count, usage: .weights)
+      let gpuX = try gpu.uploadFloat32(xVals, shape: try TensorShape([1, hiddenDim]))
+      defer {
+        gpu.release(gRouter.buffer)
+        gpu.release(gSGate.buffer)
+        gpu.release(gSUp.buffer)
+        gpu.release(gSDown.buffer)
+        gpu.release(gSEGate.buffer)
+        gpu.release(gRGateBuf)
+        gpu.release(gRUpBuf)
+        gpu.release(gRDownBuf)
+        gpu.release(gpuX.buffer)
+      }
+      try rGateBytes.withUnsafeBytes { try gpu.upload($0, to: gRGateBuf, offset: 0) }
+      try rUpBytes.withUnsafeBytes { try gpu.upload($0, to: gRUpBuf, offset: 0) }
+      try rDownBytes.withUnsafeBytes { try gpu.upload($0, to: gRDownBuf, offset: 0) }
+
+      let rgMat = try #require(
+        ExpertMatrix(
+          try (0..<numE).map { e in
+            try MatrixWeightView(
+              buffer: gRGateBuf, outFeatures: routedI, inFeatures: hiddenDim,
+              quantFormat: .ggmlQ4K,
+              byteOffset: e * (rGateBytes.count / numE))
+          }))
+      let ruMat = try #require(
+        ExpertMatrix(
+          try (0..<numE).map { e in
+            try MatrixWeightView(
+              buffer: gRUpBuf, outFeatures: routedI, inFeatures: hiddenDim, quantFormat: .ggmlQ4K,
+              byteOffset: e * (rUpBytes.count / numE))
+          }))
+      let rdMat = try #require(
+        ExpertMatrix(
+          try (0..<numE).map { e in
+            try MatrixWeightView(
+              buffer: gRDownBuf, outFeatures: hiddenDim, inFeatures: routedI,
+              quantFormat: .ggmlQ5K,
+              byteOffset: e * (rDownBytes.count / numE))
+          }))
+
+      let fastView = try #require(
+        try gpu.forwardIndirectMoEDecode(
+          hiddenStates: gpuX,
+          routerGate: gRouter,
+          sharedGateProj: gSGate,
+          sharedUpProj: gSUp,
+          sharedDownProj: gSDown,
+          sharedExpertGate: gSEGate,
+          routedGate: rgMat,
+          routedUp: ruMat,
+          routedDown: rdMat,
+          topK: kTop,
+          normalizeWeights: true
+        ))
+      defer { gpu.release(fastView.buffer) }
+      let fastOut = try gpu.downloadFloat32(fastView)
+
+      // 既存非融合 GPU 経路（linearIndirectGateUpSiLU + linearIndirectExperts）との厳密一致を検証
+      let rLogits = try gpu.allocateTensor(shape: try TensorShape([1, numE]))
+      let sG = try gpu.allocateTensor(shape: try TensorShape([1, sharedI]))
+      let sU = try gpu.allocateTensor(shape: try TensorShape([1, sharedI]))
+      let sGRaw = try gpu.allocateTensor(shape: try TensorShape([1, 1]))
+      let sA = try gpu.allocateTensor(shape: try TensorShape([1, sharedI]))
+      let sO = try gpu.allocateTensor(shape: try TensorShape([1, hiddenDim]))
+      let refAcc = try gpu.allocateTensor(shape: try TensorShape([1, hiddenDim]))
+      let pk = try gpu.allocate(bytes: 8 * kTop, usage: .storage)
+      let actRef = try gpu.allocateTensor(shape: try TensorShape([kTop, routedI]))
+      let outRef = try gpu.allocateTensor(shape: try TensorShape([kTop, hiddenDim]))
+      defer {
+        gpu.release(rLogits.buffer)
+        gpu.release(sG.buffer)
+        gpu.release(sU.buffer)
+        gpu.release(sGRaw.buffer)
+        gpu.release(sA.buffer)
+        gpu.release(sO.buffer)
+        gpu.release(refAcc.buffer)
+        gpu.release(pk)
+        gpu.release(actRef.buffer)
+        gpu.release(outRef.buffer)
+      }
+      try gpu.linear(input: gpuX, weight: gRouter, output: rLogits)
+      try gpu.linear(input: gpuX, weight: gSGate, output: sG)
+      try gpu.linear(input: gpuX, weight: gSUp, output: sU)
+      try gpu.linear(input: gpuX, weight: gSEGate, output: sGRaw)
+      try gpu.siluMul(gate: sG, up: sU, output: sA)
+      try gpu.linear(input: sA, weight: gSDown, output: sO)
+      try gpu.sigmoidScaleRows(src: sO, rowLogits: sGRaw, dst: refAcc)
+      try gpu.moeRouterTopKDevice(
+        logits: rLogits, topK: kTop, normalizeWeights: true, outPacked: pk)
+      try gpu.linearIndirectGateUpSiLU(
+        input: gpuX, gate: rgMat, up: ruMat, topkPacked: pk, topK: kTop, output: actRef)
+      try gpu.linearIndirectExperts(
+        input: actRef, perSlotInput: true, matrix: rdMat, topkPacked: pk, topK: kTop,
+        output: outRef)
+      try gpu.moeReduceWeightedDevice(
+        accum: refAcc, expertOutputs: outRef, topkPacked: pk, topK: kTop)
+      let refOut = try gpu.downloadFloat32(refAcc)
+
+      let diff = maxAbsDiff(refOut, fastOut)
+      let maxMag = max(refOut.map { abs($0) }.max() ?? 1.0, 1.0)
+      let tol = max(Float(1e-3), maxMag * Float(1e-4))
+      #expect(
+        diff < tol,
+        "5-wave forwardIndirectMoEDecode vs reference dp4a GPU diff=\(diff), tol=\(tol), maxMag=\(maxMag)"
+      )
+    }
+
+    @Test(
+      "AsyncStageHandoffBackend pre-records next GPU batch while source GPU executes and delivers bit-exact output"
+    )
+    func asyncStageHandoffPreRecordsNextBackendWhileSourceExecutes() throws {
+      guard ProcessInfo.processInfo.environment["AMATSUBAME_RUN_VULKAN_TESTS"] == "1" else {
+        return
+      }
+      let gpu0 = try VulkanBackend()
+      let gpu1 = try VulkanBackend()
+      let count = 2048
+      let shape = try TensorShape([1, count])
+      let inputVals: [Float] = (0..<count).map { i in sin(Float(i) * 0.05) * 2.0 - 0.5 }
+      let x0 = try gpu0.uploadFloat32(inputVals, shape: shape)
+      let y0 = try gpu0.allocateTensor(shape: shape)
+      defer {
+        gpu0.release(x0.buffer)
+        gpu0.release(y0.buffer)
+      }
+      // GPU 0 で SiLU を実行しつつ非同期ダウンロードを開始
+      try gpu0.silu(input: x0, output: y0)
+      guard let token = try gpu0.beginAsyncStageDownload(from: y0) else {
+        // Lavapipe 等の HOST_VISIBLE 専用 UMA デバイスでは同期ゼロコピー経路へフォールバックする。
+        // 離散 GPU（DEVICE_LOCAL）では必ず非同期ステージングハンドオフ経路が有効になることを保証する。
+        #expect(gpu0.device.deviceInfo.deviceType != "discrete_gpu")
+        return
+      }
+
+      // GPU 0 完了前に GPU 1 の遅延アップロード + Sigmoid を先行記録
+      let x1 = try gpu1.allocateTensor(shape: shape)
+      let y1 = try gpu1.allocateTensor(shape: shape)
+      defer {
+        gpu1.release(x1.buffer)
+        gpu1.release(y1.buffer)
+      }
+      let recorded = try gpu1.recordDeferredStageUpload(to: x1) { dstPtr in
+        try gpu0.finishAsyncStageDownload(token, into: dstPtr)
+      }
+      #expect(recorded)
+      try gpu1.sigmoid(input: x1, output: y1)
+      let actual = try gpu1.downloadFloat32(y1)
+
+      let expected: [Float] = inputVals.map { v in
+        let s = v / (1.0 + expf(-v))
+        return 1.0 / (1.0 + expf(-s))
+      }
+      let err = maxAbsDiff(expected, actual)
+      #expect(err < 1e-5, "AsyncStageHandoff mismatch: err=\(err)")
+    }
+  #endif
 }

@@ -17,8 +17,7 @@ import AmatsubameCore
       guard seqLen > 0, seqLen <= outBuf.byteCount / (8 * k) else {
         throw VulkanError.invalidDispatch(reason: "Top-K の出力領域が不足しています")
       }
-      let lAlloc = try device.lookupAllocation(for: logits.buffer)
-      let oAlloc = try device.lookupAllocation(for: outBuf)
+      let (lBuf, oBuf) = try device.lookupBuffers(logits.buffer, outBuf)
 
       struct MoETopKPC {
         let seqLen: UInt32
@@ -39,8 +38,9 @@ import AmatsubameCore
         normalizeWeights: normalizeWeights ? 1 : 0,
         logitsOffset: UInt32(logits.byteOffset / 4)
       )
-      try pipe.dispatch(
-        buffers: [lAlloc.buffer, oAlloc.buffer],
+      try pipe.dispatch2(
+        lBuf,
+        oBuf,
         pushConstants: pc,
         groupCountX: UInt32(seqLen),
         writeBindingMask: (1 << 1)
@@ -92,8 +92,7 @@ import AmatsubameCore
       let qBytes = rows * numBlocks * 40
       let qBuf = try device.allocateBuffer(bytes: qBytes, usage: .storage)
       do {
-        let xAlloc = try device.lookupAllocation(for: input.buffer)
-        let qAlloc = try device.lookupAllocation(for: qBuf)
+        let (xBuf, qVkBuf) = try device.lookupBuffers(input.buffer, qBuf)
         struct QuantQ81PC {
           let rows: UInt32
           let inFeatures: UInt32
@@ -104,8 +103,9 @@ import AmatsubameCore
           bindingCount: 2,
           pushConstantSize: MemoryLayout<QuantQ81PC>.size
         )
-        try qPipe.dispatch(
-          buffers: [xAlloc.buffer, qAlloc.buffer],
+        try qPipe.dispatch2(
+          xBuf,
+          qVkBuf,
           pushConstants: QuantQ81PC(
             rows: UInt32(rows),
             inFeatures: UInt32(inDim),
@@ -161,8 +161,7 @@ import AmatsubameCore
       let maxTiles = min(totalSlots, (totalSlots + 15 * numExperts) / 16)
       let tilesBuf = try device.allocateBuffer(bytes: (maxTiles + 1) * 80, usage: .storage)
       do {
-        let packedAlloc = try device.lookupAllocation(for: topkPacked)
-        let tilesAlloc = try device.lookupAllocation(for: tilesBuf)
+        let (pBuf, tBuf) = try device.lookupBuffers(topkPacked, tilesBuf)
         struct GroupPC {
           let seqLen: UInt32
           let topK: UInt32
@@ -173,8 +172,9 @@ import AmatsubameCore
           bindingCount: 2,
           pushConstantSize: MemoryLayout<GroupPC>.size
         )
-        try pipe.dispatch(
-          buffers: [packedAlloc.buffer, tilesAlloc.buffer],
+        try pipe.dispatch2(
+          pBuf,
+          tBuf,
           pushConstants: GroupPC(
             seqLen: UInt32(seqLen),
             topK: UInt32(topK),
@@ -202,8 +202,7 @@ import AmatsubameCore
       let maxTiles = min(totalSlots, (totalSlots + 3 * numExperts) / 4)
       let tilesBuf = try device.allocateBuffer(bytes: (maxTiles + 1) * 32, usage: .storage)
       do {
-        let packedAlloc = try device.lookupAllocation(for: topkPacked)
-        let tilesAlloc = try device.lookupAllocation(for: tilesBuf)
+        let (pBuf, tBuf) = try device.lookupBuffers(topkPacked, tilesBuf)
         struct GroupPC {
           let seqLen: UInt32
           let topK: UInt32
@@ -214,8 +213,9 @@ import AmatsubameCore
           bindingCount: 2,
           pushConstantSize: MemoryLayout<GroupPC>.size
         )
-        try pipe.dispatch(
-          buffers: [packedAlloc.buffer, tilesAlloc.buffer],
+        try pipe.dispatch2(
+          pBuf,
+          tBuf,
           pushConstants: GroupPC(
             seqLen: UInt32(seqLen),
             topK: UInt32(topK),
@@ -280,11 +280,10 @@ import AmatsubameCore
         let pipe = try pipelines.pipeline(
           named: coopBase + "_coopmat", bindingCount: 4,
           pushConstantSize: MemoryLayout<CoopPC>.size)
-        let buffers = try [input.buffer, w.buffer, output.buffer, tilesBuf].map {
-          try device.lookupAllocation(for: $0).buffer
-        }
-        try pipe.dispatch(
-          buffers: buffers, pushConstants: pc,
+        let (inVk, wVk, outVk, tilesVk) = try device.lookupBuffers(
+          input.buffer, w.buffer, output.buffer, tilesBuf)
+        try pipe.dispatch4(
+          inVk, wVk, outVk, tilesVk, pushConstants: pc,
           groupCountX: UInt32((w.outFeatures + 63) / 64),
           groupCountY: 1,
           groupCountZ: UInt32(maxTiles),
@@ -324,21 +323,19 @@ import AmatsubameCore
           let pipe = try pipelines.pipeline(
             named: dp4aBase + "_grouped_id", bindingCount: 4,
             pushConstantSize: MemoryLayout<PC>.size)
-          let buffers = try [qBuf, w.buffer, output.buffer, tilesBuf].map {
-            try device.lookupAllocation(for: $0).buffer
-          }
-          try pipe.dispatch(
-            buffers: buffers, pushConstants: pc, groupCountX: UInt32(width),
+          let (qVk, wVk, outVk, tilesVk) = try device.lookupBuffers(
+            qBuf, w.buffer, output.buffer, tilesBuf)
+          try pipe.dispatch4(
+            qVk, wVk, outVk, tilesVk, pushConstants: pc, groupCountX: UInt32(width),
             groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(maxTiles),
             writeBindingMask: 4)
         } else {
           let pipe = try pipelines.pipeline(
             named: dp4aBase + "_id", bindingCount: 4, pushConstantSize: MemoryLayout<PC>.size)
-          let buffers = try [qBuf, w.buffer, output.buffer, topkPacked].map {
-            try device.lookupAllocation(for: $0).buffer
-          }
-          try pipe.dispatch(
-            buffers: buffers, pushConstants: pc, groupCountX: UInt32(width),
+          let (qVk, wVk, outVk, pkVk) = try device.lookupBuffers(
+            qBuf, w.buffer, output.buffer, topkPacked)
+          try pipe.dispatch4(
+            qVk, wVk, outVk, pkVk, pushConstants: pc, groupCountX: UInt32(width),
             groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
             writeBindingMask: 4)
         }
@@ -367,11 +364,10 @@ import AmatsubameCore
         inputStride: packedStride)
       let pipe = try pipelines.pipeline(
         named: kernel.rawValue + "_id", bindingCount: 4, pushConstantSize: MemoryLayout<PC>.size)
-      let buffers = try [input.buffer, w.buffer, output.buffer, topkPacked].map {
-        try device.lookupAllocation(for: $0).buffer
-      }
-      try pipe.dispatch(
-        buffers: buffers, pushConstants: pc, groupCountX: UInt32(width),
+      let (inVk, wVk, outVk, pkVk) = try device.lookupBuffers(
+        input.buffer, w.buffer, output.buffer, topkPacked)
+      try pipe.dispatch4(
+        inVk, wVk, outVk, pkVk, pushConstants: pc, groupCountX: UInt32(width),
         groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
         writeBindingMask: 4)
       dispatcher.recordDispatch(kernel)
@@ -429,11 +425,10 @@ import AmatsubameCore
         let pipe = try pipelines.pipeline(
           named: coopBase + "_gate_up_coopmat", bindingCount: 5,
           pushConstantSize: MemoryLayout<CoopFusedPC>.size)
-        let buffers = try [input.buffer, gw.buffer, output.buffer, tilesBuf, uw.buffer].map {
-          try device.lookupAllocation(for: $0).buffer
-        }
-        try pipe.dispatch(
-          buffers: buffers, pushConstants: pc,
+        let (inVk, gwVk, outVk, tilesVk, uwVk) = try device.lookupBuffers(
+          input.buffer, gw.buffer, output.buffer, tilesBuf, uw.buffer)
+        try pipe.dispatch5(
+          inVk, gwVk, outVk, tilesVk, uwVk, pushConstants: pc,
           groupCountX: UInt32((gw.outFeatures + 63) / 64),
           groupCountY: 1,
           groupCountZ: UInt32(maxTiles),
@@ -472,22 +467,20 @@ import AmatsubameCore
           let pipe = try pipelines.pipeline(
             named: dp4aBase + "_gate_up_grouped_id", bindingCount: 5,
             pushConstantSize: MemoryLayout<FusedPC>.size)
-          let buffers = try [qBuf, gw.buffer, output.buffer, tilesBuf, uw.buffer].map {
-            try device.lookupAllocation(for: $0).buffer
-          }
-          try pipe.dispatch(
-            buffers: buffers, pushConstants: pc, groupCountX: UInt32(width),
+          let (qVk, gwVk, outVk, tilesVk, uwVk) = try device.lookupBuffers(
+            qBuf, gw.buffer, output.buffer, tilesBuf, uw.buffer)
+          try pipe.dispatch5(
+            qVk, gwVk, outVk, tilesVk, uwVk, pushConstants: pc, groupCountX: UInt32(width),
             groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(maxTiles),
             writeBindingMask: 4)
         } else {
           let pipe = try pipelines.pipeline(
             named: dp4aBase + "_gate_up_id", bindingCount: 5,
             pushConstantSize: MemoryLayout<FusedPC>.size)
-          let buffers = try [qBuf, gw.buffer, output.buffer, topkPacked, uw.buffer].map {
-            try device.lookupAllocation(for: $0).buffer
-          }
-          try pipe.dispatch(
-            buffers: buffers, pushConstants: pc, groupCountX: UInt32(width),
+          let (qVk, gwVk, outVk, pkVk, uwVk) = try device.lookupBuffers(
+            qBuf, gw.buffer, output.buffer, topkPacked, uw.buffer)
+          try pipe.dispatch5(
+            qVk, gwVk, outVk, pkVk, uwVk, pushConstants: pc, groupCountX: UInt32(width),
             groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
             writeBindingMask: 4)
         }
@@ -528,16 +521,303 @@ import AmatsubameCore
       struct PC { let k, width, offset: UInt32 }
       let pipe = try pipelines.pipeline(
         named: "moe_reduce_weighted_id", bindingCount: 3, pushConstantSize: MemoryLayout<PC>.size)
-      let buffers = try [accum.buffer, expertOutputs.buffer, topkPacked].map {
-        try device.lookupAllocation(for: $0).buffer
-      }
-      try pipe.dispatch(
-        buffers: buffers,
+      let (accVk, outVk, pkVk) = try device.lookupBuffers(
+        accum.buffer, expertOutputs.buffer, topkPacked)
+      try pipe.dispatch3(
+        accVk,
+        outVk,
+        pkVk,
         pushConstants: PC(
           k: UInt32(topK), width: UInt32(width), offset: UInt32(accum.byteOffset / 4)),
         groupCountX: UInt32((width + 255) / 256),
         groupCountY: UInt32(seqLen),
         writeBindingMask: 1)
+    }
+
+    private func moeDecodeQ81FormatPrefix(
+      for format: QuantFormat,
+      inFeatures: Int,
+      byteOffset: Int,
+      expertStride: Int
+    ) -> String? {
+      guard device.integerDotProduct4x8Enabled,
+        device.capabilities.subgroupSize == 32,
+        inFeatures >= 256, inFeatures.isMultiple(of: 256)
+      else { return nil }
+      switch format {
+      case .ggmlQ4K:
+        guard byteOffset.isMultiple(of: 4), expertStride.isMultiple(of: 4) else { return nil }
+        return "q4_k"
+      case .ggmlQ5K:
+        guard byteOffset.isMultiple(of: 4), expertStride.isMultiple(of: 4) else { return nil }
+        return "q5_k"
+      case .ggmlQ6K:
+        return "q6_k"
+      case .ggmlIQ4XS:
+        guard byteOffset.isMultiple(of: 4), expertStride.isMultiple(of: 4) else { return nil }
+        return "iq4_xs"
+      default:
+        return nil
+      }
+    }
+
+    // Decode（seqLen == 1）向け直接 Q8_1 中間接続（gate_up_q81_dp4a -> dp4a_id）。
+    // 中間 FP32 act バッファと quantize_q8_1 ディスパッチ・バリアを完全に省く。
+    public func linearIndirectGateUpDownQ81Decode(
+      input: TensorView,
+      gate: ExpertMatrix,
+      up: ExpertMatrix,
+      down: ExpertMatrix,
+      topkPacked: DeviceBuffer,
+      topK: Int,
+      output: TensorView
+    ) throws -> Bool {
+      let gw = gate.first
+      let uw = up.first
+      let dw = down.first
+      guard input.dtype == .float32,
+        input.shape.dimensions == [1, gw.inFeatures],
+        (1...16).contains(topK),
+        gw.quantFormat == uw.quantFormat,
+        gw.outFeatures == uw.outFeatures,
+        gw.outFeatures.isMultiple(of: 32),
+        dw.inFeatures == gw.outFeatures,
+        output.shape.dimensions == [topK, dw.outFeatures],
+        output.byteOffset.isMultiple(of: 4),
+        let guFmt = moeDecodeQ81FormatPrefix(
+          for: gw.quantFormat, inFeatures: gw.inFeatures,
+          byteOffset: gw.byteOffset, expertStride: gate.stride),
+        moeDecodeQ81FormatPrefix(
+          for: uw.quantFormat, inFeatures: uw.inFeatures,
+          byteOffset: uw.byteOffset, expertStride: up.stride) != nil,
+        let downFmt = moeDecodeQ81FormatPrefix(
+          for: dw.quantFormat, inFeatures: dw.inFeatures,
+          byteOffset: dw.byteOffset, expertStride: down.stride)
+      else {
+        return false
+      }
+      let qHidden = try quantizeInputQ81(input: input, rows: 1, inDim: gw.inFeatures)
+      defer { device.releaseBuffer(qHidden) }
+      let qActBytes = topK * (gw.outFeatures / 32) * 40
+      let qActBuf = try device.allocateBuffer(bytes: qActBytes, usage: .storage)
+      defer { device.releaseBuffer(qActBuf) }
+
+      struct GateUpQ81PC {
+        let outFeatures, inFeatures: UInt32
+        let gateByteOffset, gateExpertStride: UInt32
+        let upByteOffset, upExpertStride: UInt32
+      }
+      let guPipe = try pipelines.pipeline(
+        named: "linear_\(guFmt)_moe_gate_up_q81_dp4a",
+        bindingCount: 5,
+        pushConstantSize: MemoryLayout<GateUpQ81PC>.size
+      )
+      let (qhVk, gwVk, qaVk, pkVk, uwVk) = try device.lookupBuffers(
+        qHidden, gw.buffer, qActBuf, topkPacked, uw.buffer)
+      try guPipe.dispatch5(
+        qhVk, gwVk, qaVk, pkVk, uwVk,
+        pushConstants: GateUpQ81PC(
+          outFeatures: UInt32(gw.outFeatures),
+          inFeatures: UInt32(gw.inFeatures),
+          gateByteOffset: UInt32(gw.byteOffset),
+          gateExpertStride: UInt32(gate.stride),
+          upByteOffset: UInt32(uw.byteOffset),
+          upExpertStride: UInt32(up.stride)
+        ),
+        groupCountX: UInt32(gw.outFeatures / 32),
+        groupCountY: 1,
+        groupCountZ: UInt32(topK),
+        writeBindingMask: (1 << 2)
+      )
+
+      // Wave 4 相当: 既存の 1 列/ワープ・高並列 linear_<fmt>_dp4a_id へ Q8_1 バッファを直接供給する。
+      struct DownIDPC {
+        let rows, outFeatures, inFeatures, x, weight, y, width, stride, inputStride: UInt32
+      }
+      let downGroups = (dw.outFeatures + 3) / 4
+      let downWidth = min(downGroups, 32768)
+      let downQRowWords = (dw.inFeatures / 32) * 10
+      let downPipe = try pipelines.pipeline(
+        named: "linear_\(downFmt)_dp4a_id",
+        bindingCount: 4,
+        pushConstantSize: MemoryLayout<DownIDPC>.size
+      )
+      let (qaVk2, dwVk, outVk, pkVk2) = try device.lookupBuffers(
+        qActBuf, dw.buffer, output.buffer, topkPacked)
+      try downPipe.dispatch4(
+        qaVk2, dwVk, outVk, pkVk2,
+        pushConstants: DownIDPC(
+          rows: 1,
+          outFeatures: UInt32(dw.outFeatures),
+          inFeatures: UInt32(dw.inFeatures),
+          x: 0,
+          weight: UInt32(dw.byteOffset),
+          y: UInt32(output.byteOffset / 4),
+          width: UInt32(downWidth),
+          stride: UInt32(down.stride),
+          inputStride: UInt32(downQRowWords)
+        ),
+        groupCountX: UInt32(downWidth),
+        groupCountY: UInt32((downGroups + downWidth - 1) / downWidth),
+        groupCountZ: UInt32(topK),
+        writeBindingMask: (1 << 2)
+      )
+      return true
+    }
+
+    public func forwardIndirectMoEDecode(
+      hiddenStates: TensorView,
+      routerGate: MatrixWeightView,
+      sharedGateProj: MatrixWeightView,
+      sharedUpProj: MatrixWeightView,
+      sharedDownProj: MatrixWeightView,
+      sharedExpertGate: MatrixWeightView,
+      routedGate: ExpertMatrix,
+      routedUp: ExpertMatrix,
+      routedDown: ExpertMatrix,
+      topK: Int,
+      normalizeWeights: Bool
+    ) throws -> TensorView? {
+      let gw = routedGate.first
+      let uw = routedUp.first
+      let dw = routedDown.first
+      guard hiddenStates.shape.rank == 2,
+        hiddenStates.shape.dimensions[0] == 1,
+        (1...16).contains(topK),
+        gw.quantFormat == uw.quantFormat,
+        gw.outFeatures == uw.outFeatures,
+        gw.outFeatures.isMultiple(of: 32),
+        dw.inFeatures == gw.outFeatures,
+        let guFmt = moeDecodeQ81FormatPrefix(
+          for: gw.quantFormat, inFeatures: gw.inFeatures,
+          byteOffset: gw.byteOffset, expertStride: routedGate.stride),
+        moeDecodeQ81FormatPrefix(
+          for: uw.quantFormat, inFeatures: uw.inFeatures,
+          byteOffset: uw.byteOffset, expertStride: routedUp.stride) != nil,
+        let downFmt = moeDecodeQ81FormatPrefix(
+          for: dw.quantFormat, inFeatures: dw.inFeatures,
+          byteOffset: dw.byteOffset, expertStride: routedDown.stride)
+      else {
+        return nil
+      }
+
+      let hiddenSize = hiddenStates.shape.dimensions[1]
+      let numExperts = routerGate.outFeatures
+      let sharedInter = sharedGateProj.outFeatures
+      let routedInter = gw.outFeatures
+
+      // Wave 1（全 5 ディスパッチが hiddenStates のみを読む完全独立並列ウェーブ・バリア 0）:
+      //   routerGate / sharedGate / sharedUp / sharedExpertGate / quantize_q8_1(hiddenStates)
+      let routerLogits = try allocateTensor(shape: try TensorShape([1, numExperts]))
+      defer { release(routerLogits.buffer) }
+      let sGate = try allocateTensor(shape: try TensorShape([1, sharedInter]))
+      defer { release(sGate.buffer) }
+      let sUp = try allocateTensor(shape: try TensorShape([1, sharedInter]))
+      defer { release(sUp.buffer) }
+      let sGateRaw = try allocateTensor(shape: try TensorShape([1, 1]))
+      defer { release(sGateRaw.buffer) }
+
+      try linear(input: hiddenStates, weight: routerGate, output: routerLogits)
+      try linear(input: hiddenStates, weight: sharedGateProj, output: sGate)
+      try linear(input: hiddenStates, weight: sharedUpProj, output: sUp)
+      try linear(input: hiddenStates, weight: sharedExpertGate, output: sGateRaw)
+      let qHidden = try quantizeInputQ81(input: hiddenStates, rows: 1, inDim: hiddenSize)
+      defer { device.releaseBuffer(qHidden) }
+
+      // Wave 2（バリア 1 のみで siluMul と moe_topk を並列実行）
+      let sAct = try allocateTensor(shape: try TensorShape([1, sharedInter]))
+      defer { release(sAct.buffer) }
+      let packed = try allocate(bytes: 8 * topK, usage: .storage)
+      defer { release(packed) }
+      try siluMul(gate: sGate, up: sUp, output: sAct)
+      try moeRouterTopKDevice(
+        logits: routerLogits, topK: topK, normalizeWeights: normalizeWeights, outPacked: packed)
+
+      // Wave 3（バリア 2 のみで sharedDownProj と Routed Gate+Up 直接 Q8_1 出力を並列実行）
+      let sOut = try allocateTensor(shape: hiddenStates.shape)
+      defer { release(sOut.buffer) }
+      let qActBuf = try device.allocateBuffer(
+        bytes: topK * (routedInter / 32) * 40, usage: .storage)
+      defer { device.releaseBuffer(qActBuf) }
+
+      try linear(input: sAct, weight: sharedDownProj, output: sOut)
+      struct GateUpQ81PC {
+        let outFeatures, inFeatures: UInt32
+        let gateByteOffset, gateExpertStride: UInt32
+        let upByteOffset, upExpertStride: UInt32
+      }
+      let guPipe = try pipelines.pipeline(
+        named: "linear_\(guFmt)_moe_gate_up_q81_dp4a",
+        bindingCount: 5,
+        pushConstantSize: MemoryLayout<GateUpQ81PC>.size
+      )
+      let (qhVk, gwVk, qaVk, pkVk, uwVk) = try device.lookupBuffers(
+        qHidden, gw.buffer, qActBuf, packed, uw.buffer)
+      try guPipe.dispatch5(
+        qhVk, gwVk, qaVk, pkVk, uwVk,
+        pushConstants: GateUpQ81PC(
+          outFeatures: UInt32(routedInter),
+          inFeatures: UInt32(gw.inFeatures),
+          gateByteOffset: UInt32(gw.byteOffset),
+          gateExpertStride: UInt32(routedGate.stride),
+          upByteOffset: UInt32(uw.byteOffset),
+          upExpertStride: UInt32(routedUp.stride)
+        ),
+        groupCountX: UInt32(routedInter / 32),
+        groupCountY: 1,
+        groupCountZ: UInt32(topK),
+        writeBindingMask: (1 << 2)
+      )
+
+      // Wave 4（バリア 3 のみで sigmoidScaleRows と Routed Down dp4a_id 射影を並列実行）
+      // 既存の 1 列/ワープ・高並列 linear_<fmt>_dp4a_id（4096 WG）へ Q8_1 中間出力を直接接続することで、
+      // 40 回の quantize_q8_1 を省きつつ down_proj の最大メモリ並列度を維持する。
+      let accumView = try allocateTensor(shape: hiddenStates.shape)
+      do {
+        let out = try allocateTensor(shape: try TensorShape([topK, hiddenSize]))
+        defer { release(out.buffer) }
+        try sigmoidScaleRows(src: sOut, rowLogits: sGateRaw, dst: accumView)
+
+        struct DownIDPC {
+          let rows, outFeatures, inFeatures, x, weight, y, width, stride, inputStride: UInt32
+        }
+        let downGroups = (dw.outFeatures + 3) / 4
+        let downWidth = min(downGroups, 32768)
+        let downQRowWords = (dw.inFeatures / 32) * 10
+        let downPipe = try pipelines.pipeline(
+          named: "linear_\(downFmt)_dp4a_id",
+          bindingCount: 4,
+          pushConstantSize: MemoryLayout<DownIDPC>.size
+        )
+        let (qaVk2, dwVk, outVk, pkVk2) = try device.lookupBuffers(
+          qActBuf, dw.buffer, out.buffer, packed)
+        try downPipe.dispatch4(
+          qaVk2, dwVk, outVk, pkVk2,
+          pushConstants: DownIDPC(
+            rows: 1,
+            outFeatures: UInt32(dw.outFeatures),
+            inFeatures: UInt32(dw.inFeatures),
+            x: 0,
+            weight: UInt32(dw.byteOffset),
+            y: UInt32(out.byteOffset / 4),
+            width: UInt32(downWidth),
+            stride: UInt32(routedDown.stride),
+            inputStride: UInt32(downQRowWords)
+          ),
+          groupCountX: UInt32(downWidth),
+          groupCountY: UInt32((downGroups + downWidth - 1) / downWidth),
+          groupCountZ: UInt32(topK),
+          writeBindingMask: (1 << 2)
+        )
+
+        // Wave 5（バリア 4: accumView へ Top-K 重み付き加算）
+        try moeReduceWeightedDevice(
+          accum: accumView, expertOutputs: out, topkPacked: packed, topK: topK)
+        return accumView
+      } catch {
+        release(accumView.buffer)
+        throw error
+      }
     }
   }
 #endif

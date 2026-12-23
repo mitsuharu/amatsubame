@@ -274,6 +274,22 @@ public protocol ComputeBackend: Sendable {
   func argmaxRows(logits: TensorView) throws -> [Int]
 }
 
+// 連続層マルチ GPU で、前段 GPU の実行完了を待つ間に次段 GPU のコマンドバッファを先行記録するための
+// 非同期ダウンロード＋遅延ステージングアップロード拡張プロトコル。
+public protocol AsyncStageHandoffBackend: ComputeBackend {
+  func beginAsyncStageDownload(from view: TensorView) throws -> (any Sendable)?
+  func recordDeferredStageUpload(
+    to view: TensorView,
+    fillStaging: @escaping @Sendable (UnsafeMutableRawBufferPointer) throws -> Void
+  ) throws -> Bool
+  func finishAsyncStageDownload(
+    _ token: any Sendable,
+    into dest: UnsafeMutableRawBufferPointer
+  ) throws
+  func cancelAsyncStageDownload(_ token: any Sendable)
+  func clearPendingDeferredUpload()
+}
+
 extension ComputeBackend {
   public func readProfileCounters() -> BackendProfileCounters { .init() }
   public func consumeGPUTimingSummary() -> [(name: String, calls: UInt64, ms: Double)] { [] }

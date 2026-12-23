@@ -51,9 +51,39 @@ public protocol IndirectMoEBackend: ComputeBackend {
     topK: Int, output: TensorView) throws
   func moeReduceWeightedDevice(
     accum: TensorView, expertOutputs: TensorView, topkPacked: DeviceBuffer, topK: Int) throws
+  // Decode（seqLen == 1）向け 5 ウェーブ並列 MoE 実行（Shared Expert と Routed Expert をオーバーラップし、
+  // gate_up 直接 Q8_1 出力＋既存高並列 dp4a_id down 射影でバリア数を 8 → 4 へ半減する）。非対応時は nil。
+  func forwardIndirectMoEDecode(
+    hiddenStates: TensorView,
+    routerGate: MatrixWeightView,
+    sharedGateProj: MatrixWeightView,
+    sharedUpProj: MatrixWeightView,
+    sharedDownProj: MatrixWeightView,
+    sharedExpertGate: MatrixWeightView,
+    routedGate: ExpertMatrix,
+    routedUp: ExpertMatrix,
+    routedDown: ExpertMatrix,
+    topK: Int,
+    normalizeWeights: Bool
+  ) throws -> TensorView?
 }
 
 extension IndirectMoEBackend {
+  public func forwardIndirectMoEDecode(
+    hiddenStates: TensorView,
+    routerGate: MatrixWeightView,
+    sharedGateProj: MatrixWeightView,
+    sharedUpProj: MatrixWeightView,
+    sharedDownProj: MatrixWeightView,
+    sharedExpertGate: MatrixWeightView,
+    routedGate: ExpertMatrix,
+    routedUp: ExpertMatrix,
+    routedDown: ExpertMatrix,
+    topK: Int,
+    normalizeWeights: Bool
+  ) throws -> TensorView? {
+    nil
+  }
   public func linearIndirectGateUpSiLU(
     input: TensorView, gate: ExpertMatrix, up: ExpertMatrix, topkPacked: DeviceBuffer,
     topK: Int, output: TensorView

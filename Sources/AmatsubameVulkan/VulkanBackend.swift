@@ -17,6 +17,50 @@ import Foundation
       device.consumeGPUTimingSummary()
     }
   }
+
+  extension VulkanBackend: AsyncStageHandoffBackend {
+    public func beginAsyncStageDownload(from view: TensorView) throws -> (any Sendable)? {
+      guard view.dtype == .float32 else { return nil }
+      return try device.beginAsyncDownload(
+        from: view.buffer,
+        offset: view.byteOffset,
+        byteCount: view.shape.elementCount * 4
+      )
+    }
+
+    public func recordDeferredStageUpload(
+      to view: TensorView,
+      fillStaging: @escaping @Sendable (UnsafeMutableRawBufferPointer) throws -> Void
+    ) throws -> Bool {
+      guard view.dtype == .float32 else { return false }
+      return try device.recordDeferredUpload(
+        to: view.buffer,
+        offset: view.byteOffset,
+        byteCount: view.shape.elementCount * 4,
+        fill: fillStaging
+      )
+    }
+
+    public func finishAsyncStageDownload(
+      _ token: any Sendable,
+      into dest: UnsafeMutableRawBufferPointer
+    ) throws {
+      guard let state = token as? VulkanDevice.AsyncDownloadState else {
+        throw VulkanError.invalidDispatch(reason: "Invalid async stage download token.")
+      }
+      try device.finishAsyncDownload(state, into: dest)
+    }
+
+    public func cancelAsyncStageDownload(_ token: any Sendable) {
+      if let state = token as? VulkanDevice.AsyncDownloadState {
+        device.cancelAsyncDownload(state)
+      }
+    }
+
+    public func clearPendingDeferredUpload() {
+      device.clearPendingDeferredUpload()
+    }
+  }
   import CVulkan
 
   // GLSL Compute Shader（SPIR-V 1.5 / Vulkan 1.2）で ComputeBackend 全プリミティブを実行するバックエンド。

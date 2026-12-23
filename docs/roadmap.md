@@ -195,15 +195,16 @@ RTX 5060 Ti 16 GB × 2、Qwen4-35B-A3B-UD-Q4_K_M、FP32 KV。Unsloth Desktop 同
 | PR #66 | 431.17 tok/s (148.44 ms) / `seq=256`: 514.65 tok/s | 59.80 tok/s (peak 60.00) | — | 2 waits (1 + 1) | `VK_KHR_cooperative_matrix` 64×64×32 Q8_0/BF16 Prefill GEMM + SM 占有率ゲート（`docs/learn/42`） |
 | PR #67 | 438.94 tok/s (`f16`: 443.78) / `seq=256`: 535.39 tok/s (peak 538.25) | 65.69 tok/s (`f16` peak: 65.99 tok/s) | 15.15–15.22 ms/tok | 2 waits (1 + 1) | Subgroup レジスタ常駐 Flash GQA（3.3×）・GPU FP16 KV キャッシュ（KV VRAM 半減）・FIFO プール＆MoE 4 独立射影並列化（`docs/learn/43`） |
 | PR #70 | **481.54 tok/s (`f16` peak: 487.18) / `seq=256`: 753.20 tok/s (peak 757.27)** | 64.00–65.29 tok/s / Spec (`draft=3`): 77.63 tok/s (peak 77.74) | 12.86 ms/tok (Spec) / 15.32 ms/tok | 2 waits (1 + 1) | `VK_KHR_cooperative_matrix` 16×64×32 グループ化 MoE K-Quant Prefill（`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`・二重 `sB` 融合・レジスタ LUT）・Blackwell Transfer→Compute バリア修正（`docs/learn/44`） |
-| **PR #71（現在 `main`）** | 385.33 tok/s / `seq=256`: 562.86 tok/s *(GPU 1 1522 MHz 制約下)* | **57.70 tok/s** *(同条件 PR #70 `50.96` 比 **+13.2% / -2.29 ms/tok**)* / **Spec (`draft=3`): 87.85 tok/s** | **11.38 ms/tok (Spec) / GPU 0 `6.65 → 5.78 ms` (-13.1%)** | **2 waits (1 + 1)** | 融合 HC `Up+SigmoidMulMean`・`vec4` & 2-col/warp `Q8_0`・2 段並列 GPU `argmaxRows`＋`forwardLastTokenGreedy`（`970 KB → 4 B`）・ゼロ確保 push-descriptor 記録（`docs/learn/45`） |
+| PR #71 | 385.33 tok/s / `seq=256`: 562.86 tok/s *(GPU 1 1522 MHz 制約下)* | 57.70 tok/s *(同条件 PR #70 `50.96` 比 +13.2%)* / **Spec (`draft=3`): 87.85 tok/s** | 11.38 ms/tok (Spec) / GPU 0 `6.65 → 5.78 ms` (-13.1%) | 2 waits (1 + 1) | 融合 HC `Up+SigmoidMulMean`・`vec4` & 2-col/warp `Q8_0`・2 段並列 GPU `argmaxRows`＋`forwardLastTokenGreedy`（`970 KB → 4 B`）・ゼロ確保 push-descriptor 記録（`docs/learn/45`） |
+| **PR #72（現在 `main`）** | 382.58 tok/s / `seq=256`: 599.72 tok/s *(GPU 1 1522 MHz 制約下)* | **60.04 tok/s** (avg **`59.72`**；同条件 PR #71 比 **+4.7% avg**、PR #70 比 **+17.8% / -2.96 ms/tok**) / Spec: `81.58 tok/s` | **16.66 ms/tok / GPU 0 `5.67–5.70 ms`・GPU 1 `8.78 ms` (`gpu=0 waitMs 2.40–2.53 ms`)** | **2 waits (1 + 1)・GPU 1 `submits=1`** | MoE 直接 `Q8_1` 出力 `gate_up_q81_dp4a`（16 ワープ × 2 列・40 回 `quantize_q8_1` 撤廃）・5 ウェーブ並列 Decode MoE（160 バリア削減）・`AsyncStageHandoffBackend`（GPU 0 実行中 GPU 1 先行記録）・`IQ4_XS` レジスタ LUT（`docs/learn/46`） |
 
-**次期 Vulkan 高速化ロードマップ（PR #71 時点の実測ボトルネック起点・ROI 順）**
+**次期 Vulkan 高速化ロードマップ（PR #72 時点の実測ボトルネック起点・ROI 順）**
 
-> PR #71 で Decode 特化の融合 HC `Up+SigmoidMulMean`、`vec4` 128-bit & 2-col/warp `Q8_0`、2 段並列 GPU `argmaxRows`＋`forwardLastTokenGreedy`、ゼロ確保 push-descriptor ホスト記録を実装し、2× RTX 5060 Ti で同一条件 A/B **`+13.2%`（`-2.29 ms/tok`）**、GPU 0 合計 **`6.65 → 5.78 ms`（-13.1%）**、MTP 投機 Decode **`87.85 tok/s`（`11.38 ms/tok`、`llama.cpp` CUDA 単発の 93.1%）** へ到達しました。残る主要ボトルネックに対する次期候補を以下に整理します。
+> PR #72 で MoE 直接 `Q8_1` 出力（16 ワープ × 2 列/ワープ）、5 ウェーブ並列 Decode MoE（160 バリア削減）、ゼロスレッド次段 GPU コマンド先行記録（`AsyncStageHandoffBackend`）を実装し、2× RTX 5060 Ti で同一条件 A/B **`57.70 → 60.04 tok/s`（平均 `57.05 → 59.72 tok/s`、PR #70 比 `+17.8% / -2.96 ms/tok`）**、GPU 0 合計 **`5.67–5.70 ms`**、GPU 1 クリーンステップ **`8.78 ms`**（`submits=1`）へ到達しました。残る主要ボトルネックに対する次期候補を以下に整理します。
 
-| 順序 | 次期 PR 候補 | 対象・ボトルネック根拠（2× RTX 5060 Ti PR #71 実測） | 目標効果 | 推奨モデル |
+| 順序 | 次期 PR 候補 | 対象・ボトルネック根拠（2× RTX 5060 Ti PR #72 実測） | 目標効果 | 推奨モデル |
 | --- | --- | --- | --- | --- |
-| **1** | **Decode MoE `gate_up_id` 直接 Q8_1 出力 & GPU 0 実行中の GPU 1 並列先行記録** | Decode GPU 0 内の MoE 間接 GEMV（`1.52 ms`）で `gate_up_id → down_id` 間に 40 回の `quantize_q8_1` ディスパッチ＋バリアが発生。また GPU 0 の完了待ち中に GPU 1 コマンドバッファを先行記録すればホスト記録オーバーラップをさらに拡大可能 | 通常 Decode 追加 `-1.0〜1.5 ms/tok` | **Neon** |
+| **1** | **Decode 非 MoE 融合（`Q8_0` 2-col/vec4 拡大 & `RMSNorm + Linear` / `HC Inject` 融合）** | GPU 0 合計 `5.67 ms` のうち非 MoE の `hc_up`（`1.04 ms`）+ `linear_q8_0_vec1_vec4`（`0.90 ms`）+ `rmsnorm`（`0.30 ms`）+ `elementwise`（`0.12 ms`）が計 `2.36 ms`（41%）を占める。`[260×8192]` の `vec4`/2-col チューニングと `RMSNorm` 融合・`hc_stream_inject` 融合でバリアとメモリアクセスを削減 | 通常 Decode 追加 `-0.6〜1.0 ms/tok` | **Neon** |
 | **2** | **CoopMat 32×64×32 化 & Split-K FlashDecoding（超長文 `seq >= 4096`）** | `seq=256` の MoE CoopMat（`186.7 ms`）のうち `Q4_K`/`IQ4_XS` Gate+Up は 16 行タイルの上限でまだ 2 タイル分割が発生。人気 Expert の 32 行タイル化と、超長文 Decode Attention 向け Split-K 並列リダクションを追加 | `seq=256+` Prefill **753 → 850+ tok/s** & 超長文 Decode Attention 並列化 | **Neon** |
 
 > **引き続き優先度 C / 将来検討とする項目**:
