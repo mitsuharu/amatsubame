@@ -1,6 +1,8 @@
 import AmatsubameCore
+
 import Foundation
 
+// 単一 GGUF v2/v3 ファイルのゼロコピー mmap リーダー（Qwen4-35B-A3B 限定サブセット）。
 public enum GGUFMetadataValue: Sendable, Equatable {
   case uint8(UInt8)
   case int8(Int8)
@@ -19,6 +21,19 @@ public enum GGUFMetadataValue: Sendable, Equatable {
   public var stringValue: String? {
     if case .string(let v) = self { return v }
     return nil
+  }
+
+  public var boolValue: Bool? {
+    if case .bool(let v) = self { return v }
+    return nil
+  }
+
+  public var floatValue: Float? {
+    switch self {
+    case .float32(let v): return v
+    case .float64(let v): return Float(v)
+    default: return nil
+    }
   }
 
   public var intValue: Int? {
@@ -82,8 +97,6 @@ public enum GGUFMetadataValue: Sendable, Equatable {
     return out
   }
 }
-
-// 単一 GGUF v2/v3 ファイルのゼロコピー mmap リーダー（Qwen4-35B-A3B 限定サブセット）。
 public final class GGUFFile: Sendable {
   public static let magic: [UInt8] = [0x47, 0x47, 0x55, 0x46]  // "GGUF"
   public static let defaultAlignment = 32
