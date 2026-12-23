@@ -18,6 +18,7 @@ public struct StoredChatMessage: Sendable, Codable, Equatable {
   public var role: String
   public var content: String
   public var reasoningContent: String?
+  public var reasoningDurationSec: Double?
   public var images: [String]?
   public var createdAt: Int
 
@@ -25,6 +26,7 @@ public struct StoredChatMessage: Sendable, Codable, Equatable {
     case role
     case content
     case reasoningContent = "reasoning_content"
+    case reasoningDurationSec = "reasoning_duration_sec"
     case images
     case createdAt = "created_at"
   }
@@ -33,12 +35,14 @@ public struct StoredChatMessage: Sendable, Codable, Equatable {
     role: String,
     content: String,
     reasoningContent: String? = nil,
+    reasoningDurationSec: Double? = nil,
     images: [String]? = nil,
     createdAt: Int = Int(Date().timeIntervalSince1970)
   ) {
     self.role = role
     self.content = content
     self.reasoningContent = reasoningContent
+    self.reasoningDurationSec = reasoningDurationSec
     self.images = (images?.isEmpty == false) ? images : nil
     self.createdAt = createdAt
   }
@@ -48,6 +52,7 @@ public struct StoredChatMessage: Sendable, Codable, Equatable {
     self.role = try c.decode(String.self, forKey: .role)
     self.content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
     self.reasoningContent = try c.decodeIfPresent(String.self, forKey: .reasoningContent)
+    self.reasoningDurationSec = try c.decodeIfPresent(Double.self, forKey: .reasoningDurationSec)
     let rawImages = try c.decodeIfPresent([String].self, forKey: .images)
     self.images = (rawImages?.isEmpty == false) ? rawImages : nil
     self.createdAt =
@@ -61,6 +66,7 @@ public struct ChatSessionRecord: Sendable, Codable, Equatable {
   public var modelId: String?
   public var systemPrompt: String
   public var reasoningEffort: String
+  public var pinned: Bool
   public var messages: [StoredChatMessage]
   public var createdAt: Int
   public var updatedAt: Int
@@ -71,6 +77,7 @@ public struct ChatSessionRecord: Sendable, Codable, Equatable {
     case modelId = "model_id"
     case systemPrompt = "system_prompt"
     case reasoningEffort = "reasoning_effort"
+    case pinned
     case messages
     case createdAt = "created_at"
     case updatedAt = "updated_at"
@@ -82,6 +89,7 @@ public struct ChatSessionRecord: Sendable, Codable, Equatable {
     modelId: String? = nil,
     systemPrompt: String = "",
     reasoningEffort: String = "high",
+    pinned: Bool = false,
     messages: [StoredChatMessage] = [],
     createdAt: Int = Int(Date().timeIntervalSince1970),
     updatedAt: Int = Int(Date().timeIntervalSince1970)
@@ -91,6 +99,7 @@ public struct ChatSessionRecord: Sendable, Codable, Equatable {
     self.modelId = modelId
     self.systemPrompt = systemPrompt
     self.reasoningEffort = reasoningEffort
+    self.pinned = pinned
     self.messages = messages
     self.createdAt = createdAt
     self.updatedAt = updatedAt
@@ -105,6 +114,7 @@ public struct ChatSessionRecord: Sendable, Codable, Equatable {
     self.modelId = try c.decodeIfPresent(String.self, forKey: .modelId)
     self.systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? ""
     self.reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort) ?? "high"
+    self.pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
     self.messages = try c.decodeIfPresent([StoredChatMessage].self, forKey: .messages) ?? []
     self.createdAt = try c.decodeIfPresent(Int.self, forKey: .createdAt) ?? now
     self.updatedAt = try c.decodeIfPresent(Int.self, forKey: .updatedAt) ?? now
@@ -115,6 +125,7 @@ public struct ChatSessionSummary: Sendable, Codable, Equatable {
   public let id: String
   public let title: String
   public let modelId: String?
+  public let pinned: Bool
   public let messageCount: Int
   public let preview: String
   public let createdAt: Int
@@ -124,6 +135,7 @@ public struct ChatSessionSummary: Sendable, Codable, Equatable {
     case id
     case title
     case modelId = "model_id"
+    case pinned
     case messageCount = "message_count"
     case preview
     case createdAt = "created_at"
@@ -134,6 +146,7 @@ public struct ChatSessionSummary: Sendable, Codable, Equatable {
     self.id = record.id
     self.title = record.title
     self.modelId = record.modelId
+    self.pinned = record.pinned
     self.messageCount = record.messages.count
     let lastText =
       record.messages.last(where: {
@@ -230,6 +243,9 @@ public final class ChatSessionStore: @unchecked Sendable {
       summaries.append(ChatSessionSummary(from: record))
     }
     return summaries.sorted { lhs, rhs in
+      if lhs.pinned != rhs.pinned {
+        return lhs.pinned
+      }
       if lhs.updatedAt != rhs.updatedAt {
         return lhs.updatedAt > rhs.updatedAt
       }
@@ -260,10 +276,12 @@ public final class ChatSessionStore: @unchecked Sendable {
 
     let now = Int(Date().timeIntervalSince1970)
     var existingCreatedAt: Int? = nil
+    var existingPinned = false
     if let oldData = try? Data(contentsOf: url),
       let oldRecord = try? JSONDecoder().decode(ChatSessionRecord.self, from: oldData)
     {
       existingCreatedAt = oldRecord.createdAt
+      existingPinned = oldRecord.pinned
     }
 
     let trimmedTitle = input.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -276,6 +294,7 @@ public final class ChatSessionStore: @unchecked Sendable {
       modelId: input.modelId,
       systemPrompt: input.systemPrompt,
       reasoningEffort: input.reasoningEffort,
+      pinned: input.pinned || existingPinned,
       messages: input.messages,
       createdAt: existingCreatedAt ?? (input.createdAt > 0 ? input.createdAt : now),
       updatedAt: now
@@ -289,11 +308,9 @@ public final class ChatSessionStore: @unchecked Sendable {
     return normalized
   }
 
-  public func rename(id: String, title: String) throws -> ChatSessionRecord? {
-    let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else {
-      throw ChatSessionError.invalidTitle
-    }
+  public func updateMetadata(id: String, title: String? = nil, pinned: Bool? = nil) throws
+    -> ChatSessionRecord?
+  {
     let url = try fileURL(for: id)
 
     lock.lock()
@@ -303,13 +320,26 @@ public final class ChatSessionStore: @unchecked Sendable {
     }
     let data = try Data(contentsOf: url)
     var record = try JSONDecoder().decode(ChatSessionRecord.self, from: data)
-    record.title = trimmed
-    record.updatedAt = Int(Date().timeIntervalSince1970)
+    if let title {
+      let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else {
+        throw ChatSessionError.invalidTitle
+      }
+      record.title = trimmed
+      record.updatedAt = Int(Date().timeIntervalSince1970)
+    }
+    if let pinned {
+      record.pinned = pinned
+    }
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     let encoded = try encoder.encode(record)
     try encoded.write(to: url, options: .atomic)
     return record
+  }
+
+  public func rename(id: String, title: String) throws -> ChatSessionRecord? {
+    try updateMetadata(id: id, title: title, pinned: nil)
   }
 
   public func delete(id: String) throws -> Bool {

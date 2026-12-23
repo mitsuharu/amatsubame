@@ -209,8 +209,9 @@ private struct RunUpdateRequest: Decodable {
   }
 }
 
-private struct RenameSessionRequest: Decodable {
-  let title: String
+private struct UpdateSessionMetadataRequest: Decodable {
+  let title: String?
+  let pinned: Bool?
 }
 
 private struct DeleteSessionResponse: Encodable {
@@ -1029,13 +1030,21 @@ public struct OpenAIRouter: Sendable {
 
     case "PUT":
       do {
-        // フル保存（messages を含む場合）またはタイトル変更（{"title": "..."} のみ）の双方を受理する。
+        // フル保存（messages を含む場合）またはメタデータ部分更新（title / pinned）の双方を受理する。
         if let rawObj = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
           rawObj["messages"] == nil,
-          rawObj["title"] != nil
+          rawObj["title"] != nil || rawObj["pinned"] != nil
         {
-          let renameReq = try JSONDecoder().decode(RenameSessionRequest.self, from: request.body)
-          guard let updated = try sessionStore.rename(id: sessionId, title: renameReq.title) else {
+          let patchReq = try JSONDecoder().decode(
+            UpdateSessionMetadataRequest.self, from: request.body
+          )
+          guard
+            let updated = try sessionStore.updateMetadata(
+              id: sessionId,
+              title: patchReq.title,
+              pinned: patchReq.pinned
+            )
+          else {
             _ = writeChunk(
               errorResponse(
                 statusCode: 404,
