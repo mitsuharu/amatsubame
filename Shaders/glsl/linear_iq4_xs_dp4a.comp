@@ -42,15 +42,13 @@ shared float sReduce[4][32];
 shared float sReduceUp[4][32];
 #endif
 
-// IQ4_NL LUT 16 要素（-127..+113）の 2 の補数 uint8 表現を 4 個の uint32 定数へパックする。
+// IQ4_NL LUT 16 要素（-127..+113）の 2 の補数 uint8 表現をレジスタ定数分岐で返す（ローカルメモリスピル回避）。
 uint lutU8(uint idx) {
-  const uint PACKED[4] = uint[4](
-    0xBFAD9881u, // -127, -104, -83, -65
-    0xF6EADDCFu, // -49, -35, -22, -10
-    0x26190D01u, // 1, 13, 25, 38
-    0x71594535u  // 53, 69, 89, 113
-  );
-  return (PACKED[idx >> 2u] >> ((idx & 3u) * 8u)) & 0xFFu;
+  uint grp = idx >> 2u;
+  uint word = (grp == 0u) ? 0xBFAD9881u
+            : ((grp == 1u) ? 0xF6EADDCFu
+            : ((grp == 2u) ? 0x26190D01u : 0x71594535u));
+  return (word >> ((idx & 3u) * 8u)) & 0xFFu;
 }
 
 void unpackIQ4Word(uint qWord, out int qLo, out int qHi) {

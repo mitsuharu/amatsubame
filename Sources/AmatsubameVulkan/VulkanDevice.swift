@@ -190,6 +190,23 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     private var uploadStagingPtr: UnsafeMutableRawPointer?
     private var uploadStagingCapacity: Int = 0
     private var uploadStagingCursor: Int = 0
+    // 次段 GPU 先行コマンド記録時に、vkQueueSubmit 直前で前段 GPU の出力をステージングへ書き込むフック。
+    private var pendingPreSubmitHook: (() throws -> Void)?
+
+    public final class AsyncDownloadState: @unchecked Sendable {
+      let submittedSlot: Int
+      let otherSlot: Int
+      let byteCount: Int
+      let transferStart: Double
+      var completed: Bool = false
+
+      init(submittedSlot: Int, otherSlot: Int, byteCount: Int, transferStart: Double) {
+        self.submittedSlot = submittedSlot
+        self.otherSlot = otherSlot
+        self.byteCount = byteCount
+        self.transferStart = transferStart
+      }
+    }
 
     private var downloadStagingBuffer: VkBuffer?
     private var downloadStagingMemory: VkDeviceMemory?
@@ -923,6 +940,169 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       }
     }
 
+    // 記録済みバッチの末尾へ download コピーを追加して非ブロッキング投入し、
+    // 呼び出し側が次段 GPU のコマンド記録を並列実行した後に finishAsyncDownload で完了待ちできるようにする。
+    public func beginAsyncDownload(
+      from buffer: DeviceBuffer,
+      offset: Int,
+      byteCount: Int
+    ) throws -> AsyncDownloadState? {
+      let alloc = try lookupAllocation(for: buffer)
+      let (end, overflow) = offset.addingReportingOverflow(byteCount)
+      guard offset >= 0, !overflow, end <= alloc.logicalByteCount else {
+        throw VulkanError.outOfBoundsAccess(
+          offset: offset,
+          length: byteCount,
+          capacity: alloc.logicalByteCount
+        )
+      }
+      if byteCount == 0 || alloc.isHostVisible { return nil }
+      let transferStart = profiling ? BackendProfileCounters.seconds : 0
+
+      queueLock.lock()
+      defer { queueLock.unlock() }
+      try ensureDownloadStagingLocked(minCapacity: byteCount)
+      guard let dstBuf = downloadStagingBuffer else {
+        return nil
+      }
+      try ensureBatchOpenLocked()
+      let srcKey = UInt(bitPattern: alloc.buffer)
+      if dirtyWriteBuffers.contains(srcKey) {
+        insertFullPipelineBarrier(cmd: batchCommandBuffer, includeTransfer: true)
+        dirtyReadBuffers.removeAll(keepingCapacity: true)
+        dirtyWriteBuffers.removeAll(keepingCapacity: true)
+        hasPendingTransferWrite = false
+      }
+      var region = VkBufferCopy(
+        srcOffset: VkDeviceSize(offset),
+        dstOffset: 0,
+        size: VkDeviceSize(byteCount)
+      )
+      vkCmdCopyBuffer(batchCommandBuffer, alloc.buffer, dstBuf, 1, &region)
+      batchCommandCount += 1
+      let submittedSlot = activeBatchSlot
+      try submitActiveBatchNonBlockingLocked()
+      activeBatchSlot = 1 - activeBatchSlot
+      slotEpochs[activeBatchSlot] &+= 1
+      return AsyncDownloadState(
+        submittedSlot: submittedSlot,
+        otherSlot: 1 - submittedSlot,
+        byteCount: byteCount,
+        transferStart: transferStart
+      )
+    }
+
+    public func finishAsyncDownload(
+      _ state: AsyncDownloadState,
+      into dest: UnsafeMutableRawBufferPointer
+    ) throws {
+      queueLock.lock()
+      defer { queueLock.unlock() }
+      guard !state.completed else { return }
+      state.completed = true
+      if slotInFlight[state.submittedSlot] {
+        try waitSlotLocked(state.submittedSlot)
+      }
+      if slotInFlight[state.otherSlot] {
+        try waitSlotLocked(state.otherSlot)
+      }
+      guard let mappedPtr = downloadStagingPtr else {
+        throw VulkanError.invalidDispatch(reason: "Download staging buffer unavailable.")
+      }
+      let copyCount = min(state.byteCount, dest.count)
+      if copyCount > 0 {
+        dest.copyMemory(from: UnsafeRawBufferPointer(start: mappedPtr, count: copyCount))
+      }
+      if profiling {
+        recordTransfer(state.transferStart, download: copyCount)
+      }
+    }
+
+    public func cancelAsyncDownload(_ state: AsyncDownloadState) {
+      queueLock.lock()
+      defer { queueLock.unlock() }
+      guard !state.completed else { return }
+      state.completed = true
+      if slotInFlight[state.submittedSlot] {
+        try? waitSlotLocked(state.submittedSlot)
+      }
+      if slotInFlight[state.otherSlot] {
+        try? waitSlotLocked(state.otherSlot)
+      }
+    }
+
+    // ステージング領域を予約して vkCmdCopyBuffer のみをコマンドバッファへ先行記録し、
+    // 実際のホスト書込（fill）は vkQueueSubmit 直前まで遅延する。
+    // Vulkan 仕様の HOST_COHERENT ドメイン保証により、vkQueueSubmit 前に完了したホスト書込は
+    // 提出バッチ内の全コマンドから可視となる。
+    public func recordDeferredUpload(
+      to buffer: DeviceBuffer,
+      offset: Int,
+      byteCount: Int,
+      fill: @escaping @Sendable (UnsafeMutableRawBufferPointer) throws -> Void
+    ) throws -> Bool {
+      let alloc = try lookupAllocation(for: buffer)
+      let (end, overflow) = offset.addingReportingOverflow(byteCount)
+      guard offset >= 0, !overflow, end <= alloc.logicalByteCount else {
+        throw VulkanError.outOfBoundsAccess(
+          offset: offset,
+          length: byteCount,
+          capacity: alloc.logicalByteCount
+        )
+      }
+      guard !alloc.isHostVisible, byteCount > 0, byteCount <= 16 * 1024 * 1024 else {
+        return false
+      }
+
+      queueLock.lock()
+      defer { queueLock.unlock() }
+      guard pendingPreSubmitHook == nil else { return false }
+      if batchActive || hasAnyInFlight {
+        try flushBatchLocked()
+      }
+      try ensureUploadStagingLocked(minCapacity: 32 * 1024 * 1024)
+      try ensureBatchOpenLocked()
+      let slotStagingCapacity = uploadStagingCapacity / 2
+      let startOffset = activeBatchSlot * slotStagingCapacity
+      guard let dstPtr = uploadStagingPtr, let stagingBuf = uploadStagingBuffer else {
+        return false
+      }
+      let dstKey = UInt(bitPattern: alloc.buffer)
+      var region = VkBufferCopy(
+        srcOffset: VkDeviceSize(startOffset),
+        dstOffset: VkDeviceSize(offset),
+        size: VkDeviceSize(byteCount)
+      )
+      vkCmdCopyBuffer(batchCommandBuffer, stagingBuf, alloc.buffer, 1, &region)
+      if !dirtyWriteBuffers.contains(dstKey) {
+        dirtyWriteBuffers.append(dstKey)
+      }
+      hasPendingTransferWrite = true
+      slotTouchedBuffers[activeBatchSlot].insert(dstKey)
+      uploadStagingCursor = byteCount
+      batchCommandCount += 1
+
+      let stagingSlice = UnsafeMutableRawBufferPointer(
+        start: dstPtr.advanced(by: startOffset),
+        count: byteCount
+      )
+      let isProfiling = self.profiling
+      pendingPreSubmitHook = { [weak self] in
+        let start = isProfiling ? BackendProfileCounters.seconds : 0
+        try fill(stagingSlice)
+        if isProfiling {
+          self?.recordTransfer(start, upload: byteCount)
+        }
+      }
+      return true
+    }
+
+    public func clearPendingDeferredUpload() {
+      queueLock.lock()
+      pendingPreSubmitHook = nil
+      queueLock.unlock()
+    }
+
     // 2 つの DEVICE_LOCAL バッファを 1 回のコマンドバッチフラッシュ＋フェンス待ちでまとめて取得する。
     // MoE ハイブリッド実行時に Top-K 結果（64 B）と hiddenStates（8 KB）を 1 ラウンドトリップで取得するために使用する。
     public func downloadPair(
@@ -1085,6 +1265,43 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       return (a0.buffer, a1.buffer, a2.buffer, a3.buffer)
     }
 
+    internal func lookupBuffers(
+      _ b0: DeviceBuffer,
+      _ b1: DeviceBuffer,
+      _ b2: DeviceBuffer,
+      _ b3: DeviceBuffer,
+      _ b4: DeviceBuffer
+    ) throws -> (VkBuffer, VkBuffer, VkBuffer, VkBuffer, VkBuffer) {
+      guard b0.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b0.id)
+      }
+      guard b1.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b1.id)
+      }
+      guard b2.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b2.id)
+      }
+      guard b3.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b3.id)
+      }
+      guard b4.backendTag == Self.backendTag else {
+        throw VulkanError.invalidBufferHandle(id: b4.id)
+      }
+      bufferLock.lock()
+      let a0 = allocations[b0.id]
+      let a1 = allocations[b1.id]
+      let a2 = allocations[b2.id]
+      let a3 = allocations[b3.id]
+      let a4 = allocations[b4.id]
+      bufferLock.unlock()
+      guard let a0 else { throw VulkanError.invalidBufferHandle(id: b0.id) }
+      guard let a1 else { throw VulkanError.invalidBufferHandle(id: b1.id) }
+      guard let a2 else { throw VulkanError.invalidBufferHandle(id: b2.id) }
+      guard let a3 else { throw VulkanError.invalidBufferHandle(id: b3.id) }
+      guard let a4 else { throw VulkanError.invalidBufferHandle(id: b4.id) }
+      return (a0.buffer, a1.buffer, a2.buffer, a3.buffer, a4.buffer)
+    }
+
     // MARK: - バッチコマンド記録・フラッシュ（queueLock 保護）
 
     private func insertFullPipelineBarrier(cmd: VkCommandBuffer, includeTransfer: Bool = false) {
@@ -1221,7 +1438,15 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       dirtyWriteBuffers.removeAll(keepingCapacity: true)
       hasPendingTransferWrite = false
       guard endRes == VK_SUCCESS else {
+        pendingPreSubmitHook = nil
         throw VulkanError.vkCallFailed(function: "vkEndCommandBuffer", code: endRes.rawValue)
+      }
+
+      // 遅延ステージングアップロードが設定されている場合、vkQueueSubmit 直前で前段 GPU 完了待ちと
+      // HOST_COHERENT ステージング書込を完結させる。
+      if let hook = pendingPreSubmitHook {
+        pendingPreSubmitHook = nil
+        try hook()
       }
 
       var fenceOpt: VkFence? = submitFences[slot]
@@ -1251,7 +1476,9 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     public func kickPendingWork() throws {
       queueLock.lock()
       defer { queueLock.unlock() }
-      guard batchActive else { return }
+      // 遅延ステージングアップロード待ちのバッチは全コマンドを 1 バッチへまとめて記録し、
+      // 最終フラッシュ直前に前段 GPU から受け取って 1 回の vkQueueSubmit で即投入する。
+      guard batchActive, pendingPreSubmitHook == nil else { return }
       try submitActiveBatchNonBlockingLocked()
       activeBatchSlot = 1 - activeBatchSlot
       slotEpochs[activeBatchSlot] &+= 1

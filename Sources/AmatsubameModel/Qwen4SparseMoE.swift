@@ -346,6 +346,28 @@ public struct Qwen4SparseMoE: Sendable {
       )
     }
     let seqLen = hiddenStates.shape.dimensions[0]
+    let kCount = min(numExpertsPerTok, numExperts)
+
+    // Decode（seqLen == 1）かつ全 Expert 常駐時は Shared Expert と Routed Expert を 5 ウェーブ並列化し、
+    // gate_up 直接 Q8_1 出力＋4 列/ワープ down 射影で層あたりバリアを 8 → 4 へ半減する。
+    if seqLen == 1, (1...16).contains(kCount), let indirect,
+      let gpu = backend as? any IndirectMoEBackend,
+      let fastOut = try gpu.forwardIndirectMoEDecode(
+        hiddenStates: hiddenStates,
+        routerGate: routerGate,
+        sharedGateProj: sharedGateProj,
+        sharedUpProj: sharedUpProj,
+        sharedDownProj: sharedDownProj,
+        sharedExpertGate: sharedExpertGate,
+        routedGate: indirect.gate,
+        routedUp: indirect.up,
+        routedDown: indirect.down,
+        topK: kCount,
+        normalizeWeights: normTopKProb
+      )
+    {
+      return fastOut
+    }
 
     // 1. hiddenStates のみを読み込む 4 つの完全独立な線形射影（routerGate / sharedGate / sharedUp /
     //    sharedExpertGate）を連続投入することで、中間パイプラインバリアなしで GPU 並列実行させる。
@@ -381,7 +403,6 @@ public struct Qwen4SparseMoE: Sendable {
     // GPU 上で Softmax + Top-K + 射影 + 重み付き合算を完結させ、
     // Decode（seqLen == 1）・MTP 検証（seqLen = 2..4）・Prefill（seqLen >= 2）すべてで
     // 毎層の CPU Top-K 同期と 256 エキスパート個別ディスパッチ爆発を撤廃する。
-    let kCount = min(numExpertsPerTok, numExperts)
     if seqLen >= 1, (1...16).contains(kCount), let indirect,
       let gpu = backend as? any IndirectMoEBackend
     {

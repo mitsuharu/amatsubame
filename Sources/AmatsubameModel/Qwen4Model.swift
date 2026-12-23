@@ -488,17 +488,70 @@ public struct Qwen4Model: Sendable {
     }
 
     // 2. N 層デコーダループ
-    //    Decode（seqLen == 1）および MTP 検証（seqLen <= 4）では、初期化時に前計算した
-    //    ステージ前半位置で非同期 kickPendingWork() を発行し、残り層の CPU 記録と GPU 実行を重複させる。
+    //    Decode（seqLen == 1）かつマルチ GPU 連続層構成では、前段 GPU の完了待ちの間に
+    //    次段 GPU のコマンドバッファを先行記録し（AsyncStageHandoffBackend）、
+    //    次段 GPU の CPU 記録時間と起動バブルを前段 GPU 実行の裏へ完全に隠蔽する。
+    var activeAsyncHandoff:
+      (
+        src: any AsyncStageHandoffBackend,
+        dst: any AsyncStageHandoffBackend,
+        token: any Sendable
+      )? = nil
+    defer {
+      if let handoff = activeAsyncHandoff {
+        handoff.dst.clearPendingDeferredUpload()
+        handoff.src.cancelAsyncStageDownload(handoff.token)
+      }
+    }
+
     for (idx, layer) in layers.enumerated() {
       let backend = layer.backend
       if (owner as AnyObject) !== (backend as AnyObject) {
         let sXfer = profile ? BackendProfileCounters.seconds : 0.0
-        let next = try backend.uploadFloat32(
-          owner.downloadFloat32(hiddenStates), shape: hiddenStates.shape)
-        owner.release(hiddenStates.buffer)
-        hiddenStates = next
-        owner = backend
+        var handedOffAsync = false
+        if seqLen == 1,
+          activeAsyncHandoff == nil,
+          let srcAsync = owner as? any AsyncStageHandoffBackend,
+          let dstAsync = backend as? any AsyncStageHandoffBackend,
+          let token = try srcAsync.beginAsyncStageDownload(from: hiddenStates)
+        {
+          let next = try backend.allocateTensor(shape: hiddenStates.shape)
+          let recorded: Bool
+          do {
+            recorded = try dstAsync.recordDeferredStageUpload(to: next) { dstPtr in
+              try srcAsync.finishAsyncStageDownload(token, into: dstPtr)
+            }
+          } catch {
+            backend.release(next.buffer)
+            srcAsync.cancelAsyncStageDownload(token)
+            throw error
+          }
+          if recorded {
+            owner.release(hiddenStates.buffer)
+            hiddenStates = next
+            owner = backend
+            activeAsyncHandoff = (srcAsync, dstAsync, token)
+            handedOffAsync = true
+          } else {
+            backend.release(next.buffer)
+            var tmp = [Float](repeating: 0, count: hiddenStates.shape.elementCount)
+            try tmp.withUnsafeMutableBytes { raw in
+              try srcAsync.finishAsyncStageDownload(token, into: raw)
+            }
+            let syncNext = try backend.uploadFloat32(tmp, shape: hiddenStates.shape)
+            owner.release(hiddenStates.buffer)
+            hiddenStates = syncNext
+            owner = backend
+            handedOffAsync = true
+          }
+        }
+        if !handedOffAsync {
+          let next = try backend.uploadFloat32(
+            owner.downloadFloat32(hiddenStates), shape: hiddenStates.shape)
+          owner.release(hiddenStates.buffer)
+          hiddenStates = next
+          owner = backend
+        }
         if profile { tXfer += (BackendProfileCounters.seconds - sXfer) * 1000.0 }
       }
       if let ple = layer.ple {
