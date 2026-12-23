@@ -349,7 +349,7 @@ public struct Qwen4SparseMoE: Sendable {
     let kCount = min(numExpertsPerTok, numExperts)
 
     // Decode（seqLen == 1）かつ全 Expert 常駐時は Shared Expert と Routed Expert を 5 ウェーブ並列化し、
-    // gate_up 直接 Q8_1 出力＋4 列/ワープ down 射影で層あたりバリアを 8 → 4 へ半減する。
+    // gate_up 直接 Q8_1 出力＋既存高並列 dp4a_id down 射影で層あたりバリアを 8 → 4 へ半減する。
     if seqLen == 1, (1...16).contains(kCount), let indirect,
       let gpu = backend as? any IndirectMoEBackend,
       let fastOut = try gpu.forwardIndirectMoEDecode(

@@ -52,7 +52,7 @@ public protocol IndirectMoEBackend: ComputeBackend {
   func moeReduceWeightedDevice(
     accum: TensorView, expertOutputs: TensorView, topkPacked: DeviceBuffer, topK: Int) throws
   // Decode（seqLen == 1）向け 5 ウェーブ並列 MoE 実行（Shared Expert と Routed Expert をオーバーラップし、
-  // gate_up 直接 Q8_1 出力＋4 列/ワープ down 射影でバリア数を 8 → 4 へ半減する）。非対応時は nil。
+  // gate_up 直接 Q8_1 出力＋既存高並列 dp4a_id down 射影でバリア数を 8 → 4 へ半減する）。非対応時は nil。
   func forwardIndirectMoEDecode(
     hiddenStates: TensorView,
     routerGate: MatrixWeightView,

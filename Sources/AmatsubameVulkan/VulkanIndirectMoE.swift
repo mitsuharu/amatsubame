@@ -561,7 +561,7 @@ import AmatsubameCore
       }
     }
 
-    // Decode（seqLen == 1）向け直接 Q8_1 中間接続（gate_up_q81_dp4a -> down_q81_dp4a）。
+    // Decode（seqLen == 1）向け直接 Q8_1 中間接続（gate_up_q81_dp4a -> dp4a_id）。
     // 中間 FP32 act バッファと quantize_q8_1 ディスパッチ・バリアを完全に省く。
     public func linearIndirectGateUpDownQ81Decode(
       input: TensorView,

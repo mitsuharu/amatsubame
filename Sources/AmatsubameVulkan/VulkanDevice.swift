@@ -979,6 +979,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         size: VkDeviceSize(byteCount)
       )
       vkCmdCopyBuffer(batchCommandBuffer, alloc.buffer, dstBuf, 1, &region)
+      slotTouchedBuffers[activeBatchSlot].insert(srcKey)
       batchCommandCount += 1
       let submittedSlot = activeBatchSlot
       try submitActiveBatchNonBlockingLocked()
