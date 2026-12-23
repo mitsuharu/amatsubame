@@ -1205,4 +1205,123 @@ struct OpenAIServerTests {
     #expect(transport.lastRunChannel == .stable)
     #expect(transport.lastRunTargetRef == "v0.2.0")
   }
+
+  @Test(
+    "Qwen4ChatEngine reuses prompt prefix across turns, reports cached_tokens, and stays thread-safe"
+  )
+  func testPromptPrefixCachingInChatEngineAndMetrics() async throws {
+    let fixtureDir = tinyQwen4FixtureDir()
+    let configData = try Data(contentsOf: fixtureDir.appendingPathComponent("config.json"))
+    let config = try Qwen4Config.decode(from: configData)
+    let store = try SafetensorsWeightStore(
+      url: fixtureDir.appendingPathComponent("model.safetensors")
+    )
+    let cachedModel = try Qwen4Model(config: config, from: store, backend: CPUBackend())
+    let coldModel = try Qwen4Model(config: config, from: store, backend: CPUBackend())
+
+    let cachedEngine = Qwen4ChatEngine(
+      modelId: "tiny-qwen4",
+      model: cachedModel,
+      tokenizer: nil,
+      promptCacheConfig: Qwen4PromptCacheConfig(
+        enabled: true,
+        maxCheckpoints: 4,
+        checkpointStride: 0,
+        minCheckpointTokens: 4
+      )
+    )
+    let coldEngine = Qwen4ChatEngine(
+      modelId: "tiny-qwen4",
+      model: coldModel,
+      tokenizer: nil,
+      promptCacheConfig: Qwen4PromptCacheConfig(enabled: false)
+    )
+    let router = OpenAIRouter(engine: cachedEngine)
+
+    func postChat(_ req: ChatCompletionRequest) throws -> ChatCompletionResponse {
+      let body = try JSONEncoder().encode(req)
+      var collected = Data()
+      router.handle(
+        request: HTTPRequest(method: "POST", path: "/v1/chat/completions", body: body)
+      ) { chunk in
+        collected.append(chunk)
+        return true
+      }
+      let (head, respBody) = try #require(splitHTTPResponse(collected))
+      #expect(head.contains("200 OK"))
+      return try JSONDecoder().decode(ChatCompletionResponse.self, from: respBody)
+    }
+
+    let systemMsg = OpenAIChatMessage(
+      role: "system",
+      content: "You are a deterministic coding assistant with tools."
+    )
+    let req1 = ChatCompletionRequest(
+      model: "tiny-qwen4",
+      messages: [systemMsg, OpenAIChatMessage(role: "user", content: "First question")],
+      temperature: 0.0,
+      maxTokens: 4,
+      stream: false
+    )
+    let resp1 = try postChat(req1)
+    let cold1 = try coldEngine.streamChatCompletion(request: req1) { _ in true }
+    #expect(resp1.choices.first?.message.content == cold1.fullContent)
+    #expect(resp1.usage.promptTokensDetails?.cachedTokens == 0)
+
+    // Turn 2: 同一 system プロンプトで別質問（systemBoundary チェックポイントヒット）
+    let req2 = ChatCompletionRequest(
+      model: "tiny-qwen4",
+      messages: [systemMsg, OpenAIChatMessage(role: "user", content: "Second question here")],
+      temperature: 0.0,
+      maxTokens: 4,
+      stream: false
+    )
+    let resp2 = try postChat(req2)
+    let cold2 = try coldEngine.streamChatCompletion(request: req2) { _ in true }
+    #expect(resp2.choices.first?.message.content == cold2.fullContent)
+    #expect((resp2.usage.promptTokensDetails?.cachedTokens ?? 0) == systemMsg.content.utf8.count)
+
+    // Turn 3: 完全同一リクエストの再試行（preGenerationBoundary ヒット）
+    let resp3 = try postChat(req2)
+    #expect(resp3.choices.first?.message.content == cold2.fullContent)
+    #expect((resp3.usage.promptTokensDetails?.cachedTokens ?? 0) == resp2.usage.promptTokens - 1)
+
+    // GET /api/metrics に prompt_cache 統計と recent_requests[].cached_prompt_tokens が反映されること
+    var metricsRaw = Data()
+    router.handle(request: HTTPRequest(method: "GET", path: "/api/metrics")) { chunk in
+      metricsRaw.append(chunk)
+      return true
+    }
+    let (_, metricsBody) = try #require(splitHTTPResponse(metricsRaw))
+    let snapshot = try JSONDecoder().decode(ServerMetricsSnapshot.self, from: metricsBody)
+    let pc = try #require(snapshot.promptCache)
+    #expect(pc.hits == 2)
+    #expect(pc.misses == 1)
+    #expect(pc.totalReusedTokens > 0)
+    #expect(snapshot.recentRequests.first?.cachedPromptTokens == resp2.usage.promptTokens - 1)
+
+    // 並行リクエスト下でもキャッシュ競合・出力破損が起きないこと
+    let results = try await withThrowingTaskGroup(of: String.self) { group in
+      for idx in 0..<4 {
+        let r = (idx % 2 == 0) ? req1 : req2
+        group.addTask {
+          let sum = try cachedEngine.streamChatCompletion(request: r) { _ in true }
+          return "\(idx % 2):\(sum.fullContent)"
+        }
+      }
+      var collected: [String] = []
+      for try await item in group {
+        collected.append(item)
+      }
+      return collected
+    }
+    #expect(results.count == 4)
+    for item in results {
+      if item.hasPrefix("0:") {
+        #expect(item == "0:\(cold1.fullContent)")
+      } else {
+        #expect(item == "1:\(cold2.fullContent)")
+      }
+    }
+  }
 }

@@ -527,7 +527,10 @@ public struct Qwen4Model: Sendable {
         }
         let sXfer = profile ? BackendProfileCounters.seconds : 0.0
         var handedOffAsync = false
+        // skipOutputHead 時は末尾の downloadFloat32/argmaxRows によるフラッシュが起きないため、
+        // defer で pendingPreSubmitHook が取り消されないよう !skipOutputHead に限定する。
         if seqLen == 1,
+          !skipOutputHead,
           activeAsyncHandoff == nil,
           let srcAsync = owner as? any AsyncStageHandoffBackend,
           let dstAsync = backend as? any AsyncStageHandoffBackend,
@@ -901,6 +904,94 @@ public struct Qwen4Model: Sendable {
       finalHyperHidden: capturedHyper,
       finalHyperHiddenView: capturedHyperView,
       stepSnapshots: snapshots
+    )
+  }
+
+  public struct PrefillSuffixOutput: Sendable {
+    public let lastTokenLogits: [Float]
+    public let greedyTokenId: Int?
+    public let capturedCheckpoints: [(tokenCount: Int, snapshot: Qwen4StepStateSnapshot)]
+
+    public init(
+      lastTokenLogits: [Float],
+      greedyTokenId: Int?,
+      capturedCheckpoints: [(tokenCount: Int, snapshot: Qwen4StepStateSnapshot)]
+    ) {
+      self.lastTokenLogits = lastTokenLogits
+      self.greedyTokenId = greedyTokenId
+      self.capturedCheckpoints = capturedCheckpoints
+    }
+  }
+
+  // Prompt Caching 向けのチャンク分割 Prefill。
+  // 既存キャッシュ末尾から suffixTokens を 256 トークン単位で投入しつつ、
+  // 指定された絶対トークン位置で GatedDeltaNet SSM / PLE のホストスナップショットを採取する。
+  public func forwardPrefillSuffix(
+    suffixTokens: [Int],
+    cache: inout Qwen4Cache?,
+    checkpointAtAbsoluteTokenCounts: [Int] = [],
+    greedyArgmaxOnly: Bool = false,
+    prefillChunkSize: Int = Qwen4Model.defaultPrefillChunkSize
+  ) throws -> PrefillSuffixOutput {
+    guard !suffixTokens.isEmpty else {
+      throw ModelError.invalidInputShape(
+        component: "Qwen4Model.forwardPrefillSuffix",
+        expected: "non-empty suffixTokens",
+        actual: "[]"
+      )
+    }
+
+    let baseProcessed = cache?.processedTokens ?? 0
+    let totalEnd = baseProcessed + suffixTokens.count
+    let targets = Array(
+      Set(checkpointAtAbsoluteTokenCounts.filter { $0 > baseProcessed && $0 <= totalEnd })
+    ).sorted()
+
+    let chunkLimit =
+      (cache != nil && prefillChunkSize > 0) ? prefillChunkSize : suffixTokens.count
+    var offset = 0
+    var targetIdx = 0
+    var captured: [(tokenCount: Int, snapshot: Qwen4StepStateSnapshot)] = []
+    var lastLogits: [Float] = []
+    var lastGreedy: Int? = nil
+
+    while offset < suffixTokens.count {
+      var end = min(offset + chunkLimit, suffixTokens.count)
+      var captureAfterChunk = false
+      if targetIdx < targets.count {
+        let targetLocal = targets[targetIdx] - baseProcessed
+        if targetLocal <= end {
+          end = targetLocal
+          captureAfterChunk = true
+          targetIdx += 1
+        }
+      }
+      let isLast = (end == suffixTokens.count)
+      let detailed = try forwardDetailedInternal(
+        inputIds: Array(suffixTokens[offset..<end]),
+        cache: &cache,
+        captureFinalHyperHidden: false,
+        keepHiddenOnDevice: false,
+        captureStepSnapshots: false,
+        lastTokenOnly: true,
+        greedyArgmaxOnly: isLast && greedyArgmaxOnly,
+        skipOutputHead: !isLast
+      )
+      if captureAfterChunk, cache != nil {
+        let snap = try cache!.captureHostSnapshot()
+        captured.append((tokenCount: baseProcessed + end, snapshot: snap))
+      }
+      if isLast {
+        lastLogits = detailed.logits
+        lastGreedy = detailed.greedyTokenIds.first
+      }
+      offset = end
+    }
+
+    return PrefillSuffixOutput(
+      lastTokenLogits: lastLogits,
+      greedyTokenId: lastGreedy,
+      capturedCheckpoints: captured
     )
   }
 

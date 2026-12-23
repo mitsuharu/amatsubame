@@ -198,6 +198,18 @@ public struct Qwen4ChatEncoder: Sendable {
     return segments
   }
 
+  public struct RenderedPromptTokens: Sendable, Equatable {
+    public let tokens: [Int]
+    public let systemBoundary: Int?
+    public let preGenerationBoundary: Int?
+
+    public init(tokens: [Int], systemBoundary: Int? = nil, preGenerationBoundary: Int? = nil) {
+      self.tokens = tokens
+      self.systemBoundary = systemBoundary
+      self.preGenerationBoundary = preGenerationBoundary
+    }
+  }
+
   public func renderTokens(
     messages: [ChatMessage],
     tools: [ChatToolDefinition] = [],
@@ -207,6 +219,28 @@ public struct Qwen4ChatEncoder: Sendable {
     reasoningEffort: ReasoningEffort? = nil,
     preserveThinking: Bool = true
   ) throws -> [Int] {
+    try renderTokensWithBoundaries(
+      messages: messages,
+      tools: tools,
+      using: tokenizer,
+      addGenerationPrompt: addGenerationPrompt,
+      enableThinking: enableThinking,
+      reasoningEffort: reasoningEffort,
+      preserveThinking: preserveThinking
+    ).tokens
+  }
+
+  // Prompt Caching 向けに、先頭 system（+tools）ブロック終端と生成プロンプト直前境界の
+  // 正確なトークン位置を単一トークナイズ走査で併せて返す。
+  public func renderTokensWithBoundaries(
+    messages: [ChatMessage],
+    tools: [ChatToolDefinition] = [],
+    using tokenizer: any SegmentTokenizer,
+    addGenerationPrompt: Bool = true,
+    enableThinking: Bool? = nil,
+    reasoningEffort: ReasoningEffort? = nil,
+    preserveThinking: Bool = true
+  ) throws -> RenderedPromptTokens {
     let segments = try encodeSegments(
       messages: messages,
       tools: tools,
@@ -216,15 +250,38 @@ public struct Qwen4ChatEncoder: Sendable {
       preserveThinking: preserveThinking
     )
     var ids: [Int] = []
+    var systemBoundary: Int? = nil
+    var sawInitialSystem = false
+    var preGenBoundary: Int? = nil
     for segment in segments {
+      if sawInitialSystem && systemBoundary == nil && segment.tag != "system" {
+        systemBoundary = ids.count
+      }
       ids.append(
         contentsOf: tokenizer.tokenizeSegment(
           segment.text,
           allowSpecial: segment.allowSpecial
         )
       )
+      if segment.tag == "system" && systemBoundary == nil {
+        sawInitialSystem = true
+      } else if segment.tag == "gen" && preGenBoundary == nil {
+        // "<|im_start|>assistant\n" 直後（"<think>" の直前）を記録する。
+        // 次ターンでクライアントが reasoning_content を省略・トリムしてもここまでは必ず完全一致する。
+        preGenBoundary = ids.count
+      }
     }
-    return ids
+    if let boundary = preGenBoundary, boundary >= ids.count {
+      preGenBoundary = nil
+    }
+    if let boundary = systemBoundary, boundary >= ids.count {
+      systemBoundary = nil
+    }
+    return RenderedPromptTokens(
+      tokens: ids,
+      systemBoundary: systemBoundary,
+      preGenerationBoundary: preGenBoundary
+    )
   }
 
   public func renderString(

@@ -883,7 +883,8 @@ public struct OpenAIRouter: Sendable {
             ],
             usage: TokenUsage(
               promptTokens: summary.promptTokens,
-              completionTokens: summary.completionTokens
+              completionTokens: summary.completionTokens,
+              cachedTokens: summary.cachedPromptTokens
             )
           )
           if let frame = try? SSEFormatter.formatChunk(finalChunk) {
@@ -917,7 +918,8 @@ public struct OpenAIRouter: Sendable {
         ],
         usage: TokenUsage(
           promptTokens: summary.promptTokens,
-          completionTokens: summary.completionTokens
+          completionTokens: summary.completionTokens,
+          cachedTokens: summary.cachedPromptTokens
         )
       )
       _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: resp).serialize())
