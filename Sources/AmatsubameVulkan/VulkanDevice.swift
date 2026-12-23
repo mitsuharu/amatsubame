@@ -956,7 +956,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
           capacity: alloc.logicalByteCount
         )
       }
-      if byteCount == 0 { return nil }
+      if byteCount == 0 || alloc.isHostVisible { return nil }
       let transferStart = profiling ? BackendProfileCounters.seconds : 0
 
       queueLock.lock()
@@ -1051,7 +1051,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
           capacity: alloc.logicalByteCount
         )
       }
-      guard byteCount > 0, byteCount <= 16 * 1024 * 1024 else {
+      guard !alloc.isHostVisible, byteCount > 0, byteCount <= 16 * 1024 * 1024 else {
         return false
       }
 

@@ -1400,7 +1400,12 @@ struct VulkanFastPathTests {
       }
       // GPU 0 で SiLU を実行しつつ非同期ダウンロードを開始
       try gpu0.silu(input: x0, output: y0)
-      let token = try #require(try gpu0.beginAsyncStageDownload(from: y0))
+      guard let token = try gpu0.beginAsyncStageDownload(from: y0) else {
+        // Lavapipe 等の HOST_VISIBLE 専用 UMA デバイスでは同期ゼロコピー経路へフォールバックする。
+        // 離散 GPU（DEVICE_LOCAL）では必ず非同期ステージングハンドオフ経路が有効になることを保証する。
+        #expect(gpu0.device.deviceInfo.deviceType != "discrete_gpu")
+        return
+      }
 
       // GPU 0 完了前に GPU 1 の遅延アップロード + Sigmoid を先行記録
       let x1 = try gpu1.allocateTensor(shape: shape)
