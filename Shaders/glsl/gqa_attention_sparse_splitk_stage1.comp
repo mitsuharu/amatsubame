@@ -1,0 +1,190 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// 超長コンテキスト Decode（seqLen == 1, totalKVLen > indexerBudget）向け
+// スパース Split-K FlashDecoding Stage 1。
+// Lightning Indexer が GPU 上で選んだ最大 groupBudget グループ + 末尾未完グループ（計 ~2048 トークン）を
+// numSplits（最大 32）個へ並列分割し、既存の gqa_attention_splitk_stage2 へ直接接続する。
+// FP32 / FP16 KV 両対応、Wave32 レジスタ常駐・バリアゼロ。
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf {
+  float qData[];
+};
+layout(set = 0, binding = 1) readonly buffer KBuf {
+  uint kU32[];
+};
+layout(set = 0, binding = 2) readonly buffer VBuf {
+  uint vU32[];
+};
+layout(set = 0, binding = 3) readonly buffer SelectedGroupsBuf {
+  uint selectedGroups[];
+};
+layout(set = 0, binding = 4) writeonly buffer PartialOutBuf {
+  float partialOut[];
+};
+layout(set = 0, binding = 5) writeonly buffer PartialLSEBuf {
+  float partialLSE[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint totalKVLen;
+  uint validTokens;
+  uint numQHeads;
+  uint numKVHeads;
+  uint headDim;
+  uint qOffset;
+  uint kOffset;
+  uint vOffset;
+  float scale;
+  uint kvIsF16;
+  uint numSplits;
+  uint compressRatio;
+  uint groupBudget;
+} pc;
+
+void main() {
+  uint qHead = gl_WorkGroupID.x;
+  uint splitIdx = gl_WorkGroupID.y;
+  if (qHead >= pc.numQHeads || splitIdx >= pc.numSplits) {
+    return;
+  }
+
+  uint tid = gl_LocalInvocationID.x;
+  uint splitSlot = qHead * pc.numSplits + splitIdx;
+  uint partialOutBase = splitSlot * pc.headDim;
+
+  uint completeGroups = pc.validTokens / pc.compressRatio;
+  uint numSelectedGroups = min(pc.groupBudget, completeGroups);
+  uint groupTokens = numSelectedGroups * pc.compressRatio;
+  uint tailStart = completeGroups * pc.compressRatio;
+  uint totalSelected = groupTokens + (pc.validTokens - tailStart);
+
+  uint chunkSize = (totalSelected + pc.numSplits - 1u) / pc.numSplits;
+  uint sStart = splitIdx * chunkSize;
+  uint sEnd = min(sStart + chunkSize, totalSelected);
+
+  if (sStart >= sEnd) {
+    if (tid == 0u) {
+      partialLSE[splitSlot * 2u + 0u] = -3.402823466e+38;
+      partialLSE[splitSlot * 2u + 1u] = 0.0;
+    }
+    for (uint d = tid; d < pc.headDim; d += 32u) {
+      partialOut[partialOutBase + d] = 0.0;
+    }
+    return;
+  }
+
+  uint gqaGroup = pc.numQHeads / pc.numKVHeads;
+  uint kvHead = qHead / gqaGroup;
+  uint qBase = pc.qOffset + qHead * pc.headDim;
+  uint numPairs = pc.headDim >> 1u;
+
+  vec2 qReg[4];
+  vec2 oReg[4];
+  for (uint i = 0u; i < 4u; ++i) {
+    uint p = tid + i * 32u;
+    if (p < numPairs) {
+      uint d = p << 1u;
+      qReg[i] = vec2(qData[qBase + d], qData[qBase + d + 1u]);
+    } else {
+      qReg[i] = vec2(0.0);
+    }
+    oReg[i] = vec2(0.0);
+  }
+
+  float runningMax = -3.402823466e+38;
+  float runningSum = 0.0;
+
+  if (pc.kvIsF16 != 0u) {
+    uint kPairOffset = pc.kOffset >> 1u;
+    uint vPairOffset = pc.vOffset >> 1u;
+    for (uint sIdx = sStart; sIdx < sEnd; ++sIdx) {
+      uint kIdx;
+      if (sIdx < groupTokens) {
+        uint gSlot = sIdx / pc.compressRatio;
+        uint gRem = sIdx - gSlot * pc.compressRatio;
+        kIdx = selectedGroups[gSlot] * pc.compressRatio + gRem;
+      } else {
+        kIdx = tailStart + (sIdx - groupTokens);
+      }
+      uint kvRowPair = (kIdx * pc.numKVHeads + kvHead) * numPairs;
+      uint kBaseP = kPairOffset + kvRowPair;
+      float partial = 0.0;
+      for (uint i = 0u; i < 4u; ++i) {
+        uint p = tid + i * 32u;
+        if (p < numPairs) {
+          vec2 kv = unpackHalf2x16(kU32[kBaseP + p]);
+          partial += dot(qReg[i], kv);
+        }
+      }
+      float score = subgroupAdd(partial) * pc.scale;
+      float newMax = max(runningMax, score);
+      float alpha = (sIdx == sStart) ? 0.0 : exp(runningMax - newMax);
+      float beta = exp(score - newMax);
+      runningSum = runningSum * alpha + beta;
+      runningMax = newMax;
+
+      uint vBaseP = vPairOffset + kvRowPair;
+      for (uint i = 0u; i < 4u; ++i) {
+        uint p = tid + i * 32u;
+        if (p < numPairs) {
+          vec2 vv = unpackHalf2x16(vU32[vBaseP + p]);
+          oReg[i] = oReg[i] * alpha + beta * vv;
+        }
+      }
+    }
+  } else {
+    for (uint sIdx = sStart; sIdx < sEnd; ++sIdx) {
+      uint kIdx;
+      if (sIdx < groupTokens) {
+        uint gSlot = sIdx / pc.compressRatio;
+        uint gRem = sIdx - gSlot * pc.compressRatio;
+        kIdx = selectedGroups[gSlot] * pc.compressRatio + gRem;
+      } else {
+        kIdx = tailStart + (sIdx - groupTokens);
+      }
+      uint kvRowBase = (kIdx * pc.numKVHeads + kvHead) * pc.headDim;
+      uint kBase = pc.kOffset + kvRowBase;
+      float partial = 0.0;
+      for (uint i = 0u; i < 4u; ++i) {
+        uint p = tid + i * 32u;
+        if (p < numPairs) {
+          uint d = p << 1u;
+          vec2 kv = vec2(uintBitsToFloat(kU32[kBase + d]), uintBitsToFloat(kU32[kBase + d + 1u]));
+          partial += dot(qReg[i], kv);
+        }
+      }
+      float score = subgroupAdd(partial) * pc.scale;
+      float newMax = max(runningMax, score);
+      float alpha = (sIdx == sStart) ? 0.0 : exp(runningMax - newMax);
+      float beta = exp(score - newMax);
+      runningSum = runningSum * alpha + beta;
+      runningMax = newMax;
+
+      uint vBase = pc.vOffset + kvRowBase;
+      for (uint i = 0u; i < 4u; ++i) {
+        uint p = tid + i * 32u;
+        if (p < numPairs) {
+          uint d = p << 1u;
+          vec2 vv = vec2(uintBitsToFloat(vU32[vBase + d]), uintBitsToFloat(vU32[vBase + d + 1u]));
+          oReg[i] = oReg[i] * alpha + beta * vv;
+        }
+      }
+    }
+  }
+
+  float invSum = (runningSum > 0.0) ? (1.0 / runningSum) : 0.0;
+  for (uint i = 0u; i < 4u; ++i) {
+    uint p = tid + i * 32u;
+    if (p < numPairs) {
+      uint d = p << 1u;
+      partialOut[partialOutBase + d] = oReg[i].x * invSum;
+      partialOut[partialOutBase + d + 1u] = oReg[i].y * invSum;
+    }
+  }
+  if (tid == 0u) {
+    partialLSE[splitSlot * 2u + 0u] = runningMax;
+    partialLSE[splitSlot * 2u + 1u] = runningSum;
+  }
+}

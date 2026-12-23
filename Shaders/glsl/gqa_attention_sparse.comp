@@ -1,0 +1,245 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Lightning Indexer で選択された上位グループ + 末尾未完グループのみを参照する
+// 100% GPU 完結のスパース因果 GQA Attention（Prefill / 非 Wave32 汎用経路、FP32 / FP16 KV 両対応）。
+// - 高速パス (gl_SubgroupSize == 32 && headDim <= 256 && headDim % 2 == 0): レジスタ常駐・バリアゼロ
+// - 汎用フォールバック (Lavapipe 等): 共有メモリリダクションで全 Vulkan 1.2 環境で動作
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf {
+  float qData[];
+};
+layout(set = 0, binding = 1) readonly buffer KBuf {
+  uint kU32[];
+};
+layout(set = 0, binding = 2) readonly buffer VBuf {
+  uint vU32[];
+};
+layout(set = 0, binding = 3) readonly buffer SelectedGroupsBuf {
+  uint selectedGroups[];
+};
+layout(set = 0, binding = 4) writeonly buffer OutBuf {
+  float outData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint totalKVLen;
+  uint pastLen;
+  uint numQHeads;
+  uint numKVHeads;
+  uint headDim;
+  uint qOffset;
+  uint kOffset;
+  uint vOffset;
+  uint outOffset;
+  float scale;
+  uint kvIsF16;
+  uint compressRatio;
+  uint groupBudget;
+} pc;
+
+shared float sDot[32];
+shared float outAcc[512];
+
+float loadKElement(uint elemIdx) {
+  if (pc.kvIsF16 == 0u) {
+    return uintBitsToFloat(kU32[elemIdx]);
+  }
+  uint packed = kU32[elemIdx >> 1u];
+  vec2 pair = unpackHalf2x16(packed);
+  return ((elemIdx & 1u) == 0u) ? pair.x : pair.y;
+}
+
+float loadVElement(uint elemIdx) {
+  if (pc.kvIsF16 == 0u) {
+    return uintBitsToFloat(vU32[elemIdx]);
+  }
+  uint packed = vU32[elemIdx >> 1u];
+  vec2 pair = unpackHalf2x16(packed);
+  return ((elemIdx & 1u) == 0u) ? pair.x : pair.y;
+}
+
+void main() {
+  uint qHead = gl_WorkGroupID.x;
+  uint qIdx = gl_WorkGroupID.y;
+  if (qHead >= pc.numQHeads || qIdx >= pc.seqLen) {
+    return;
+  }
+
+  uint tid = gl_LocalInvocationID.x;
+  uint gqaGroup = pc.numQHeads / pc.numKVHeads;
+  uint kvHead = qHead / gqaGroup;
+  uint validTokens = min(pc.pastLen + qIdx + 1u, pc.totalKVLen);
+  uint completeGroups = validTokens / pc.compressRatio;
+  uint numSelectedGroups = min(pc.groupBudget, completeGroups);
+  uint groupTokens = numSelectedGroups * pc.compressRatio;
+  uint tailStart = completeGroups * pc.compressRatio;
+  uint totalSelected = groupTokens + (validTokens - tailStart);
+
+  uint selBase = qIdx * pc.groupBudget;
+  uint qBase = pc.qOffset + (qIdx * pc.numQHeads + qHead) * pc.headDim;
+  uint outBase = pc.outOffset + (qIdx * pc.numQHeads + qHead) * pc.headDim;
+
+  if (gl_SubgroupSize == 32u && pc.headDim <= 256u && (pc.headDim & 1u) == 0u) {
+    uint numPairs = pc.headDim >> 1u;
+    vec2 qReg[4];
+    vec2 oReg[4];
+    for (uint i = 0u; i < 4u; ++i) {
+      uint p = tid + i * 32u;
+      if (p < numPairs) {
+        uint d = p << 1u;
+        qReg[i] = vec2(qData[qBase + d], qData[qBase + d + 1u]);
+      } else {
+        qReg[i] = vec2(0.0);
+      }
+      oReg[i] = vec2(0.0);
+    }
+
+    float runningMax = -3.402823466e+38;
+    float runningSum = 0.0;
+
+    if (pc.kvIsF16 != 0u) {
+      uint kPairOffset = pc.kOffset >> 1u;
+      uint vPairOffset = pc.vOffset >> 1u;
+      for (uint sIdx = 0u; sIdx < totalSelected; ++sIdx) {
+        uint kIdx;
+        if (sIdx < groupTokens) {
+          uint gSlot = sIdx / pc.compressRatio;
+          uint gRem = sIdx - gSlot * pc.compressRatio;
+          kIdx = selectedGroups[selBase + gSlot] * pc.compressRatio + gRem;
+        } else {
+          kIdx = tailStart + (sIdx - groupTokens);
+        }
+        uint kvRowPair = (kIdx * pc.numKVHeads + kvHead) * numPairs;
+        uint kBaseP = kPairOffset + kvRowPair;
+        float partial = 0.0;
+        for (uint i = 0u; i < 4u; ++i) {
+          uint p = tid + i * 32u;
+          if (p < numPairs) {
+            vec2 kv = unpackHalf2x16(kU32[kBaseP + p]);
+            partial += dot(qReg[i], kv);
+          }
+        }
+        float score = subgroupAdd(partial) * pc.scale;
+        float newMax = max(runningMax, score);
+        float alpha = (sIdx == 0u) ? 0.0 : exp(runningMax - newMax);
+        float beta = exp(score - newMax);
+        runningSum = runningSum * alpha + beta;
+        runningMax = newMax;
+
+        uint vBaseP = vPairOffset + kvRowPair;
+        for (uint i = 0u; i < 4u; ++i) {
+          uint p = tid + i * 32u;
+          if (p < numPairs) {
+            vec2 vv = unpackHalf2x16(vU32[vBaseP + p]);
+            oReg[i] = oReg[i] * alpha + beta * vv;
+          }
+        }
+      }
+    } else {
+      for (uint sIdx = 0u; sIdx < totalSelected; ++sIdx) {
+        uint kIdx;
+        if (sIdx < groupTokens) {
+          uint gSlot = sIdx / pc.compressRatio;
+          uint gRem = sIdx - gSlot * pc.compressRatio;
+          kIdx = selectedGroups[selBase + gSlot] * pc.compressRatio + gRem;
+        } else {
+          kIdx = tailStart + (sIdx - groupTokens);
+        }
+        uint kvRowBase = (kIdx * pc.numKVHeads + kvHead) * pc.headDim;
+        uint kBase = pc.kOffset + kvRowBase;
+        float partial = 0.0;
+        for (uint i = 0u; i < 4u; ++i) {
+          uint p = tid + i * 32u;
+          if (p < numPairs) {
+            uint d = p << 1u;
+            vec2 kv = vec2(uintBitsToFloat(kU32[kBase + d]), uintBitsToFloat(kU32[kBase + d + 1u]));
+            partial += dot(qReg[i], kv);
+          }
+        }
+        float score = subgroupAdd(partial) * pc.scale;
+        float newMax = max(runningMax, score);
+        float alpha = (sIdx == 0u) ? 0.0 : exp(runningMax - newMax);
+        float beta = exp(score - newMax);
+        runningSum = runningSum * alpha + beta;
+        runningMax = newMax;
+
+        uint vBase = pc.vOffset + kvRowBase;
+        for (uint i = 0u; i < 4u; ++i) {
+          uint p = tid + i * 32u;
+          if (p < numPairs) {
+            uint d = p << 1u;
+            vec2 vv = vec2(uintBitsToFloat(vU32[vBase + d]), uintBitsToFloat(vU32[vBase + d + 1u]));
+            oReg[i] = oReg[i] * alpha + beta * vv;
+          }
+        }
+      }
+    }
+
+    float invSum = (runningSum > 0.0) ? (1.0 / runningSum) : 0.0;
+    for (uint i = 0u; i < 4u; ++i) {
+      uint p = tid + i * 32u;
+      if (p < numPairs) {
+        uint d = p << 1u;
+        outData[outBase + d] = oReg[i].x * invSum;
+        outData[outBase + d + 1u] = oReg[i].y * invSum;
+      }
+    }
+    return;
+  }
+
+  // 汎用フォールバック経路（Lavapipe 等・headDim > 256 や奇数対応）
+  for (uint d = tid; d < pc.headDim; d += 32u) {
+    outAcc[d] = 0.0;
+  }
+  barrier();
+
+  float runningMax = -3.402823466e+38;
+  float runningSum = 0.0;
+
+  for (uint sIdx = 0u; sIdx < totalSelected; ++sIdx) {
+    uint kIdx;
+    if (sIdx < groupTokens) {
+      uint gSlot = sIdx / pc.compressRatio;
+      uint gRem = sIdx - gSlot * pc.compressRatio;
+      kIdx = selectedGroups[selBase + gSlot] * pc.compressRatio + gRem;
+    } else {
+      kIdx = tailStart + (sIdx - groupTokens);
+    }
+    uint kvRowBase = (kIdx * pc.numKVHeads + kvHead) * pc.headDim;
+    uint kBase = pc.kOffset + kvRowBase;
+    float partial = 0.0;
+    for (uint d = tid; d < pc.headDim; d += 32u) {
+      partial += qData[qBase + d] * loadKElement(kBase + d);
+    }
+    sDot[tid] = partial;
+    barrier();
+
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+      if (tid < stride) {
+        sDot[tid] += sDot[tid + stride];
+      }
+      barrier();
+    }
+
+    float score = sDot[0] * pc.scale;
+    float newMax = max(runningMax, score);
+    float alpha = (sIdx == 0u) ? 0.0 : exp(runningMax - newMax);
+    float beta = exp(score - newMax);
+    runningSum = runningSum * alpha + beta;
+    runningMax = newMax;
+
+    uint vBase = pc.vOffset + kvRowBase;
+    for (uint d = tid; d < pc.headDim; d += 32u) {
+      outAcc[d] = outAcc[d] * alpha + beta * loadVElement(vBase + d);
+    }
+    barrier();
+  }
+
+  float invSum = (runningSum > 0.0) ? (1.0 / runningSum) : 0.0;
+  for (uint d = tid; d < pc.headDim; d += 32u) {
+    outData[outBase + d] = outAcc[d] * invSum;
+  }
+}

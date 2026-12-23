@@ -18,6 +18,8 @@ import Foundation
     }
   }
 
+  extension VulkanBackend: DeviceSparseAttentionBackend {}
+
   extension VulkanBackend: AsyncStageHandoffBackend {
     public func beginAsyncStageDownload(from view: TensorView) throws -> (any Sendable)? {
       guard view.dtype == .float32 else { return nil }
@@ -1621,6 +1623,323 @@ import Foundation
         groupCountX: UInt32(numQHeads),
         groupCountY: UInt32(seqLen),
         writeBindingMask: (1 << 3)
+      )
+    }
+
+    public func poolIndexerKeyGroups(
+      rawKeys: DeviceBuffer,
+      groupKeys: DeviceBuffer,
+      startGroup: Int,
+      groupCount: Int,
+      compressRatio: Int,
+      rowDim: Int
+    ) throws {
+      if groupCount <= 0 || rowDim <= 0 { return }
+      guard startGroup >= 0, compressRatio > 0 else {
+        throw VulkanError.invalidDispatch(
+          reason:
+            "poolIndexerKeyGroups invalid params (start=\(startGroup), ratio=\(compressRatio))."
+        )
+      }
+      struct PoolPC {
+        let startGroup: UInt32
+        let groupCount: UInt32
+        let compressRatio: UInt32
+        let rowDim: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "indexer_pool_groups",
+        bindingCount: 2,
+        pushConstantSize: MemoryLayout<PoolPC>.size
+      )
+      let (rawVk, grpVk) = try device.lookupBuffers(rawKeys, groupKeys)
+      try pipe.dispatch2(
+        rawVk, grpVk,
+        pushConstants: PoolPC(
+          startGroup: UInt32(startGroup),
+          groupCount: UInt32(groupCount),
+          compressRatio: UInt32(compressRatio),
+          rowDim: UInt32(rowDim)
+        ),
+        groupCountX: UInt32((rowDim + 127) / 128),
+        groupCountY: UInt32(groupCount),
+        writeBindingMask: (1 << 1)
+      )
+    }
+
+    public func sparseCausalGQAAttention(
+      q: TensorView,
+      k: TensorView,
+      v: TensorView,
+      indexerQ: TensorView,
+      indexerGroupK: TensorView,
+      pastLen: Int,
+      scale: Float,
+      budget: Int,
+      compressRatio: Int,
+      output: TensorView
+    ) throws {
+      try requireFloat32(q, operation: "sparseCausalGQAAttention.q")
+      try requireFloat32(indexerQ, operation: "sparseCausalGQAAttention.indexerQ")
+      try requireFloat32(indexerGroupK, operation: "sparseCausalGQAAttention.indexerGroupK")
+      try requireFloat32(output, operation: "sparseCausalGQAAttention.output")
+      guard k.dtype == v.dtype, k.dtype == .float32 || k.dtype == .float16 else {
+        throw BackendError.unsupportedDType(
+          operation: "sparseCausalGQAAttention.kv", dtype: k.dtype)
+      }
+      let kvIsF16 = (k.dtype == .float16)
+      let seqLen = q.shape.dimensions[0]
+      let numQHeads = q.shape.dimensions[1]
+      let headDim = q.shape.dimensions[2]
+      let totalKVLen = k.shape.dimensions[0]
+      let numKVHeads = k.shape.dimensions[1]
+      if seqLen == 0 || numQHeads == 0 || totalKVLen == 0 { return }
+
+      let idxNumHeads = indexerQ.shape.dimensions[1]
+      let idxHeadDim = indexerQ.shape.dimensions[2]
+      let idxNumKVHeads = indexerGroupK.shape.dimensions[1]
+      let maxCompleteGroups = min(
+        totalKVLen / max(1, compressRatio), indexerGroupK.shape.dimensions[0])
+      let groupBudget = max(1, budget / max(1, compressRatio))
+      guard headDim <= 512, compressRatio > 0, groupBudget <= 1024,
+        idxNumHeads * idxHeadDim <= 1024,
+        maxCompleteGroups > 0
+      else {
+        throw VulkanError.invalidDispatch(
+          reason:
+            "sparseCausalGQAAttention exceeds shader bounds (headDim=\(headDim), groups=\(maxCompleteGroups), groupBudget=\(groupBudget))."
+        )
+      }
+      if kvIsF16 {
+        guard headDim % 2 == 0, k.byteOffset % 4 == 0, v.byteOffset % 4 == 0 else {
+          throw VulkanError.invalidDispatch(
+            reason: "sparseCausalGQAAttention FP16 KV requires even headDim and 4B-aligned offsets."
+          )
+        }
+      }
+
+      // 1a. GPU 上で全因果完了グループの Lightning Indexer スコアを並列算出する。
+      let scoresBuf = try device.allocateBuffer(
+        bytes: seqLen * maxCompleteGroups * 4,
+        usage: .storage
+      )
+      defer { device.releaseBuffer(scoresBuf) }
+
+      struct ScorePC {
+        let seqLen: UInt32
+        let pastLen: UInt32
+        let totalKVLen: UInt32
+        let maxCompleteGroups: UInt32
+        let idxNumHeads: UInt32
+        let idxNumKVHeads: UInt32
+        let idxHeadDim: UInt32
+        let compressRatio: UInt32
+        let qOffset: UInt32
+        let kOffset: UInt32
+      }
+      let scorePipe = try pipelines.pipeline(
+        named: "indexer_score_groups",
+        bindingCount: 3,
+        pushConstantSize: MemoryLayout<ScorePC>.size
+      )
+      let (idxQVk, idxGrpKVk, scoresVk) = try device.lookupBuffers(
+        indexerQ.buffer, indexerGroupK.buffer, scoresBuf
+      )
+      try scorePipe.dispatch3(
+        idxQVk, idxGrpKVk, scoresVk,
+        pushConstants: ScorePC(
+          seqLen: UInt32(seqLen),
+          pastLen: UInt32(pastLen),
+          totalKVLen: UInt32(totalKVLen),
+          maxCompleteGroups: UInt32(maxCompleteGroups),
+          idxNumHeads: UInt32(idxNumHeads),
+          idxNumKVHeads: UInt32(idxNumKVHeads),
+          idxHeadDim: UInt32(idxHeadDim),
+          compressRatio: UInt32(compressRatio),
+          qOffset: UInt32(indexerQ.byteOffset / 4),
+          kOffset: UInt32(indexerGroupK.byteOffset / 4)
+        ),
+        groupCountX: UInt32((maxCompleteGroups + 127) / 128),
+        groupCountY: UInt32(seqLen),
+        writeBindingMask: (1 << 2)
+      )
+
+      // 1b. 4 パス IEEE-754 Radix Top-K + Bitonic Sort で上位 groupBudget グループを昇順抽出する。
+      let selectedGroupsBuf = try device.allocateBuffer(
+        bytes: seqLen * groupBudget * 4,
+        usage: .storage
+      )
+      defer { device.releaseBuffer(selectedGroupsBuf) }
+
+      struct SelectPC {
+        let seqLen: UInt32
+        let pastLen: UInt32
+        let totalKVLen: UInt32
+        let maxCompleteGroups: UInt32
+        let compressRatio: UInt32
+        let budget: UInt32
+        let groupBudget: UInt32
+      }
+      let selectPipe = try pipelines.pipeline(
+        named: "indexer_select_groups",
+        bindingCount: 2,
+        pushConstantSize: MemoryLayout<SelectPC>.size
+      )
+      let (_, selVk) = try device.lookupBuffers(scoresBuf, selectedGroupsBuf)
+      try selectPipe.dispatch2(
+        scoresVk, selVk,
+        pushConstants: SelectPC(
+          seqLen: UInt32(seqLen),
+          pastLen: UInt32(pastLen),
+          totalKVLen: UInt32(totalKVLen),
+          maxCompleteGroups: UInt32(maxCompleteGroups),
+          compressRatio: UInt32(compressRatio),
+          budget: UInt32(budget),
+          groupBudget: UInt32(groupBudget)
+        ),
+        groupCountX: UInt32(seqLen),
+        writeBindingMask: (1 << 1)
+      )
+
+      // 2. Decode（seqLen == 1）かつ Wave32 環境では選択トークン群を Split-K 並列化（最大 32 分割）して
+      //    既存の gqa_attention_splitk_stage2 で厳密結合する。
+      let kvElemBytes = kvIsF16 ? 2 : 4
+      let validTokens = min(pastLen + 1, totalKVLen)
+      let completeGroups = validTokens / compressRatio
+      let totalSelected =
+        min(groupBudget, completeGroups) * compressRatio
+        + (validTokens - completeGroups * compressRatio)
+      if seqLen == 1, totalSelected >= 512,
+        device.capabilities.subgroupSize == 32,
+        headDim <= 256, headDim.isMultiple(of: 2),
+        k.byteOffset.isMultiple(of: 4), v.byteOffset.isMultiple(of: 4)
+      {
+        let numSplits = min(32, max(4, totalSelected / 128))
+        let partialOutBuf = try device.allocateBuffer(
+          bytes: numQHeads * numSplits * headDim * 4,
+          usage: .storage
+        )
+        defer { device.releaseBuffer(partialOutBuf) }
+        let partialLSEBuf = try device.allocateBuffer(
+          bytes: numQHeads * numSplits * 2 * 4,
+          usage: .storage
+        )
+        defer { device.releaseBuffer(partialLSEBuf) }
+        struct SparseSplitKStage1PC {
+          let totalKVLen: UInt32
+          let validTokens: UInt32
+          let numQHeads: UInt32
+          let numKVHeads: UInt32
+          let headDim: UInt32
+          let qOffset: UInt32
+          let kOffset: UInt32
+          let vOffset: UInt32
+          let scale: Float
+          let kvIsF16: UInt32
+          let numSplits: UInt32
+          let compressRatio: UInt32
+          let groupBudget: UInt32
+        }
+        struct SplitKStage2PC {
+          let numQHeads: UInt32
+          let headDim: UInt32
+          let outOffset: UInt32
+          let numSplits: UInt32
+        }
+        let stage1Pipe = try pipelines.pipeline(
+          named: "gqa_attention_sparse_splitk_stage1",
+          bindingCount: 6,
+          pushConstantSize: MemoryLayout<SparseSplitKStage1PC>.size
+        )
+        let stage2Pipe = try pipelines.pipeline(
+          named: "gqa_attention_splitk_stage2",
+          bindingCount: 3,
+          pushConstantSize: MemoryLayout<SplitKStage2PC>.size
+        )
+        let (qVk, kVk, vVk, pOutVk, pLSEVk, oVk) = try device.lookupBuffers(
+          q.buffer, k.buffer, v.buffer, partialOutBuf, partialLSEBuf, output.buffer
+        )
+        try stage1Pipe.dispatch6(
+          qVk, kVk, vVk, selVk, pOutVk, pLSEVk,
+          pushConstants: SparseSplitKStage1PC(
+            totalKVLen: UInt32(totalKVLen),
+            validTokens: UInt32(validTokens),
+            numQHeads: UInt32(numQHeads),
+            numKVHeads: UInt32(numKVHeads),
+            headDim: UInt32(headDim),
+            qOffset: UInt32(q.byteOffset / 4),
+            kOffset: UInt32(k.byteOffset / kvElemBytes),
+            vOffset: UInt32(v.byteOffset / kvElemBytes),
+            scale: scale,
+            kvIsF16: kvIsF16 ? 1 : 0,
+            numSplits: UInt32(numSplits),
+            compressRatio: UInt32(compressRatio),
+            groupBudget: UInt32(groupBudget)
+          ),
+          groupCountX: UInt32(numQHeads),
+          groupCountY: UInt32(numSplits),
+          writeBindingMask: (1 << 4) | (1 << 5)
+        )
+        try stage2Pipe.dispatch3(
+          pOutVk, pLSEVk, oVk,
+          pushConstants: SplitKStage2PC(
+            numQHeads: UInt32(numQHeads),
+            headDim: UInt32(headDim),
+            outOffset: UInt32(output.byteOffset / 4),
+            numSplits: UInt32(numSplits)
+          ),
+          groupCountX: UInt32(numQHeads),
+          writeBindingMask: (1 << 2)
+        )
+        return
+      }
+
+      // 3. Prefill（seqLen > 1）または非 Wave32 汎用経路（Lavapipe 等）
+      struct SparseGQAPC {
+        let seqLen: UInt32
+        let totalKVLen: UInt32
+        let pastLen: UInt32
+        let numQHeads: UInt32
+        let numKVHeads: UInt32
+        let headDim: UInt32
+        let qOffset: UInt32
+        let kOffset: UInt32
+        let vOffset: UInt32
+        let outOffset: UInt32
+        let scale: Float
+        let kvIsF16: UInt32
+        let compressRatio: UInt32
+        let groupBudget: UInt32
+      }
+      let sparsePipe = try pipelines.pipeline(
+        named: "gqa_attention_sparse",
+        bindingCount: 5,
+        pushConstantSize: MemoryLayout<SparseGQAPC>.size
+      )
+      let (qVk, kVk, vVk, oVk) = try device.lookupBuffers(
+        q.buffer, k.buffer, v.buffer, output.buffer
+      )
+      try sparsePipe.dispatch5(
+        qVk, kVk, vVk, selVk, oVk,
+        pushConstants: SparseGQAPC(
+          seqLen: UInt32(seqLen),
+          totalKVLen: UInt32(totalKVLen),
+          pastLen: UInt32(pastLen),
+          numQHeads: UInt32(numQHeads),
+          numKVHeads: UInt32(numKVHeads),
+          headDim: UInt32(headDim),
+          qOffset: UInt32(q.byteOffset / 4),
+          kOffset: UInt32(k.byteOffset / kvElemBytes),
+          vOffset: UInt32(v.byteOffset / kvElemBytes),
+          outOffset: UInt32(output.byteOffset / 4),
+          scale: scale,
+          kvIsF16: kvIsF16 ? 1 : 0,
+          compressRatio: UInt32(compressRatio),
+          groupBudget: UInt32(groupBudget)
+        ),
+        groupCountX: UInt32(numQHeads),
+        groupCountY: UInt32(seqLen),
+        writeBindingMask: (1 << 4)
       )
     }
 

@@ -29,6 +29,7 @@ public struct Qwen4LightningIndexer: Sendable {
   public let normWeightOffset: Float
 
   public let indexQKProj: MatrixWeightView
+  public let indexQProj: MatrixWeightView
   public let indexKProj: MatrixWeightView
   public let qLayerNorm: TensorView
   public let kLayerNorm: TensorView
@@ -64,6 +65,13 @@ public struct Qwen4LightningIndexer: Sendable {
     )
     let qRows = numHeads * headDim
     let rowBytes = try self.indexQKProj.quantFormat.byteCount(forElementCount: hiddenSize)
+    self.indexQProj = try MatrixWeightView(
+      buffer: self.indexQKProj.buffer,
+      outFeatures: qRows,
+      inFeatures: hiddenSize,
+      quantFormat: self.indexQKProj.quantFormat,
+      byteOffset: self.indexQKProj.byteOffset
+    )
     self.indexKProj = try MatrixWeightView(
       buffer: self.indexQKProj.buffer,
       outFeatures: numKVHeads * headDim,
@@ -109,6 +117,31 @@ public struct Qwen4LightningIndexer: Sendable {
       output: kNormedView
     )
     return kNormedView
+  }
+
+  // GPU 完結スパースアテンション向け: Q 行スライスのみを GPU 上で射影・正規化して返す。
+  public func projectQOnlyOnDevice(
+    hiddenStates: TensorView,
+    backend: any ComputeBackend
+  ) throws -> TensorView {
+    let seqLen = hiddenStates.shape.dimensions[0]
+    let qStride = numHeads * headDim
+    let qRawView = try backend.allocateTensor(shape: try TensorShape([seqLen, qStride]))
+    defer { backend.release(qRawView.buffer) }
+    try backend.linear(input: hiddenStates, weight: indexQProj, output: qRawView)
+
+    let q3DShape = try TensorShape([seqLen, numHeads, headDim])
+    let q3D = try TensorView(buffer: qRawView.buffer, shape: q3DShape, dtype: .float32)
+    let qNormedView = try backend.allocateTensor(shape: q3DShape)
+    try backend.rmsNorm(
+      input: q3D,
+      weight: qLayerNorm,
+      eps: rmsNormEps,
+      weightOffset: normWeightOffset,
+      groupSize: nil,
+      output: qNormedView
+    )
+    return qNormedView
   }
 
   // hiddenStates: [seqLen, hiddenSize]

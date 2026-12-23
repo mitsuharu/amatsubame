@@ -206,6 +206,10 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
     var indexerCapacity: Int
     var indexerSeqLen: Int
     var indexerRowDim: Int
+    var indexerGroupKBuffer: DeviceBuffer?
+    var indexerGroupCapacity: Int
+    var indexerCompleteGroups: Int
+    var indexerCompressRatio: Int
 
     var kvRowDim: Int { numKVHeads * headDim }
   }
@@ -245,6 +249,9 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
       total += entry.seqLen * entry.kvRowDim * elemBytes * 2
       if entry.indexerKBuffer != nil {
         total += entry.indexerSeqLen * entry.indexerRowDim * 4
+      }
+      if entry.indexerGroupKBuffer != nil {
+        total += entry.indexerCompleteGroups * entry.indexerRowDim * 4
       }
     }
     return total
@@ -286,7 +293,11 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
         indexerKBuffer: nil,
         indexerCapacity: 0,
         indexerSeqLen: 0,
-        indexerRowDim: 0
+        indexerRowDim: 0,
+        indexerGroupKBuffer: nil,
+        indexerGroupCapacity: 0,
+        indexerCompleteGroups: 0,
+        indexerCompressRatio: 0
       )
     }
 
@@ -346,7 +357,8 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
   public func appendIndexerK(
     layerIndex: Int,
     kNormed: TensorView,
-    rowDim: Int
+    rowDim: Int,
+    compressRatio: Int = 0
   ) throws {
     let seqLen = kNormed.shape.dimensions[0]
     lock.lock()
@@ -388,11 +400,68 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
         dstElementOffset: current.indexerSeqLen * rowDim
       )
       current.indexerSeqLen = needed
+
+      // デバイス完結スパースバックエンド利用時は、完了した圧縮グループキーも GPU 上で増分プーリングする。
+      if compressRatio > 0, let sparseBackend = backend as? any DeviceSparseAttentionBackend {
+        let newComplete = needed / compressRatio
+        current.indexerCompressRatio = compressRatio
+        if newComplete > current.indexerCompleteGroups {
+          if current.indexerGroupKBuffer == nil || newComplete > current.indexerGroupCapacity {
+            let newGrpCap = max(max(256, current.indexerGroupCapacity * 2), newComplete)
+            let newGrpBuf = try backend.allocate(bytes: newGrpCap * rowDim * 4, usage: .state)
+            if let oldGrp = current.indexerGroupKBuffer, current.indexerCompleteGroups > 0 {
+              let oldGrpShape = try TensorShape([current.indexerCompleteGroups, rowDim])
+              let oldGrpView = try TensorView(buffer: oldGrp, shape: oldGrpShape, dtype: .float32)
+              try backend.copyTensorSlice(
+                srcK: oldGrpView,
+                srcV: nil,
+                dstK: newGrpBuf,
+                dstV: nil,
+                dstElementOffset: 0
+              )
+              backend.release(oldGrp)
+            } else if let oldGrp = current.indexerGroupKBuffer {
+              backend.release(oldGrp)
+            }
+            current.indexerGroupKBuffer = newGrpBuf
+            current.indexerGroupCapacity = newGrpCap
+          }
+          if let grpBuf = current.indexerGroupKBuffer {
+            try sparseBackend.poolIndexerKeyGroups(
+              rawKeys: dstBuf,
+              groupKeys: grpBuf,
+              startGroup: current.indexerCompleteGroups,
+              groupCount: newComplete - current.indexerCompleteGroups,
+              compressRatio: compressRatio,
+              rowDim: rowDim
+            )
+            current.indexerCompleteGroups = newComplete
+          }
+        }
+      }
     }
 
     lock.lock()
     layers[layerIndex] = current
     lock.unlock()
+  }
+
+  public func indexerGroupKView(
+    layerIndex: Int,
+    numKVHeads: Int,
+    headDim: Int
+  ) throws -> TensorView? {
+    lock.lock()
+    let entry = layers[layerIndex]
+    lock.unlock()
+    guard let entry, let grpBuf = entry.indexerGroupKBuffer, entry.indexerCompleteGroups > 0 else {
+      return nil
+    }
+    return try TensorView(
+      buffer: grpBuf,
+      shape: try TensorShape([entry.indexerCompleteGroups, numKVHeads, headDim]),
+      dtype: .float32
+    )
   }
 
   // スパース境界（indexerBudget）超過時に GPU 常駐 KV と Indexer Key をホストキャッシュへ一括移行する。
@@ -406,6 +475,9 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
       backend.release(entry.vBuffer)
       if let idxBuf = entry.indexerKBuffer {
         backend.release(idxBuf)
+      }
+      if let grpBuf = entry.indexerGroupKBuffer {
+        backend.release(grpBuf)
       }
     }
     if entry.seqLen > 0 {
@@ -447,6 +519,9 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
       if var entry = layers[key] {
         entry.seqLen = min(entry.seqLen, newSeqLen)
         entry.indexerSeqLen = min(entry.indexerSeqLen, newSeqLen)
+        if entry.indexerCompressRatio > 0 {
+          entry.indexerCompleteGroups = entry.indexerSeqLen / entry.indexerCompressRatio
+        }
         layers[key] = entry
       }
     }
@@ -462,6 +537,9 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
       backend.release(entry.vBuffer)
       if let idxBuf = entry.indexerKBuffer {
         backend.release(idxBuf)
+      }
+      if let grpBuf = entry.indexerGroupKBuffer {
+        backend.release(grpBuf)
       }
     }
   }

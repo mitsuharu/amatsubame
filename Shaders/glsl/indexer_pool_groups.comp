@@ -1,0 +1,36 @@
+#version 450
+
+// Lightning Indexer の正規化済み生キー（rawKeys: [totalSeq, rowDim]）から、
+// compressRatio トークンごとの平均プーリング済み圧縮グループキー（groupKeys: [totalGroups, rowDim]）を
+// GPU 上で増分更新するカーネル。
+// Decode 時は compressRatio（既定 16）トークンに 1 回だけ 1 グループ分を起動すればよい。
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer RawKeysBuf {
+  float rawKeys[];
+};
+layout(set = 0, binding = 1) writeonly buffer GroupKeysBuf {
+  float groupKeys[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint startGroup;
+  uint groupCount;
+  uint compressRatio;
+  uint rowDim;
+} pc;
+
+void main() {
+  uint d = gl_GlobalInvocationID.x;
+  uint localG = gl_WorkGroupID.y;
+  if (d >= pc.rowDim || localG >= pc.groupCount) {
+    return;
+  }
+  uint g = pc.startGroup + localG;
+  uint tokenStart = g * pc.compressRatio;
+  float sum = 0.0;
+  for (uint o = 0u; o < pc.compressRatio; ++o) {
+    sum += rawKeys[(tokenStart + o) * pc.rowDim + d];
+  }
+  groupKeys[g * pc.rowDim + d] = sum / float(pc.compressRatio);
+}

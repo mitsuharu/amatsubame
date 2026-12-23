@@ -312,6 +312,32 @@ public protocol AsyncStageHandoffBackend: ComputeBackend {
   func clearPendingDeferredUpload()
 }
 
+// 超長コンテキスト（totalKVLen > indexerBudget）の Lightning Indexer グループ圧縮・Top-K 選択・
+// スパース GQA Attention を 100% デバイス完結で実行する任意プロトコル。
+public protocol DeviceSparseAttentionBackend: ComputeBackend {
+  func poolIndexerKeyGroups(
+    rawKeys: DeviceBuffer,
+    groupKeys: DeviceBuffer,
+    startGroup: Int,
+    groupCount: Int,
+    compressRatio: Int,
+    rowDim: Int
+  ) throws
+
+  func sparseCausalGQAAttention(
+    q: TensorView,
+    k: TensorView,
+    v: TensorView,
+    indexerQ: TensorView,
+    indexerGroupK: TensorView,
+    pastLen: Int,
+    scale: Float,
+    budget: Int,
+    compressRatio: Int,
+    output: TensorView
+  ) throws
+}
+
 extension ComputeBackend {
   public func readProfileCounters() -> BackendProfileCounters { .init() }
   public func consumeGPUTimingSummary() -> [(name: String, calls: UInt64, ms: Double)] { [] }
