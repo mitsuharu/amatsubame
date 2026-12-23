@@ -1,0 +1,124 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// GGML Q8_0（32 要素 = 34 B）小 outFeatures（128..512）Decode（rows == 1）向け 2 列/WG・8 ワープカーネル。
+// 1 Workgroup（256 スレッド = 8 ワープ）で隣接 2 出力列を並列計算し、vec4 128-bit ロードした入力 x を
+// 2 列で再利用することで L1/L2 帯域を半減しつつ、RTX 5060 Ti の SM 占有率を最適化する。
+// （[260x8192] で 512 スレッド版はレジスタ圧増により +0.71 ms 悪化したため 256 スレッド版を採用）
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  vec4 xData4[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint outFeatures;
+  uint inFeatures;
+  uint xOffset;
+  uint wByteOffset;
+  uint yOffset;
+  uint outColStride;
+} pc;
+
+shared float sWarp0[8];
+shared float sWarp1[8];
+
+vec4 unpackI8x4(uint word) {
+  int iw = int(word);
+  return vec4(
+    float(bitfieldExtract(iw, 0, 8)),
+    float(bitfieldExtract(iw, 8, 8)),
+    float(bitfieldExtract(iw, 16, 8)),
+    float(bitfieldExtract(iw, 24, 8))
+  );
+}
+
+void main() {
+  uint colPair = gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride;
+  uint col0 = colPair * 2u;
+  if (col0 >= pc.outFeatures) {
+    return;
+  }
+  uint col1 = col0 + 1u;
+  bool hasCol1 = col1 < pc.outFeatures;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint numPairs = pc.inFeatures >> 6u;
+  uint rowWords = numPairs * 17u;
+  uint wBaseWord = pc.wByteOffset >> 2u;
+  uint wRow0 = wBaseWord + col0 * rowWords;
+  uint wRow1 = wRow0 + rowWords;
+  uint totalPairLanes = numPairs << 3u;
+  uint xVecBase = pc.xOffset >> 2u;
+
+  uint warpLane = tid & 31u;
+  uint pairBaseLane = warpLane & ~7u;
+  uint nextLane = min(warpLane + 1u, pairBaseLane + 7u);
+
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+
+  for (uint lane = tid; lane < totalPairLanes; lane += 256u) {
+    uint pairIdx = lane >> 3u;
+    uint qIdx = lane & 7u;
+    uint xPairVec = xVecBase + (pairIdx << 4u) + qIdx;
+    vec4 x0 = xData4[xPairVec];
+    vec4 x1 = xData4[xPairVec + 8u];
+
+    uint pairOff = pairIdx * 17u;
+
+    uint pw0 = wRow0 + pairOff;
+    uint u0a = wU32[pw0 + qIdx];
+    uint w8a = wU32[pw0 + 8u];
+    uint u2a = wU32[pw0 + 9u + qIdx];
+    float d0a = unpackHalf2x16(subgroupShuffle(u0a, pairBaseLane)).x;
+    uint nextU0a = subgroupShuffle(u0a, nextLane);
+    uint u1a = (qIdx == 7u) ? w8a : nextU0a;
+    vec4 w0a = unpackI8x4((u0a >> 16u) | (u1a << 16u));
+    float d1a = unpackHalf2x16(w8a >> 16u).x;
+    vec4 w1a = unpackI8x4(u2a);
+    acc0 += d0a * dot(x0, w0a) + d1a * dot(x1, w1a);
+
+    if (hasCol1) {
+      uint pw1 = wRow1 + pairOff;
+      uint u0b = wU32[pw1 + qIdx];
+      uint w8b = wU32[pw1 + 8u];
+      uint u2b = wU32[pw1 + 9u + qIdx];
+      float d0b = unpackHalf2x16(subgroupShuffle(u0b, pairBaseLane)).x;
+      uint nextU0b = subgroupShuffle(u0b, nextLane);
+      uint u1b = (qIdx == 7u) ? w8b : nextU0b;
+      vec4 w0b = unpackI8x4((u0b >> 16u) | (u1b << 16u));
+      float d1b = unpackHalf2x16(w8b >> 16u).x;
+      vec4 w1b = unpackI8x4(u2b);
+      acc1 += d0b * dot(x0, w0b) + d1b * dot(x1, w1b);
+    }
+  }
+
+  float ws0 = subgroupAdd(acc0);
+  float ws1 = subgroupAdd(acc1);
+  if (warpLane == 0u) {
+    uint wIdx = tid >> 5u;
+    sWarp0[wIdx] = ws0;
+    sWarp1[wIdx] = ws1;
+  }
+  barrier();
+
+  if (tid == 0u) {
+    float total0 = ((sWarp0[0] + sWarp0[1]) + (sWarp0[2] + sWarp0[3]))
+                 + ((sWarp0[4] + sWarp0[5]) + (sWarp0[6] + sWarp0[7]));
+    yData[pc.yOffset + col0] = total0;
+    if (hasCol1) {
+      float total1 = ((sWarp1[0] + sWarp1[1]) + (sWarp1[2] + sWarp1[3]))
+                   + ((sWarp1[4] + sWarp1[5]) + (sWarp1[6] + sWarp1[7]));
+      yData[pc.yOffset + col1] = total1;
+    }
+  }
+}

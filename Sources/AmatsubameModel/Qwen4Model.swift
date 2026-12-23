@@ -504,9 +504,20 @@ public struct Qwen4Model: Sendable {
       }
     }
 
+    var precomputedNormed: TensorView? = nil
+    defer {
+      if let n = precomputedNormed {
+        owner.release(n.buffer)
+      }
+    }
+
     for (idx, layer) in layers.enumerated() {
       let backend = layer.backend
       if (owner as AnyObject) !== (backend as AnyObject) {
+        if let n = precomputedNormed {
+          owner.release(n.buffer)
+          precomputedNormed = nil
+        }
         let sXfer = profile ? BackendProfileCounters.seconds : 0.0
         var handedOffAsync = false
         if seqLen == 1,
@@ -555,6 +566,10 @@ public struct Qwen4Model: Sendable {
         if profile { tXfer += (BackendProfileCounters.seconds - sXfer) * 1000.0 }
       }
       if let ple = layer.ple {
+        if let n = precomputedNormed {
+          backend.release(n.buffer)
+          precomputedNormed = nil
+        }
         let s = profile ? BackendProfileCounters.seconds : 0.0
         var pleState = cache?.pleStates[layer.layerIndex]
         var pleCheckpoints: [PLEState]? = captureStepSnapshots ? [] : nil
@@ -585,11 +600,21 @@ public struct Qwen4Model: Sendable {
 
       // Attention サブブロック
       let sHC1 = profile ? BackendProfileCounters.seconds : 0.0
-      let attnMix = try layer.attnHyperConnection.mix(
-        hyperInput: hiddenStates,
-        deferInjectActivation: true,
-        backend: backend
-      )
+      let attnNormed = precomputedNormed
+      precomputedNormed = nil
+      let attnMix: HyperConnectionMixResult
+      do {
+        attnMix = try layer.attnHyperConnection.mix(
+          hyperInput: hiddenStates,
+          precomputedNormed: attnNormed,
+          deferInjectActivation: true,
+          backend: backend
+        )
+        if let n = attnNormed { backend.release(n.buffer) }
+      } catch {
+        if let n = attnNormed { backend.release(n.buffer) }
+        throw error
+      }
       if profile { tHC += (BackendProfileCounters.seconds - sHC1) * 1000.0 }
       defer {
         backend.release(attnMix.mixedInput.buffer)
@@ -637,22 +662,31 @@ public struct Qwen4Model: Sendable {
         throw ModelError.invalidCacheState("Missing attn injection weights.")
       }
       let sHC2 = profile ? BackendProfileCounters.seconds : 0.0
-      let afterAttn = try layer.attnHyperConnection.combine(
+      let (afterAttn, mlpNormed) = try layer.attnHyperConnection.combineAndNorm(
         hyperInput: hiddenStates,
         blockOutput: attnOut,
         injectionWeights: attnInject,
         isRawLogits: attnMix.injectionWeightsAreRawLogits,
+        nextHyperConnection: layer.mlpHyperConnection,
         backend: backend
       )
       backend.release(hiddenStates.buffer)
       hiddenStates = afterAttn
 
       // MoE サブブロック
-      let mlpMix = try layer.mlpHyperConnection.mix(
-        hyperInput: hiddenStates,
-        deferInjectActivation: true,
-        backend: backend
-      )
+      let mlpMix: HyperConnectionMixResult
+      do {
+        mlpMix = try layer.mlpHyperConnection.mix(
+          hyperInput: hiddenStates,
+          precomputedNormed: mlpNormed,
+          deferInjectActivation: true,
+          backend: backend
+        )
+        backend.release(mlpNormed.buffer)
+      } catch {
+        backend.release(mlpNormed.buffer)
+        throw error
+      }
       if profile { tHC += (BackendProfileCounters.seconds - sHC2) * 1000.0 }
       defer {
         backend.release(mlpMix.mixedInput.buffer)
@@ -668,15 +702,42 @@ public struct Qwen4Model: Sendable {
         throw ModelError.invalidCacheState("Missing mlp injection weights.")
       }
       let sHC3 = profile ? BackendProfileCounters.seconds : 0.0
-      let afterMLP = try layer.mlpHyperConnection.combine(
-        hyperInput: hiddenStates,
-        blockOutput: mlpOut,
-        injectionWeights: mlpInject,
-        isRawLogits: mlpMix.injectionWeightsAreRawLogits,
-        backend: backend
-      )
-      backend.release(hiddenStates.buffer)
-      hiddenStates = afterMLP
+      let nextHCForFuse: HyperConnection?
+      if idx + 1 < layers.count {
+        let nextLayer = layers[idx + 1]
+        if (nextLayer.backend as AnyObject) === (backend as AnyObject), nextLayer.ple == nil {
+          nextHCForFuse = nextLayer.attnHyperConnection
+        } else {
+          nextHCForFuse = nil
+        }
+      } else if seqLen == 1 || !lastTokenOnly {
+        nextHCForFuse = finalMixer
+      } else {
+        nextHCForFuse = nil
+      }
+      if let nextHC = nextHCForFuse {
+        let (afterMLP, nextNormed) = try layer.mlpHyperConnection.combineAndNorm(
+          hyperInput: hiddenStates,
+          blockOutput: mlpOut,
+          injectionWeights: mlpInject,
+          isRawLogits: mlpMix.injectionWeightsAreRawLogits,
+          nextHyperConnection: nextHC,
+          backend: backend
+        )
+        backend.release(hiddenStates.buffer)
+        hiddenStates = afterMLP
+        precomputedNormed = nextNormed
+      } else {
+        let afterMLP = try layer.mlpHyperConnection.combine(
+          hyperInput: hiddenStates,
+          blockOutput: mlpOut,
+          injectionWeights: mlpInject,
+          isRawLogits: mlpMix.injectionWeightsAreRawLogits,
+          backend: backend
+        )
+        backend.release(hiddenStates.buffer)
+        hiddenStates = afterMLP
+      }
       if profile { tHC += (BackendProfileCounters.seconds - sHC3) * 1000.0 }
 
       if seqLen <= 4, kickAfterLayer[idx] {
@@ -707,7 +768,20 @@ public struct Qwen4Model: Sendable {
 
     let sLM = profile ? BackendProfileCounters.seconds : 0.0
     let backend = owner
-    let finalMix = try finalMixer.mix(hyperInput: finalInput, backend: backend)
+    let finalNormed = precomputedNormed
+    precomputedNormed = nil
+    let finalMix: HyperConnectionMixResult
+    do {
+      finalMix = try finalMixer.mix(
+        hyperInput: finalInput,
+        precomputedNormed: finalNormed,
+        backend: backend
+      )
+      if let n = finalNormed { backend.release(n.buffer) }
+    } catch {
+      if let n = finalNormed { backend.release(n.buffer) }
+      throw error
+    }
     defer { backend.release(finalMix.mixedInput.buffer) }
 
     let logitsView = try backend.allocateTensor(
