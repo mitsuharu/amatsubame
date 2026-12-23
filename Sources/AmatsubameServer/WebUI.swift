@@ -195,12 +195,45 @@ public enum WebUI {
           border-bottom: 1px solid var(--border);
           align-items: center;
           justify-content: space-between;
-          gap: 10px;
+          gap: 12px;
         }
         #globalBanner.show { display: flex; }
         #globalBanner.info { background: var(--accent-soft); color: var(--text); }
         #globalBanner.warn { background: var(--warn-soft); color: var(--warn); }
         #globalBanner.error { background: var(--danger-soft); color: var(--danger); }
+        .banner-body {
+          display: flex;
+          flex-direction: column;
+          gap: 5px;
+          flex: 1;
+          min-width: 0;
+        }
+        .banner-progress-row {
+          display: none;
+          align-items: center;
+          gap: 10px;
+          max-width: 480px;
+        }
+        .banner-progress-row.show { display: flex; }
+        .banner-progress-track {
+          flex: 1;
+          height: 6px;
+          background: rgba(128, 128, 128, 0.25);
+          border-radius: 999px;
+          overflow: hidden;
+        }
+        .banner-progress-fill {
+          height: 100%;
+          width: 0%;
+          background: var(--accent);
+          border-radius: 999px;
+          transition: width 0.25s ease;
+        }
+        .banner-progress-pct {
+          font-family: var(--mono);
+          font-size: 11px;
+          white-space: nowrap;
+        }
 
         /* Tab Panels */
         .tab-panel {
@@ -252,10 +285,27 @@ public enum WebUI {
           grid-template-columns: 280px 1fr;
           flex: 1;
           min-height: 0;
+          position: relative;
+        }
+        .workspace.sidebar-collapsed {
+          grid-template-columns: 1fr;
+        }
+        .workspace.sidebar-collapsed aside.sidebar {
+          display: none;
         }
         @media (max-width: 860px) {
           .workspace { grid-template-columns: 1fr; }
           aside.sidebar { display: none; }
+          .workspace.sidebar-open aside.sidebar {
+            display: flex;
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            left: 0;
+            width: min(300px, 86vw);
+            z-index: 40;
+            box-shadow: 8px 0 28px rgba(0, 0, 0, 0.45);
+          }
         }
         aside.sidebar {
           background: var(--surface);
@@ -329,6 +379,65 @@ public enum WebUI {
           border: 1px solid var(--border);
           object-fit: contain;
           background: var(--bg);
+          cursor: zoom-in;
+          transition: transform 0.12s ease, border-color 0.12s ease;
+        }
+        .msg-images img:hover {
+          border-color: var(--accent);
+          transform: scale(1.01);
+        }
+        .msg-phase-status {
+          display: inline-flex;
+          align-items: center;
+          gap: 7px;
+          font-size: 12px;
+          font-family: var(--mono);
+          color: var(--accent);
+          background: var(--accent-soft);
+          border: 1px solid rgba(56, 189, 248, 0.32);
+          border-radius: 7px;
+          padding: 4px 10px;
+          margin-bottom: 8px;
+        }
+        .phase-spinner {
+          width: 11px;
+          height: 11px;
+          border: 2px solid rgba(56, 189, 248, 0.3);
+          border-top-color: var(--accent);
+          border-radius: 50%;
+          animation: spin 0.8s linear infinite;
+          flex-shrink: 0;
+        }
+        @keyframes spin {
+          to { transform: rotate(360deg); }
+        }
+        .image-lightbox {
+          position: fixed;
+          inset: 0;
+          background: rgba(6, 10, 18, 0.86);
+          display: none;
+          align-items: center;
+          justify-content: center;
+          padding: 24px;
+          z-index: 150;
+          cursor: zoom-out;
+        }
+        .image-lightbox.show { display: flex; }
+        .image-lightbox img {
+          max-width: 92vw;
+          max-height: 90vh;
+          border-radius: 10px;
+          border: 1px solid var(--border);
+          box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+          background: var(--surface);
+        }
+        .image-lightbox-close {
+          position: fixed;
+          top: 18px;
+          right: 22px;
+          padding: 6px 12px;
+          font-size: 14px;
+          font-weight: 700;
         }
         .image-attachments-bar {
           display: flex;
@@ -503,6 +612,10 @@ public enum WebUI {
           padding: 9px 18px;
           background: var(--surface);
           border-bottom: 1px solid var(--border);
+        }
+        .chat-toolbar button {
+          white-space: nowrap;
+          flex-shrink: 0;
         }
         .chat-toolbar-left {
           display: flex;
@@ -753,6 +866,8 @@ public enum WebUI {
           background: var(--surface-3);
           color: var(--accent);
           border: 1px solid var(--border);
+          white-space: nowrap;
+          flex-shrink: 0;
         }
         .tag.ok { color: var(--ok); background: var(--ok-soft); border-color: rgba(52, 211, 153, 0.35); }
         .tag.warn { color: var(--warn); background: var(--warn-soft); border-color: rgba(251, 191, 36, 0.4); }
@@ -1194,8 +1309,20 @@ public enum WebUI {
       </header>
 
       <div id="globalBanner">
-        <span id="globalBannerText"></span>
+        <div class="banner-body">
+          <span id="globalBannerText"></span>
+          <div id="globalBannerProgressRow" class="banner-progress-row">
+            <div class="banner-progress-track">
+              <div id="globalBannerProgressFill" class="banner-progress-fill"></div>
+            </div>
+            <span id="globalBannerProgressPct" class="banner-progress-pct">0%</span>
+          </div>
+        </div>
         <button id="globalBannerClose" class="sm" type="button">閉じる</button>
+      </div>
+      <div id="imageLightbox" class="image-lightbox" role="dialog" aria-modal="true" aria-label="画像プレビュー">
+        <button id="imageLightboxClose" class="image-lightbox-close" type="button">× 閉じる</button>
+        <img id="imageLightboxImg" src="" alt="拡大画像" />
       </div>
 
       <!-- TAB 1: CHAT -->
@@ -1294,6 +1421,7 @@ public enum WebUI {
           <main class="chat-pane">
             <div class="chat-toolbar">
               <div class="chat-toolbar-left">
+                <button id="sidebarToggleBtn" class="sm" type="button" title="サイドバー（会話一覧・パラメータ）を開閉">☰ パネル</button>
                 <span id="chatSessionTitle" class="chat-session-title">新しいチャット</span>
                 <span id="chatSavedBadge" class="tag" style="display:none;">保存済み</span>
               </div>
@@ -1497,6 +1625,7 @@ public enum WebUI {
                 <div class="section-title">パスを直接指定して読み込む</div>
                 <div class="inline-bar" style="margin-top: 6px;">
                   <input id="manualModelPath" type="text" placeholder="/mnt/data/llm-models/Qwen4-35B-A3B-UD-Q4_K_M" />
+                  <input id="manualMmprojPath" type="text" placeholder="任意の mmproj-*.gguf パス（省略時は近傍を自動検出）" />
                   <button id="manualLoadBtn" class="primary" type="button">このパスを読み込む</button>
                 </div>
               </div>
@@ -1838,15 +1967,66 @@ public enum WebUI {
           toastTimer = setTimeout(() => t.classList.remove("show"), 2600);
         }
 
-        function showBanner(kind, text) {
+        function showBanner(kind, text, progress) {
           const b = el("globalBanner");
           b.className = "show " + kind;
           el("globalBannerText").textContent = text;
+          const pRow = el("globalBannerProgressRow");
+          const pFill = el("globalBannerProgressFill");
+          const pPct = el("globalBannerProgressPct");
+          if (pRow && pFill && pPct) {
+            if (typeof progress === "number" && Number.isFinite(progress)) {
+              const pct = Math.max(0, Math.min(100, Math.round(progress * 100)));
+              pRow.classList.add("show");
+              pFill.style.width = pct + "%";
+              pPct.textContent = pct + "%";
+            } else {
+              pRow.classList.remove("show");
+            }
+          }
         }
         function hideBanner() {
           el("globalBanner").className = "";
+          const pRow = el("globalBannerProgressRow");
+          if (pRow) pRow.classList.remove("show");
         }
         el("globalBannerClose").addEventListener("click", hideBanner);
+
+        function openImageLightbox(src, alt) {
+          const lb = el("imageLightbox");
+          const img = el("imageLightboxImg");
+          if (!lb || !img || !src) return;
+          img.src = src;
+          img.alt = alt || "拡大画像";
+          lb.classList.add("show");
+        }
+        function closeImageLightbox() {
+          const lb = el("imageLightbox");
+          if (lb) lb.classList.remove("show");
+        }
+        if (el("imageLightbox")) {
+          el("imageLightbox").addEventListener("click", closeImageLightbox);
+        }
+        if (el("imageLightboxClose")) {
+          el("imageLightboxClose").addEventListener("click", (e) => {
+            e.stopPropagation();
+            closeImageLightbox();
+          });
+        }
+        document.addEventListener("keydown", (e) => {
+          if (e.key === "Escape") closeImageLightbox();
+        });
+        if (el("sidebarToggleBtn")) {
+          el("sidebarToggleBtn").addEventListener("click", () => {
+            const ws = document.querySelector("#tab-chat .workspace");
+            if (!ws) return;
+            if (window.matchMedia("(max-width: 860px)").matches) {
+              ws.classList.toggle("sidebar-open");
+            } else {
+              ws.classList.toggle("sidebar-collapsed");
+            }
+          });
+        }
 
         function switchTab(tabName) {
           document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -1980,12 +2160,19 @@ public enum WebUI {
             hideBanner();
           } else if (st.status === "loading") {
             pill.classList.add("warn");
-            el("badgeStatus").textContent = "読み込み中";
+            const pctStr = typeof st.loading_progress === "number"
+              ? ` (${Math.round(Math.max(0, Math.min(1, st.loading_progress)) * 100)}%)`
+              : "";
+            el("badgeStatus").textContent = "読み込み中" + pctStr;
             el("badgeModel").textContent = st.loading_message || "Loading...";
             el("badgeBackend").textContent = st.active_settings ? st.active_settings.backend : "-";
             unloadBtn.style.display = "none";
             if (visionBadge) visionBadge.style.display = "none";
-            showBanner("warn", st.loading_message || "モデルを読み込んでいます...");
+            showBanner(
+              "warn",
+              st.loading_message || "モデルを読み込んでいます...",
+              typeof st.loading_progress === "number" ? st.loading_progress : null
+            );
           } else if (st.status === "error") {
             pill.classList.add("danger");
             el("badgeStatus").textContent = "エラー";
@@ -2124,6 +2311,9 @@ public enum WebUI {
                   ? `<span class="tag ok">対応: ${escapeHTML(m.architecture)}</span>`
                   : `<span class="tag warn">未対応: ${escapeHTML(m.architecture)}（Qwen4 のみ対応）</span>`)
               : "";
+            const visionTag = m.has_vision
+              ? `<span class="tag ok" title="${escapeHTML(m.mmproj_path || "mmproj 検出済み")}">Vision 対応</span>`
+              : "";
             const loadedTag = m.is_loaded ? `<span class="tag ok">読み込み済み</span>` : "";
             item.innerHTML = `
               <div class="model-meta">
@@ -2131,6 +2321,7 @@ public enum WebUI {
                   <span>${escapeHTML(m.name)}</span>
                   ${quantTag}
                   ${archTag}
+                  ${visionTag}
                   <span class="tag">${escapeHTML(m.format.toUpperCase())} · ${m.file_count} file · ${fmtSize(m.total_bytes)}</span>
                   ${loadedTag}
                 </div>
@@ -2169,12 +2360,13 @@ public enum WebUI {
           }
         }
 
-        async function loadModelByPath(path, engineOverride) {
+        async function loadModelByPath(path, engineOverride, mmprojPath) {
           if (!path || !path.trim()) return;
           try {
-            showBanner("warn", "モデル読み込みを開始しています: " + path);
+            showBanner("warn", "モデル読み込みを開始しています: " + path, 0.02);
             const body = { path: path.trim() };
             if (engineOverride) body.engine = engineOverride;
+            if (mmprojPath && mmprojPath.trim()) body.mmproj_path = mmprojPath.trim();
             const res = await fetch("/api/models/load", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
@@ -2213,7 +2405,8 @@ public enum WebUI {
           showToast("ローカルモデルを再スキャンしました");
         });
         el("manualLoadBtn").addEventListener("click", () => {
-          loadModelByPath(el("manualModelPath").value);
+          const mmInput = el("manualMmprojPath");
+          loadModelByPath(el("manualModelPath").value, null, mmInput ? mmInput.value : null);
         });
 
         function normalizeFolderPathInput(raw) {
@@ -3209,6 +3402,7 @@ public enum WebUI {
               role: m.role,
               content: m.content || "",
               reasoning_content: m.reasoning_content || null,
+              images: (Array.isArray(m.images) && m.images.length > 0) ? m.images : null,
               created_at: m.created_at || Math.floor(Date.now() / 1000),
             })),
           };
@@ -3269,6 +3463,7 @@ public enum WebUI {
                 role: m.role,
                 content: m.content || "",
                 reasoning_content: m.reasoning_content || undefined,
+                images: (Array.isArray(m.images) && m.images.length > 0) ? m.images : undefined,
                 created_at: m.created_at,
               });
             }
@@ -3402,16 +3597,29 @@ public enum WebUI {
               const img = document.createElement("img");
               img.src = url;
               img.alt = "添付画像";
+              img.title = "クリックで拡大表示";
+              img.addEventListener("click", () => openImageLightbox(url, "添付画像"));
               imgGrid.appendChild(img);
             }
             wrap.appendChild(imgGrid);
           }
 
+          let phaseStatusBox = null;
+          let phaseStatusText = null;
           let reasoningBody = null;
           let reasoningBox = null;
           let toolCallsBox = null;
           let actionsBox = null;
           if (role === "assistant") {
+            phaseStatusBox = document.createElement("div");
+            phaseStatusBox.className = "msg-phase-status";
+            phaseStatusBox.style.display = "none";
+            const spinner = document.createElement("span");
+            spinner.className = "phase-spinner";
+            phaseStatusText = document.createElement("span");
+            phaseStatusBox.append(spinner, phaseStatusText);
+            wrap.appendChild(phaseStatusBox);
+
             reasoningBox = document.createElement("details");
             reasoningBox.className = "reasoning";
             reasoningBox.style.display = initialReasoning ? "block" : "none";
@@ -3441,7 +3649,16 @@ public enum WebUI {
 
           box.appendChild(wrap);
           box.scrollTop = box.scrollHeight;
-          return { wrap, contentDiv, reasoningBox, reasoningBody, toolCallsBox, actionsBox };
+          return {
+            wrap,
+            contentDiv,
+            phaseStatusBox,
+            phaseStatusText,
+            reasoningBox,
+            reasoningBody,
+            toolCallsBox,
+            actionsBox,
+          };
         }
 
         async function runAssistantCompletion() {
@@ -3453,6 +3670,15 @@ public enum WebUI {
           }
 
           const ui = appendMessageElement("assistant", "", "");
+          const hasVisionInput = historyMessages.some(
+            (m) => Array.isArray(m.images) && m.images.length > 0
+          );
+          if (ui.phaseStatusBox && ui.phaseStatusText) {
+            ui.phaseStatusBox.style.display = "inline-flex";
+            ui.phaseStatusText.textContent = hasVisionInput
+              ? "画像を解析中 (Vision)..."
+              : "プロンプトを処理中 (Prefill)...";
+          }
           const payloadMessages = [];
           const sys = el("systemPrompt").value.trim();
           if (sys) payloadMessages.push({ role: "system", content: sys });
@@ -3530,11 +3756,13 @@ public enum WebUI {
                   const delta = parsed.choices && parsed.choices[0] && parsed.choices[0].delta;
                   if (!delta) continue;
                   if (delta.reasoning_content) {
+                    if (ui.phaseStatusText) ui.phaseStatusText.textContent = "思考中...";
                     fullReasoning += delta.reasoning_content;
                     ui.reasoningBox.style.display = "block";
                     ui.reasoningBody.textContent = fullReasoning;
                   }
                   if (delta.tool_calls && ui.toolCallsBox) {
+                    if (ui.phaseStatusBox) ui.phaseStatusBox.style.display = "none";
                     for (const tc of delta.tool_calls) {
                       const card = document.createElement("div");
                       card.className = "tool-call-box";
@@ -3543,6 +3771,7 @@ public enum WebUI {
                     }
                   }
                   if (delta.content) {
+                    if (ui.phaseStatusBox) ui.phaseStatusBox.style.display = "none";
                     fullContent += delta.content;
                     ui.contentDiv.textContent = fullContent;
                   }
@@ -3576,6 +3805,7 @@ public enum WebUI {
               ui.contentDiv.textContent = "Error: " + err.message;
             }
           } finally {
+            if (ui.phaseStatusBox) ui.phaseStatusBox.style.display = "none";
             activeAbort = null;
             el("sendBtn").disabled = false;
             el("stopBtn").disabled = true;
