@@ -213,15 +213,26 @@ import Foundation
         let weightOffset: Float
       }
 
-      let useWarpPath =
-        device.capabilities.subgroupSize == 32
-        && effectiveGroupSize == 128
+      let useVec4Aligned =
+        (effectiveGroupSize & 3) == 0
         && (lastDim & 3) == 0
         && (input.byteOffset & 15) == 0
         && (output.byteOffset & 15) == 0
+      let useWarpPath =
+        device.capabilities.subgroupSize == 32
+        && effectiveGroupSize == 128
+        && useVec4Aligned
 
+      let pipeName: String
+      if useWarpPath {
+        pipeName = "rmsnorm_warp"
+      } else if useVec4Aligned {
+        pipeName = "rmsnorm_vec4"
+      } else {
+        pipeName = "rmsnorm"
+      }
       let pipe = try pipelines.pipeline(
-        named: useWarpPath ? "rmsnorm_warp" : "rmsnorm",
+        named: pipeName,
         bindingCount: 3,
         pushConstantSize: MemoryLayout<RMSNormPC>.size
       )
@@ -420,7 +431,7 @@ import Foundation
           wByteOffset: UInt32(weight.byteOffset),
           yOffset: UInt32(output.byteOffset / 4)
         )
-        let tileDim = selectedKernel == .cooperativeMatrixQ80Tile32 ? 32 : 64
+        let tileDim = (selectedKernel == .cooperativeMatrixQ80Tile32) ? 32 : 64
         try pipe.dispatch3(
           xBuf,
           wBuf,
@@ -1466,8 +1477,14 @@ import Foundation
         let eps: Float
         let normWeightOffset: Float
       }
+      let useVec4IO =
+        (hiddenSize & 3) == 0
+        && (residual.byteOffset & 15) == 0
+        && (blockOutput.byteOffset & 15) == 0
+        && (outResidual.byteOffset & 15) == 0
+        && (outNormed.byteOffset & 15) == 0
       let pipe = try pipelines.pipeline(
-        named: "hc_stream_inject_rmsnorm",
+        named: useVec4IO ? "hc_stream_inject_rmsnorm_vec4" : "hc_stream_inject_rmsnorm",
         bindingCount: 6,
         pushConstantSize: MemoryLayout<HCInjectRMSNormPC>.size
       )
@@ -1640,8 +1657,23 @@ import Foundation
         let scale: Float
         let kvIsF16: UInt32
       }
+      // Prefill（seqLen >= 4）かつ FP16 KV・headDim == 256・GQA 比率 8（Qwen4: 16 Q / 2 KV）・Wave32 では、
+      // 同一 kvHead を共有する 8 個の Q ヘッドを 1 Workgroup（8 ワープ）へ集約し、
+      // TILE_KV=16 単位で K / V を uvec4 (128-bit) 共有メモリへ協調ロードしてグローバル読込を 1/8 へ削減する。
+      let useGQA8 =
+        kvIsF16
+        && seqLen >= 4
+        && device.capabilities.subgroupSize == 32
+        && headDim == 256
+        && numKVHeads > 0
+        && numQHeads == numKVHeads * 8
+        && q.byteOffset.isMultiple(of: 16)
+        && k.byteOffset.isMultiple(of: 16)
+        && v.byteOffset.isMultiple(of: 16)
+        && output.byteOffset.isMultiple(of: 16)
+
       let pipe = try pipelines.pipeline(
-        named: "gqa_attention",
+        named: useGQA8 ? "gqa_attention_gqa8" : "gqa_attention",
         bindingCount: 4,
         pushConstantSize: MemoryLayout<GQAAttnPC>.size
       )
@@ -1662,7 +1694,7 @@ import Foundation
       try pipe.dispatch4(
         qVk, kVk, vVk, oVk,
         pushConstants: pc,
-        groupCountX: UInt32(numQHeads),
+        groupCountX: UInt32(useGQA8 ? numKVHeads : numQHeads),
         groupCountY: UInt32(seqLen),
         writeBindingMask: (1 << 3)
       )
@@ -1936,7 +1968,9 @@ import Foundation
         return
       }
 
-      // 3. Prefill（seqLen > 1）または非 Wave32 汎用経路（Lavapipe 等）
+      // 3. Prefill（seqLen > 1）または非 Wave32 汎用経路（Lavapipe 等）。
+      //    GQA 比率 8・Wave32 の Prefill では 8 Q ヘッドを 1 WG へ集約し、
+      //    selectedGroups と K / V のグローバル読込を 1/8 へ削減する。
       struct SparseGQAPC {
         let seqLen: UInt32
         let totalKVLen: UInt32
@@ -1953,8 +1987,19 @@ import Foundation
         let compressRatio: UInt32
         let groupBudget: UInt32
       }
+      let useSparseGQA8 =
+        kvIsF16
+        && seqLen >= 4
+        && device.capabilities.subgroupSize == 32
+        && headDim == 256
+        && numKVHeads > 0
+        && numQHeads == numKVHeads * 8
+        && q.byteOffset.isMultiple(of: 16)
+        && k.byteOffset.isMultiple(of: 16)
+        && v.byteOffset.isMultiple(of: 16)
+        && output.byteOffset.isMultiple(of: 16)
       let sparsePipe = try pipelines.pipeline(
-        named: "gqa_attention_sparse",
+        named: useSparseGQA8 ? "gqa_attention_sparse_gqa8" : "gqa_attention_sparse",
         bindingCount: 5,
         pushConstantSize: MemoryLayout<SparseGQAPC>.size
       )
@@ -1979,7 +2024,7 @@ import Foundation
           compressRatio: UInt32(compressRatio),
           groupBudget: UInt32(groupBudget)
         ),
-        groupCountX: UInt32(numQHeads),
+        groupCountX: UInt32(useSparseGQA8 ? numKVHeads : numQHeads),
         groupCountY: UInt32(seqLen),
         writeBindingMask: (1 << 4)
       )
@@ -2997,8 +3042,12 @@ import Foundation
         let scale: Float
         let postScale: Float
       }
+      let useVec4IO =
+        (count & 3) == 0
+        && (input.byteOffset & 15) == 0
+        && (output.byteOffset & 15) == 0
       let pipe = try pipelines.pipeline(
-        named: "elementwise_unary",
+        named: useVec4IO ? "elementwise_unary_vec4" : "elementwise_unary",
         bindingCount: 2,
         pushConstantSize: MemoryLayout<UnaryPC>.size
       )
@@ -3010,11 +3059,12 @@ import Foundation
         scale: scale,
         postScale: postScale
       )
+      let workItems = useVec4IO ? (count >> 2) : count
       try pipe.dispatch2(
         xBuf,
         yBuf,
         pushConstants: pc,
-        groupCountX: UInt32((count + 1023) / 1024)
+        groupCountX: UInt32((workItems + 255) / 256)
       )
     }
 
@@ -3041,8 +3091,13 @@ import Foundation
         let yOffset: UInt32
         let alpha: Float
       }
+      let useVec4IO =
+        (count & 3) == 0
+        && (lhs.byteOffset & 15) == 0
+        && (rhs.byteOffset & 15) == 0
+        && (output.byteOffset & 15) == 0
       let pipe = try pipelines.pipeline(
-        named: "elementwise_binary",
+        named: useVec4IO ? "elementwise_binary_vec4" : "elementwise_binary",
         bindingCount: 3,
         pushConstantSize: MemoryLayout<BinaryPC>.size
       )
@@ -3054,12 +3109,13 @@ import Foundation
         yOffset: UInt32(output.byteOffset / 4),
         alpha: alpha
       )
+      let workItems = useVec4IO ? (count >> 2) : count
       try pipe.dispatch3(
         aBuf,
         bBuf,
         yBuf,
         pushConstants: pc,
-        groupCountX: UInt32((count + 1023) / 1024)
+        groupCountX: UInt32((workItems + 255) / 256)
       )
     }
 

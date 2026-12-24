@@ -150,9 +150,9 @@ Windows 実機検証および PR #39〜#49 のコードレビューで洗い出�
 6. **ネイティブデスクトップウィンドウ化（軽量 WebView ラッパー）** — **完了（PR #87）**: `amatsubame app` でブラウザタブではなく独立したデスクトップアプリウィンドウを起動（macOS: AppKit + `WKWebView`、Linux: `dlopen` 経由の `WebKitGTK` / Chromium `--app=`、Windows: Microsoft Edge / Chrome `--app=` 独立ウィンドウ＋PWA `/manifest.json`、未検出時は既定ブラウザへ安全フォールバック）。`--browser` / `--no-open` / `--window-width` / `--window-height` / `--keep-alive` オプション対応（[54-native-desktop-webview-wrapper.md](learn/54-native-desktop-webview-wrapper.md)）。
 7. **マルチモーダル（Qwen4 Vision Encoder + 画像入力 UI）** — **完了（PR #88〜#89）**: 実物 `mmproj-F16.gguf`（334 テンソル / 27 層 ViT / 2D Vision RoPE / 2×2 空間マージャ）を検証し、外部依存ゼロの純 Swift 画像デコーダ（PNG / JPEG / BMP / PPM）・`Qwen4VisionEncoder`（[55-qwen4-vision-encoder.md](learn/55-qwen4-vision-encoder.md)）、`Qwen4Model` 埋め込み差し替え注入、OpenAI `image_url` / Responses API `input_image`、CLI `--image` / `--mmproj`、Studio チャットのドラッグ＆ドロップ・貼り付け・サムネイル添付 UI を実装。
 
-#### Studio アプリ体験・UI 改善候補（次期 Phase 8.5・取捨選択して順次着手）
+#### Studio アプリ体験・UI 改善候補（Phase 8.5・完了／中長期アイデアを除く）
 
-ライブ検証（PR #89）で見つかった細かな UI 改善点と、他ローカル LLM アプリ（LM Studio / Open WebUI / Cherry Studio 等）にある便利機能候補を優先度別に整理した一覧です。着手前に取捨選択して PR 化します。
+ライブ検証（PR #89）で見つかった細かな UI 改善点と、他ローカル LLM アプリ（LM Studio / Open WebUI / Cherry Studio 等）にある便利機能候補を優先度別に整理し、UI ポリッシュ・便利機能（高・中）をすべて完了しました（PR #90〜#94）。中長期アイデアは今後の検討候補として残します。
 
 | 区分 | 項目 | 内容・狙い | 推奨モデル |
 |---|---|---|---|
@@ -242,17 +242,18 @@ RTX 5060 Ti 16 GB × 2、Qwen4-35B-A3B-UD-Q4_K_M、FP32 KV。Unsloth Desktop 同
 
 > PR #70〜#77 の一連の最適化により、2× RTX 5060 Ti 環境で **短文 Decode（`66.8 tok/s`）・MTP 投機的デコード（`87.9 tok/s`）・長文 Prefill（`seq=2048`: `1,173 tok/s` / `seq=4096`: `1,049 tok/s`）・超長文スパース Decode（`2048+`: `67.8 tok/s` / `4096+`: `50.7 tok/s`）・動的マルチ GPU 均衡配置（`22/18`, VRAM 差 `0.09 GiB`）** の主要ボトルネックをすべて解消しました。今後は単 GPU 12 GB 環境の最適化および優先度 C（Apple Silicon `MetalBackend`・他モデル対応・ネイティブ FP4・マルチモーダル）へ移行します。
 
-#### 2× RTX 5060 Ti Vulkan 同士比較（`amatsubame` vs `llama.cpp` Vulkan b13559）からの高速化ロードマップ
+#### Phase 9: 2× RTX 5060 Ti Vulkan 高速化（`llama.cpp` Vulkan b13559 同等〜超え目標）
 
-2026-12-23 にバックエンドを Vulkan 同士で揃えて実測比較した結果（[docs/performance.md](performance.md#10-windows--rtx-5060-ti-16-gbvulkan-同士の実機比較amatsubame-pr-89-vs-llamacpp-vulkan-b13559)）、**1× RTX 5060 Ti 16 GB Vulkan では `amatsubame` が全面勝利（`pp64` 5.08×・`pp256` 2.71×・`tg64` 1.11–1.16×）**、**2× RTX 5060 Ti Vulkan の Decode も `llama.cpp` Vulkan の 85〜91%（`d=2048` では 1.21× 上回り）** に達している一方、2× GPU の **Prefill（1.6〜1.9× 差）**・**4K 長文 Decode（74.5%）**・**22 GiB モデルロード時間（43〜54 s）** に明確な改善ポイントが特定されました。
+2026-12-23 にバックエンドを Vulkan 同士で揃えて実測比較した結果（[docs/performance.md](performance.md#10-windows--rtx-5060-ti-16-gbvulkan-同士の実機比較amatsubame-pr-89-vs-llamacpp-vulkan-b13559)）、**1× RTX 5060 Ti 16 GB Vulkan では `amatsubame` が全面勝利（`pp64` 5.08×・`pp256` 2.71×・`tg64` 1.11–1.16×）** を達成しました。2× GPU でも PR #95・PR #96 によりモデルロード（`54.72 s → 4.55–6.32 s`）と `tg64`（`69.2–70.6 tok/s`）はすでに `llama.cpp` Vulkan 同等水準へ到達しており、残る **Prefill（CoopMat2 導入）**・**4K+ スパース Prefill/Decode**・**Decode 残存 GEMV**、および **WDDM 副 GPU クロック制約（`1,522 MHz`）を除いた条件統一ベンチマーク** を順次進めます。
 
-| 順序 | 最適化候補 | 背景・狙い（実測根拠） | 推奨モデル |
-|---|---|---|---|
-| **1** | **長文 Prefill チャンク 256/512 検証 & 非 MoE Prefill 高速化** — **完了（PR #96）** | 3 KiB SMEM `moe_group_tiles_32`・FP32 / Q8_0 32×32 CoopMat・1-Warp `rmsnorm_warp`・vec4 `rmsnorm`/`hc_stream_inject_rmsnorm`/`elementwise` を実装。256 vs 512 実測（L2 32 MiB＋2 段パイプライン効率で 256 が +40% 優位）を反映し、**`pp256` `688 → 832` (+20.9%)・`pp2048` `1,047 → 1,301` (+24.3%)・`pp4096` `988 → 1,337 tok/s` (+35.3%)・`tg64` `60.4 → 70.6 tok/s`** を達成（[57-vulkan-prefill-coopmat32-and-vec4-kernels.md](learn/57-vulkan-prefill-coopmat32-and-vec4-kernels.md)） | **Neon** |
-| **2** | **`VK_NV_cooperative_matrix2`（`NV_coopmat2v`）カーネル経路の追加** | `llama.cpp` Vulkan は RTX 5060 Ti で `NV_coopmat2v`（レジスタ内変換・SMEM 迂回・大タイル）を有効化して `pp2048 = 1,719 tok/s` を達成している。Capability 判定に `VK_NV_cooperative_matrix2` を追加し、MoE K-Quant / `Q8_0` Prefill GEMM の新経路を整備する（非対応 GPU は既存の CoopMat1 経路を自動選択） | **Neon** |
-| **3** | **モデルロードの大口径 Pinned Staging リング＋マルチ GPU 並列転送化** — **完了（PR #95）** | Win32 `MapViewOfFile`（32 GiB 全量ヒープコピー解消）＋64 MiB 永続ダブルバッファリング転送＋マルチ GPU 並列層ロードにより、2× GPU 全常駐（21.71 GiB）ロードを **`54.72 s → 6.32 s`（8.66× 高速化）**・ヒープ RAM **-32 GiB** へ短縮（[56-win32-mmap-and-parallel-vram-upload.md](learn/56-win32-mmap-and-parallel-vram-upload.md)） | **Neon** |
-| **4** | **4K+ 長文スパース Decode の Lightning Indexer / Top-K 最適化** | `d=2048` では `57.83` vs `47.97 tok/s` で勝っているが、`d=4096` で `48.75` vs `65.43 tok/s` へ低下。Indexer key の FP16 化・Radix Top-K のディスパッチ集約・スパース Split-K の読み出し最適化により 4K 以降の Decode 低下を抑える | **Neon** |
-| **5** | **Decode 残存 ~1.5 ms/tok 差の縮小（K-Quant MoE GEMV 強化＋非 MoE 細長行列）** | 2× GPU `tg64` で `61.3` vs `66.7–71.1 tok/s` の残り約 10〜15% 差を詰めるため、`Q5_K`/`Q4_K`/`IQ4_XS` MoE GEMV の `vec4` ロード・レジスタ展開強化、および Prefill 側 `linear_f32`（router gate 等）の FP16/バッチ融合を進める | **Neon** |
+| 順序 | 最適化・検証項目 | 状態 | 背景・狙い（実測根拠） | 推奨モデル |
+|---|---|---|---|---|
+| **1** | **モデルロードの大口径 Pinned Staging リング＋マルチ GPU 並列転送化** | **完了（PR #95）** | Win32 `MapViewOfFile`（32 GiB 全量ヒープコピー解消）＋64 MiB 永続ダブルバッファリング転送＋マルチ GPU 並列層ロードにより、2× GPU 全常駐（21.71 GiB）ロードを **`54.72 s → 4.55–6.32 s`（最大 12× 高速化）**・ヒープ RAM **-32 GiB** へ短縮（[56-win32-mmap-and-parallel-vram-upload.md](learn/56-win32-mmap-and-parallel-vram-upload.md)） | **Neon** |
+| **2** | **長文 Prefill チャンク 256/512 検証 & 非 MoE Prefill 高速化** | **完了（PR #96）** | 3 KiB SMEM `moe_group_tiles_32`・FP32 / Q8_0 32×32 CoopMat・1-Warp `rmsnorm_warp`・vec4 `rmsnorm`/`hc_stream_inject_rmsnorm`/`elementwise` を実装。256 vs 512 実測（L2 32 MiB＋2 段パイプライン効率で 256 が +40% 優位）を反映し、**`pp256` `688 → 832` (+20.9%)・`pp2048` `1,047 → 1,301` (+24.3%)・`pp4096` `988 → 1,337 tok/s` (+35.3%)・`tg64` `60.4 → 70.6 tok/s`** を達成（[57-vulkan-prefill-coopmat32-and-vec4-kernels.md](learn/57-vulkan-prefill-coopmat32-and-vec4-kernels.md)） | **Neon** |
+| **3** | **GQA 8-Head 共有 SMEM Prefill Attention（Dense / Sparse）＋真の `vec4` SSBO 化 ＆ CoopMat2 実測検証** | **完了（PR #97）** | Blackwell 実測で `VK_NV_cooperative_matrix2`（スカラー `decodeFunc` 5〜6× 遅・`gl_ScopeWorkgroup` SMEM 1.4〜3.4× 遅）および `BN=128`（占有率低下 +19〜54%）が不採用と判明した一方、`pp4096` の `597.6 ms` を占めていた Dense/Sparse Attention を `TILE_KV=16`・`uvec4` ゼロスピル GQA-8 共有 SMEM へ刷新し **2.6× 高速化（`597.6 → ~230 ms`）**。`pp4096` **`1,409.6 → 1,521.1–1,533.1 tok/s`（+8.8%）**・`pp64` **`487.7 → 507.2–550.3 tok/s`** を達成（[58-gqa8-shared-smem-attention-and-vec4-ssbo.md](learn/58-gqa8-shared-smem-attention-and-vec4-ssbo.md)） | **Neon** |
+| **4** | **4K+ 長文スパース Decode（Lightning Indexer / Top-K・永続スクラッチ）＆ マルチ GPU チャンク Prefill パイプライン最適化** | 次期対象 | `d=4096` Decode の GPU 実演算はすでに `12.90 ms`（`77.5 tok/s` 相当）だが毎トークン 30 回のスクラッチ確保・50 ディスパッチが `~3.5 ms` を消費しているため、永続スクラッチ再利用＋Indexer/Top-K 融合で `68+ tok/s` を狙う。あわせて `pp4096` で GPU 0 (`111 ms/chunk`) / GPU 1 (`85 ms/chunk`) 間のパイプラインバブル（`168 ms/chunk`）を解消し Prefill 1,750–2,000+ tok/s へ引き上げる | **Neon** |
+| **5** | **Decode 残存 GEMV & `lm_head` 最適化（`tg64` 75+ tok/s 目標）** | 未着手 | `linear_q8_0_vec1_2col_vec4[260×8192]` と `hc_up_sigmoid_mul_mean_q8_0_4warp[8192×256]` の計 `3.1–3.8 ms/tok`（帯域理論値 `0.81 ms`）および K-Quant MoE Decode GEMV（`vec4` ロード・レジスタ展開）を詰め、`llama.cpp` Vulkan（`66.7–71.1 tok/s`）を明確に上回る水準を目指す | **Neon** |
+| **6** | **GPU クロック条件統一ベンチマーク（WDDM GPU 1 フルブースト ＆ Linux Vulkan 実測）** | 未着手 | Windows WDDM 下ではデスクトップ接続／省電力制御により副 GPU（GPU 1）が約 `1,522–1,530 MHz`（GPU 0 `2,872 MHz` の約半分）へ制約され、特に計算律速の Prefill で GPU 1 側が約 `1.74×` 遅くなる。GPU 1 クロック制約を解消した両 GPU フルブースト条件（および Ubuntu Linux DRM 環境）で `amatsubame` Vulkan vs `llama.cpp` Vulkan / CUDA の条件統一ベンチマークを取得し、[docs/performance.md](performance.md) に記録する | 標準/軽量 |
 
 #### 単 GPU 12 GB VRAM（ハイブリッドオフロード）向け最適化（PR #84 RTX 4070 実測からの課題）
 

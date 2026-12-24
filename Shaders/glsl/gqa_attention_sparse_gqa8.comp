@@ -1,0 +1,218 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// GQA 8-Head 共有 SMEM タイリング・スパース Prefill Attention（FP16 KV, headDim == 256, gqaGroup == 8, 16B アライン, Wave32 専用）。
+// - 同一トークン qIdx・同一 kvHead を共有する 8 個の Q ヘッドは selectedGroups・K・V が 100% 同一。
+// - 8 ワープ（256 スレッド）で TILE_KV=16 個の選択トークンの K / V を uvec4 (128-bit LDG.E.128) で
+//   共有メモリ（16 KiB）へ協調ロードし、完全レジスタ常駐（ローカルメモリスピルゼロ）で 8 ヘッドを同時算出する。
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf {
+  vec4 qData4[];
+};
+layout(set = 0, binding = 1) readonly buffer KBuf {
+  uvec4 kU4[];
+};
+layout(set = 0, binding = 2) readonly buffer VBuf {
+  uvec4 vU4[];
+};
+layout(set = 0, binding = 3) readonly buffer SelectedGroupsBuf {
+  uint selectedGroups[];
+};
+layout(set = 0, binding = 4) writeonly buffer OutBuf {
+  vec4 outData4[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint totalKVLen;
+  uint pastLen;
+  uint numQHeads;
+  uint numKVHeads;
+  uint headDim;
+  uint qOffset;
+  uint kOffset;
+  uint vOffset;
+  uint outOffset;
+  float scale;
+  uint kvIsF16;
+  uint compressRatio;
+  uint groupBudget;
+} pc;
+
+shared uvec4 sK[16][32];
+shared uvec4 sV[16][32];
+
+uint resolveSparseKeyIdx(uint sIdx, uint groupTokens, uint tailStart, uint selBase) {
+  if (sIdx < groupTokens) {
+    uint gSlot = sIdx / pc.compressRatio;
+    uint gRem = sIdx - gSlot * pc.compressRatio;
+    return selectedGroups[selBase + gSlot] * pc.compressRatio + gRem;
+  }
+  return tailStart + (sIdx - groupTokens);
+}
+
+#define COMPUTE_SCORE(J, DST) \
+  { \
+    uvec4 kp = sK[(J)][lane]; \
+    float part = dot(q0, unpackHalf2x16(kp.x)) \
+               + dot(q1, unpackHalf2x16(kp.y)) \
+               + dot(q2, unpackHalf2x16(kp.z)) \
+               + dot(q3, unpackHalf2x16(kp.w)); \
+    DST = subgroupAdd(part) * pc.scale; \
+  }
+
+#define ACCUM_VALUE(J, SC) \
+  { \
+    float beta = exp((SC) - tileMax); \
+    runningSum += beta; \
+    uvec4 vp = sV[(J)][lane]; \
+    o0 += beta * unpackHalf2x16(vp.x); \
+    o1 += beta * unpackHalf2x16(vp.y); \
+    o2 += beta * unpackHalf2x16(vp.z); \
+    o3 += beta * unpackHalf2x16(vp.w); \
+  }
+
+void main() {
+  uint kvHead = gl_WorkGroupID.x;
+  uint qIdx = gl_WorkGroupID.y;
+  if (kvHead >= pc.numKVHeads || qIdx >= pc.seqLen) {
+    return;
+  }
+
+  uint lane = gl_LocalInvocationID.x;
+  uint warpId = gl_LocalInvocationID.y; // 0..7
+  uint qHead = kvHead * 8u + warpId;
+  uint validTokens = min(pc.pastLen + qIdx + 1u, pc.totalKVLen);
+  uint completeGroups = validTokens / pc.compressRatio;
+  uint numSelectedGroups = min(pc.groupBudget, completeGroups);
+  uint groupTokens = numSelectedGroups * pc.compressRatio;
+  uint tailStart = completeGroups * pc.compressRatio;
+  uint totalSelected = groupTokens + (validTokens - tailStart);
+
+  uint selBase = qIdx * pc.groupBudget;
+  uint qVecBase = (pc.qOffset >> 2u) + (qIdx * pc.numQHeads + qHead) * 64u;
+  uint outVecBase = (pc.outOffset >> 2u) + (qIdx * pc.numQHeads + qHead) * 64u;
+  uint kVecOffset = pc.kOffset >> 3u;
+  uint vVecOffset = pc.vOffset >> 3u;
+
+  vec4 qa = qData4[qVecBase + (lane << 1u)];
+  vec4 qb = qData4[qVecBase + (lane << 1u) + 1u];
+  vec2 q0 = qa.xy;
+  vec2 q1 = qa.zw;
+  vec2 q2 = qb.xy;
+  vec2 q3 = qb.zw;
+
+  vec2 o0 = vec2(0.0);
+  vec2 o1 = vec2(0.0);
+  vec2 o2 = vec2(0.0);
+  vec2 o3 = vec2(0.0);
+
+  float runningMax = -3.402823466e+38;
+  float runningSum = 0.0;
+
+  for (uint sTile = 0u; sTile < totalSelected; sTile += 16u) {
+    uint tileLen = min(16u, totalSelected - sTile);
+
+    if (warpId < tileLen) {
+      uint kIdx0 = resolveSparseKeyIdx(sTile + warpId, groupTokens, tailStart, selBase);
+      uint kvRow0 = (kIdx0 * pc.numKVHeads + kvHead) * 32u;
+      sK[warpId][lane] = kU4[kVecOffset + kvRow0 + lane];
+      sV[warpId][lane] = vU4[vVecOffset + kvRow0 + lane];
+    }
+    uint slot1 = warpId + 8u;
+    if (slot1 < tileLen) {
+      uint kIdx1 = resolveSparseKeyIdx(sTile + slot1, groupTokens, tailStart, selBase);
+      uint kvRow1 = (kIdx1 * pc.numKVHeads + kvHead) * 32u;
+      sK[slot1][lane] = kU4[kVecOffset + kvRow1 + lane];
+      sV[slot1][lane] = vU4[vVecOffset + kvRow1 + lane];
+    }
+    barrier();
+
+    if (tileLen == 16u) {
+      float s0, s1, s2, s3, s4, s5, s6, s7;
+      COMPUTE_SCORE(0u, s0)
+      COMPUTE_SCORE(1u, s1)
+      COMPUTE_SCORE(2u, s2)
+      COMPUTE_SCORE(3u, s3)
+      COMPUTE_SCORE(4u, s4)
+      COMPUTE_SCORE(5u, s5)
+      COMPUTE_SCORE(6u, s6)
+      COMPUTE_SCORE(7u, s7)
+
+      float m01 = max(s0, s1);
+      float m23 = max(s2, s3);
+      float m45 = max(s4, s5);
+      float m67 = max(s6, s7);
+      float tileMax = max(runningMax, max(max(m01, m23), max(m45, m67)));
+      float alpha = (sTile == 0u) ? 0.0 : exp(runningMax - tileMax);
+      runningSum *= alpha;
+      o0 *= alpha;
+      o1 *= alpha;
+      o2 *= alpha;
+      o3 *= alpha;
+      runningMax = tileMax;
+
+      ACCUM_VALUE(0u, s0)
+      ACCUM_VALUE(1u, s1)
+      ACCUM_VALUE(2u, s2)
+      ACCUM_VALUE(3u, s3)
+      ACCUM_VALUE(4u, s4)
+      ACCUM_VALUE(5u, s5)
+      ACCUM_VALUE(6u, s6)
+      ACCUM_VALUE(7u, s7)
+
+      COMPUTE_SCORE(8u, s0)
+      COMPUTE_SCORE(9u, s1)
+      COMPUTE_SCORE(10u, s2)
+      COMPUTE_SCORE(11u, s3)
+      COMPUTE_SCORE(12u, s4)
+      COMPUTE_SCORE(13u, s5)
+      COMPUTE_SCORE(14u, s6)
+      COMPUTE_SCORE(15u, s7)
+
+      m01 = max(s0, s1);
+      m23 = max(s2, s3);
+      m45 = max(s4, s5);
+      m67 = max(s6, s7);
+      tileMax = max(runningMax, max(max(m01, m23), max(m45, m67)));
+      alpha = exp(runningMax - tileMax);
+      runningSum *= alpha;
+      o0 *= alpha;
+      o1 *= alpha;
+      o2 *= alpha;
+      o3 *= alpha;
+      runningMax = tileMax;
+
+      ACCUM_VALUE(8u, s0)
+      ACCUM_VALUE(9u, s1)
+      ACCUM_VALUE(10u, s2)
+      ACCUM_VALUE(11u, s3)
+      ACCUM_VALUE(12u, s4)
+      ACCUM_VALUE(13u, s5)
+      ACCUM_VALUE(14u, s6)
+      ACCUM_VALUE(15u, s7)
+    } else {
+      for (uint j = 0u; j < tileLen; ++j) {
+        float score;
+        COMPUTE_SCORE(j, score)
+        float newMax = max(runningMax, score);
+        float alpha = (sTile == 0u && j == 0u) ? 0.0 : exp(runningMax - newMax);
+        float beta = exp(score - newMax);
+        runningSum = runningSum * alpha + beta;
+        runningMax = newMax;
+
+        uvec4 vp = sV[j][lane];
+        o0 = o0 * alpha + beta * unpackHalf2x16(vp.x);
+        o1 = o1 * alpha + beta * unpackHalf2x16(vp.y);
+        o2 = o2 * alpha + beta * unpackHalf2x16(vp.z);
+        o3 = o3 * alpha + beta * unpackHalf2x16(vp.w);
+      }
+    }
+    barrier();
+  }
+
+  float invSum = (runningSum > 0.0) ? (1.0 / runningSum) : 0.0;
+  outData4[outVecBase + (lane << 1u)] = vec4(o0 * invSum, o1 * invSum);
+  outData4[outVecBase + (lane << 1u) + 1u] = vec4(o2 * invSum, o3 * invSum);
+}

@@ -1,20 +1,29 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// RMSNorm（標準 / Qwen4 (weightOffset + weight) / グループ分割対応）。
-// 1 Workgroup（256 スレッド = 8 ワープ）で 1 正規化グループ（groupSize 要素）を処理する。
-// groupSize <= 2048 かつ 4 の倍数では 128-bit 連続 vec4 読込・書込により
-// 命令数とメモリトランザクションを 1/4 に削減し、subgroupSize == 32 環境では 1 barrier() で完結する。
+// グループ対応 RMSNorm: y = x * rsqrt(mean(x^2) + eps) * (weightOffset + w)
+// - -DVEC4_IO: 16B アライン済み vec4 SSBO で真の 128-bit コアレス読込・書込を行う。
+// - 既定: 任意アラインメント対応のストライド 1 コアレス読込・書込。
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef VEC4_IO
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  vec4 xData4[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  vec4 yData4[];
+};
+#else
 layout(set = 0, binding = 0) readonly buffer InputBuf {
   float xData[];
 };
-layout(set = 0, binding = 1) readonly buffer WeightBuf {
-  uint wU32[];
-};
 layout(set = 0, binding = 2) writeonly buffer OutputBuf {
   float yData[];
+};
+#endif
+
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
 };
 
 layout(push_constant) uniform PushConstants {
@@ -47,6 +56,7 @@ float loadWeight(uint elemIdx) {
   return unpackHalf2x16(bits16).x;
 }
 
+#ifdef VEC4_IO
 vec4 loadWeight4(uint elemIdx) {
   if (pc.wDtypeMode == 0u) {
     uint idx = (pc.wByteOffset >> 2u) + elemIdx;
@@ -78,6 +88,7 @@ vec4 loadWeight4(uint elemIdx) {
     loadWeight(elemIdx + 3u)
   );
 }
+#endif
 
 float reduceSum256(float partial, uint tid) {
   if (gl_SubgroupSize == 32u) {
@@ -113,14 +124,16 @@ void main() {
   uint base = row * pc.rowWidth + groupOffset;
   uint tid = gl_LocalInvocationID.x;
 
-  if (pc.groupSize <= 2048u && (pc.groupSize & 3u) == 0u) {
-    uint vecCount = pc.groupSize >> 2u;
+#ifdef VEC4_IO
+  uint vecCount = pc.groupSize >> 2u;
+  uint xVecBase = (pc.xOffset + base) >> 2u;
+  uint yVecBase = (pc.yOffset + base) >> 2u;
+  if (pc.groupSize <= 2048u) {
     vec4 cached[2];
     float partial = 0.0;
     uint c = 0u;
     for (uint vIdx = tid; vIdx < vecCount; vIdx += 256u) {
-      uint xIdx = pc.xOffset + base + (vIdx << 2u);
-      vec4 v = vec4(xData[xIdx], xData[xIdx + 1u], xData[xIdx + 2u], xData[xIdx + 3u]);
+      vec4 v = xData4[xVecBase + vIdx];
       cached[c] = v;
       c += 1u;
       partial += dot(v, v);
@@ -131,17 +144,28 @@ void main() {
 
     uint idx = 0u;
     for (uint vIdx = tid; vIdx < vecCount; vIdx += 256u) {
-      uint i = vIdx << 2u;
-      vec4 scale = vec4(pc.weightOffset) + loadWeight4(groupOffset + i);
-      vec4 y = cached[idx] * (invRms * scale);
-      uint yIdx = pc.yOffset + base + i;
-      yData[yIdx + 0u] = y.x;
-      yData[yIdx + 1u] = y.y;
-      yData[yIdx + 2u] = y.z;
-      yData[yIdx + 3u] = y.w;
+      vec4 scale = vec4(pc.weightOffset) + loadWeight4(groupOffset + (vIdx << 2u));
+      yData4[yVecBase + vIdx] = cached[idx] * (invRms * scale);
       idx += 1u;
     }
-  } else if (pc.groupSize <= 2048u) {
+  } else {
+    float partial = 0.0;
+    for (uint vIdx = tid; vIdx < vecCount; vIdx += 256u) {
+      vec4 v = xData4[xVecBase + vIdx];
+      partial += dot(v, v);
+    }
+
+    float sumSq = reduceSum256(partial, tid);
+    float invRms = inversesqrt(sumSq / float(pc.groupSize) + pc.eps);
+
+    for (uint vIdx = tid; vIdx < vecCount; vIdx += 256u) {
+      vec4 v = xData4[xVecBase + vIdx];
+      vec4 scale = vec4(pc.weightOffset) + loadWeight4(groupOffset + (vIdx << 2u));
+      yData4[yVecBase + vIdx] = v * (invRms * scale);
+    }
+  }
+#else
+  if (pc.groupSize <= 2048u) {
     float cached[8];
     float partial = 0.0;
     uint c = 0u;
@@ -172,8 +196,10 @@ void main() {
     float invRms = inversesqrt(sumSq / float(pc.groupSize) + pc.eps);
 
     for (uint i = tid; i < pc.groupSize; i += 256u) {
+      float v = xData[pc.xOffset + base + i];
       float scale = pc.weightOffset + loadWeight(groupOffset + i);
-      yData[pc.yOffset + base + i] = xData[pc.xOffset + base + i] * invRms * scale;
+      yData[pc.yOffset + base + i] = v * invRms * scale;
     }
   }
+#endif
 }

@@ -5,27 +5,43 @@
 //   outResidual[t, s, d] = residual[t, s, d] + blockOut[t, d] * injectScale(t, s)
 //   outNormed[t, s, d]   = outResidual[t, s, d] * invRms(t, s) * (normWeightOffset + normW[s, d])
 //
-// hiddenSize <= 2048 かつ 4 の倍数では 128-bit 連続 vec4 読込・書込（最大 2 vec4/スレッド）で
-// 帯域効率を高め、1 回の barrier() で RMSNorm を完結させる。
+// - -DVEC4_IO: 16B アライン済み vec4 SSBO で真の 128-bit コアレス LDG.E.128 / STG.E.128 を発行する。
+// - 既定: 任意アラインメント対応のストライド 1 コアレス読込・書込。
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef VEC4_IO
+layout(set = 0, binding = 0) readonly buffer ResidualBuf {
+  vec4 residualData4[];
+};
+layout(set = 0, binding = 1) readonly buffer BlockBuf {
+  vec4 blockData4[];
+};
+layout(set = 0, binding = 4) writeonly buffer OutResidualBuf {
+  vec4 outResidualData4[];
+};
+layout(set = 0, binding = 5) writeonly buffer OutNormedBuf {
+  vec4 outNormedData4[];
+};
+#else
 layout(set = 0, binding = 0) readonly buffer ResidualBuf {
   float residualData[];
 };
 layout(set = 0, binding = 1) readonly buffer BlockBuf {
   float blockData[];
 };
-layout(set = 0, binding = 2) readonly buffer InjectWeightsBuf {
-  float injectWeightData[];
-};
-layout(set = 0, binding = 3) readonly buffer NormWeightBuf {
-  uint normWU32[];
-};
 layout(set = 0, binding = 4) writeonly buffer OutResidualBuf {
   float outResidualData[];
 };
 layout(set = 0, binding = 5) writeonly buffer OutNormedBuf {
   float outNormedData[];
+};
+#endif
+
+layout(set = 0, binding = 2) readonly buffer InjectWeightsBuf {
+  float injectWeightData[];
+};
+layout(set = 0, binding = 3) readonly buffer NormWeightBuf {
+  uint normWU32[];
 };
 
 layout(push_constant) uniform PushConstants {
@@ -63,6 +79,7 @@ float loadNormWeight(uint elemIdx) {
   return unpackHalf2x16(bits16).x;
 }
 
+#ifdef VEC4_IO
 vec4 loadNormWeight4(uint elemIdx) {
   if (pc.normWDtypeMode == 0u) {
     uint idx = (pc.normWByteOffset >> 2u) + elemIdx;
@@ -94,6 +111,7 @@ vec4 loadNormWeight4(uint elemIdx) {
     loadNormWeight(elemIdx + 3u)
   );
 }
+#endif
 
 float reduceSum256(float partial, uint tid) {
   if (gl_SubgroupSize == 32u) {
@@ -126,39 +144,25 @@ void main() {
   uint hcWidth = pc.hcCount * pc.hiddenSize;
   uint streamElemOff = s * pc.hiddenSize;
   uint rowBase = t * hcWidth + streamElemOff;
-  uint resBase = pc.resOffset + rowBase;
-  uint outResBase = pc.outResOffset + rowBase;
-  uint outNormBase = pc.outNormedOffset + rowBase;
-  uint blkBase = pc.blockOffset + t * pc.hiddenSize;
 
   float rawW = injectWeightData[pc.injectWeightOffset + t * pc.hcCount + s];
   float injectScale =
       (pc.postScale > 0.0) ? (pc.postScale / (1.0 + exp(-rawW * pc.preScale))) : rawW;
 
-  if (pc.hiddenSize <= 2048u && (pc.hiddenSize & 3u) == 0u) {
-    uint vecCount = pc.hiddenSize >> 2u;
+#ifdef VEC4_IO
+  uint vecCount = pc.hiddenSize >> 2u;
+  uint resVecBase = (pc.resOffset + rowBase) >> 2u;
+  uint outResVecBase = (pc.outResOffset + rowBase) >> 2u;
+  uint outNormVecBase = (pc.outNormedOffset + rowBase) >> 2u;
+  uint blkVecBase = (pc.blockOffset + t * pc.hiddenSize) >> 2u;
+
+  if (pc.hiddenSize <= 2048u) {
     vec4 cached[2];
     float partial = 0.0;
     uint c = 0u;
     for (uint vIdx = tid; vIdx < vecCount; vIdx += 256u) {
-      uint d = vIdx << 2u;
-      vec4 rv = vec4(
-        residualData[resBase + d + 0u],
-        residualData[resBase + d + 1u],
-        residualData[resBase + d + 2u],
-        residualData[resBase + d + 3u]
-      );
-      vec4 bv = vec4(
-        blockData[blkBase + d + 0u],
-        blockData[blkBase + d + 1u],
-        blockData[blkBase + d + 2u],
-        blockData[blkBase + d + 3u]
-      );
-      vec4 v = rv + bv * injectScale;
-      outResidualData[outResBase + d + 0u] = v.x;
-      outResidualData[outResBase + d + 1u] = v.y;
-      outResidualData[outResBase + d + 2u] = v.z;
-      outResidualData[outResBase + d + 3u] = v.w;
+      vec4 v = residualData4[resVecBase + vIdx] + blockData4[blkVecBase + vIdx] * injectScale;
+      outResidualData4[outResVecBase + vIdx] = v;
       cached[c] = v;
       c += 1u;
       partial += dot(v, v);
@@ -169,16 +173,34 @@ void main() {
 
     uint idx = 0u;
     for (uint vIdx = tid; vIdx < vecCount; vIdx += 256u) {
-      uint d = vIdx << 2u;
-      vec4 scale = vec4(pc.normWeightOffset) + loadNormWeight4(streamElemOff + d);
-      vec4 nv = cached[idx] * (invRms * scale);
-      outNormedData[outNormBase + d + 0u] = nv.x;
-      outNormedData[outNormBase + d + 1u] = nv.y;
-      outNormedData[outNormBase + d + 2u] = nv.z;
-      outNormedData[outNormBase + d + 3u] = nv.w;
+      vec4 scale = vec4(pc.normWeightOffset) + loadNormWeight4(streamElemOff + (vIdx << 2u));
+      outNormedData4[outNormVecBase + vIdx] = cached[idx] * (invRms * scale);
       idx += 1u;
     }
-  } else if (pc.hiddenSize <= 2048u) {
+  } else {
+    float partial = 0.0;
+    for (uint vIdx = tid; vIdx < vecCount; vIdx += 256u) {
+      vec4 v = residualData4[resVecBase + vIdx] + blockData4[blkVecBase + vIdx] * injectScale;
+      outResidualData4[outResVecBase + vIdx] = v;
+      partial += dot(v, v);
+    }
+
+    float sumSq = reduceSum256(partial, tid);
+    float invRms = inversesqrt(sumSq / float(pc.hiddenSize) + pc.eps);
+
+    for (uint vIdx = tid; vIdx < vecCount; vIdx += 256u) {
+      vec4 v = residualData4[resVecBase + vIdx] + blockData4[blkVecBase + vIdx] * injectScale;
+      vec4 scale = vec4(pc.normWeightOffset) + loadNormWeight4(streamElemOff + (vIdx << 2u));
+      outNormedData4[outNormVecBase + vIdx] = v * (invRms * scale);
+    }
+  }
+#else
+  uint resBase = pc.resOffset + rowBase;
+  uint outResBase = pc.outResOffset + rowBase;
+  uint outNormBase = pc.outNormedOffset + rowBase;
+  uint blkBase = pc.blockOffset + t * pc.hiddenSize;
+
+  if (pc.hiddenSize <= 2048u) {
     float cached[8];
     float partial = 0.0;
     uint c = 0u;
@@ -216,4 +238,5 @@ void main() {
       outNormedData[outNormBase + d] = v * invRms * scale;
     }
   }
+#endif
 }
