@@ -396,6 +396,66 @@ public final class GGUFWeightStore: WeightStore {
     }
   }
 
+  @discardableResult
+  public func prefetchTensors(
+    _ names: [String],
+    maxBytes: Int? = nil,
+    isCancelled: @Sendable () -> Bool = { false }
+  ) -> Int {
+    let limit = maxBytes ?? Int.max
+    guard limit > 0, !names.isEmpty else { return 0 }
+
+    var rangesByFile: [Int: [Range<Int>]] = [:]
+    var fileOrder: [Int] = []
+    var accumulated = 0
+
+    for name in names {
+      if accumulated >= limit || isCancelled() {
+        break
+      }
+      guard let entry = lookupTable[name] else { continue }
+      switch entry.source {
+      case .fileSlice(let fileIndex, let rawName, let subrange):
+        guard let rawMeta = files[fileIndex].metadata(for: rawName) else { continue }
+        let start = rawMeta.byteOffset + (subrange?.lowerBound ?? 0)
+        let fullLen = subrange?.count ?? rawMeta.byteLength
+        let clampedLen = min(fullLen, limit - accumulated)
+        guard clampedLen > 0 else { continue }
+        if rangesByFile[fileIndex] == nil {
+          fileOrder.append(fileIndex)
+        }
+        rangesByFile[fileIndex, default: []].append(start..<(start + clampedLen))
+        accumulated += clampedLen
+
+      case .concatenated(let parts):
+        for (fileIndex, rawName) in parts {
+          if accumulated >= limit { break }
+          guard let rawMeta = files[fileIndex].metadata(for: rawName) else { continue }
+          let clampedLen = min(rawMeta.byteLength, limit - accumulated)
+          guard clampedLen > 0 else { continue }
+          if rangesByFile[fileIndex] == nil {
+            fileOrder.append(fileIndex)
+          }
+          rangesByFile[fileIndex, default: []].append(
+            rawMeta.byteOffset..<(rawMeta.byteOffset + clampedLen)
+          )
+          accumulated += clampedLen
+        }
+
+      case .syntheticData:
+        continue
+      }
+    }
+
+    var total = 0
+    for fileIndex in fileOrder {
+      if isCancelled() { break }
+      guard let ranges = rangesByFile[fileIndex], !ranges.isEmpty else { continue }
+      total += files[fileIndex].prefetchRanges(ranges, isCancelled: isCancelled)
+    }
+    return total
+  }
+
   private static func normalizedShape(
     forLogicalName name: String,
     rawShape: TensorShape

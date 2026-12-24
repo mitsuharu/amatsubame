@@ -176,6 +176,15 @@ public final class SafetensorsFile: Sendable {
     mappedFile.advise(advice)
   }
 
+  @discardableResult
+  public func prefetchRanges(
+    _ ranges: [Range<Int>],
+    chunkBytes: Int = 64 * 1024 * 1024,
+    isCancelled: () -> Bool = { false }
+  ) -> Int {
+    mappedFile.prefetchRanges(ranges, chunkBytes: chunkBytes, isCancelled: isCancelled)
+  }
+
   public func metadata(for name: String) -> TensorMetadata? {
     tensors[name]
   }

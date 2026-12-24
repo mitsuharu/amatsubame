@@ -209,6 +209,7 @@ public struct Qwen4Model: Sendable {
   public let lmHead: MatrixWeightView
   public let mtp: Qwen4MTPModule?
   private let kickAfterLayer: [Bool]
+  private let mmapPrefetchHandle: MmapPrefetchHandle?
 
   public init(
     config: Qwen4Config,
@@ -500,6 +501,21 @@ public struct Qwen4Model: Sendable {
     self.finalMixer = loadedFinalMixer
     self.lmHead = loadedLMHead
     self.mtp = loadedMTP
+
+    // 単 GPU / スピル構成でオフロード対象層がある場合のみ、ロード完了直後に
+    // バックグラウンドで OS ページキャッシュ先行ウォームアップ（madvise / PrefetchVirtualMemory）を開始する。
+    let actualOffloadedLayers = Set(
+      loadedLayers.compactMap { $0.mlp.isOffloaded ? $0.layerIndex : nil }
+    )
+    if moeOffloadContext != nil && !actualOffloadedLayers.isEmpty {
+      self.mmapPrefetchHandle = MmapPrefetchWarmup.startOffloadedMoEWarmup(
+        store: store,
+        offloadedLayers: actualOffloadedLayers,
+        mtpLayerCount: loadedMTP != nil ? (config.mtp?.numHiddenLayers ?? 0) : 0
+      )
+    } else {
+      self.mmapPrefetchHandle = nil
+    }
   }
 
   private static let profileEnabled: Bool =
