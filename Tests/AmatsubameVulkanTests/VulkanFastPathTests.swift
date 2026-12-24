@@ -2625,8 +2625,9 @@ struct VulkanFastPathTests {
                 let kvH = h % idxNumKVHeads
                 var dot: Float = 0
                 for d in 0..<idxHeadDim {
-                  dot += idxQVals[qIdxBase + h * idxHeadDim + d]
-                    * groupKeys[kBase + kvH * idxHeadDim + d]
+                  let qv = idxQVals[qIdxBase + h * idxHeadDim + d]
+                  let kv = groupKeys[kBase + kvH * idxHeadDim + d]
+                  dot += qv * kv
                 }
                 if dot > 0 { headSum += dot }
               }
