@@ -310,6 +310,13 @@ public protocol AsyncStageHandoffBackend: ComputeBackend {
   ) throws
   func cancelAsyncStageDownload(_ token: any Sendable)
   func clearPendingDeferredUpload()
+  func submitDeferredStageNonBlocking() throws
+}
+
+extension AsyncStageHandoffBackend {
+  public func submitDeferredStageNonBlocking() throws {
+    try kickPendingWork()
+  }
 }
 
 // 超長コンテキスト（totalKVLen > indexerBudget）の Lightning Indexer グループ圧縮・Top-K 選択・

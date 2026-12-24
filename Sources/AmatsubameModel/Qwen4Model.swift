@@ -730,10 +730,10 @@ public struct Qwen4Model: Sendable {
         }
         let sXfer = profile ? BackendProfileCounters.seconds : 0.0
         var handedOffAsync = false
-        // skipOutputHead 時は末尾の downloadFloat32/argmaxRows によるフラッシュが起きないため、
-        // defer で pendingPreSubmitHook が取り消されないよう !skipOutputHead に限定する。
-        if seqLen == 1,
-          !skipOutputHead,
+        // マルチ GPU 連続層境界では Decode・Prefill 双方で非同期ダウンロード＋遅延ステージングアップロードを使い、
+        // 前段 GPU の実行中に次段 GPU のコマンド記録を先行実行しつつ、8 MiB 中間ヒープコピーを排除する。
+        // （skipOutputHead && captureFinalHyperHidden のみ末尾提出を行わないため除外する。）
+        if !skipOutputHead || !captureFinalHyperHidden,
           activeAsyncHandoff == nil,
           let srcAsync = owner as? any AsyncStageHandoffBackend,
           let dstAsync = backend as? any AsyncStageHandoffBackend,
@@ -977,7 +977,12 @@ public struct Qwen4Model: Sendable {
         // 中間チャンクを非同期投入して次スロットへ切り替えることで、
         // マルチ GPU では次チャンクの GPU 0 実行と現チャンクの GPU 1 実行を並列重複させつつ、
         // 完了スロットの中間スクラッチバッファを自動的にプールへ回収する。
-        try backend.kickPendingWork()
+        if let handoff = activeAsyncHandoff {
+          try handoff.dst.submitDeferredStageNonBlocking()
+          activeAsyncHandoff = nil
+        } else {
+          try backend.kickPendingWork()
+        }
       }
       if profile {
         let total = (BackendProfileCounters.seconds - t0) * 1000.0

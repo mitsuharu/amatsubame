@@ -1,0 +1,82 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Qwen4 Lightning Indexer グループスコア高速計算カーネル（idxHeadDim == 128, idxNumKVHeads == 1,
+// idxNumHeads <= 8, 16B アライン, Wave32 専用）。
+// - 1 ワープ（32 レーン）が 1 グループを担当し、128 次元 groupK を 1 回の 128-bit コアレス LDG.E.128 (vec4)
+//   で読み込んで全 idxNumHeads（最大 8）で再利用する。
+// - 従来の 1 スレッド/グループ（ストライド 128 非コアレス読込・Decode 時 8 WG）に対し、
+//   32× コアレス化・4× groupK 読込削減・32× WG 並列化（d=4096 で 256 WG）を同時に実現する。
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer IdxQBuf {
+  vec4 idxQ4[];
+};
+layout(set = 0, binding = 1) readonly buffer GroupKBuf {
+  vec4 groupK4[];
+};
+layout(set = 0, binding = 2) writeonly buffer ScoresBuf {
+  float scores[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint pastLen;
+  uint totalKVLen;
+  uint maxCompleteGroups;
+  uint idxNumHeads;
+  uint idxNumKVHeads;
+  uint idxHeadDim;
+  uint compressRatio;
+  uint qOffset;
+  uint kOffset;
+} pc;
+
+// 最大 8 ヘッド × 32 vec4（128 float）= 4 KiB
+shared vec4 sQ[8][32];
+
+void main() {
+  uint qIdx = gl_WorkGroupID.y;
+  if (qIdx >= pc.seqLen) {
+    return;
+  }
+
+  uint lane = gl_LocalInvocationID.x;
+  uint warpId = gl_LocalInvocationID.y;
+  uint tid = warpId * 32u + lane;
+  uint qTotalVecs = pc.idxNumHeads * 32u;
+  uint qVecBase = (pc.qOffset >> 2u) + qIdx * qTotalVecs;
+
+  for (uint i = tid; i < qTotalVecs; i += 128u) {
+    sQ[i >> 5u][i & 31u] = idxQ4[qVecBase + i];
+  }
+  barrier();
+
+  uint g = gl_WorkGroupID.x * 4u + warpId;
+  if (g >= pc.maxCompleteGroups) {
+    return;
+  }
+
+  uint validTokens = min(pc.pastLen + qIdx + 1u, pc.totalKVLen);
+  uint causalCompleteGroups = validTokens / pc.compressRatio;
+  uint outIdx = qIdx * pc.maxCompleteGroups + g;
+  if (g >= causalCompleteGroups) {
+    if (lane == 0u) {
+      scores[outIdx] = 0.0;
+    }
+    return;
+  }
+
+  vec4 kv = groupK4[(pc.kOffset >> 2u) + g * 32u + lane];
+  float invScale = 1.0 / (float(pc.idxNumHeads) * sqrt(float(pc.idxHeadDim)));
+  float headSum = 0.0;
+  for (uint h = 0u; h < pc.idxNumHeads; ++h) {
+    float dotVal = subgroupAdd(dot(sQ[h][lane], kv));
+    if (dotVal > 0.0) {
+      headSum += dotVal;
+    }
+  }
+  if (lane == 0u) {
+    scores[outIdx] = headSum * invScale;
+  }
+}
