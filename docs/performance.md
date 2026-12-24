@@ -45,20 +45,26 @@
 *(注 A: `1+17i` 合成入力＋`f16` KV 条件の MTP `draft=3` は自己回帰列が多様化し受諾率 37.1% で `47.80 tok/s` となる一方、定常の受諾率が高い系列では `81.58–87.85 tok/s` を記録しています。)*
 *(注 B: Windows WDDM のデスクトップ接続・省電力制御により副 GPU が `1,530 MHz` へ張り付いた状態では、`amatsubame`・`llama.cpp` Vulkan の両方で一貫して `-16%〜-29%` の性能低下が発生します。再起動後の両 GPU フルブースト統一比較（表 A1）がハードウェア本来の純粋なエンジン比較値です。)*
 
-#### (B) 1× RTX 5060 Ti 16 GB（単機ハイブリッドオフロード・Vulkan 同士）
+#### (B) 1× RTX 5060 Ti 16 GB（単機ハイブリッドオフロード・Vulkan 同士・フルブースト統一比較 2026-12-24）
 
-| 指標 | `amatsubame` Vulkan (`696858b`) *(avg / peak)* | `llama.cpp b13559` Vulkan (`-dev Vulkan1 -fitt 1024`) | `amatsubame` / `llama.cpp` Vulkan 比 |
+| 指標（`f16` KV） | `amatsubame` Vulkan (PR #99) | `llama.cpp b13559` Vulkan (`-dev Vulkan1 -fitt 1024`) | `amatsubame` / `llama.cpp` Vulkan 比 |
 | --- | ---: | ---: | ---: |
-| Prefill `pp64` (`f16` KV) | **245.86 / 247.22 tok/s** (`258.9–261.8 ms`) | 48.41 ± 6.39 tok/s | **5.08× 高速（peak 5.11×）** |
-| Prefill `pp256` (`f16` KV) | **381.12 tok/s** (`671.7 ms`, `cpu_fallbacks=0`) | 140.59 ± 6.38 tok/s | **2.71× 高速** |
-| Decode `tg64` (`f16` KV) | **37.13 / 38.83 tok/s** (`256/8`: **39.68 tok/s**) | 33.51 ± 1.90 tok/s | **1.11× 高速（peak 1.16×）** |
+| **モデルロード時間（1× GPU）** | **`1.35–1.37 s`** *(PR #95: Win32 `MapViewOfFile`)* | 数秒台 | **超高速（旧 43 s から 31× 短縮）** |
+| **Prefill `pp64`** | **`216.8–221.6 tok/s`** (`288.8–295.2 ms`) | `56.88 ± 5.34 tok/s` | **3.90× 高速** |
+| **Prefill `pp256`** | **`373.8 tok/s`** (`684.8 ms`, `cpu_fallbacks=0`) | `167.70 ± 8.09 tok/s` | **2.23× 高速** |
+| **Prefill `pp2048`** | **`415.9 tok/s`** (`4,924.4 ms`, `hit=81.5%`) | `341.76 ± 7.65 tok/s` | **1.22× 高速** |
+| **Decode `tg64 @ d=64`（初回コールド）** | **`28.2 tok/s`** (`35.4 ms/tok`) *(注 C)* | `47.06 ± 0.20 tok/s` *(`d=0`: `45.53 ± 1.35`)* | `60.0%` *(初回 mmap フォルト吸収)* |
+| **Decode `tg128` 後半 64 tok（定常ウォーム）** | **`41.2 tok/s`** (`24.3 ms/tok`, `hit=90.3%`, `cpu_fallbacks=0`) | `45.53–47.06 tok/s` | **87.5–90.4%** |
+| **長文 Decode `tg16 @ d=2048`** | **`36.42 tok/s`** (`27.46 ms/tok`) | `35.79 ± 8.60 tok/s` | **101.8%（上回り＋低ばらつき）** |
+
+*(注 C: PR #95 の Win32 `MapViewOfFile` 化により起動時の 32 GiB RAM コピー（43 s）を撤廃してロードを `1.36 s` へ短縮したため、単機オフロードの初回 `tg64` のみ `5,356` スラブへ初回ロードする `8.86 GB` 分の Windows ソフトページフォルト（約 `0.6 s`）を先頭トークンで吸収します。スラブ充填後の定常 Decode［`tg128` 後半 64 tok］は **`41.2 tok/s`**、Prefill 後に充填済みの `tg16 @ d=2048` は **`36.42 tok/s`** へ到達します。参考: 2026-12-23 PR #89 時点［旧 43 s RAM 全読込時］は `pp64` `247.2` / `pp256` `381.1` / `tg64` `38.8 tok/s`、同日 `llama.cpp` は `48.4` / `140.6` / `33.5 tok/s`。）*
 
 #### Phase 9 完了時点の総括（Vulkan 同士・同条件比較から見えた事実）
 
 1. **2× GPU Decode は `llama.cpp` Vulkan と実質完全同等〜一部上回りへ到達**:
    - 両 GPU フルブースト統一条件で、`amatsubame` Vulkan（PR #99）は **`tg64 @ d=64` `83.78` vs `84.65 ± 1.05 tok/s`（99.0%）**、**`tg16 @ d=2048` `65.9–71.8` vs `65.25 ± 23.04 tok/s`（101–110%）**、**`tg32 @ d=4096` `77.94` vs `80.40 ± 2.90 tok/s`（96.9%）** に到達。Phase 9 着手前（PR #89）と比較して `d=4096` Decode は **`48.75 → 77.94 tok/s`（+59.9%）**、`pp4096` Prefill は **`1,337 → 1,775 tok/s`（+32.8%）**、モデルロードは **`54.7 s → 4.15 s`（13.2×）** へ大幅改善しました。
-2. **1× GPU 16 GB Vulkan では `amatsubame` が全項目で大幅に優勢**:
-   - VRAM スラブ LRU キャッシュ（`slabs=5356`・`hit_rate=80.71%`・`evictions=0`・`cpu_fallbacks=0〜28`）により、層単位 CPU 退避の `llama.cpp` Vulkan に対して `pp64` **5.08×**・`pp256` **2.71×**・`tg64` **1.11–1.16×** の大差を維持しています。
+2. **1× GPU 16 GB Vulkan では全 Prefill（`pp64`〜`pp2048`）と長文 Decode（`d=2048`）で優勢**:
+   - VRAM スラブ LRU キャッシュ（`slabs=5356`・`hit_rate=90.3%`・`evictions=0`・`cpu_fallbacks=0`）により、`llama.cpp` Vulkan に対して **`pp64` 3.90×・`pp256` 2.23×・`pp2048` 1.22×・`tg16 @ d=2048` 1.02×** で上回り、モデルロードも **`1.36 s`** と超高速です。単機短文 Decode（定常 `41.2` vs `47.1 tok/s`）の差は全 40 層スラブ経由による `submits=42 waits=42` 同期が主因であり、[docs/roadmap.md](roadmap.md) の「単 GPU 層単位ハイブリッド配置（前方 N 層の全エキスパート GPU 常駐）」で直接解消可能です。
 3. **2× GPU Prefill に残る構造的な差（`pp2048` `73.8%` / `pp4096` `85.7%`）**:
    - `llama.cpp` Vulkan は Blackwell 上で `VK_NV_cooperative_matrix2` のテンソルロード（`coopmat2` 専用コンパイラ経路）＋実行時 `shaderc` 特化コード生成を使用している一方、`amatsubame` はクロスベンダー汎用 `VK_KHR_cooperative_matrix`（事前コンパイル SPIR-V）で `pp4096` の **85.7%** まで肉薄しています。残る Prefill 差のさらなる縮小は、将来的な GPU 実行時特化や Blackwell ネイティブ FP4 経路（優先度 C）で検討します。
 
