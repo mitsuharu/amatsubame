@@ -760,41 +760,96 @@ import AmatsubameCore
       let sharedInter = sharedGateProj.outFeatures
       let routedInter = gw.outFeatures
 
-      // Wave 1（全 5 ディスパッチが hiddenStates のみを読む完全独立並列ウェーブ・バリア 0）:
-      //   routerGate / sharedGate / sharedUp / sharedExpertGate / quantize_q8_1(hiddenStates)
+      // Wave 1（全ディスパッチが hiddenStates のみを読む完全独立並列ウェーブ・バリア 0）:
+      //   routerGate / sharedGate+Up+SiLU (Q8_0 融合時は sAct を直接出力) / sharedExpertGate / quantize_q8_1(hiddenStates)
       let routerLogits = try allocateTensor(shape: try TensorShape([1, numExperts]))
       defer { release(routerLogits.buffer) }
-      let sGate = try allocateTensor(shape: try TensorShape([1, sharedInter]))
-      defer { release(sGate.buffer) }
-      let sUp = try allocateTensor(shape: try TensorShape([1, sharedInter]))
-      defer { release(sUp.buffer) }
       let sGateRaw = try allocateTensor(shape: try TensorShape([1, 1]))
       defer { release(sGateRaw.buffer) }
+      let sAct = try allocateTensor(shape: try TensorShape([1, sharedInter]))
+      defer { release(sAct.buffer) }
+
+      let useFusedSharedGateUp =
+        device.capabilities.subgroupSize == 32
+        && sharedGateProj.quantFormat == .ggmlQ80
+        && sharedUpProj.quantFormat == .ggmlQ80
+        && sharedGateProj.inFeatures == hiddenSize
+        && sharedUpProj.inFeatures == hiddenSize
+        && sharedUpProj.outFeatures == sharedInter
+        && hiddenSize.isMultiple(of: 64)
+        && hiddenStates.byteOffset.isMultiple(of: 16)
+        && sharedGateProj.byteOffset.isMultiple(of: 4)
+        && sharedUpProj.byteOffset.isMultiple(of: 4)
+        && sAct.byteOffset.isMultiple(of: 4)
 
       try linear(input: hiddenStates, weight: routerGate, output: routerLogits)
-      try linear(input: hiddenStates, weight: sharedGateProj, output: sGate)
-      try linear(input: hiddenStates, weight: sharedUpProj, output: sUp)
+      var sGateFallback: TensorView? = nil
+      var sUpFallback: TensorView? = nil
+      defer {
+        if let g = sGateFallback { release(g.buffer) }
+        if let u = sUpFallback { release(u.buffer) }
+      }
+      if useFusedSharedGateUp {
+        struct SharedGateUpPC {
+          let outFeatures, inFeatures, xOffset, gateByteOffset, upByteOffset, yOffset: UInt32
+        }
+        let sguPipe = try pipelines.pipeline(
+          named: "linear_q8_0_gate_up_silu_vec4",
+          bindingCount: 4,
+          pushConstantSize: MemoryLayout<SharedGateUpPC>.size
+        )
+        let (xVk, sgVk, suVk, sActVk) = try device.lookupBuffers(
+          hiddenStates.buffer, sharedGateProj.buffer, sharedUpProj.buffer, sAct.buffer
+        )
+        try sguPipe.dispatch4(
+          xVk, sgVk, suVk, sActVk,
+          pushConstants: SharedGateUpPC(
+            outFeatures: UInt32(sharedInter),
+            inFeatures: UInt32(hiddenSize),
+            xOffset: UInt32(hiddenStates.byteOffset / 4),
+            gateByteOffset: UInt32(sharedGateProj.byteOffset),
+            upByteOffset: UInt32(sharedUpProj.byteOffset),
+            yOffset: UInt32(sAct.byteOffset / 4)
+          ),
+          groupCountX: UInt32((sharedInter + 1) / 2),
+          writeBindingMask: (1 << 3),
+          timingLabel: device.isGPUTimingEnabled
+            ? "linear_q8_0_gate_up_silu_vec4[\(sharedInter)x\(hiddenSize)]" : nil
+        )
+      } else {
+        let sGate = try allocateTensor(shape: try TensorShape([1, sharedInter]))
+        sGateFallback = sGate
+        let sUp = try allocateTensor(shape: try TensorShape([1, sharedInter]))
+        sUpFallback = sUp
+        try linear(input: hiddenStates, weight: sharedGateProj, output: sGate)
+        try linear(input: hiddenStates, weight: sharedUpProj, output: sUp)
+      }
       try linear(input: hiddenStates, weight: sharedExpertGate, output: sGateRaw)
       let qHidden = try quantizeInputQ81(input: hiddenStates, rows: 1, inDim: hiddenSize)
       defer { device.releaseBuffer(qHidden) }
 
-      // Wave 2（バリア 1 のみで siluMul と moe_topk を並列実行）
-      let sAct = try allocateTensor(shape: try TensorShape([1, sharedInter]))
-      defer { release(sAct.buffer) }
+      // Wave 2（バリア 1）:
+      //   融合 Shared Gate+Up+SiLU 時は sAct が完了済みのため sharedDownProj と moe_topk を並列実行。
       let packed = try allocate(bytes: 8 * topK, usage: .storage)
       defer { release(packed) }
-      try siluMul(gate: sGate, up: sUp, output: sAct)
+      let sOut = try allocateTensor(shape: hiddenStates.shape)
+      defer { release(sOut.buffer) }
+      if useFusedSharedGateUp {
+        try linear(input: sAct, weight: sharedDownProj, output: sOut)
+      } else if let sGate = sGateFallback, let sUp = sUpFallback {
+        try siluMul(gate: sGate, up: sUp, output: sAct)
+      }
       try moeRouterTopKDevice(
         logits: routerLogits, topK: topK, normalizeWeights: normalizeWeights, outPacked: packed)
 
-      // Wave 3（バリア 2 のみで sharedDownProj と Routed Gate+Up 直接 Q8_1 出力を並列実行）
-      let sOut = try allocateTensor(shape: hiddenStates.shape)
-      defer { release(sOut.buffer) }
+      // Wave 3（バリア 2）: Routed Gate+Up 直接 Q8_1 出力（非融合時のみ sharedDownProj を並列実行）
       let qActBuf = try device.allocateBuffer(
         bytes: topK * (routedInter / 32) * 40, usage: .storage)
       defer { device.releaseBuffer(qActBuf) }
 
-      try linear(input: sAct, weight: sharedDownProj, output: sOut)
+      if !useFusedSharedGateUp {
+        try linear(input: sAct, weight: sharedDownProj, output: sOut)
+      }
       struct GateUpQ81PC {
         let outFeatures, inFeatures: UInt32
         let gateByteOffset, gateExpertStride: UInt32
@@ -823,11 +878,50 @@ import AmatsubameCore
         writeBindingMask: (1 << 2)
       )
 
-      // Wave 4（バリア 3 のみで sigmoidScaleRows と Routed Down dp4a_id 射影を並列実行）
-      // 既存の 1 列/ワープ・高並列 linear_<fmt>_dp4a_id（4096 WG）へ Q8_1 中間出力を直接接続することで、
-      // 40 回の quantize_q8_1 を省きつつ down_proj の最大メモリ並列度を維持する。
+      // Wave 4（Wave32 時: 融合 Down + Shared Sigmoid Scale + Top-K Weighted Reduce を 1 ディスパッチ完結）
+      // 40 層分の sigmoidScaleRows・中間 out[topK, hidden]（64 KiB 書込/読込）・Wave4->Wave5 バリア・
+      // moe_reduce_weighted_id を完全撤廃し、2 列並列先発行でメモリ遅延を隠蔽する。
       let accumView = try allocateTensor(shape: hiddenStates.shape)
       do {
+        if device.capabilities.subgroupSize == 32,
+          sOut.byteOffset.isMultiple(of: 4),
+          sGateRaw.byteOffset.isMultiple(of: 4),
+          accumView.byteOffset.isMultiple(of: 4)
+        {
+          struct DownReducePC {
+            let outFeatures, inFeatures, topK: UInt32
+            let wByteOffset, expertStride, inputStride: UInt32
+            let sharedOutOffset, sharedGateOffset, yOffset: UInt32
+          }
+          let downQRowWords = (dw.inFeatures / 32) * 10
+          let downPipe = try pipelines.pipeline(
+            named: "linear_\(downFmt)_moe_down_reduce_dp4a",
+            bindingCount: 6,
+            pushConstantSize: MemoryLayout<DownReducePC>.size
+          )
+          let (qaVk2, dwVk, pkVk2, sOutVk, sGateVk, yVk) = try device.lookupBuffers(
+            qActBuf, dw.buffer, packed, sOut.buffer, sGateRaw.buffer, accumView.buffer
+          )
+          try downPipe.dispatch6(
+            qaVk2, dwVk, pkVk2, sOutVk, sGateVk, yVk,
+            pushConstants: DownReducePC(
+              outFeatures: UInt32(dw.outFeatures),
+              inFeatures: UInt32(dw.inFeatures),
+              topK: UInt32(topK),
+              wByteOffset: UInt32(dw.byteOffset),
+              expertStride: UInt32(routedDown.stride),
+              inputStride: UInt32(downQRowWords),
+              sharedOutOffset: UInt32(sOut.byteOffset / 4),
+              sharedGateOffset: UInt32(sGateRaw.byteOffset / 4),
+              yOffset: UInt32(accumView.byteOffset / 4)
+            ),
+            groupCountX: UInt32((dw.outFeatures + 1) / 2),
+            writeBindingMask: (1 << 5)
+          )
+          return accumView
+        }
+
+        // 非 Wave32 環境（Lavapipe 等）向けフォールバック経路（Wave 4 + Wave 5）。
         let out = try allocateTensor(shape: try TensorShape([topK, hiddenSize]))
         defer { release(out.buffer) }
         try sigmoidScaleRows(src: sOut, rowLogits: sGateRaw, dst: accumView)
