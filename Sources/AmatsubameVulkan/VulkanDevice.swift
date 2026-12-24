@@ -821,70 +821,72 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
           try flushBatchLocked()
         }
         try mapAndWrite(memory: alloc.memory, offset: offset, data: data)
-      } else if data.count <= 16 * 1024 * 1024 {
+      } else {
         queueLock.lock()
         defer { queueLock.unlock() }
-        try ensureUploadStagingLocked(minCapacity: 32 * 1024 * 1024)
+        // 大容量テンソル（MoE 170〜370 MiB / lm_head 等）は 64 MiB（2×32 MiB）永続マップ済み
+        // ダブルバッファリング・ステージング経由でストリーミング転送し、テンソル毎の
+        // vkAllocateMemory と同期待ちによる PCIe バブルを排除する。
+        let desiredStagingCapacity =
+          data.count > 16 * 1024 * 1024 ? 64 * 1024 * 1024 : 32 * 1024 * 1024
+        try ensureUploadStagingLocked(minCapacity: desiredStagingCapacity)
         let slotStagingCapacity = uploadStagingCapacity / 2
-        let alignedCursor = (uploadStagingCursor + 15) & ~15
-        if alignedCursor + data.count > slotStagingCapacity
-          || batchCommandCount >= maxBatchCommands
-        {
-          try flushBatchLocked()
-        }
-        // スロットが飛行中の場合は先に完了を待ってからステージング領域へ書き込む。
-        try ensureBatchOpenLocked()
-        let slotBaseOffset = activeBatchSlot * slotStagingCapacity
-        let startOffset = slotBaseOffset + ((uploadStagingCursor + 15) & ~15)
-        guard let dstPtr = uploadStagingPtr, let stagingBuf = uploadStagingBuffer else {
-          throw VulkanError.invalidDispatch(reason: "Upload staging buffer unavailable.")
-        }
-        if let srcBase = data.baseAddress {
-          UnsafeMutableRawBufferPointer(start: dstPtr.advanced(by: startOffset), count: data.count)
-            .copyMemory(from: UnsafeRawBufferPointer(start: srcBase, count: data.count))
-        }
+        guard let srcBase = data.baseAddress else { return }
         let dstKey = UInt(bitPattern: alloc.buffer)
-        if dirtyWriteBuffers.contains(dstKey) || dirtyReadBuffers.contains(dstKey) {
-          insertFullPipelineBarrier(cmd: batchCommandBuffer, includeTransfer: true)
-          dirtyReadBuffers.removeAll(keepingCapacity: true)
-          dirtyWriteBuffers.removeAll(keepingCapacity: true)
-          hasPendingTransferWrite = false
+
+        var copied = 0
+        while copied < data.count {
+          let remaining = data.count - copied
+          let alignedCursor = (uploadStagingCursor + 15) & ~15
+          let spaceInCurrentSlot = slotStagingCapacity - alignedCursor
+          let needsSlotSwap =
+            spaceInCurrentSlot <= 0
+            || (remaining <= slotStagingCapacity && remaining > spaceInCurrentSlot)
+            || batchCommandCount >= maxBatchCommands
+          if needsSlotSwap {
+            if batchActive && pendingPreSubmitHook == nil {
+              try submitActiveBatchNonBlockingLocked()
+              activeBatchSlot = 1 - activeBatchSlot
+              slotEpochs[activeBatchSlot] &+= 1
+            } else {
+              try flushBatchLocked()
+            }
+          }
+          // 次スロットが飛行中の場合は前段 DMA の完了だけを待ち、直前に投入した反対スロットの
+          // PCIe DMA 転送と CPU 側の次チャンク memcpy を並列重複させる。
+          try ensureBatchOpenLocked()
+          let curAligned = (uploadStagingCursor + 15) & ~15
+          let chunkBytes = min(remaining, slotStagingCapacity - curAligned)
+          let slotBaseOffset = activeBatchSlot * slotStagingCapacity
+          let startOffset = slotBaseOffset + curAligned
+          guard let dstPtr = uploadStagingPtr, let stagingBuf = uploadStagingBuffer else {
+            throw VulkanError.invalidDispatch(reason: "Upload staging buffer unavailable.")
+          }
+          UnsafeMutableRawBufferPointer(start: dstPtr.advanced(by: startOffset), count: chunkBytes)
+            .copyMemory(
+              from: UnsafeRawBufferPointer(start: srcBase.advanced(by: copied), count: chunkBytes)
+            )
+          if dirtyWriteBuffers.contains(dstKey) || dirtyReadBuffers.contains(dstKey) {
+            insertFullPipelineBarrier(cmd: batchCommandBuffer, includeTransfer: true)
+            dirtyReadBuffers.removeAll(keepingCapacity: true)
+            dirtyWriteBuffers.removeAll(keepingCapacity: true)
+            hasPendingTransferWrite = false
+          }
+          var region = VkBufferCopy(
+            srcOffset: VkDeviceSize(startOffset),
+            dstOffset: VkDeviceSize(offset + copied),
+            size: VkDeviceSize(chunkBytes)
+          )
+          vkCmdCopyBuffer(batchCommandBuffer, stagingBuf, alloc.buffer, 1, &region)
+          if !dirtyWriteBuffers.contains(dstKey) {
+            dirtyWriteBuffers.append(dstKey)
+          }
+          hasPendingTransferWrite = true
+          slotTouchedBuffers[activeBatchSlot].insert(dstKey)
+          uploadStagingCursor = curAligned + chunkBytes
+          batchCommandCount += 1
+          copied += chunkBytes
         }
-        var region = VkBufferCopy(
-          srcOffset: VkDeviceSize(startOffset),
-          dstOffset: VkDeviceSize(offset),
-          size: VkDeviceSize(data.count)
-        )
-        vkCmdCopyBuffer(batchCommandBuffer, stagingBuf, alloc.buffer, 1, &region)
-        if !dirtyWriteBuffers.contains(dstKey) {
-          dirtyWriteBuffers.append(dstKey)
-        }
-        hasPendingTransferWrite = true
-        slotTouchedBuffers[activeBatchSlot].insert(dstKey)
-        uploadStagingCursor = ((uploadStagingCursor + 15) & ~15) + data.count
-        batchCommandCount += 1
-      } else {
-        try flushPendingCommands()
-        let staging = try createRawBuffer(
-          byteCount: data.count,
-          vkUsage: VkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT.rawValue),
-          preferredMemoryProps: UInt32(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue)
-            | UInt32(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue),
-          fallbackMemoryProps: UInt32(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue)
-            | UInt32(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue)
-        )
-        defer {
-          vkDestroyBuffer(device, staging.buffer, nil)
-          vkFreeMemory(device, staging.memory, nil)
-        }
-        try mapAndWrite(memory: staging.memory, offset: 0, data: data)
-        try copyRawBuffer(
-          src: staging.buffer,
-          srcOffset: 0,
-          dst: alloc.buffer,
-          dstOffset: UInt64(offset),
-          size: UInt64(data.count)
-        )
       }
     }
 

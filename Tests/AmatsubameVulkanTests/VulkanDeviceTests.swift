@@ -162,4 +162,39 @@ struct VulkanDeviceTests {
     }
     #expect(maxErr < 1e-5, "intra-batch reuse relErr=\(maxErr)")
   }
+
+  @Test(
+    "32 MiB 超の巨大バッファをダブルバッファ・ストリーミングアップロードしても全バイトが完全一致する",
+    .enabled(if: isVulkanTestEnabled())
+  )
+  func largeStreamingUploadRoundTripsExactBytes() throws {
+    let device = try VulkanDevice(enableValidation: true)
+    // 1 スロット（32 MiB）を跨いで複数回の非同期スロット切替が発生する 40 MiB で検証する。
+    let byteCount = 40 * 1024 * 1024
+    let uint32Count = byteCount / 4
+    var source = [UInt32](repeating: 0, count: uint32Count)
+    for i in 0..<uint32Count {
+      source[i] = UInt32(truncatingIfNeeded: i &* 2_654_435_761 &+ 17)
+    }
+
+    let deviceBuf = try device.allocateBuffer(bytes: byteCount, usage: .weights)
+    defer { device.releaseBuffer(deviceBuf) }
+
+    try source.withUnsafeBytes { raw in
+      try device.upload(raw, to: deviceBuf, offset: 0)
+    }
+
+    // 先頭・スロット境界跨ぎ（32 MiB 付近）・末尾の各領域を読み戻してビット一致を確認する。
+    let checkOffsets = [0, (16 * 1024 * 1024) - 256, (32 * 1024 * 1024) - 512, byteCount - 4096]
+    var readBack = [UInt32](repeating: 0, count: 1024)
+    for byteOffset in checkOffsets {
+      try readBack.withUnsafeMutableBytes { dst in
+        try device.download(from: deviceBuf, offset: byteOffset, into: dst)
+      }
+      let wordBase = byteOffset / 4
+      for j in 0..<readBack.count {
+        #expect(readBack[j] == source[wordBase + j], "mismatch at word \(wordBase + j)")
+      }
+    }
+  }
 }

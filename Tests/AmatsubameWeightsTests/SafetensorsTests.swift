@@ -223,4 +223,60 @@ struct SafetensorsTests {
       _ = try SafetensorsWeightStore(url: badIndexURL)
     }
   }
+
+  @Test("MappedFile が空ファイル・大容量スライス・複数スレッド同時参照・存在しないファイルを正しく扱う")
+  func mappedFileHandlesEmptyConcurrentAndMissingFiles() async throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // 1. 空ファイルは 0 バイトとして安全に開ける
+    let emptyURL = dir.appendingPathComponent("empty.bin")
+    try Data().write(to: emptyURL)
+    let emptyMapped = try MappedFile(contentsOf: emptyURL)
+    #expect(emptyMapped.byteCount == 0)
+    emptyMapped.withUnsafeBytes { raw in
+      #expect(raw.isEmpty)
+    }
+
+    // 2. 非存在ファイルは fileOpenFailed を投げる
+    let missingURL = dir.appendingPathComponent("does-not-exist.bin")
+    #expect(throws: WeightsError.self) {
+      _ = try MappedFile(contentsOf: missingURL)
+    }
+
+    // 3. 1 MiB データの複数スレッド同時読み取りで全バイトが一致する
+    let payloadURL = dir.appendingPathComponent("payload.bin")
+    let byteCount = 1024 * 1024
+    var payload = Data(count: byteCount)
+    payload.withUnsafeMutableBytes { raw in
+      let ptr = raw.bindMemory(to: UInt8.self)
+      for i in 0..<byteCount {
+        ptr[i] = UInt8((i &* 31 &+ 7) & 0xFF)
+      }
+    }
+    try payload.write(to: payloadURL)
+
+    let mapped = try MappedFile(contentsOf: payloadURL)
+    #expect(mapped.byteCount == byteCount)
+    try await withThrowingTaskGroup(of: Bool.self) { group in
+      for worker in 0..<8 {
+        group.addTask {
+          mapped.withUnsafeBytes { raw in
+            guard raw.count == byteCount else { return false }
+            let strideStart = worker * (byteCount / 8)
+            let strideEnd = strideStart + (byteCount / 8)
+            for i in strideStart..<strideEnd {
+              if raw[i] != UInt8((i &* 31 &+ 7) & 0xFF) {
+                return false
+              }
+            }
+            return true
+          }
+        }
+      }
+      for try await ok in group {
+        #expect(ok)
+      }
+    }
+  }
 }

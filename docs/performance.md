@@ -32,7 +32,7 @@
 | 長文 Decode `tg16 @ d2048` (`f16` KV) | **57.83 tok/s** (`17.29 ms/tok`, KV `52.88 MiB`) | 47.97 ± 25.44 tok/s | **1.21× 高速（低ばらつき）** | — |
 | 長文 Decode `tg32 @ d4096` (`f16` KV) | **48.75 tok/s** (`20.51 ms/tok`, KV `105.79 MiB`) | **65.43 ± 2.92 tok/s** | 74.5% | — |
 | Decode `tg64`（MTP `draft=3`, `f16` KV） | 47.80 tok/s *(受諾 37.1%・合成入力時)* *(注 A)* | — *(MTP 無し `66.73–71.05`)* | *(高受諾系列では `87.85 tok/s`)* | — |
-| モデルロード時間（2× GPU 22 GiB） | 43.4–54.6 s *(逐次テンソル転送)* | 数秒台 *(並列 mmap→VRAM 転送)* | 約 10× の改善余地 | — |
+| モデルロード時間（2× GPU 22 GiB） | **6.32 s** *(PR #95: Win32 `MapViewOfFile`＋並列ストリーミング転送、旧 `43.4–54.7 s` から **8.66× 高速化**)* | 数秒台 *(並列 mmap→VRAM 転送)* | **同等到達（8.66× 短縮）** | — |
 
 *(注 A: `1+17i` 合成入力＋`f16` KV 条件では自己回帰列が多様化し MTP 受諾率が 37.1% [`tok/step=2.06`] に留まったため、定常の受諾率が高い系列 [PR #71 `87.85 tok/s` / PR #72 `81.58 tok/s`] より低めに出ています。)*
 
@@ -164,6 +164,7 @@
 | PR #75 | 2026-12-23 | **446.69** peak (avg `429.51`、`143.3 ms`) | **744.43** peak (avg **`722.94`**、`343.9 ms`；PR #74 比 +8.4% avg) | **63.02** peak (avg `62.62`、`15.87 ms/tok`；GPU 1 `7.41 ms`) | 2 waits (1+1)・GPU 1 `submits=1` | `Qwen4MemoryProfile`＋動的マルチ GPU 層ロードバランス（`20/20 → 22/18`・GPU 0 `10.90 GiB` / GPU 1 `10.81 GiB`・末尾 `lm_head`+`MTP` 考慮・異種/3 枚/iGPU 除外対応） | [49-multi-gpu-dynamic-layer-balancing.md](learn/49-multi-gpu-dynamic-layer-balancing.md) |
 | PR #76 | 2026-12-23 | *(PR #75 同等)* | `256`: 702.58 / `768`: **905.01** (+58.6%) / `2048`: **1,173.16** (avg `1,168.77`, OOM 解消) | `1920/16 f16`: 53.37 / `2048/16`: 7.93 | チャンク毎 `kickPendingWork` パイプライン並列 | 長文チャンク Prefill（`chunkSize = 256`・中間チャンク `skipOutputHead`＋マルチ GPU パイプライン重複・O(1) ピーク VRAM・MTP チャンクウォームアップ） | [50-chunked-prefill-and-multi-gpu-pipeline.md](learn/50-chunked-prefill-and-multi-gpu-pipeline.md) |
 | **PR #77** | 2026-12-23 | *(PR #75 同等)* | `2048`: 1,033.7 / **`4096`: 1,048.88** (avg **`1,042.03`**) | **`2048/16 f16`: 67.80** (avg `63.87`, **8.55×**) / **`4096/32 f16`: 50.73** (avg `47.82`) | **2 waits (1+1)・長文でも同期増ゼロ** | `DeviceSparseAttentionBackend`＋GPU 完結 Lightning Indexer（増分プーリング＋並列スコア＋4 パス IEEE-754 Radix Top-K＋Bitonic Sort）＋スパース Split-K FlashDecoding（FP32/FP16 KV） | [51-gpu-long-context-sparse-attention.md](learn/51-gpu-long-context-sparse-attention.md) |
+| **PR #95（Phase 9-1）** | 2026-12-24 | *(推論経路不変)* | *(推論経路不変)* | **モデルロード `54.72 s → 6.32 s`（8.66× 高速化）**・ヒープ RAM **-32 GiB** | 2× GPU 並列ストリーミング DMA | Win32 真の `MapViewOfFile`（`Data.mappedIfSafe` 32 GiB 全量ヒープコピー解消）・64 MiB 永続ダブルバッファリング転送・マルチ GPU 並列層ロード | [56-win32-mmap-and-parallel-vram-upload.md](learn/56-win32-mmap-and-parallel-vram-upload.md) |
 
 ### 2.2 Series A: RTX 4070 12 GB 単機ハイブリッド最適化（PR #25〜#30）
 
