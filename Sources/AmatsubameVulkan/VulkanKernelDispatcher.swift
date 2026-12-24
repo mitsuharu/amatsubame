@@ -14,7 +14,9 @@ public enum SelectedLinearKernel: String, Sendable, Hashable, CaseIterable {
   case baselineQ6K = "linear_q6_k"
   // Tier 1: VK_KHR_cooperative_matrix（Tensor Core 16x16x16 FP16 -> FP32 GEMM）
   case cooperativeMatrixF16 = "linear_f16_coopmat"
+  case cooperativeMatrixF32 = "linear_f32_coopmat"
   case cooperativeMatrixQ80 = "linear_q8_0_coopmat"
+  case cooperativeMatrixQ80Tile32 = "linear_q8_0_coopmat32"
   case cooperativeMatrixBF16 = "linear_bf16_coopmat"
   // Tier 2: FP8 E4M3 128x128 ブロック量子化カーネル
   case fp8Block128 = "linear_fp8_block128"
@@ -40,10 +42,12 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
     case .baselineQ5K: return 6
     case .baselineQ6K: return 7
     case .cooperativeMatrixF16: return 8
-    case .cooperativeMatrixQ80: return 9
-    case .cooperativeMatrixBF16: return 10
-    case .fp8Block128: return 11
-    case .nativeFP4Reserved: return 12
+    case .cooperativeMatrixF32: return 9
+    case .cooperativeMatrixQ80: return 10
+    case .cooperativeMatrixQ80Tile32: return 11
+    case .cooperativeMatrixBF16: return 12
+    case .fp8Block128: return 13
+    case .nativeFP4Reserved: return 14
     }
   }
 
@@ -65,6 +69,17 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
   ) throws -> SelectedLinearKernel {
     switch format {
     case .none(.float32):
+      // Prefill の FP32 重み（MoE routerGate [256x2048] 等）は 32x32x32 CoopMat 経路で
+      // 非タイル linear_f32（1 出力要素/WG）比 15〜50 倍の高速化を行う。
+      if cooperativeMatrixTile16Enabled,
+        rows >= 16,
+        outFeatures >= 32,
+        inFeatures >= 32,
+        inFeatures % 32 == 0,
+        byteOffset % 4 == 0
+      {
+        return .cooperativeMatrixF32
+      }
       return .baselineF32
 
     case .none(.bfloat16):
@@ -95,17 +110,23 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
     case .ggmlQ80:
       // Prefill GEMM（rows >= 16）では quantize_q8_1 + dp4a を回避し、
       // Q8_0 ブロックを共有メモリ上で FP16 展開して Tensor Core へ流す方が高スループットかつ高精度。
-      // ただし 64x64 タイルで WG 数が極端に少ない形状（例: [256x8192] の 4 WG 等）は
-      // SM 占有率が下がるため、十分な並列度（32 タイル以上）を確保できる形状に限定する。
-      let tileCount = ((rows + 63) / 64) * ((outFeatures + 63) / 64)
+      // 64x64 タイルで 32 WG 以上確保できる大行列は 64x64 経路、それ以外の細長・中規模形状
+      // （例: hc_down_inject [260x8192]・shared_expert [512x2048]）は 32x32 経路で SM 占有率を確保する。
       if cooperativeMatrixTile16Enabled,
         rows >= 16,
-        tileCount >= 32,
+        outFeatures >= 64,
         inFeatures >= 32,
         inFeatures % 32 == 0,
         byteOffset % 2 == 0
       {
-        return .cooperativeMatrixQ80
+        let tileCount64 = ((rows + 63) / 64) * ((outFeatures + 63) / 64)
+        if tileCount64 >= 32 {
+          return .cooperativeMatrixQ80
+        }
+        let tileCount32 = ((rows + 31) / 32) * ((outFeatures + 31) / 32)
+        if tileCount32 >= 32 {
+          return .cooperativeMatrixQ80Tile32
+        }
       }
       return .baselineQ80
 

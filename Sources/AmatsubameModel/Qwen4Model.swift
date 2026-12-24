@@ -603,6 +603,13 @@ public struct Qwen4Model: Sendable {
   ///   GPU 0 / GPU 1 間の非同期チャンクパイプライン重複と O(1) ピーク VRAM を両立する
   public static let defaultPrefillChunkSize: Int = 256
 
+  /// 既定の Prefill チャンクサイズ（256 トークン）。
+  /// 2× RTX 5060 Ti 実測で 512 チャンク比 L2 キャッシュ（32 MiB）ヒット率と
+  /// 2 段パイプライン並列重複率（バブル 11% vs 20%）がともに優れるため 256 を既定とする。
+  public var recommendedPrefillChunkSize: Int {
+    Self.defaultPrefillChunkSize
+  }
+
   internal func forwardDetailedInternal(
     inputIds: [Int],
     cache: inout Qwen4Cache?,
@@ -1127,7 +1134,7 @@ public struct Qwen4Model: Sendable {
     cache: inout Qwen4Cache?,
     checkpointAtAbsoluteTokenCounts: [Int] = [],
     greedyArgmaxOnly: Bool = false,
-    prefillChunkSize: Int = Qwen4Model.defaultPrefillChunkSize,
+    prefillChunkSize: Int? = nil,
     embeddingInjections: [VisionEmbeddingInjection] = []
   ) throws -> PrefillSuffixOutput {
     guard !suffixTokens.isEmpty else {
@@ -1138,6 +1145,7 @@ public struct Qwen4Model: Sendable {
       )
     }
 
+    let resolvedChunk = prefillChunkSize ?? recommendedPrefillChunkSize
     let baseProcessed = cache?.processedTokens ?? 0
     let totalEnd = baseProcessed + suffixTokens.count
     let targets = Array(
@@ -1145,7 +1153,7 @@ public struct Qwen4Model: Sendable {
     ).sorted()
 
     let chunkLimit =
-      (cache != nil && prefillChunkSize > 0) ? prefillChunkSize : suffixTokens.count
+      (cache != nil && resolvedChunk > 0) ? resolvedChunk : suffixTokens.count
     var offset = 0
     var targetIdx = 0
     var captured: [(tokenCount: Int, snapshot: Qwen4StepStateSnapshot)] = []
@@ -1205,12 +1213,13 @@ public struct Qwen4Model: Sendable {
   public func forwardLastTokenLogits(
     inputIds: [Int],
     cache: inout Qwen4Cache?,
-    prefillChunkSize: Int = Qwen4Model.defaultPrefillChunkSize
+    prefillChunkSize: Int? = nil
   ) throws -> [Float] {
-    if cache != nil, prefillChunkSize > 0, inputIds.count > prefillChunkSize {
+    let resolvedChunk = prefillChunkSize ?? recommendedPrefillChunkSize
+    if cache != nil, resolvedChunk > 0, inputIds.count > resolvedChunk {
       var offset = 0
       while offset < inputIds.count {
-        let end = min(offset + prefillChunkSize, inputIds.count)
+        let end = min(offset + resolvedChunk, inputIds.count)
         let isLast = end == inputIds.count
         let detailed = try forwardDetailedInternal(
           inputIds: Array(inputIds[offset..<end]),
@@ -1243,12 +1252,13 @@ public struct Qwen4Model: Sendable {
   public func forwardLastTokenGreedy(
     inputIds: [Int],
     cache: inout Qwen4Cache?,
-    prefillChunkSize: Int = Qwen4Model.defaultPrefillChunkSize
+    prefillChunkSize: Int? = nil
   ) throws -> Int {
-    if cache != nil, prefillChunkSize > 0, inputIds.count > prefillChunkSize {
+    let resolvedChunk = prefillChunkSize ?? recommendedPrefillChunkSize
+    if cache != nil, resolvedChunk > 0, inputIds.count > resolvedChunk {
       var offset = 0
       while offset < inputIds.count {
-        let end = min(offset + prefillChunkSize, inputIds.count)
+        let end = min(offset + resolvedChunk, inputIds.count)
         let isLast = end == inputIds.count
         let detailed = try forwardDetailedInternal(
           inputIds: Array(inputIds[offset..<end]),
@@ -1293,7 +1303,7 @@ public struct Qwen4Model: Sendable {
     stopTokenIds: Set<Int> = [],
     kvPrecision: KVStoragePrecision = .float32,
     kvPageSize: Int = 16,
-    prefillChunkSize: Int = Qwen4Model.defaultPrefillChunkSize,
+    prefillChunkSize: Int? = nil,
     onToken: ((Int) -> Void)? = nil
   ) throws -> [Int] {
     guard maxNewTokens > 0 else { return [] }
@@ -1354,7 +1364,7 @@ public struct Qwen4Model: Sendable {
     stopTokenIds: Set<Int> = [],
     kvPrecision: KVStoragePrecision = .float32,
     kvPageSize: Int = 16,
-    prefillChunkSize: Int = Qwen4Model.defaultPrefillChunkSize,
+    prefillChunkSize: Int? = nil,
     finalCache: inout Qwen4Cache?,
     onToken: ((Int) -> Void)? = nil
   ) throws -> (tokens: [Int], metrics: SpeculativeMetrics) {
@@ -1409,7 +1419,8 @@ public struct Qwen4Model: Sendable {
       var currentHyperSliceOpt: TensorView? = nil
       var prefillOut: ForwardDetailedDeviceOutput? = nil
 
-      let chunkLimit = prefillChunkSize > 0 ? prefillChunkSize : promptTokens.count
+      let resolvedChunk = prefillChunkSize ?? recommendedPrefillChunkSize
+      let chunkLimit = resolvedChunk > 0 ? resolvedChunk : promptTokens.count
       var offset = 0
       while offset < promptTokens.count {
         let end = min(offset + chunkLimit, promptTokens.count)

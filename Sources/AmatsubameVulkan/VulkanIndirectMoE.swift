@@ -302,12 +302,12 @@ import AmatsubameCore
       // quantize_q8_1 ディスパッチ・バリアも排除する。
       // 長文 Prefill（seqLen >= 128）では人気 Expert に 17〜32 トークンが集中するため、
       // 32x64x32 タイルで K-Quant 展開・VRAM 読み出しをさらに最大 2 倍削減する。
-      if seqLen >= 16, matrix.count <= 256, totalSlots <= 2048,
+      if seqLen >= 16, matrix.count <= 256, totalSlots <= 8192,
         let coopBase = coopMatMoEKQuantBaseName(
           for: w.quantFormat, inFeatures: w.inFeatures,
           byteOffset: w.byteOffset, expertStride: matrix.stride)
       {
-        let useTile32 = seqLen >= 128
+        let useTile32 = seqLen >= 128 || totalSlots > 2048
         let (tilesBuf, maxTiles) =
           useTile32
           ? try groupMoETiles32(
@@ -447,7 +447,7 @@ import AmatsubameCore
       let gKernel = try dispatcher.selectLinearKernel(
         rows: 1, outFeatures: gw.outFeatures, inFeatures: gw.inFeatures, format: gw.quantFormat,
         byteOffset: gw.byteOffset)
-      if seqLen >= 16, gate.count <= 256, totalSlots <= 2048,
+      if seqLen >= 16, gate.count <= 256, totalSlots <= 8192,
         gw.quantFormat == uw.quantFormat,
         let coopBase = coopMatMoEKQuantBaseName(
           for: gw.quantFormat, inFeatures: gw.inFeatures,
@@ -456,7 +456,7 @@ import AmatsubameCore
           for: uw.quantFormat, inFeatures: uw.inFeatures,
           byteOffset: uw.byteOffset, expertStride: up.stride) != nil
       {
-        let useTile32 = seqLen >= 128
+        let useTile32 = seqLen >= 128 || totalSlots > 2048
         let (tilesBuf, maxTiles) =
           useTile32
           ? try groupMoETiles32(

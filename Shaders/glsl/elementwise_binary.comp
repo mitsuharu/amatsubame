@@ -1,6 +1,7 @@
 #version 450
 
 // 二項要素演算（op=0: Add, op=1: Mul, op=2: SiLU(a) * b, op=3: a + b * alpha）。
+// 1 スレッドで連続 4 要素を処理し、WG 数とメモリ命令を 1/4 へ削減する。
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer LhsBuf {
@@ -22,20 +23,46 @@ layout(push_constant) uniform PushConstants {
   float alpha;
 } pc;
 
+float applyBinary(float a, float b) {
+  if (pc.op == 0u) {
+    return a + b;
+  } else if (pc.op == 1u) {
+    return a * b;
+  } else if (pc.op == 2u) {
+    return (a / (1.0 + exp(-a))) * b;
+  } else {
+    return a + b * pc.alpha;
+  }
+}
+
 void main() {
-  uint idx = gl_GlobalInvocationID.x;
-  if (idx >= pc.count) {
+  uint base = gl_GlobalInvocationID.x * 4u;
+  if (base >= pc.count) {
     return;
   }
-  float a = aData[pc.aOffset + idx];
-  float b = bData[pc.bOffset + idx];
-  if (pc.op == 0u) {
-    yData[pc.yOffset + idx] = a + b;
-  } else if (pc.op == 1u) {
-    yData[pc.yOffset + idx] = a * b;
-  } else if (pc.op == 2u) {
-    yData[pc.yOffset + idx] = (a / (1.0 + exp(-a))) * b;
-  } else {
-    yData[pc.yOffset + idx] = a + b * pc.alpha;
+  uint aBase = pc.aOffset + base;
+  uint bBase = pc.bOffset + base;
+  uint yBase = pc.yOffset + base;
+  if (base + 4u <= pc.count) {
+    vec4 a = vec4(aData[aBase], aData[aBase + 1u], aData[aBase + 2u], aData[aBase + 3u]);
+    vec4 b = vec4(bData[bBase], bData[bBase + 1u], bData[bBase + 2u], bData[bBase + 3u]);
+    vec4 r;
+    if (pc.op == 0u) {
+      r = a + b;
+    } else if (pc.op == 1u) {
+      r = a * b;
+    } else if (pc.op == 2u) {
+      r = (a / (vec4(1.0) + exp(-a))) * b;
+    } else {
+      r = a + b * pc.alpha;
+    }
+    yData[yBase + 0u] = r.x;
+    yData[yBase + 1u] = r.y;
+    yData[yBase + 2u] = r.z;
+    yData[yBase + 3u] = r.w;
+    return;
+  }
+  for (uint i = 0u; i < 4u && (base + i) < pc.count; ++i) {
+    yData[yBase + i] = applyBinary(aData[aBase + i], bData[bBase + i]);
   }
 }
