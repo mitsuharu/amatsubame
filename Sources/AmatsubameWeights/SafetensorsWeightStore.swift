@@ -153,4 +153,52 @@ public final class SafetensorsWeightStore: WeightStore {
     }
     return try shard.withTensorBytes(for: name, body)
   }
+
+  @discardableResult
+  public func prefetchTensors(
+    _ names: [String],
+    maxBytes: Int? = nil,
+    isCancelled: @Sendable () -> Bool = { false }
+  ) -> Int {
+    let limit = maxBytes ?? Int.max
+    guard limit > 0, !names.isEmpty else { return 0 }
+
+    var rangesByShard: [String: [Range<Int>]] = [:]
+    var shardOrder: [String] = []
+    var accumulated = 0
+
+    for name in names {
+      if accumulated >= limit || isCancelled() {
+        break
+      }
+      guard let shardName = tensorToShard[name],
+        let shard = shards[shardName],
+        let meta = shard.metadata(for: name)
+      else {
+        continue
+      }
+      let clampedLen = min(meta.byteLength, limit - accumulated)
+      guard clampedLen > 0 else { continue }
+      if rangesByShard[shardName] == nil {
+        shardOrder.append(shardName)
+      }
+      rangesByShard[shardName, default: []].append(
+        meta.byteOffset..<(meta.byteOffset + clampedLen)
+      )
+      accumulated += clampedLen
+    }
+
+    var total = 0
+    for shardName in shardOrder {
+      if isCancelled() { break }
+      guard let shard = shards[shardName],
+        let ranges = rangesByShard[shardName],
+        !ranges.isEmpty
+      else {
+        continue
+      }
+      total += shard.prefetchRanges(ranges, isCancelled: isCancelled)
+    }
+    return total
+  }
 }

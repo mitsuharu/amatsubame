@@ -36,10 +36,27 @@ public protocol WeightStore: Sendable {
 
   // GGUF 変換時に RMSNorm の (1 + w) および ssm_a = -exp(A_log) が畳み込み済みかを示すフラグ。
   var usesGGUFFoldedWeights: Bool { get }
+
+  /// 指定テンソル群の mmap ページキャッシュを先行ウォームアップする（発行バイト数を返す）。
+  @discardableResult
+  func prefetchTensors(
+    _ names: [String],
+    maxBytes: Int?,
+    isCancelled: @Sendable () -> Bool
+  ) -> Int
 }
 
 extension WeightStore {
   public var usesGGUFFoldedWeights: Bool { false }
+
+  @discardableResult
+  public func prefetchTensors(
+    _ names: [String],
+    maxBytes: Int? = nil,
+    isCancelled: @Sendable () -> Bool = { false }
+  ) -> Int {
+    0
+  }
   public var totalWeightBytes: Int {
     tensorNames.reduce(0) { sum, name in
       sum + (metadata(for: name)?.byteLength ?? 0)

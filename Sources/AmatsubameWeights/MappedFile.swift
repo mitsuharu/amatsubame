@@ -179,8 +179,22 @@ public final class MappedFile: @unchecked Sendable {
 
   // OS のページキャッシュ先読み挙動へヒントを与える（Engram のランダム参照などに有効）。
   public func advise(_ advice: MemoryAdvice) {
+    _ = advise(advice, offset: 0, length: byteCount)
+  }
+
+  /// 指定バイト範囲 `[offset, offset + length)` に対して OS のページキャッシュヒントを与える。
+  /// - Linux / macOS: システムページ境界へアラインして `madvise` を呼ぶ。
+  /// - Windows: `.willNeed` 時に `PrefetchVirtualMemory` で非同期先読みと PTE 展開を発行する。
+  @discardableResult
+  public func advise(_ advice: MemoryAdvice, offset: Int, length: Int) -> Bool {
+    guard byteCount > 0, length > 0 else { return false }
+    let clampedStart = max(0, min(offset, byteCount))
+    let clampedEnd = max(clampedStart, min(clampedStart + length, byteCount))
+    let clampedLen = clampedEnd - clampedStart
+    guard clampedLen > 0 else { return false }
+
     #if canImport(Darwin) || canImport(Glibc)
-      guard let pointer = basePointer, byteCount > 0 else { return }
+      guard let pointer = basePointer else { return false }
       let flag: Int32
       switch advice {
       case .normal: flag = MADV_NORMAL
@@ -188,7 +202,84 @@ public final class MappedFile: @unchecked Sendable {
       case .random: flag = MADV_RANDOM
       case .willNeed: flag = MADV_WILLNEED
       }
-      _ = madvise(pointer, byteCount, flag)
+      #if canImport(Darwin)
+        let rawPageSize = Int(getpagesize())
+      #else
+        let rawPageSize = Int(sysconf(Int32(_SC_PAGESIZE)))
+      #endif
+      let pageSize = rawPageSize > 0 ? rawPageSize : 4096
+      let alignedStart = clampedStart & ~(pageSize - 1)
+      let alignedLen = clampedEnd - alignedStart
+      return madvise(pointer.advanced(by: alignedStart), alignedLen, flag) == 0
+    #elseif os(Windows)
+      guard advice == .willNeed, let pointer = basePointer else { return false }
+      var entry = WIN32_MEMORY_RANGE_ENTRY(
+        VirtualAddress: pointer.advanced(by: clampedStart),
+        NumberOfBytes: SIZE_T(clampedLen)
+      )
+      return PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0)
+    #else
+      return false
     #endif
+  }
+
+  /// 隣接または近接したバイト範囲（ギャップ `<= maxGapBytes`）を結合し、
+  /// システムコール回数とランダム I/O 発行を削減する。
+  public static func coalesceRanges(
+    _ ranges: [Range<Int>],
+    maxGapBytes: Int = 2 * 1024 * 1024
+  ) -> [Range<Int>] {
+    let valid = ranges.filter { $0.lowerBound < $0.upperBound }
+      .sorted { lhs, rhs in
+        if lhs.lowerBound != rhs.lowerBound {
+          return lhs.lowerBound < rhs.lowerBound
+        }
+        return lhs.upperBound < rhs.upperBound
+      }
+    guard !valid.isEmpty else { return [] }
+    let gap = max(0, maxGapBytes)
+    var merged: [Range<Int>] = []
+    merged.reserveCapacity(valid.count)
+    var cur = valid[0]
+    for next in valid.dropFirst() {
+      if next.lowerBound <= cur.upperBound + gap {
+        cur = cur.lowerBound..<max(cur.upperBound, next.upperBound)
+      } else {
+        merged.append(cur)
+        cur = next
+      }
+    }
+    merged.append(cur)
+    return merged
+  }
+
+  /// 複数バイト範囲を近接結合したうえで `chunkBytes` 単位に分割し、
+  /// キャンセルを確認しながら `.willNeed` 先読みを発行する。
+  @discardableResult
+  public func prefetchRanges(
+    _ ranges: [Range<Int>],
+    chunkBytes: Int = 64 * 1024 * 1024,
+    maxGapBytes: Int = 2 * 1024 * 1024,
+    isCancelled: () -> Bool = { false }
+  ) -> Int {
+    guard byteCount > 0, !ranges.isEmpty else { return 0 }
+    let step = max(4096, chunkBytes)
+    let merged = Self.coalesceRanges(ranges, maxGapBytes: maxGapBytes)
+    var totalPrefetched = 0
+    for range in merged {
+      let start = max(0, min(range.lowerBound, byteCount))
+      let end = max(start, min(range.upperBound, byteCount))
+      var cursor = start
+      while cursor < end {
+        if isCancelled() {
+          return totalPrefetched
+        }
+        let len = min(step, end - cursor)
+        _ = advise(.willNeed, offset: cursor, length: len)
+        totalPrefetched += len
+        cursor += len
+      }
+    }
+    return totalPrefetched
   }
 }
