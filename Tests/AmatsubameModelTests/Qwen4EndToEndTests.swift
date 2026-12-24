@@ -1,3 +1,4 @@
+import AmatsubameBackend
 import AmatsubameCPU
 import AmatsubameCore
 import AmatsubameModel
@@ -230,5 +231,61 @@ struct Qwen4EndToEndTests {
       inputIds: prompt, cache: &nilCache, prefillChunkSize: 4)
     let statelessDiff = zip(refLogits, statelessLogits).map { abs($0 - $1) }.max() ?? 0
     #expect(statelessDiff < 1e-4, "Stateless prefill logits diff: \(statelessDiff)")
+  }
+
+  @Test("マルチバックエンド並列ロードが単一バックエンドとロジット完全一致し進捗通知も完結する")
+  func parallelMultiBackendModelLoadMatchesSingleBackend() throws {
+    let fixtureDir = try tinyFixtureDirectory()
+    let config = try Qwen4Config.decode(
+      from: try Data(contentsOf: fixtureDir.appendingPathComponent("config.json"))
+    )
+    let store = try SafetensorsWeightStore(
+      url: fixtureDir.appendingPathComponent("model.safetensors")
+    )
+
+    let singleBackend = CPUBackend()
+    let refModel = try Qwen4Model(config: config, from: store, backend: singleBackend)
+
+    // 2 つの独立バックエンドへ前半・後半層を分割し、並列ロード経路を実行する。
+    let b0 = CPUBackend()
+    let b1 = CPUBackend()
+    let split = max(1, config.numHiddenLayers / 2)
+    var layerBackends: [Int: any ComputeBackend] = [:]
+    for idx in 0..<config.numHiddenLayers {
+      layerBackends[idx] = idx < split ? b0 : b1
+    }
+
+    final class ProgressTracker: @unchecked Sendable {
+      let lock = NSLock()
+      var events: [(Int, Int)] = []
+    }
+    let tracker = ProgressTracker()
+
+    let parallelModel = try Qwen4Model(
+      config: config,
+      from: store,
+      backend: b0,
+      layerBackends: layerBackends,
+      onProgress: { completed, total, _ in
+        tracker.lock.lock()
+        tracker.events.append((completed, total))
+        tracker.lock.unlock()
+      }
+    )
+
+    let prompt = [1, 3, 5, 7]
+    var refCache: Qwen4Cache? = refModel.makeCache()
+    var parCache: Qwen4Cache? = parallelModel.makeCache()
+    let refLogits = try refModel.forwardLastTokenLogits(inputIds: prompt, cache: &refCache)
+    let parLogits = try parallelModel.forwardLastTokenLogits(inputIds: prompt, cache: &parCache)
+    let maxDiff = zip(refLogits, parLogits).map { abs($0 - $1) }.max() ?? 0
+    #expect(maxDiff == 0, "Parallel multi-backend load logits diff: \(maxDiff)")
+
+    tracker.lock.lock()
+    let reportedCount = tracker.events.count
+    let reachedAllLayers = tracker.events.contains { $0.0 == config.numHiddenLayers }
+    tracker.lock.unlock()
+    #expect(reportedCount >= config.numHiddenLayers + 1)
+    #expect(reachedAllLayers)
   }
 }

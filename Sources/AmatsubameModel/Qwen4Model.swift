@@ -1,6 +1,7 @@
 import AmatsubameBackend
 import AmatsubameCore
 import AmatsubameWeights
+import Dispatch
 import Foundation
 
 public enum Qwen4AttentionBlock: Sendable {
@@ -256,29 +257,203 @@ public struct Qwen4Model: Sendable {
 
     let progressTotal = config.numHiddenLayers + 2
     onProgress?(0, progressTotal, "Embedding & config initialized")
-    var loadedLayers: [Qwen4DecoderLayer] = []
-    loadedLayers.reserveCapacity(config.numHiddenLayers)
+
+    // 複数 GPU へ連続層分割されている場合は、バックエンド単位で並列スレッドから重みをロードし、
+    // 独立した PCIe レーンと mmap 読み出しを同時に飽和させる。
+    var distinctBackendOrder: [ObjectIdentifier] = []
+    var layerIndicesByBackend: [ObjectIdentifier: [Int]] = [:]
+    var backendById: [ObjectIdentifier: any ComputeBackend] = [:]
     for layerIndex in 0..<config.numHiddenLayers {
       let owner = layerBackends[layerIndex] ?? backend
-      loadedLayers.append(
-        try Qwen4DecoderLayer(
+      let oid = ObjectIdentifier(owner as AnyObject)
+      if layerIndicesByBackend[oid] == nil {
+        distinctBackendOrder.append(oid)
+        backendById[oid] = owner
+      }
+      layerIndicesByBackend[oid, default: []].append(layerIndex)
+    }
+
+    let outputBackend =
+      (config.numHiddenLayers > 0
+        ? (layerBackends[config.numHiddenLayers - 1] ?? backend) : backend)
+    let outputBackendId = ObjectIdentifier(outputBackend as AnyObject)
+    let primaryBackendId = ObjectIdentifier(backend as AnyObject)
+
+    let loadedLayers: [Qwen4DecoderLayer]
+    let loadedFinalMixer: HyperConnection
+    let loadedLMHead: MatrixWeightView
+    let loadedMTP: Qwen4MTPModule?
+
+    if secondaryMoEBackends.isEmpty && distinctBackendOrder.count >= 2 {
+      final class ParallelLoadState: @unchecked Sendable {
+        let lock = NSLock()
+        var layers: [Qwen4DecoderLayer?]
+        var finalMixer: HyperConnection?
+        var lmHead: MatrixWeightView?
+        var mtp: Qwen4MTPModule?
+        var completedLayers: Int = 0
+        var firstError: Error?
+
+        init(layerCount: Int) {
+          self.layers = Array(repeating: nil, count: layerCount)
+        }
+      }
+
+      let state = ParallelLoadState(layerCount: config.numHiddenLayers)
+      let group = DispatchGroup()
+      let queue = DispatchQueue.global(qos: .userInitiated)
+      let hasMTPWeights = config.mtp != nil && Qwen4MTPModule.hasWeights(in: store)
+
+      for oid in distinctBackendOrder {
+        guard let owner = backendById[oid], let indices = layerIndicesByBackend[oid] else {
+          continue
+        }
+        let isOutputOwner = oid == outputBackendId
+        let offloadCtx: MoEOffloadContext? = oid == primaryBackendId ? moeOffloadContext : nil
+        group.enter()
+        queue.async {
+          defer { group.leave() }
+          do {
+            for layerIndex in indices {
+              state.lock.lock()
+              let aborted = state.firstError != nil
+              state.lock.unlock()
+              if aborted { return }
+
+              let layer = try Qwen4DecoderLayer(
+                config: config,
+                layerIndex: layerIndex,
+                from: store,
+                onto: owner,
+                secondary: nil,
+                moeOffloadContext: offloadCtx
+              )
+              state.lock.lock()
+              state.layers[layerIndex] = layer
+              state.completedLayers += 1
+              let done = state.completedLayers
+              state.lock.unlock()
+              onProgress?(
+                done,
+                progressTotal,
+                "Layer \(done)/\(config.numHiddenLayers) loaded"
+              )
+            }
+            if isOutputOwner {
+              onProgress?(config.numHiddenLayers + 1, progressTotal, "Loading LM Head & MTP...")
+              let mixer = try HyperConnection(
+                config: config,
+                prefix: "model.language_model.hyper_connection_mixer",
+                useCombine: false,
+                from: store,
+                onto: owner
+              )
+              let head = try WeightLoader.loadMatrix(
+                named: "lm_head.weight",
+                outFeatures: config.vocabSize,
+                inFeatures: config.hiddenSize,
+                from: store,
+                onto: owner
+              )
+              let mtpMod: Qwen4MTPModule?
+              if let mtpConfig = config.mtp, hasMTPWeights {
+                mtpMod = try Qwen4MTPModule(
+                  config: config,
+                  mtpConfig: mtpConfig,
+                  from: store,
+                  onto: owner,
+                  moeOffloadContext: offloadCtx
+                )
+              } else {
+                mtpMod = nil
+              }
+              state.lock.lock()
+              state.finalMixer = mixer
+              state.lmHead = head
+              state.mtp = mtpMod
+              state.lock.unlock()
+            }
+            try owner.kickPendingWork()
+          } catch {
+            state.lock.lock()
+            if state.firstError == nil {
+              state.firstError = error
+            }
+            state.lock.unlock()
+          }
+        }
+      }
+      group.wait()
+      if let err = state.firstError {
+        throw err
+      }
+      loadedLayers = state.layers.compactMap { $0 }
+      guard loadedLayers.count == config.numHiddenLayers,
+        let mixer = state.finalMixer,
+        let head = state.lmHead
+      else {
+        throw ModelError.invalidInputShape(
+          component: "Qwen4Model.init",
+          expected: "\(config.numHiddenLayers) layers + output head",
+          actual: "\(loadedLayers.count) layers"
+        )
+      }
+      loadedFinalMixer = mixer
+      loadedLMHead = head
+      loadedMTP = state.mtp
+    } else {
+      var seqLayers: [Qwen4DecoderLayer] = []
+      seqLayers.reserveCapacity(config.numHiddenLayers)
+      for layerIndex in 0..<config.numHiddenLayers {
+        let owner = layerBackends[layerIndex] ?? backend
+        seqLayers.append(
+          try Qwen4DecoderLayer(
+            config: config,
+            layerIndex: layerIndex,
+            from: store,
+            onto: owner,
+            secondary: secondaryMoEBackends[layerIndex],
+            moeOffloadContext: (owner as AnyObject) === (backend as AnyObject)
+              ? moeOffloadContext : nil
+          )
+        )
+        onProgress?(
+          layerIndex + 1,
+          progressTotal,
+          "Layer \(layerIndex + 1)/\(config.numHiddenLayers) loaded"
+        )
+      }
+      loadedLayers = seqLayers
+      onProgress?(config.numHiddenLayers + 1, progressTotal, "Loading LM Head & MTP...")
+      loadedFinalMixer = try HyperConnection(
+        config: config,
+        prefix: "model.language_model.hyper_connection_mixer",
+        useCombine: false,
+        from: store,
+        onto: outputBackend
+      )
+      loadedLMHead = try WeightLoader.loadMatrix(
+        named: "lm_head.weight",
+        outFeatures: config.vocabSize,
+        inFeatures: config.hiddenSize,
+        from: store,
+        onto: outputBackend
+      )
+      if let mtpConfig = config.mtp, Qwen4MTPModule.hasWeights(in: store) {
+        loadedMTP = try Qwen4MTPModule(
           config: config,
-          layerIndex: layerIndex,
+          mtpConfig: mtpConfig,
           from: store,
-          onto: owner,
-          secondary: secondaryMoEBackends[layerIndex],
-          moeOffloadContext: (owner as AnyObject) === (backend as AnyObject)
+          onto: outputBackend,
+          moeOffloadContext: (outputBackend as AnyObject) === (backend as AnyObject)
             ? moeOffloadContext : nil
         )
-      )
-      onProgress?(
-        layerIndex + 1,
-        progressTotal,
-        "Layer \(layerIndex + 1)/\(config.numHiddenLayers) loaded"
-      )
+      } else {
+        loadedMTP = nil
+      }
+      try outputBackend.kickPendingWork()
     }
     self.layers = loadedLayers
-    onProgress?(config.numHiddenLayers + 1, progressTotal, "Loading LM Head & MTP...")
     // 各連続 GPU ステージの早期 kick 位置を初期化時に前計算し、推論ループ内の毎層走査を省く。
     // 先頭 2 層完了時点で GPU へ非同期投入することで、残り層の CPU コマンド記録を GPU 実行と最大限重複させる。
     var kickFlags = [Bool](repeating: false, count: loadedLayers.count)
@@ -302,36 +477,10 @@ public struct Qwen4Model: Sendable {
     }
     self.kickAfterLayer = kickFlags
 
-    let outputBackend = loadedLayers.last?.backend ?? backend
     self.outputBackend = outputBackend
-    self.finalMixer = try HyperConnection(
-      config: config,
-      prefix: "model.language_model.hyper_connection_mixer",
-      useCombine: false,
-      from: store,
-      onto: outputBackend
-    )
-
-    self.lmHead = try WeightLoader.loadMatrix(
-      named: "lm_head.weight",
-      outFeatures: config.vocabSize,
-      inFeatures: config.hiddenSize,
-      from: store,
-      onto: outputBackend
-    )
-
-    if let mtpConfig = config.mtp, Qwen4MTPModule.hasWeights(in: store) {
-      self.mtp = try Qwen4MTPModule(
-        config: config,
-        mtpConfig: mtpConfig,
-        from: store,
-        onto: outputBackend,
-        moeOffloadContext: (outputBackend as AnyObject) === (backend as AnyObject)
-          ? moeOffloadContext : nil
-      )
-    } else {
-      self.mtp = nil
-    }
+    self.finalMixer = loadedFinalMixer
+    self.lmHead = loadedLMHead
+    self.mtp = loadedMTP
   }
 
   private static let profileEnabled: Bool =
