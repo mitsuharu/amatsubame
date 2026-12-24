@@ -2463,6 +2463,254 @@ struct VulkanFastPathTests {
         #expect(maxAbsDiff(try cpu.downloadFloat32(cU), try gpu.downloadFloat32(gU)) < 1e-5)
         #expect(maxAbsDiff(try cpu.downloadFloat32(cBin), try gpu.downloadFloat32(gBin)) < 1e-5)
       }
+
+      // 4. 真の vec4 SSBO 経路（4 の倍数・16B アライン）の elementwise_unary_vec4 / elementwise_binary_vec4 数値一致
+      do {
+        let alignedCount = 1024
+        let aVals = (0..<alignedCount).map { sin(Float($0) * 0.053) * 1.8 }
+        let bVals = (0..<alignedCount).map { cos(Float($0) * 0.037) * 1.3 }
+        let shape = try TensorShape([alignedCount])
+        let cA = try cpu.uploadFloat32(aVals, shape: shape)
+        let cB = try cpu.uploadFloat32(bVals, shape: shape)
+        let cU = try cpu.allocateTensor(shape: shape)
+        let cBin = try cpu.allocateTensor(shape: shape)
+        try cpu.scaledSilu(input: cA, scale: 0.35, output: cU)
+        try cpu.siluMul(gate: cA, up: cB, output: cBin)
+
+        let gA = try gpu.uploadFloat32(aVals, shape: shape)
+        let gB = try gpu.uploadFloat32(bVals, shape: shape)
+        let gU = try gpu.allocateTensor(shape: shape)
+        let gBin = try gpu.allocateTensor(shape: shape)
+        defer {
+          for v in [gA, gB, gU, gBin] { gpu.release(v.buffer) }
+        }
+        try gpu.scaledSilu(input: gA, scale: 0.35, output: gU)
+        try gpu.siluMul(gate: gA, up: gB, output: gBin)
+        #expect(maxAbsDiff(try cpu.downloadFloat32(cU), try gpu.downloadFloat32(gU)) < 1e-5)
+        #expect(maxAbsDiff(try cpu.downloadFloat32(cBin), try gpu.downloadFloat32(gBin)) < 1e-5)
+      }
+
+    }
+
+    @Test(
+      "Phase 9 PR 3: GQA 8-Head 共有 SMEM Prefill Attention (Dense / Sparse, FP32 & FP16 KV) が CPU 参照実装と一致する",
+      .enabled(if: isVulkanFastPathEnabled())
+    )
+    func testGQA8SharedSMEMPrefillAttentionParity() throws {
+      let cpu = CPUBackend()
+      let gpu = try VulkanBackend(enableValidation: true)
+
+      // 1. Dense GQA-8 Prefill（TILE_KV=8 の端数を含む validKeyCount: pastLen=21, seqLen=35 -> 22..56）
+      do {
+        let seqLen = 35
+        let pastLen = 21
+        let totalKVLen = pastLen + seqLen
+        let numQHeads = 16
+        let numKVHeads = 2
+        let headDim = 256
+        let scale = 1.0 / sqrtf(Float(headDim))
+
+        let qVals = (0..<(seqLen * numQHeads * headDim)).map { sin(Float($0) * 0.017) * 0.6 }
+        let kVals = (0..<(totalKVLen * numKVHeads * headDim)).map { cos(Float($0) * 0.013) * 0.5 }
+        let vVals = (0..<(totalKVLen * numKVHeads * headDim)).map { sin(Float($0) * 0.029) * 0.4 }
+        let qShape = try TensorShape([seqLen, numQHeads, headDim])
+        let kvShape = try TensorShape([totalKVLen, numKVHeads, headDim])
+
+        // 1a. FP32 KV
+        let cQ = try cpu.uploadFloat32(qVals, shape: qShape)
+        let cK = try cpu.uploadFloat32(kVals, shape: kvShape)
+        let cV = try cpu.uploadFloat32(vVals, shape: kvShape)
+        let cOut = try cpu.allocateTensor(shape: qShape)
+        try cpu.causalGQAAttention(
+          q: cQ, k: cK, v: cV, pastLen: pastLen, scale: scale, output: cOut)
+        let expectedF32 = try cpu.downloadFloat32(cOut)
+
+        let gQ = try gpu.uploadFloat32(qVals, shape: qShape)
+        let gK = try gpu.uploadFloat32(kVals, shape: kvShape)
+        let gV = try gpu.uploadFloat32(vVals, shape: kvShape)
+        let gOut = try gpu.allocateTensor(shape: qShape)
+        defer {
+          for v in [gQ, gK, gV, gOut] { gpu.release(v.buffer) }
+        }
+        try gpu.causalGQAAttention(
+          q: gQ, k: gK, v: gV, pastLen: pastLen, scale: scale, output: gOut)
+        let diffF32 = maxAbsDiff(expectedF32, try gpu.downloadFloat32(gOut))
+        #expect(diffF32 < 1e-4, "gqa_attention_gqa8 FP32 KV diff=\(diffF32)")
+
+        // 1b. FP16 KV（FP16 量子化済みの K / V で厳密比較）
+        let kF16Bits = kVals.map { Float16Bits($0).bitPattern }
+        let vF16Bits = vVals.map { Float16Bits($0).bitPattern }
+        let kQuantVals = kF16Bits.map { Float16Bits(bitPattern: $0).floatValue }
+        let vQuantVals = vF16Bits.map { Float16Bits(bitPattern: $0).floatValue }
+        let cKF16Ref = try cpu.uploadFloat32(kQuantVals, shape: kvShape)
+        let cVF16Ref = try cpu.uploadFloat32(vQuantVals, shape: kvShape)
+        let cOutF16Ref = try cpu.allocateTensor(shape: qShape)
+        try cpu.causalGQAAttention(
+          q: cQ, k: cKF16Ref, v: cVF16Ref, pastLen: pastLen, scale: scale, output: cOutF16Ref)
+        let expectedF16 = try cpu.downloadFloat32(cOutF16Ref)
+
+        let gKF16Buf = try gpu.allocate(bytes: kF16Bits.count * 2, usage: .storage)
+        let gVF16Buf = try gpu.allocate(bytes: vF16Bits.count * 2, usage: .storage)
+        defer {
+          gpu.release(gKF16Buf)
+          gpu.release(gVF16Buf)
+        }
+        try kF16Bits.withUnsafeBytes { try gpu.upload($0, to: gKF16Buf, offset: 0) }
+        try vF16Bits.withUnsafeBytes { try gpu.upload($0, to: gVF16Buf, offset: 0) }
+        let gKF16 = try TensorView(buffer: gKF16Buf, shape: kvShape, dtype: .float16)
+        let gVF16 = try TensorView(buffer: gVF16Buf, shape: kvShape, dtype: .float16)
+        try gpu.causalGQAAttention(
+          q: gQ, k: gKF16, v: gVF16, pastLen: pastLen, scale: scale, output: gOut)
+        let diffF16 = maxAbsDiff(expectedF16, try gpu.downloadFloat32(gOut))
+        #expect(diffF16 < 1e-4, "gqa_attention_gqa8 FP16 KV diff=\(diffF16)")
+      }
+
+      // 2. Sparse GQA-8 Prefill（選択グループ + 端数テールトークンを含むケース, FP32 & FP16 KV）
+      do {
+        let seqLen = 20
+        let pastLen = 70
+        let totalKVLen = pastLen + seqLen
+        let numQHeads = 16
+        let numKVHeads = 2
+        let headDim = 256
+        let idxNumHeads = 2
+        let idxNumKVHeads = 1
+        let idxHeadDim = 32
+        let compressRatio = 4
+        let budget = 32
+        let completeGroups = totalKVLen / compressRatio
+        let rowDim = idxNumKVHeads * idxHeadDim
+        let scale = 1.0 / sqrtf(Float(headDim))
+
+        let qVals = (0..<(seqLen * numQHeads * headDim)).map { sin(Float($0) * 0.019) * 0.5 }
+        let kVals = (0..<(totalKVLen * numKVHeads * headDim)).map { cos(Float($0) * 0.011) * 0.5 }
+        let vVals = (0..<(totalKVLen * numKVHeads * headDim)).map { sin(Float($0) * 0.023) * 0.4 }
+        let idxQVals = (0..<(seqLen * idxNumHeads * idxHeadDim)).map {
+          cos(Float($0) * 0.031) * 0.6
+        }
+        let idxRawKVals = (0..<(totalKVLen * rowDim)).map { sin(Float($0) * 0.043) * 0.7 }
+
+        let qShape = try TensorShape([seqLen, numQHeads, headDim])
+        let kvShape = try TensorShape([totalKVLen, numKVHeads, headDim])
+        let idxQShape = try TensorShape([seqLen, idxNumHeads, idxHeadDim])
+        let idxRawShape = try TensorShape([totalKVLen, rowDim])
+        let idxGrpShape = try TensorShape([completeGroups, idxNumKVHeads, idxHeadDim])
+
+        // CPU 参照実装（グループ平均プーリング + LightningIndexerSelector + causalGQAAttention）
+        let runCPUSparseRef = { (refK: [Float], refV: [Float]) throws -> [Float] in
+          var groupKeys = [Float](repeating: 0, count: completeGroups * rowDim)
+          let invRatio = 1.0 / Float(compressRatio)
+          for g in 0..<completeGroups {
+            for r in 0..<compressRatio {
+              let src = (g * compressRatio + r) * rowDim
+              let dst = g * rowDim
+              for d in 0..<rowDim {
+                groupKeys[dst + d] += idxRawKVals[src + d] * invRatio
+              }
+            }
+          }
+          let invIdxScale = 1.0 / sqrtf(Float(idxHeadDim))
+          let qRowElems = numQHeads * headDim
+          let kvRowElems = numKVHeads * headDim
+          var out = [Float](repeating: 0, count: seqLen * qRowElems)
+          for t in 0..<seqLen {
+            let qPos = pastLen + t
+            let causalComplete = min(qPos + 1, totalKVLen) / compressRatio
+            var scores = [Float](repeating: 0, count: causalComplete)
+            let qIdxBase = t * idxNumHeads * idxHeadDim
+            for g in 0..<causalComplete {
+              let kBase = g * rowDim
+              var headSum: Float = 0
+              for h in 0..<idxNumHeads {
+                let kvH = h % idxNumKVHeads
+                var dot: Float = 0
+                for d in 0..<idxHeadDim {
+                  let qv = idxQVals[qIdxBase + h * idxHeadDim + d]
+                  let kv = groupKeys[kBase + kvH * idxHeadDim + d]
+                  dot += qv * kv
+                }
+                if dot > 0 { headSum += dot }
+              }
+              scores[g] = headSum * invIdxScale
+            }
+            let selected = LightningIndexerSelector.selectCausalTokenIndices(
+              groupScores: scores, queryPosition: qPos, totalKVLen: totalKVLen,
+              budget: budget, compressRatio: compressRatio)
+            var gK = [Float](repeating: 0, count: selected.count * kvRowElems)
+            var gV = [Float](repeating: 0, count: selected.count * kvRowElems)
+            for (sIdx, pos) in selected.enumerated() {
+              for j in 0..<kvRowElems {
+                gK[sIdx * kvRowElems + j] = refK[pos * kvRowElems + j]
+                gV[sIdx * kvRowElems + j] = refV[pos * kvRowElems + j]
+              }
+            }
+            let qSlice = Array(qVals[(t * qRowElems)..<((t + 1) * qRowElems)])
+            let cQ = try cpu.uploadFloat32(qSlice, shape: try TensorShape([1, numQHeads, headDim]))
+            let cK = try cpu.uploadFloat32(
+              gK, shape: try TensorShape([selected.count, numKVHeads, headDim]))
+            let cV = try cpu.uploadFloat32(
+              gV, shape: try TensorShape([selected.count, numKVHeads, headDim]))
+            let cO = try cpu.allocateTensor(shape: cQ.shape)
+            defer {
+              for b in [cQ.buffer, cK.buffer, cV.buffer, cO.buffer] { cpu.release(b) }
+            }
+            try cpu.causalGQAAttention(
+              q: cQ, k: cK, v: cV, pastLen: selected.count - 1, scale: scale, output: cO)
+            let stepOut = try cpu.downloadFloat32(cO)
+            for j in 0..<qRowElems {
+              out[t * qRowElems + j] = stepOut[j]
+            }
+          }
+          return out
+        }
+
+        let expectedF32 = try runCPUSparseRef(kVals, vVals)
+
+        let gIdxRaw = try gpu.uploadFloat32(idxRawKVals, shape: idxRawShape)
+        let gIdxGrp = try gpu.allocateTensor(shape: idxGrpShape)
+        try gpu.poolIndexerKeyGroups(
+          rawKeys: gIdxRaw.buffer, groupKeys: gIdxGrp.buffer,
+          startGroup: 0, groupCount: completeGroups,
+          compressRatio: compressRatio, rowDim: rowDim)
+        let gIdxQ = try gpu.uploadFloat32(idxQVals, shape: idxQShape)
+        let gQ = try gpu.uploadFloat32(qVals, shape: qShape)
+        let gK = try gpu.uploadFloat32(kVals, shape: kvShape)
+        let gV = try gpu.uploadFloat32(vVals, shape: kvShape)
+        let gOut = try gpu.allocateTensor(shape: qShape)
+        defer {
+          for v in [gIdxRaw, gIdxGrp, gIdxQ, gQ, gK, gV, gOut] { gpu.release(v.buffer) }
+        }
+        try gpu.sparseCausalGQAAttention(
+          q: gQ, k: gK, v: gV, indexerQ: gIdxQ, indexerGroupK: gIdxGrp,
+          pastLen: pastLen, scale: scale, budget: budget, compressRatio: compressRatio,
+          output: gOut)
+        let diffF32 = maxAbsDiff(expectedF32, try gpu.downloadFloat32(gOut))
+        #expect(diffF32 < 1e-4, "gqa_attention_sparse_gqa8 FP32 KV diff=\(diffF32)")
+
+        // FP16 KV
+        let kF16Bits = kVals.map { Float16Bits($0).bitPattern }
+        let vF16Bits = vVals.map { Float16Bits($0).bitPattern }
+        let kQuantVals = kF16Bits.map { Float16Bits(bitPattern: $0).floatValue }
+        let vQuantVals = vF16Bits.map { Float16Bits(bitPattern: $0).floatValue }
+        let expectedF16 = try runCPUSparseRef(kQuantVals, vQuantVals)
+
+        let gKF16Buf = try gpu.allocate(bytes: kF16Bits.count * 2, usage: .storage)
+        let gVF16Buf = try gpu.allocate(bytes: vF16Bits.count * 2, usage: .storage)
+        defer {
+          gpu.release(gKF16Buf)
+          gpu.release(gVF16Buf)
+        }
+        try kF16Bits.withUnsafeBytes { try gpu.upload($0, to: gKF16Buf, offset: 0) }
+        try vF16Bits.withUnsafeBytes { try gpu.upload($0, to: gVF16Buf, offset: 0) }
+        let gKF16 = try TensorView(buffer: gKF16Buf, shape: kvShape, dtype: .float16)
+        let gVF16 = try TensorView(buffer: gVF16Buf, shape: kvShape, dtype: .float16)
+        try gpu.sparseCausalGQAAttention(
+          q: gQ, k: gKF16, v: gVF16, indexerQ: gIdxQ, indexerGroupK: gIdxGrp,
+          pastLen: pastLen, scale: scale, budget: budget, compressRatio: compressRatio,
+          output: gOut)
+        let diffF16 = maxAbsDiff(expectedF16, try gpu.downloadFloat32(gOut))
+        #expect(diffF16 < 1e-4, "gqa_attention_sparse_gqa8 FP16 KV diff=\(diffF16)")
+      }
     }
   #endif
 }

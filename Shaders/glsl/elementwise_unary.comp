@@ -1,15 +1,25 @@
 #version 450
 
 // 単項要素演算（op=0: SiLU, op=1: Sigmoid, op=2: Scale, op=3: SiLU(x*scale), op=4: postScale*Sigmoid(x*scale)）。
-// 1 スレッドで連続 4 要素を処理し、WG 数とメモリ命令を 1/4 へ削減する。
+// - -DVEC4_IO: 16B アライン済み vec4 SSBO で真の 128-bit コアレス読込・書込を行う。
+// - 既定: 任意長・任意アラインメント対応のストライド 1 コアレス読込・書込。
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef VEC4_IO
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  vec4 xData4[];
+};
+layout(set = 0, binding = 1) writeonly buffer OutputBuf {
+  vec4 yData4[];
+};
+#else
 layout(set = 0, binding = 0) readonly buffer InputBuf {
   float xData[];
 };
 layout(set = 0, binding = 1) writeonly buffer OutputBuf {
   float yData[];
 };
+#endif
 
 layout(push_constant) uniform PushConstants {
   uint count;
@@ -20,51 +30,46 @@ layout(push_constant) uniform PushConstants {
   float postScale;
 } pc;
 
-float applyUnary(float v) {
-  if (pc.op == 2u) {
-    return v * pc.scale;
-  }
-  if (pc.op == 3u) {
-    float s = v * pc.scale;
-    return s / (1.0 + exp(-s));
-  }
-  if (pc.op == 4u) {
-    float s = v * pc.scale;
-    return pc.postScale / (1.0 + exp(-s));
-  }
-  float sig = 1.0 / (1.0 + exp(-v));
-  return (pc.op == 0u) ? (v * sig) : sig;
-}
-
 void main() {
-  uint base = gl_GlobalInvocationID.x * 4u;
-  if (base >= pc.count) {
+#ifdef VEC4_IO
+  uint vIdx = gl_GlobalInvocationID.x;
+  if (vIdx >= (pc.count >> 2u)) {
     return;
   }
-  uint xBase = pc.xOffset + base;
-  uint yBase = pc.yOffset + base;
-  if (base + 4u <= pc.count) {
-    vec4 v = vec4(xData[xBase], xData[xBase + 1u], xData[xBase + 2u], xData[xBase + 3u]);
-    vec4 r;
-    if (pc.op == 2u) {
-      r = v * pc.scale;
-    } else if (pc.op == 3u) {
-      vec4 s = v * pc.scale;
-      r = s / (vec4(1.0) + exp(-s));
-    } else if (pc.op == 4u) {
-      vec4 s = v * pc.scale;
-      r = vec4(pc.postScale) / (vec4(1.0) + exp(-s));
-    } else {
-      vec4 sig = vec4(1.0) / (vec4(1.0) + exp(-v));
-      r = (pc.op == 0u) ? (v * sig) : sig;
-    }
-    yData[yBase + 0u] = r.x;
-    yData[yBase + 1u] = r.y;
-    yData[yBase + 2u] = r.z;
-    yData[yBase + 3u] = r.w;
+  vec4 v = xData4[(pc.xOffset >> 2u) + vIdx];
+  vec4 r;
+  if (pc.op == 2u) {
+    r = v * pc.scale;
+  } else if (pc.op == 3u) {
+    vec4 s = v * pc.scale;
+    r = s / (vec4(1.0) + exp(-s));
+  } else if (pc.op == 4u) {
+    vec4 s = v * pc.scale;
+    r = vec4(pc.postScale) / (vec4(1.0) + exp(-s));
+  } else {
+    vec4 sig = vec4(1.0) / (vec4(1.0) + exp(-v));
+    r = (pc.op == 0u) ? (v * sig) : sig;
+  }
+  yData4[(pc.yOffset >> 2u) + vIdx] = r;
+#else
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= pc.count) {
     return;
   }
-  for (uint i = 0u; i < 4u && (base + i) < pc.count; ++i) {
-    yData[yBase + i] = applyUnary(xData[xBase + i]);
+  float v = xData[pc.xOffset + idx];
+  float r;
+  if (pc.op == 2u) {
+    r = v * pc.scale;
+  } else if (pc.op == 3u) {
+    float s = v * pc.scale;
+    r = s / (1.0 + exp(-s));
+  } else if (pc.op == 4u) {
+    float s = v * pc.scale;
+    r = pc.postScale / (1.0 + exp(-s));
+  } else {
+    float sig = 1.0 / (1.0 + exp(-v));
+    r = (pc.op == 0u) ? (v * sig) : sig;
   }
+  yData[pc.yOffset + idx] = r;
+#endif
 }

@@ -1,28 +1,28 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Wave32 環境向け 1-Warp/Group（groupSize == 128 専用）RMSNorm カーネル。
-// Q/K ヘッド単位正規化（groupSize=128）を 1 WG（8 ワープ）で 8 グループ同時処理し、
-// 共有メモリ・barrier() を完全に排除して 128-bit 連続読込・書込を行う。
+// Wave32 環境向け 1-Warp/Group（groupSize == 128・16B アライン専用）RMSNorm カーネル。
+// vec4 SSBO により真の 128-bit コアレス LDG.E.128 / STG.E.128 を発行し、
+// 共有メモリ・barrier() ゼロで 1 WG（8 ワープ）あたり 8 グループを同時正規化する。
 layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InputBuf {
-  float xData[];
+  vec4 xData4[];
 };
 layout(set = 0, binding = 1) readonly buffer WeightBuf {
   uint wU32[];
 };
 layout(set = 0, binding = 2) writeonly buffer OutputBuf {
-  float yData[];
+  vec4 yData4[];
 };
 
 layout(push_constant) uniform PushConstants {
   uint numRows;
   uint rowWidth;
   uint groupSize;
-  uint xOffset;
+  uint xOffset; // float 要素オフセット（4 の倍数）
   uint wByteOffset;
-  uint yOffset;
+  uint yOffset; // float 要素オフセット（4 の倍数）
   uint wDtypeMode; // 0 = F32, 1 = BF16, 2 = F16
   float eps;
   float weightOffset;
@@ -72,19 +72,13 @@ void main() {
   uint row = groupIdx / groupsPerRow;
   uint g = groupIdx % groupsPerRow;
   uint groupOffset = g * pc.groupSize;
-  uint base = row * pc.rowWidth + groupOffset;
-  uint i = gl_LocalInvocationID.x * 4u;
+  uint baseVec = (row * pc.rowWidth + groupOffset) >> 2u;
+  uint lane = gl_LocalInvocationID.x;
 
-  uint xIdx = pc.xOffset + base + i;
-  vec4 v = vec4(xData[xIdx], xData[xIdx + 1u], xData[xIdx + 2u], xData[xIdx + 3u]);
+  vec4 v = xData4[(pc.xOffset >> 2u) + baseVec + lane];
   float sumSq = subgroupAdd(dot(v, v));
   float invRms = inversesqrt(sumSq / float(pc.groupSize) + pc.eps);
 
-  vec4 w = vec4(pc.weightOffset) + loadWeight4(groupOffset + i);
-  vec4 y = v * (invRms * w);
-  uint yIdx = pc.yOffset + base + i;
-  yData[yIdx + 0u] = y.x;
-  yData[yIdx + 1u] = y.y;
-  yData[yIdx + 2u] = y.z;
-  yData[yIdx + 3u] = y.w;
+  vec4 w = vec4(pc.weightOffset) + loadWeight4(groupOffset + (lane << 2u));
+  yData4[(pc.yOffset >> 2u) + baseVec + lane] = v * (invRms * w);
 }
