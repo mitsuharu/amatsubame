@@ -127,11 +127,55 @@ public enum UpdateChannel: String, Sendable, Codable, Equatable, CaseIterable {
   }
 }
 
+// モデルパスごとに前回使ったエンジン設定・mmproj・推奨サンプリングプリセットを自動記憶するプロファイル。
+public struct ModelProfileSettings: Sendable, Codable, Equatable {
+  public var engine: EngineLoadSettings
+  public var mmprojPath: String?
+  public var samplingPresetId: String?
+  public var updatedAt: Int
+
+  enum CodingKeys: String, CodingKey {
+    case engine
+    case mmprojPath = "mmproj_path"
+    case samplingPresetId = "sampling_preset_id"
+    case updatedAt = "updated_at"
+  }
+
+  public init(
+    engine: EngineLoadSettings = EngineLoadSettings(),
+    mmprojPath: String? = nil,
+    samplingPresetId: String? = nil,
+    updatedAt: Int = Int(Date().timeIntervalSince1970)
+  ) {
+    self.engine = engine
+    self.mmprojPath = mmprojPath
+    self.samplingPresetId = samplingPresetId
+    self.updatedAt = updatedAt
+  }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.engine =
+      try c.decodeIfPresent(EngineLoadSettings.self, forKey: .engine) ?? EngineLoadSettings()
+    self.mmprojPath = try c.decodeIfPresent(String.self, forKey: .mmprojPath)
+    self.samplingPresetId = try c.decodeIfPresent(String.self, forKey: .samplingPresetId)
+    self.updatedAt =
+      try c.decodeIfPresent(Int.self, forKey: .updatedAt) ?? Int(Date().timeIntervalSince1970)
+  }
+}
+
 // チャット入力欄の送信ショートカット設定。
 public enum ChatSendShortcut: String, Sendable, Codable, Equatable, CaseIterable {
   case ctrlEnter = "ctrl_enter"
   case shiftEnter = "shift_enter"
   case enter = "enter"
+}
+
+// 画像添付時のクライアント側リサイズ解像度モード（軽量 512 / 標準 1024 / 高精細 1536）。
+public enum ImageResizeMode: String, Sendable, Codable, Equatable, CaseIterable {
+  case light
+  case standard
+  case high
 }
 
 // ~/.amatsubame/config.json に永続化するアプリ全体設定。
@@ -141,9 +185,11 @@ public struct AppSettings: Sendable, Codable, Equatable {
   public var engine: EngineLoadSettings
   public var sampling: DefaultSamplingSettings
   public var samplingPresets: [SamplingPreset]
+  public var modelProfiles: [String: ModelProfileSettings]
   public var lastLoadedModelPath: String?
   public var updateChannel: UpdateChannel
   public var sendShortcut: ChatSendShortcut
+  public var imageResizeMode: ImageResizeMode
 
   enum CodingKeys: String, CodingKey {
     case modelsDirs = "models_dirs"
@@ -151,9 +197,11 @@ public struct AppSettings: Sendable, Codable, Equatable {
     case engine
     case sampling
     case samplingPresets = "sampling_presets"
+    case modelProfiles = "model_profiles"
     case lastLoadedModelPath = "last_loaded_model_path"
     case updateChannel = "update_channel"
     case sendShortcut = "send_shortcut"
+    case imageResizeMode = "image_resize_mode"
   }
 
   public init(
@@ -162,9 +210,11 @@ public struct AppSettings: Sendable, Codable, Equatable {
     engine: EngineLoadSettings = EngineLoadSettings(),
     sampling: DefaultSamplingSettings = DefaultSamplingSettings(),
     samplingPresets: [SamplingPreset] = [],
+    modelProfiles: [String: ModelProfileSettings] = [:],
     lastLoadedModelPath: String? = nil,
     updateChannel: UpdateChannel = .stable,
-    sendShortcut: ChatSendShortcut = .ctrlEnter
+    sendShortcut: ChatSendShortcut = .ctrlEnter,
+    imageResizeMode: ImageResizeMode = .standard
   ) {
     let cleaned = Self.deduplicatePaths(modelsDirs)
     let fallbackDir = Self.defaultUserModelsDir()
@@ -177,9 +227,11 @@ public struct AppSettings: Sendable, Codable, Equatable {
     self.engine = engine
     self.sampling = sampling
     self.samplingPresets = samplingPresets
+    self.modelProfiles = modelProfiles
     self.lastLoadedModelPath = lastLoadedModelPath
     self.updateChannel = updateChannel
     self.sendShortcut = sendShortcut
+    self.imageResizeMode = imageResizeMode
   }
 
   public init(from decoder: Decoder) throws {
@@ -204,12 +256,17 @@ public struct AppSettings: Sendable, Codable, Equatable {
       ?? DefaultSamplingSettings()
     self.samplingPresets =
       try container.decodeIfPresent([SamplingPreset].self, forKey: .samplingPresets) ?? []
+    self.modelProfiles =
+      try container.decodeIfPresent([String: ModelProfileSettings].self, forKey: .modelProfiles)
+      ?? [:]
     self.lastLoadedModelPath = try container.decodeIfPresent(
       String.self, forKey: .lastLoadedModelPath)
     self.updateChannel =
       try container.decodeIfPresent(UpdateChannel.self, forKey: .updateChannel) ?? .stable
     self.sendShortcut =
       try container.decodeIfPresent(ChatSendShortcut.self, forKey: .sendShortcut) ?? .ctrlEnter
+    self.imageResizeMode =
+      try container.decodeIfPresent(ImageResizeMode.self, forKey: .imageResizeMode) ?? .standard
   }
 
   public static func defaultConfigURL() -> URL {

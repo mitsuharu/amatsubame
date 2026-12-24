@@ -381,14 +381,18 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
       throw ModelSessionError.modelNotFound(expandedPath)
     }
 
-    let resolvedSettings = request.engine ?? settingsStore.current().engine
+    let canonicalModelPath = URL(fileURLWithPath: expandedPath).standardizedFileURL.path
+    let currentSettings = settingsStore.current()
+    let savedProfile = currentSettings.modelProfiles[canonicalModelPath]
+    let resolvedSettings = request.engine ?? savedProfile?.engine ?? currentSettings.engine
+    let resolvedMMProjPath = request.mmprojPath ?? savedProfile?.mmprojPath
     // 不正な選択のために稼働中のモデルを破棄しない。
     try resolvedSettings.validateGPUSelection()
     let normalizedReq = ModelLoadRequest(
       path: expandedPath,
       modelName: request.modelName,
       plePath: request.plePath,
-      mmprojPath: request.mmprojPath,
+      mmprojPath: resolvedMMProjPath,
       configPath: request.configPath,
       engine: resolvedSettings
     )
@@ -437,6 +441,12 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
         var updated = self.settingsStore.current()
         updated.engine = resolvedSettings
         updated.lastLoadedModelPath = expandedPath
+        let priorPreset = updated.modelProfiles[canonicalModelPath]?.samplingPresetId
+        updated.modelProfiles[canonicalModelPath] = ModelProfileSettings(
+          engine: resolvedSettings,
+          mmprojPath: resolvedMMProjPath,
+          samplingPresetId: priorPreset
+        )
         _ = try? self.settingsStore.update(updated)
       } catch {
         self.stateLock.lock()
