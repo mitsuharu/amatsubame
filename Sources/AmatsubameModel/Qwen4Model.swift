@@ -663,6 +663,8 @@ public struct Qwen4Model: Sendable {
         actual: "[]"
       )
     }
+    mmapPrefetchHandle?.beginInference()
+    defer { mmapPrefetchHandle?.endInference() }
     let seqLen = inputIds.count
     var snapshots: [Qwen4StepStateSnapshot] =
       captureStepSnapshots
@@ -1184,6 +1186,8 @@ public struct Qwen4Model: Sendable {
         actual: "[]"
       )
     }
+    mmapPrefetchHandle?.beginInference()
+    defer { mmapPrefetchHandle?.endInference() }
 
     let resolvedChunk = prefillChunkSize ?? recommendedPrefillChunkSize
     let baseProcessed = cache?.processedTokens ?? 0
@@ -1348,6 +1352,8 @@ public struct Qwen4Model: Sendable {
   ) throws -> [Int] {
     guard maxNewTokens > 0 else { return [] }
     try parameters.validate()
+    mmapPrefetchHandle?.beginInference()
+    defer { mmapPrefetchHandle?.endInference() }
 
     var cache: Qwen4Cache? = makeCache(kvPrecision: kvPrecision, kvPageSize: kvPageSize)
     var generated: [Int] = []
@@ -1422,6 +1428,8 @@ public struct Qwen4Model: Sendable {
     }
     try parameters.validate()
     try speculativeConfig.validate()
+    mmapPrefetchHandle?.beginInference()
+    defer { mmapPrefetchHandle?.endInference() }
 
     var drafter: any SpeculativeDrafter
     if let customDrafter {

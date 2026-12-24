@@ -149,11 +149,79 @@ struct MmapPrefetchTests {
         store: store,
         offloadedLayers: Set([2]),
         mtpLayerCount: 1,
-        maxBytes: 1024 * 1024
+        maxBytes: 1024 * 1024,
+        idleGraceSeconds: 0
       )
     )
     handle.waitForCompletion()
     #expect(handle.prefetchedBytes == 5 * 4_096)
+
+    // 推論中一時停止（ネスト対応）と再開後に全バイト先読み完了すること
+    let pausedHandle = try #require(
+      MmapPrefetchWarmup.startOffloadedMoEWarmup(
+        store: store,
+        offloadedLayers: Set([2]),
+        mtpLayerCount: 1,
+        maxBytes: 1024 * 1024,
+        idleGraceSeconds: 0,
+        initiallyPaused: true
+      )
+    )
+    pausedHandle.beginInference()
+    #expect(pausedHandle.isPausedForInference)
+    #expect(pausedHandle.prefetchedBytes == 0)
+    pausedHandle.endInference()
+    #expect(pausedHandle.isPausedForInference)
+    #expect(pausedHandle.prefetchedBytes == 0)
+    pausedHandle.endInference()
+    #expect(!pausedHandle.isPausedForInference)
+    pausedHandle.waitForCompletion()
+    #expect(pausedHandle.prefetchedBytes == 5 * 4_096)
+
+    // 一時停止中の cancel() がデッドロックせず即時終了し 0 バイトで打ち切られること
+    let cancelledWhilePaused = try #require(
+      MmapPrefetchWarmup.startOffloadedMoEWarmup(
+        store: store,
+        offloadedLayers: Set([2]),
+        mtpLayerCount: 1,
+        maxBytes: 1024 * 1024,
+        idleGraceSeconds: 0,
+        initiallyPaused: true
+      )
+    )
+    cancelledWhilePaused.cancel()
+    cancelledWhilePaused.waitForCompletion()
+    #expect(cancelledWhilePaused.isCancelled)
+    #expect(cancelledWhilePaused.prefetchedBytes == 0)
+
+    // 長めのアイドル猶予期間（30 s）中でも cancel() が即時起床して 0 バイト終了すること
+    let cancelledInGrace = try #require(
+      MmapPrefetchWarmup.startOffloadedMoEWarmup(
+        store: store,
+        offloadedLayers: Set([2]),
+        mtpLayerCount: 1,
+        maxBytes: 1024 * 1024,
+        idleGraceSeconds: 30.0
+      )
+    )
+    cancelledInGrace.beginInference()
+    cancelledInGrace.cancel()
+    cancelledInGrace.endInference()
+    cancelledInGrace.waitForCompletion()
+    #expect(cancelledInGrace.isCancelled)
+    #expect(cancelledInGrace.prefetchedBytes == 0)
+
+    // endInference() の過剰呼び出しでもカウンタが負にならないこと
+    let directHandle = MmapPrefetchHandle(idleGraceSeconds: 0)
+    directHandle.endInference()
+    #expect(!directHandle.isPausedForInference)
+    #expect(directHandle.waitUntilReadyToPrefetch())
+    directHandle.beginInference()
+    #expect(directHandle.isPausedForInference)
+    directHandle.endInference()
+    #expect(!directHandle.isPausedForInference)
+    directHandle.cancel()
+    #expect(!directHandle.waitUntilReadyToPrefetch())
 
     // 物理 RAM 50% 上限の計算確認
     #expect(
