@@ -65,14 +65,14 @@ uint64_t amatsubame_barrier_load_gen(const amatsubame_barrier_state *st);
 // 実行時 CPUID により AVX2 + FMA + F16C が利用可能か判定する（非対応環境では 0 を返す）。
 int amatsubame_simd_has_avx2(void);
 
-// Float32 ベクトル x[n]（n は 256 の倍数）を Q8_K ブロック列へ量子化する。
+// Float32 ベクトル x[n]（n は 256 の倍数）を Q8_K ブロック列へ量子化する（AVX2 対応時は SIMD 高速経路）。
 void amatsubame_quantize_row_q8_k(
     const float *x,
     amatsubame_q8_k_block *out,
     int n
 );
 
-// 単一出力行 w と 1..4 本の Q8_K 入力行（stride = n/256 ブロック）の融合内積を計算する。
+// 単一出力行 w と 1..N 本の連続 Q8_K 入力行（stride = n_blocks）の融合バッチ内積を計算する。
 // format_id: 1=IQ4_XS, 2=Q4_K, 3=Q5_K, 4=Q6_K, 5=Q8_0
 void amatsubame_avx2_dot_rows_q8_k(
     int format_id,
@@ -83,19 +83,21 @@ void amatsubame_avx2_dot_rows_q8_k(
     float *out_vals
 );
 
-// Wave 1（全ミスエキスパートの Gate + Up + SiLU*Mul）のスレッド担当範囲 [start_task, end_task) を C 内で一括実行する。
-void amatsubame_avx2_moe_wave1_range(
+// Wave 1（全ミスエキスパートの Gate + Up + SiLU*Mul）を動的チャンク配分で C 内で一括実行する。
+// hidden_q8k と token_indices から直接参照するため、gatheredInputs / gatheredQ8K の重複量子化を不要化する。
+void amatsubame_avx2_moe_wave1_dynamic(
     const amatsubame_moe_job_c *jobs,
+    int32_t expert_count,
+    const int32_t *token_indices,
     const amatsubame_q8_k_block *hidden_q8k,
-    const amatsubame_q8_k_block *gathered_q8k,
     float *acts,
     int32_t moe_inter_size,
     int32_t h_blocks_per_row,
-    int32_t start_task,
-    int32_t end_task
+    int32_t *next_chunk_counter
 );
 
 // Wave 2（全ミスエキスパートの Down + 重み付き累算）のスレッド担当範囲 [start_d, end_d) を C 内で一括実行する。
+// 各出力行の重みスーパーブロックを 1 回だけ展開し、全担当トークン（4 行アンロール）へ共有する。
 void amatsubame_avx2_moe_wave2_range(
     const amatsubame_moe_job_c *jobs,
     int32_t expert_count,

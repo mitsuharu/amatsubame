@@ -286,7 +286,7 @@ struct QuantDequantTests {
     let formats: [QuantFormat] = [.ggmlIQ4XS, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80]
     let hiddenSize = 256
     let interSize = 256
-    let seqLen = 5
+    let seqLen = 19
 
     var state: UInt64 = 0xCAFE_BABE_1234_5678
     func nextByte() -> UInt8 {
@@ -357,10 +357,16 @@ struct QuantDequantTests {
       let downF = try dequantAll(
         downBytes, rows: hiddenSize, cols: interSize, rowBytes: downRowBytes, format: format)
 
-      // 1) Decode（bCount == 1 -> r1 特化カーネル）と 2) Prefill（bCount == 5 -> 4行タイル+余り1行）
+      // 1) Decode（bCount == 1 -> r1 特化）、2) Prefill（bCount == 5 -> 4行+余り1）、
+      // 3) 非連続トークン集合の大バッチ（bCount == 13 -> 4行×3+余り1・hiddenQ8K 直接間接参照）
       let cases: [([Int], [Float], Int)] = [
         ([0], [0.7], 1),
-        ([0, 1, 2, 3, 4], [0.5, 0.3, 0.8, 0.2, 0.6], seqLen),
+        ([0, 1, 2, 3, 4], [0.5, 0.3, 0.8, 0.2, 0.6], 5),
+        (
+          [18, 2, 15, 0, 9, 11, 4, 7, 17, 1, 13, 6, 10],
+          [0.12, 0.25, 0.08, 0.19, 0.31, 0.07, 0.22, 0.15, 0.09, 0.28, 0.11, 0.17, 0.21],
+          seqLen
+        ),
       ]
       for (tokIndices, tokWeights, curSeq) in cases {
         let curHidden = Array(hidden[0..<(curSeq * hiddenSize)])
