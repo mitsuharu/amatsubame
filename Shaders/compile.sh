@@ -95,7 +95,11 @@ for src in "${GLSL_DIR}"/*.comp; do
     done
     continue
   fi
-  if [[ "$name" == "linear_moe_gate_up_q81_dp4a" ]]; then
+  if [[ "$name" == "linear_moe_gate_up_q81_dp4a" || "$name" == "linear_moe_down_reduce_dp4a" ]]; then
+    suffix_name="moe_gate_up_q81_dp4a"
+    if [[ "$name" == "linear_moe_down_reduce_dp4a" ]]; then
+      suffix_name="moe_down_reduce_dp4a"
+    fi
     for fmt_pair in \
       "q4_k:FORMAT_Q4_K" \
       "q5_k:FORMAT_Q5_K" \
@@ -104,7 +108,7 @@ for src in "${GLSL_DIR}"/*.comp; do
     do
       fmt="${fmt_pair%%:*}"
       macro="${fmt_pair##*:}"
-      base="linear_${fmt}_moe_gate_up_q81_dp4a"
+      base="linear_${fmt}_${suffix_name}"
       if [[ "${CHECK_MODE}" -eq 1 ]]; then
         target="${TMP_DIR}/${base}.spv"
       else

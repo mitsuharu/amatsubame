@@ -2886,5 +2886,339 @@ struct VulkanFastPathTests {
         }
       }
     }
+
+    @Test(
+      "Phase 9 PR 5: Shared Expert 融合 Q8_0 Gate+Up+SiLU と MoE 融合 Down+SharedSigmoid+Reduce (Q4_K/Q5_K/Q6_K/IQ4_XS, topK=8, 奇数境界) が CPU と一致する"
+    )
+    func phase9DecodeMoEFusedSharedGateUpAndDownReduceParity() throws {
+      do {
+        guard ProcessInfo.processInfo.environment["AMATSUBAME_RUN_VULKAN_TESTS"] == "1" else {
+          return
+        }
+        let cpu = CPUBackend()
+        let gpu = try VulkanBackend()
+        guard gpu.device.integerDotProduct4x8Enabled, gpu.device.capabilities.subgroupSize == 32
+        else {
+          return
+        }
+
+        func makeQ80Bytes(rows: Int, inFeatures: Int, seed: Int) -> [UInt8] {
+          let blocksPerRow = inFeatures / 32
+          let rowBytes = blocksPerRow * 34
+          var out = [UInt8](repeating: 0, count: rows * rowBytes)
+          for r in 0..<rows {
+            for b in 0..<blocksPerRow {
+              let base = r * rowBytes + b * 34
+              let mix = seed * 37 + r * 19 + b * 11
+              let scale = Float16Bits(0.012 + Float(mix % 7) * 0.003).bitPattern
+              out[base] = UInt8(scale & 0xFF)
+              out[base + 1] = UInt8(scale >> 8)
+              for i in 0..<32 {
+                let q = Int8(((mix + i * 7) % 31) - 15)
+                out[base + 2 + i] = UInt8(bitPattern: q)
+              }
+            }
+          }
+          return out
+        }
+
+        func makeKQuantBytes(
+          format: QuantFormat, rows: Int, inFeatures: Int, seed: Int
+        ) -> [UInt8] {
+          let blockBytes: Int
+          switch format {
+          case .ggmlQ4K: blockBytes = 144
+          case .ggmlQ5K: blockBytes = 176
+          case .ggmlQ6K: blockBytes = 210
+          case .ggmlIQ4XS: blockBytes = 136
+          default: fatalError("unsupported test format")
+          }
+          let blocksPerRow = inFeatures / 256
+          let rowBytes = blocksPerRow * blockBytes
+          var bytes = [UInt8](repeating: 0, count: rows * rowBytes)
+          for r in 0..<rows {
+            for b in 0..<blocksPerRow {
+              let base = r * rowBytes + b * blockBytes
+              let mix = seed * 31 + r * 17 + b * 7
+              switch format {
+              case .ggmlQ4K:
+                let d = Float16Bits(0.015 + Float(mix % 5) * 0.004).bitPattern
+                let dmin = Float16Bits(0.005 + Float((mix + 2) % 4) * 0.002).bitPattern
+                bytes[base] = UInt8(d & 0xFF)
+                bytes[base + 1] = UInt8(d >> 8)
+                bytes[base + 2] = UInt8(dmin & 0xFF)
+                bytes[base + 3] = UInt8(dmin >> 8)
+                for i in 0..<12 { bytes[base + 4 + i] = UInt8((mix + i * 11) & 0x3F) }
+                for i in 0..<128 { bytes[base + 16 + i] = UInt8((mix * 3 + i * 7) & 0xFF) }
+              case .ggmlQ5K:
+                let d = Float16Bits(0.014 + Float(mix % 5) * 0.003).bitPattern
+                let dmin = Float16Bits(0.004 + Float((mix + 1) % 4) * 0.002).bitPattern
+                bytes[base] = UInt8(d & 0xFF)
+                bytes[base + 1] = UInt8(d >> 8)
+                bytes[base + 2] = UInt8(dmin & 0xFF)
+                bytes[base + 3] = UInt8(dmin >> 8)
+                for i in 0..<12 { bytes[base + 4 + i] = UInt8((mix + i * 9) & 0x3F) }
+                for i in 0..<32 { bytes[base + 16 + i] = UInt8((mix + i * 13) & 0xFF) }
+                for i in 0..<128 { bytes[base + 48 + i] = UInt8((mix * 5 + i * 11) & 0xFF) }
+              case .ggmlQ6K:
+                for i in 0..<128 { bytes[base + i] = UInt8((mix + i * 7) & 0xFF) }
+                for i in 0..<64 { bytes[base + 128 + i] = UInt8((mix * 3 + i * 5) & 0xFF) }
+                for i in 0..<16 {
+                  let s = Int8(((mix + i * 3) % 15) - 7)
+                  bytes[base + 192 + i] = UInt8(bitPattern: s)
+                }
+                let d = Float16Bits(0.012 + Float(mix % 5) * 0.003).bitPattern
+                bytes[base + 208] = UInt8(d & 0xFF)
+                bytes[base + 209] = UInt8(d >> 8)
+              case .ggmlIQ4XS:
+                let d = Float16Bits(0.015 + Float(mix % 5) * 0.003).bitPattern
+                bytes[base] = UInt8(d & 0xFF)
+                bytes[base + 1] = UInt8(d >> 8)
+                bytes[base + 2] = UInt8((mix * 3) & 0xFF)
+                bytes[base + 3] = UInt8((mix * 5) & 0xFF)
+                for i in 0..<4 { bytes[base + 4 + i] = UInt8((mix + i * 17) & 0xFF) }
+                for i in 0..<128 { bytes[base + 8 + i] = UInt8((mix * 7 + i * 13) & 0xFF) }
+              default:
+                break
+              }
+            }
+          }
+          return bytes
+        }
+
+        let hiddenDim = 256
+        // 奇数 sharedInter=65 で 2 列/WG の末尾境界（hasCol1 == false）も同時に検証する。
+        let sharedInter = 65
+        let routedInter = 512
+        let numExperts = 10
+        let topK = 8
+
+        let xVals: [Float] = (0..<hiddenDim).map { i in cos(Float(i) * 0.05) * 0.45 }
+        let routerWVals: [Float] = (0..<(numExperts * hiddenDim)).map { i in
+          sin(Float(i) * 0.031) * 0.25
+        }
+        let sGateQ80 = makeQ80Bytes(rows: sharedInter, inFeatures: hiddenDim, seed: 3)
+        let sUpQ80 = makeQ80Bytes(rows: sharedInter, inFeatures: hiddenDim, seed: 7)
+        let sDownVals: [Float] = (0..<(hiddenDim * sharedInter)).map { i in
+          cos(Float(i) * 0.043) * 0.12
+        }
+        let sGateRawWVals: [Float] = (0..<hiddenDim).map { i in sin(Float(i) * 0.09) * 0.1 }
+
+        let cpuX = try cpu.uploadFloat32(xVals, shape: try TensorShape([1, hiddenDim]))
+        let gpuX = try gpu.uploadFloat32(xVals, shape: try TensorShape([1, hiddenDim]))
+        let cpuRouterView = try cpu.uploadFloat32(
+          routerWVals, shape: try TensorShape([numExperts, hiddenDim]))
+        let cpuRouterBuf = cpuRouterView.buffer
+        let gpuRouterView = try gpu.uploadFloat32(
+          routerWVals, shape: try TensorShape([numExperts, hiddenDim]))
+        let gpuRouterBuf = gpuRouterView.buffer
+        let cpuSGateBuf = try cpu.allocate(bytes: sGateQ80.count, usage: .weights)
+        let gpuSGateBuf = try gpu.allocate(bytes: sGateQ80.count, usage: .weights)
+        let cpuSUpBuf = try cpu.allocate(bytes: sUpQ80.count, usage: .weights)
+        let gpuSUpBuf = try gpu.allocate(bytes: sUpQ80.count, usage: .weights)
+        let cpuSDownView = try cpu.uploadFloat32(
+          sDownVals, shape: try TensorShape([hiddenDim, sharedInter]))
+        let cpuSDownBuf = cpuSDownView.buffer
+        let gpuSDownView = try gpu.uploadFloat32(
+          sDownVals, shape: try TensorShape([hiddenDim, sharedInter]))
+        let gpuSDownBuf = gpuSDownView.buffer
+        let cpuSGateRawView = try cpu.uploadFloat32(
+          sGateRawWVals, shape: try TensorShape([1, hiddenDim]))
+        let cpuSGateRawBuf = cpuSGateRawView.buffer
+        let gpuSGateRawView = try gpu.uploadFloat32(
+          sGateRawWVals, shape: try TensorShape([1, hiddenDim]))
+        let gpuSGateRawBuf = gpuSGateRawView.buffer
+        defer {
+          for b in [
+            cpuX.buffer, cpuRouterBuf, cpuSGateBuf, cpuSUpBuf, cpuSDownBuf, cpuSGateRawBuf,
+          ] {
+            cpu.release(b)
+          }
+          for b in [
+            gpuX.buffer, gpuRouterBuf, gpuSGateBuf, gpuSUpBuf, gpuSDownBuf, gpuSGateRawBuf,
+          ] {
+            gpu.release(b)
+          }
+        }
+        try sGateQ80.withUnsafeBytes {
+          try cpu.upload($0, to: cpuSGateBuf, offset: 0)
+          try gpu.upload($0, to: gpuSGateBuf, offset: 0)
+        }
+        try sUpQ80.withUnsafeBytes {
+          try cpu.upload($0, to: cpuSUpBuf, offset: 0)
+          try gpu.upload($0, to: gpuSUpBuf, offset: 0)
+        }
+
+        let cpuRouterW = try MatrixWeightView(
+          buffer: cpuRouterBuf, outFeatures: numExperts, inFeatures: hiddenDim,
+          quantFormat: .none(.float32))
+        let gpuRouterW = try MatrixWeightView(
+          buffer: gpuRouterBuf, outFeatures: numExperts, inFeatures: hiddenDim,
+          quantFormat: .none(.float32))
+        let cpuSGateW = try MatrixWeightView(
+          buffer: cpuSGateBuf, outFeatures: sharedInter, inFeatures: hiddenDim,
+          quantFormat: .ggmlQ80)
+        let gpuSGateW = try MatrixWeightView(
+          buffer: gpuSGateBuf, outFeatures: sharedInter, inFeatures: hiddenDim,
+          quantFormat: .ggmlQ80)
+        let cpuSUpW = try MatrixWeightView(
+          buffer: cpuSUpBuf, outFeatures: sharedInter, inFeatures: hiddenDim, quantFormat: .ggmlQ80)
+        let gpuSUpW = try MatrixWeightView(
+          buffer: gpuSUpBuf, outFeatures: sharedInter, inFeatures: hiddenDim, quantFormat: .ggmlQ80)
+        let cpuSDownW = try MatrixWeightView(
+          buffer: cpuSDownBuf, outFeatures: hiddenDim, inFeatures: sharedInter,
+          quantFormat: .none(.float32))
+        let gpuSDownW = try MatrixWeightView(
+          buffer: gpuSDownBuf, outFeatures: hiddenDim, inFeatures: sharedInter,
+          quantFormat: .none(.float32))
+        let cpuSGateRawW = try MatrixWeightView(
+          buffer: cpuSGateRawBuf, outFeatures: 1, inFeatures: hiddenDim,
+          quantFormat: .none(.float32))
+        let gpuSGateRawW = try MatrixWeightView(
+          buffer: gpuSGateRawBuf, outFeatures: 1, inFeatures: hiddenDim,
+          quantFormat: .none(.float32))
+
+        // CPU 側 Shared Expert + Top-K ルーティングを算出
+        let cLogits = try cpu.allocateTensor(shape: try TensorShape([1, numExperts]))
+        let cSG = try cpu.allocateTensor(shape: try TensorShape([1, sharedInter]))
+        let cSU = try cpu.allocateTensor(shape: try TensorShape([1, sharedInter]))
+        let cSAct = try cpu.allocateTensor(shape: try TensorShape([1, sharedInter]))
+        let cSOut = try cpu.allocateTensor(shape: try TensorShape([1, hiddenDim]))
+        let cSGateRaw = try cpu.allocateTensor(shape: try TensorShape([1, 1]))
+        defer {
+          for b in [
+            cLogits.buffer, cSG.buffer, cSU.buffer, cSAct.buffer, cSOut.buffer, cSGateRaw.buffer,
+          ] {
+            cpu.release(b)
+          }
+        }
+        try cpu.linear(input: cpuX, weight: cpuRouterW, output: cLogits)
+        try cpu.linear(input: cpuX, weight: cpuSGateW, output: cSG)
+        try cpu.linear(input: cpuX, weight: cpuSUpW, output: cSU)
+        try cpu.siluMul(gate: cSG, up: cSU, output: cSAct)
+        try cpu.linear(input: cSAct, weight: cpuSDownW, output: cSOut)
+        try cpu.linear(input: cpuX, weight: cpuSGateRawW, output: cSGateRaw)
+
+        let routerLogits = try cpu.downloadFloat32(cLogits)
+        let maxL = routerLogits.max() ?? 0
+        let exps = routerLogits.map { exp($0 - maxL) }
+        let sumExp = exps.reduce(0, +)
+        let probs = exps.map { $0 / sumExp }
+        let topPairs = probs.enumerated().sorted { $0.element > $1.element }.prefix(topK)
+        let wNorm = topPairs.reduce(Float(0)) { $0 + $1.element }
+        let sOutVals = try cpu.downloadFloat32(cSOut)
+        let sGateScalar = try cpu.downloadFloat32(cSGateRaw)[0]
+        let sScale = 1.0 / (1.0 + exp(-sGateScalar))
+
+        let formats: [QuantFormat] = [.ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlIQ4XS]
+        for (idx, fmt) in formats.enumerated() {
+          let gBytes = makeKQuantBytes(
+            format: fmt, rows: numExperts * routedInter, inFeatures: hiddenDim, seed: 11 + idx)
+          let uBytes = makeKQuantBytes(
+            format: fmt, rows: numExperts * routedInter, inFeatures: hiddenDim, seed: 29 + idx)
+          let dBytes = makeKQuantBytes(
+            format: fmt, rows: numExperts * hiddenDim, inFeatures: routedInter, seed: 47 + idx)
+          let gSlice = gBytes.count / numExperts
+          let uSlice = uBytes.count / numExperts
+          let dSlice = dBytes.count / numExperts
+
+          let cGBuf = try cpu.allocate(bytes: gBytes.count, usage: .weights)
+          let cUBuf = try cpu.allocate(bytes: uBytes.count, usage: .weights)
+          let cDBuf = try cpu.allocate(bytes: dBytes.count, usage: .weights)
+          let gGBuf = try gpu.allocate(bytes: gBytes.count, usage: .weights)
+          let gUBuf = try gpu.allocate(bytes: uBytes.count, usage: .weights)
+          let gDBuf = try gpu.allocate(bytes: dBytes.count, usage: .weights)
+          defer {
+            for b in [cGBuf, cUBuf, cDBuf] { cpu.release(b) }
+            for b in [gGBuf, gUBuf, gDBuf] { gpu.release(b) }
+          }
+          try gBytes.withUnsafeBytes {
+            try cpu.upload($0, to: cGBuf, offset: 0)
+            try gpu.upload($0, to: gGBuf, offset: 0)
+          }
+          try uBytes.withUnsafeBytes {
+            try cpu.upload($0, to: cUBuf, offset: 0)
+            try gpu.upload($0, to: gUBuf, offset: 0)
+          }
+          try dBytes.withUnsafeBytes {
+            try cpu.upload($0, to: cDBuf, offset: 0)
+            try gpu.upload($0, to: gDBuf, offset: 0)
+          }
+
+          let gViews = try (0..<numExperts).map { e in
+            try MatrixWeightView(
+              buffer: gGBuf, outFeatures: routedInter, inFeatures: hiddenDim, quantFormat: fmt,
+              byteOffset: e * gSlice)
+          }
+          let uViews = try (0..<numExperts).map { e in
+            try MatrixWeightView(
+              buffer: gUBuf, outFeatures: routedInter, inFeatures: hiddenDim, quantFormat: fmt,
+              byteOffset: e * uSlice)
+          }
+          let dViews = try (0..<numExperts).map { e in
+            try MatrixWeightView(
+              buffer: gDBuf, outFeatures: hiddenDim, inFeatures: routedInter, quantFormat: fmt,
+              byteOffset: e * dSlice)
+          }
+          let gateMat = try #require(ExpertMatrix(gViews))
+          let upMat = try #require(ExpertMatrix(uViews))
+          let downMat = try #require(ExpertMatrix(dViews))
+
+          let gpuOutView = try #require(
+            try gpu.forwardIndirectMoEDecode(
+              hiddenStates: gpuX,
+              routerGate: gpuRouterW,
+              sharedGateProj: gpuSGateW,
+              sharedUpProj: gpuSUpW,
+              sharedDownProj: gpuSDownW,
+              sharedExpertGate: gpuSGateRawW,
+              routedGate: gateMat,
+              routedUp: upMat,
+              routedDown: downMat,
+              topK: topK,
+              normalizeWeights: true
+            ))
+          defer { gpu.release(gpuOutView.buffer) }
+          let gpuResult = try gpu.downloadFloat32(gpuOutView)
+
+          var expected = sOutVals.map { $0 * sScale }
+          let cEG = try cpu.allocateTensor(shape: try TensorShape([1, routedInter]))
+          let cEU = try cpu.allocateTensor(shape: try TensorShape([1, routedInter]))
+          let cEAct = try cpu.allocateTensor(shape: try TensorShape([1, routedInter]))
+          let cED = try cpu.allocateTensor(shape: try TensorShape([1, hiddenDim]))
+          defer {
+            for b in [cEG.buffer, cEU.buffer, cEAct.buffer, cED.buffer] { cpu.release(b) }
+          }
+          for (e, prob) in topPairs {
+            let w = prob / wNorm
+            let gw = try MatrixWeightView(
+              buffer: cGBuf, outFeatures: routedInter, inFeatures: hiddenDim, quantFormat: fmt,
+              byteOffset: e * gSlice)
+            let uw = try MatrixWeightView(
+              buffer: cUBuf, outFeatures: routedInter, inFeatures: hiddenDim, quantFormat: fmt,
+              byteOffset: e * uSlice)
+            let dw = try MatrixWeightView(
+              buffer: cDBuf, outFeatures: hiddenDim, inFeatures: routedInter, quantFormat: fmt,
+              byteOffset: e * dSlice)
+            try cpu.linear(input: cpuX, weight: gw, output: cEG)
+            try cpu.linear(input: cpuX, weight: uw, output: cEU)
+            try cpu.siluMul(gate: cEG, up: cEU, output: cEAct)
+            try cpu.linear(input: cEAct, weight: dw, output: cED)
+            let dVals = try cpu.downloadFloat32(cED)
+            for i in 0..<hiddenDim {
+              expected[i] += w * dVals[i]
+            }
+          }
+
+          let err = maxAbsDiff(expected, gpuResult)
+          let maxMag = max(expected.map { abs($0) }.max() ?? 1.0, 1.0)
+          let tol = max(Float(0.08), maxMag * Float(0.05))
+          #expect(
+            err < tol,
+            "PR 5 fused MoE Decode mismatch (fmt=\(fmt)): err=\(err), tol=\(tol)"
+          )
+        }
+      }
+    }
   #endif
 }
