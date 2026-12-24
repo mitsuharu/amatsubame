@@ -189,7 +189,7 @@ Phase 8 完了後に実施した **Vulkan バックエンド同士の直接対�
 
 ---
 
-## Phase 10: 単 GPU 8〜16 GB VRAM（ハイブリッドオフロード）最適化（完了・PR #103〜#107）
+## Phase 10: 単 GPU 8〜16 GB VRAM（ハイブリッドオフロード）最適化（完了・PR #103〜#107・`v0.1.3`）
 
 Ubuntu + RTX 4070 12 GB（PR #84 実測）および Windows 1× RTX 5060 Ti 16 GB（PR #101 実測）で明らかになった単機ハイブリッドオフロードのボトルネックを解消し、**単 GPU 12 GB / 16 GB 環境でも Prefill・Decode・長文 Decode の全面で `llama.cpp` Vulkan に並ぶ・上回る性能**へ到達したフェーズです（詳細数値は [docs/performance.md](performance.md)）。
 

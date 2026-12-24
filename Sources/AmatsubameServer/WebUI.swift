@@ -2184,7 +2184,7 @@ public enum WebUI {
                 <div style="flex:1; min-width:240px;">
                   <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
                     <h3 style="font-size:20px; margin:0;">amatsubame Studio</h3>
-                    <span class="tag ok" id="aboutVersionTag">v0.1.2</span>
+                    <span class="tag ok" id="aboutVersionTag">v0.1.3</span>
                     <span class="tag" id="aboutTargetTag">Target: Qwen4-35B-A3B</span>
                     <span class="tag" id="aboutLicenseTag">MIT License</span>
                   </div>
@@ -2218,7 +2218,7 @@ public enum WebUI {
                       <option value="nightly">Nightly（main 最新開発版）</option>
                     </select>
                   </div>
-                  <div class="model-path">現在バージョン: <strong id="aboutCurrentVersion">v0.1.2</strong> <span id="aboutCommitLabel"></span></div>
+                  <div class="model-path">現在バージョン: <strong id="aboutCurrentVersion">v0.1.3</strong> <span id="aboutCommitLabel"></span></div>
                   <div class="model-path">インストール元リポジトリ: <code id="aboutRepoRoot">-</code></div>
                   <div class="model-path" id="updateMessageLine">「更新を確認」を押すと選択中のチャネルの最新バージョンをチェックします。</div>
                 </div>
@@ -5749,7 +5749,7 @@ public enum WebUI {
             ctx.restore();
           }
 
-          const verText = (el("aboutVersionTag") && el("aboutVersionTag").textContent) || "v0.1.2";
+          const verText = (el("aboutVersionTag") && el("aboutVersionTag").textContent) || "v0.1.3";
           ctx.fillStyle = pal.text;
           ctx.font = "800 24px system-ui, -apple-system, sans-serif";
           ctx.fillText("amatsubame Studio", 88, 46);

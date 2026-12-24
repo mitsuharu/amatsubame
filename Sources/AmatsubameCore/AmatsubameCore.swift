@@ -1,6 +1,6 @@
 public enum AmatsubameInfo {
   public static let name = "amatsubame"
-  public static let version = "0.1.2"
+  public static let version = "0.1.3"
   public static let targetModel = "Qwen4-35B-A3B"
   public static let license = "MIT"
   public static let repositoryURL = "https://github.com/mitsuharu/amatsubame"
