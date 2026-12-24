@@ -1,10 +1,13 @@
+import AmatsubameCore
 import Foundation
 
 // amatsubame serve / amatsubame app が GET / で配信する外部依存ゼロの Studio Web アプリ UI。
 // CDN やフロントエンドビルド不要でオフライン動作し、チャット・ローカルモデル管理・
 // Hugging Face ダウンロード・推論パラメータ設定・DeepSeek ハーネス (dsh) 設定生成を統合提供する。
 public enum WebUI {
-  public static let indexHTML: String = #"""
+  // バージョン表記は AmatsubameInfo.version を唯一の定義元とし、HTML/JS 内のリテラル直書きによる
+  // リリース時の更新漏れを防ぐため、raw string 内のプレースホルダを静的初期化時に 1 度だけ展開する。
+  private static let rawIndexHTML: String = #"""
     <!DOCTYPE html>
     <html lang="ja">
     <head>
@@ -2184,7 +2187,7 @@ public enum WebUI {
                 <div style="flex:1; min-width:240px;">
                   <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
                     <h3 style="font-size:20px; margin:0;">amatsubame Studio</h3>
-                    <span class="tag ok" id="aboutVersionTag">v0.1.3</span>
+                    <span class="tag ok" id="aboutVersionTag">v__AMATSUBAME_VERSION__</span>
                     <span class="tag" id="aboutTargetTag">Target: Qwen4-35B-A3B</span>
                     <span class="tag" id="aboutLicenseTag">MIT License</span>
                   </div>
@@ -2218,7 +2221,7 @@ public enum WebUI {
                       <option value="nightly">Nightly（main 最新開発版）</option>
                     </select>
                   </div>
-                  <div class="model-path">現在バージョン: <strong id="aboutCurrentVersion">v0.1.3</strong> <span id="aboutCommitLabel"></span></div>
+                  <div class="model-path">現在バージョン: <strong id="aboutCurrentVersion">v__AMATSUBAME_VERSION__</strong> <span id="aboutCommitLabel"></span></div>
                   <div class="model-path">インストール元リポジトリ: <code id="aboutRepoRoot">-</code></div>
                   <div class="model-path" id="updateMessageLine">「更新を確認」を押すと選択中のチャネルの最新バージョンをチェックします。</div>
                 </div>
@@ -5749,7 +5752,7 @@ public enum WebUI {
             ctx.restore();
           }
 
-          const verText = (el("aboutVersionTag") && el("aboutVersionTag").textContent) || "v0.1.3";
+          const verText = (el("aboutVersionTag") && el("aboutVersionTag").textContent) || "v__AMATSUBAME_VERSION__";
           ctx.fillStyle = pal.text;
           ctx.font = "800 24px system-ui, -apple-system, sans-serif";
           ctx.fillText("amatsubame Studio", 88, 46);
@@ -5999,6 +6002,11 @@ public enum WebUI {
     </body>
     </html>
     """#
+
+  public static let indexHTML: String = rawIndexHTML.replacingOccurrences(
+    of: "__AMATSUBAME_VERSION__",
+    with: AmatsubameInfo.version
+  )
 
   public static let indexHTMLData = Data(indexHTML.utf8)
 }

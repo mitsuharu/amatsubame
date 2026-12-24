@@ -68,12 +68,22 @@ jobs:
             --out-dir dist \
             --commit "$(git rev-parse HEAD)"
 
+      # 成果物の起動確認とあわせ、タグ名 vX.Y.Z と AmatsubameInfo.version の食い違いを公開前に検知する。
+      # 外部ツールでソースをパースする代わりに実バイナリの --version 出力を検証することで、
+      # 実際に配布されるバイナリ自身のバージョン表記を直接保証する。
       - name: Smoke test standalone archive
         run: |
           TMP_SMOKE="$(mktemp -d)"
           tar -xzf "dist/amatsubame-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz" -C "${TMP_SMOKE}"
-          "${TMP_SMOKE}/amatsubame" --version
+          ACTUAL_VER="$("${TMP_SMOKE}/amatsubame" --version)"
+          TAG="${{ steps.meta.outputs.tag }}"
+          EXPECTED_VER="amatsubame ${TAG#v}"
+          echo "${ACTUAL_VER}"
           rm -rf "${TMP_SMOKE}"
+          if [[ "${ACTUAL_VER}" != "${EXPECTED_VER}" ]]; then
+            echo "error: バイナリのバージョン (${ACTUAL_VER}) がリリースタグ (${TAG}) と一致しません。AmatsubameCore.swift を確認してください。" >&2
+            exit 1
+          fi
 
       - name: Upload Linux release artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -141,13 +151,20 @@ jobs:
             -OutDir "dist" `
             -Commit $commit
 
+      # Linux 版と同様、実バイナリの --version 出力とリリースタグの一致を配布前に検証する。
       - name: Smoke test standalone archive
         shell: pwsh
         run: |
           $smokeDir = Join-Path $env:RUNNER_TEMP "amatsubame-smoke"
           Expand-Archive -Path "dist\amatsubame-${{ steps.meta.outputs.tag }}-windows-x86_64.zip" -DestinationPath $smokeDir -Force
-          & (Join-Path $smokeDir "amatsubame.exe") --version
+          $actualVer = (& (Join-Path $smokeDir "amatsubame.exe") --version).Trim()
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $expectedVer = "amatsubame " + ($tag -replace '^v', '')
+          Write-Output $actualVer
           Remove-Item -Recurse -Force $smokeDir
+          if ($actualVer -ne $expectedVer) {
+            throw "バイナリのバージョン ($actualVer) がリリースタグ ($tag) と一致しません。AmatsubameCore.swift を確認してください。"
+          }
 
       - name: Upload Windows release artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
