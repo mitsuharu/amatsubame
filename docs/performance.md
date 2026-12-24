@@ -121,33 +121,33 @@
 
 ---
 
-### 1.2 Ubuntu Linux + RTX 4070 12 GB 単機ハイブリッド（最新 `main`: PR #84 時点）
+### 1.2 Ubuntu Linux + RTX 4070 12 GB 単機ハイブリッド（Vulkan 同士の実機比較：`amatsubame` PR #105 vs Unsloth `llama.cpp` Vulkan b13656）
 
-12 GB VRAM に収まらない 32.76 GiB モデルを「GPU 常駐 + AVX2 `Q8_K` CPU ハイブリッド MoE オフロード」で動かした環境での比較です（2026-12-23 に最新 `main` PR #84 でクリーン再計測）。
+12 GB VRAM に収まらない 32.76 GiB モデルを「前方 8 層全エキスパート GPU 常駐 + 後方 32 層 VRAM スラブ LRU + AVX2 バッチ GEMM ハイブリッド」で動かした、**同一 Ubuntu 実機・同日・同一 Vulkan バックエンド** での実測比較です（2026-12-24、Phase 10-1/10-2/10-3 完了時点）。
 
-- **ハードウェア**: NVIDIA GeForce RTX 4070 12 GB（ドライバ `595.112.07`）+ AMD Ryzen 7 5700X（Ubuntu 26.04 / 64 GB RAM）
+- **ハードウェア**: NVIDIA GeForce RTX 4070 12 GB（ドライバ `595.112.07` / Vulkan 1.4）+ AMD Ryzen 7 5700X（Ubuntu 26.04 / 64 GB RAM）
 - **対象モデル**: `Qwen4-35B-A3B-UD-Q4_K_M`（2 分割 GGUF、32.76 GiB）
-- **比較対象**: `llama.cpp b13368`（`7b923e60a`、CUDA 12.8、`llama-bench -fitt 1024 -fa 1 -r 3`、`f16`/`f32` KV 両計測）
-- **amatsubame 計測条件**: Release ビルド、診断用環境変数すべて解除、各条件 2 回連続実行（同一条件で `generated_tokens` 100% ビット一致を確認）
+- **`amatsubame` 条件**: 最新 `main`（PR #105 時点）、Release ビルド、診断用環境変数すべて解除、自動配置 `0..<8` 層常駐 + `8..<40` 層オフロード（`f16` KV 時 `1,899 slabs / 9.99 GiB`、`f32` KV 時 `1,666 slabs / 9.49 GiB`）、ページキャッシュ温まり後の複数回計測（同一条件で `generated_tokens` 100% ビット一致を確認）
+- **`llama.cpp` Vulkan 条件**: Unsloth Desktop 同梱 `llama.cpp 1.2.0-dev`（build `13656`、`29136d488`、`libggml-vulkan.so`、`matrix cores: NV_coopmat2`、`codegen: on (shaderc)`）、`-dev Vulkan0 -fitt 1024 -fa 1 -ctk f16 -ctv f16 -r 3`
 
-| 指標 | amatsubame (PR #25) | amatsubame (PR #30) | **amatsubame (PR #84 最新)** *(avg / peak)* | `llama.cpp b13368` (CUDA 12.8) | `llama.cpp` 比 *(peak / avg)* |
+| 指標（`f16` KV・Vulkan 同士） | amatsubame (PR #84: 全 40 層スラブ) | **amatsubame (PR #105: Phase 10-1〜3)** *(定常)* | **Unsloth `llama.cpp b13656` Vulkan** (`-fitt 1024`) | `amatsubame` / `llama.cpp` Vulkan 比 | *(参考)* `llama.cpp b13368` CUDA |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| モデルロード時間 | ~2.5 s | 1.30 s | **1.31–1.37 s** | ~2.39 s *(参考)* | **約 1.8× 高速** |
-| Prefill `pp64` (`f32` KV) | 1.62 tok/s *(pp16)* | 152.79 tok/s | **248.65 / 252.56 tok/s** *(PR #30 比 +65%)* | 142.61 ± 8.29 tok/s | **1.77× / 1.74× 高速** |
-| Prefill `pp64` (`f16` KV) | — | — | **246.38 / 247.43 tok/s** | 141.81 ± 7.30 tok/s | **1.74× / 1.74× 高速** |
-| Prefill `pp256` (`f32` KV) | — | — | **180.93 / 181.18 tok/s** | 461.07 ± 14.84 tok/s | 39.3% |
-| Prefill `pp2048` (`f16` KV) | — | — | **177.37 tok/s** *(11.55 s、OOM なし)* | 742.29 ± 9.85 tok/s | 23.9% |
-| Decode `tg16` (`64/16 f32`) | 0.37 tok/s | 37.11–38.50 tok/s (`45.0`) | **39.27 / 39.76 tok/s** | 39.35 ± 0.45 tok/s | **101.0% / 99.8%（互角）** |
-| Decode `tg64` (`64/64 f32`) | 0.37 tok/s | 29.26 tok/s | **30.70 / 32.77 tok/s** *(PR #30 比 +12%)* | 39.64 ± 0.59 tok/s | 82.7% / 77.4% |
-| Decode `tg64` (`64/64 f16`) | — | — | **30.88 / 34.30 tok/s** *(KV `3.25 MiB`)* | 39.97 ± 0.27 tok/s | 85.8% / 77.3% |
-| Decode `tg64` (MTP `draft=3`) | — | — | **32.02 / 36.67 tok/s** *(受諾 48.0%, 2.29 tok/step)* | — *(MTP 無し `39.64`)* | **92.5%（peak）** |
-| 長文 Decode `2048/16` (`f16`) | — | — | **32.05 tok/s** *(KV `52.88 MiB`、GPU スパース)* | — | 長文でも速度維持 |
-| 日本語 128 tok CLI 総時間 | — | **5.84 s** *(PR #30 参考)* | — | 8.92 s *(PR #30 参考)* | **1.53× 高速** |
+| **モデルロード時間（ウォーム）** | 1.31–1.37 s | **1.22–1.29 s** *(前方 8 層常駐込み)* | 数秒台 | **超高速（1.23 s）** | ~2.39 s |
+| **Prefill `pp64`** | 246.38 / 247.43 tok/s | **233.7–238.8 tok/s** *(f32: `224.4–226.6`)* | `114.04 ± 5.74 tok/s` | **2.05–2.09× 高速!!** | 141.81 ± 7.30 |
+| **Prefill `pp256`** | 181.18 tok/s *(f32)* | **286.4–300.0 tok/s** *(PR #84 比 **+65.6%**)* | `370.35 ± 13.35 tok/s` | **77.3–81.0%** *(旧 39% から倍増)* | 431.33 ± 10.96 |
+| **Prefill `pp2048`** | 177.37 tok/s | **310.6–310.7 tok/s** *(PR #84 比 **+75.1%**、`6.59 s`)* | `636.58 ± 8.14 tok/s` | **48.8%** *(旧 24% から倍増)* | 742.29 ± 9.85 |
+| **Decode `tg16 @ d=64`** | 39.27 / 39.76 tok/s *(f32)* | **38.86–40.16 tok/s** *(f32)* | `32.59 ± 2.89 tok/s` | **119.2–123.2%（大幅超過!!）** | 39.57 ± 0.16 |
+| **Decode `tg64 @ d=64`** | 30.88 / 34.30 tok/s | **`f16`: 36.49–36.88 tok/s** (`27.1 ms/tok`) / **`f32`: 39.82 tok/s** | `35.85 ± 0.67 tok/s` *(`d=0`: `36.77 ± 1.01`)* | **`f16` 101.8–102.9% / `f32` 111.1%（超過!!）** | 39.97 ± 0.27 |
+| **Decode `tg128 @ d=64`** | — | **35.55–35.75 tok/s** (`28.0–28.1 ms/tok`) | `36.64 ± 0.21 tok/s` | **97.0–97.6%（実質同等）** | — |
+| **長文 Decode `tg16 @ d=2048`** | 32.05 tok/s | **37.50 tok/s** *(PR #84 比 **+17.0%**、KV `52.88 MiB`)* | `26.98 ± 10.51 tok/s` | **139.0%（大幅超過＋安定!!）** | — |
+| **Decode `tg64 @ d=64` (MTP `draft=3`)** | 36.67 tok/s *(f32)* | **56.11–71.54 tok/s** *(定常 `71.54`、受諾 92%, `3.56 tok/step`)* | — *(MTP 無し `35.85`)* | **約 2.00×（MTP 込み）** | — |
 
-#### RTX 4070 12 GB 単機計測から見えた課題と特徴
-- **PR #30 → PR #84 の進化**: Windows 2 GPU 向けに導入した非 MoE 融合（PR #71〜#73）と CoopMat `Q8_0`（PR #66）が RTX 4070 にも直接効き、`pp64` が `152.79 → 252.56 tok/s`（`llama.cpp` CUDA 比 **1.74〜1.77×**）、`tg16` も `39.76 tok/s` で `llama.cpp` と完全互角へ到達。PR #76/#77 により 12 GB VRAM 単機でも `2048/16 f16` が OOM せず Decode `32.05 tok/s`（KV `52.88 MiB`）で安定動作する。
-- **`pp256` / `pp2048` で `llama.cpp` に差がつく原因**: 12 GB 単 GPU では全 40 層がスラブ LRU オフロード（`slabs=3639`, `hit_rate=40.7〜58.0%`, `cpu_fallbacks=3,938〜25,226`）を通るため、全エキスパート常駐層向けの **CoopMat 32×64×32 グループ化 MoE / GPU 完結 `mul_mat_id` が 1 層も発動しない**。一方 `llama.cpp` は `-fitt 1024` で一部層を丸ごと GPU 全常駐させ、残りの CPU 層でも長文バッチ GEMM を効かせている。この改善策は [docs/roadmap.md](roadmap.md) の「単 GPU 12 GB VRAM 向け最適化」に記録した。
-- **初回 vs 2 回目の振れ（ページキャッシュ効果）**: `64/64` Decode が `run 1`（`27.4〜28.6 tok/s`）から `run 2`（`32.8〜36.7 tok/s`）へ上がるのは、32.76 GiB GGUF の CPU フォールバック対象エキスパートが 2 回目で Linux ページキャッシュへ完全常駐するため。
+#### RTX 4070 12 GB 単機（Phase 10-1〜10-3）Vulkan 同士比較から見えたポイント
+- **Decode・短文 Prefill・長文 Decode で `llama.cpp` Vulkan を上回る水準へ到達**:
+  - Phase 10-1（PR #103: `0..<8` 層 GPU 常駐＋`1,899 slabs`）と Phase 10-2（PR #104: AVX2 マルチトークン・バッチ GEMM）により、同一 Vulkan バックエンドの Unsloth `llama.cpp b13656` に対して **`pp64` 2.09×、`tg16 @ d=64` 123.2%、`tg64 @ d=64` 102.9%（`f32` 時 111.1%）、`tg16 @ d=2048` 139.0%** と軒並み上回り、`tg128 @ d=64` でも **97.6%** の実質同等へ到達しました。
+  - PR #84 時点からの伸び幅も顕著で、`pp256` は **`181.2 → 300.0 tok/s`（+65.6%）**、`pp2048` は **`177.4 → 310.7 tok/s`（+75.1%）**、`tg64` は **`34.30 → 36.88 tok/s`（`f32` `39.82`、MTP `71.54 tok/s`）**、`2048/16` Decode は **`32.05 → 37.50 tok/s`（+17.0%）** と大幅に向上しています。
+- **`pp256` / `pp2048` に残る差**: 12 GB VRAM では常駐できるのが `0..<8` 層（8/40 層）に限られ、残り 32 層の長文 Prefill では CPU 側 AVX2（Ryzen 7 5700X・8 コア）と PCIe/RAM 帯域の制約を受けます。一方 `llama.cpp` Vulkan は `NV_coopmat2`＋実行時 `shaderc` コード生成を併用しつつ長文バッチ処理を行うため `pp256 = 370` / `pp2048 = 637 tok/s` を記録しています（`amatsubame` も PR #84 比で約 2 倍に縮まりました）。
+- **コールド起動時の `madvise(MADV_WILLNEED)` 競合メモ**: 32.76 GiB GGUF が OS ページキャッシュから追い出された完全コールド初回実行（`run 1`）では、ロード直後のバックグラウンド先読みと推論時のディスクフォルトが競合し一時的に速度が落ちる（`load 13.8 s` / `tg64 5.27 tok/s`）が、ページキャッシュ温まり後の `run 2` 以降は毎回 `load 1.23 s`・`tg64 36.5–36.9 tok/s` で安定します。
 
 ---
 
@@ -183,9 +183,9 @@
 | **PR #98（Phase 9-4）** | 2026-12-24 | 482.4–493.0 tok/s *(フルブースト)* | **`256`: 1,206.8 (+19.3%) / `2048`: 1,707.7 (+28.4%) / `4096`: 1,745.7–1,766.5 tok/s (+16.1%、`2,318.8 ms`)** | **`tg64`: 82.12–82.24 tok/s (`12.16 ms/tok`) / `d4096`: 75.86–76.45 tok/s (`13.08 ms/tok`, +27.2%)** | 2 waits (1+1)・Sync Validation 0 エラー・Decode `rawFree=0` | `indexer_score_groups_vec4`（128-bit 1-warp/group）・Subgroup `indexer_select_groups`（45→15 バリア）・GQA-8 共有 SMEM Split-K（Dense/Sparse）・永続スクラッチ再利用・マルチ GPU 非同期チャンク Prefill ハンドオフ・3 層バッファプール（`.state` 除外＋Tiny/Medium/Large 分離）＆再利用バッファ `COMPUTE->TRANSFER` バリア修正 | [59-vulkan-sparse-decode-gqa8-splitk-and-async-prefill.md](learn/59-vulkan-sparse-decode-gqa8-splitk-and-async-prefill.md) |
 | **PR #99（Phase 9-5）** | 2026-12-24 | 510.8 tok/s *(フルブースト)* | `4096`: **1,730.8–1,775.0 tok/s** (`2,307.5 ms`) | **`tg64`: 83.70–83.78 tok/s (`11.94 ms/tok`, +1.9%) / `d4096`: 76.10–77.94 tok/s (`12.83 ms/tok`, +2.0%)** | 2 waits (1+1)・-160 ディスパッチ・-40 バリア/tok | Shared Expert 融合 `linear_q8_0_gate_up_silu_vec4`（40 層計 `0.18 ms`, 3.1×・Wave 2 `sharedDownProj` 並列化）＋MoE 融合 `linear_<fmt>_moe_down_reduce_dp4a`（全 4 形式・2 列同時先発行・`sigmoidScaleRows`+`moe_reduce_weighted_id`+64 KiB 往復撤廃・4 ウェーブ化） | [60-vulkan-decode-moe-down-reduce-and-shared-gate-up-fusion.md](learn/60-vulkan-decode-moe-down-reduce-and-shared-gate-up-fusion.md) |
 
-### 2.2 Series A: RTX 4070 12 GB 単機ハイブリッド最適化（PR #25〜#30）
+### 2.2 Series A: RTX 4070 12 GB 単機ハイブリッド最適化（PR #25〜#105）
 
-| PR | 日付 | Prefill (`pp64`) | Decode (`tg16`) | Decode (`tg64`) | 主な変更内容 | 学習ドキュメント |
+| PR | 日付 | Prefill (`pp64` / `pp256` / `pp2048`) | Decode (`tg16`) | Decode (`tg64` / `tg128` / `2048`) | 主な変更内容 | 学習ドキュメント |
 | --- | --- | ---: | ---: | ---: | --- | --- |
 | PR #25 | 2026-12-20 | 1.62 tok/s *(16 tok)* | 0.37 tok/s | — | 実モデル `Qwen4-35B-A3B` GGUF 完全 E2E 初動作（`IQ4_XS`・分割 GGUF） | [24-real-gguf-qwen4-e2e.md](learn/24-real-gguf-qwen4-e2e.md) |
 | PR #26 | 2026-12-20 | 15.26 tok/s | 14.00–14.64 tok/s | 13.14 tok/s | 非 MoE 常駐化・256 MiB VRAM アリーナ（スラブ 2048→3639）・バッチ記録 | [25-vulkan-inference-optimization.md](learn/25-vulkan-inference-optimization.md) |
@@ -193,7 +193,8 @@
 | PR #28 | 2026-12-20 | 67.55 tok/s | 27.09 tok/s | 23.80 tok/s | バッチ転送一本化・GPU Top-K・Wave MoE・実モデル MTP 結合 | [27-batched-upload-gpu-topk-and-real-mtp.md](learn/27-batched-upload-gpu-topk-and-real-mtp.md) |
 | PR #29 | 2026-12-20 | 121.25 tok/s | 33.06 tok/s | 29.95 tok/s | AVX2 `Q8_K` ハイブリッド MoE・`HOST_CACHED`・ペア展開 `Q8_0`・HC 融合 | [28-avx2-hybrid-moe-and-gpu-cpu-overlap.md](learn/28-avx2-hybrid-moe-and-gpu-cpu-overlap.md) |
 | PR #30 | 2026-12-20 | 152.79 tok/s | 37.11–38.50 (`45.0` peak) | 29.26 tok/s | ハードウェア `dp4a`・結合射影ゼロコピー・レジスタ列 GDN・MoE Wave 4 融合 | [29-dp4a-fused-projections-and-gpu-occupancy.md](learn/29-dp4a-fused-projections-and-gpu-occupancy.md) |
-| **PR #84（最新）** | 2026-12-23 | **248.65 / 252.56 tok/s** *(`pp256`: 181.2 / `pp2048`: 177.4)* | **39.27 / 39.76 tok/s** | **30.70 / 32.77** (`f16`: **34.30** / MTP: **36.67** / `2048/16`: **32.05**) | PR #56〜#77 の非 MoE 融合・CoopMat `Q8_0`・FP16 KV・チャンク Prefill・GPU スパース Attention の単機 RTX 4070 実機反映確認 | — |
+| PR #84 | 2026-12-23 | 248.65 / 252.56 *(`pp256`: 181.2 / `pp2048`: 177.4)* | 39.27 / 39.76 tok/s | 30.70 / 32.77 (`f16`: 34.30 / MTP: 36.67 / `2048/16`: 32.05) | PR #56〜#77 の非 MoE 融合・CoopMat `Q8_0`・FP16 KV・チャンク Prefill・GPU スパース Attention の単機 RTX 4070 実機反映確認 | — |
+| **PR #105（最新）** | 2026-12-24 | **`pp64`: 233.7–238.8 / `pp256`: 300.0 (+65.6%) / `pp2048`: 310.7 (+75.1%)** | **38.86–40.16 tok/s** | **`tg64 f16`: 36.88 (`f32`: 39.82 / MTP: 71.54) / `tg128`: 35.75 / `2048/16`: 37.50 (+17.0%)** | Phase 10-1〜3（`0..<8` 層常駐 + `1,899 slabs`・AVX2 マルチトークン・バッチ GEMM・`madvise` 先読み）実測＆Unsloth `llama.cpp b13656` Vulkan 公平比較 | — |
 
 ---
 
