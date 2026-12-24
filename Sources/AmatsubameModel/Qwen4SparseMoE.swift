@@ -407,8 +407,9 @@ public struct Qwen4SparseMoE: Sendable {
       let gpu = backend as? any IndirectMoEBackend
     {
       do {
-        // 長大プロンプトでも中間バッファ（[chunk * topK, hiddenSize]）の VRAM を約 16 MiB 以内に保つ。
-        let maxChunkTokens = max(1, min(256, 65535 / kCount))
+        // 長大プロンプトでも中間バッファ（[chunk * topK, hiddenSize]）の VRAM を抑えつつ、
+        // 512 トークンチャンク時は 1 パスで 16 行/Expert の CoopMat32 グルーピングを完結させる。
+        let maxChunkTokens = max(1, min(512, 65535 / kCount))
         var startToken = 0
         while startToken < seqLen {
           let chunkLen = min(maxChunkTokens, seqLen - startToken)

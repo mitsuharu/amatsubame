@@ -213,8 +213,15 @@ import Foundation
         let weightOffset: Float
       }
 
+      let useWarpPath =
+        device.capabilities.subgroupSize == 32
+        && effectiveGroupSize == 128
+        && (lastDim & 3) == 0
+        && (input.byteOffset & 15) == 0
+        && (output.byteOffset & 15) == 0
+
       let pipe = try pipelines.pipeline(
-        named: "rmsnorm",
+        named: useWarpPath ? "rmsnorm_warp" : "rmsnorm",
         bindingCount: 3,
         pushConstantSize: MemoryLayout<RMSNormPC>.size
       )
@@ -234,7 +241,7 @@ import Foundation
         wBuf,
         yBuf,
         pushConstants: pc,
-        groupCountX: UInt32(totalGroups)
+        groupCountX: UInt32(useWarpPath ? (totalGroups + 7) / 8 : totalGroups)
       )
     }
 
@@ -357,7 +364,41 @@ import Foundation
           groupCountZ: 1
         )
 
-      case .cooperativeMatrixQ80, .cooperativeMatrixBF16:
+      case .cooperativeMatrixF32:
+        struct CoopMatF32PC {
+          let rows: UInt32
+          let outFeatures: UInt32
+          let inFeatures: UInt32
+          let xOffset: UInt32
+          let wOffset: UInt32
+          let yOffset: UInt32
+        }
+        let pipe = try pipelines.pipeline(
+          named: selectedKernel.rawValue,
+          bindingCount: 3,
+          pushConstantSize: MemoryLayout<CoopMatF32PC>.size
+        )
+        let pc = CoopMatF32PC(
+          rows: UInt32(rows),
+          outFeatures: UInt32(outFeatures),
+          inFeatures: UInt32(inDim),
+          xOffset: UInt32(input.byteOffset / 4),
+          wOffset: UInt32(weight.byteOffset / 4),
+          yOffset: UInt32(output.byteOffset / 4)
+        )
+        try pipe.dispatch3(
+          xBuf,
+          wBuf,
+          yBuf,
+          pushConstants: pc,
+          groupCountX: UInt32((outFeatures + 31) / 32),
+          groupCountY: UInt32((rows + 31) / 32),
+          groupCountZ: 1,
+          timingLabel: device.isGPUTimingEnabled
+            ? "\(selectedKernel.rawValue)[\(outFeatures)x\(inDim)]" : nil
+        )
+
+      case .cooperativeMatrixQ80, .cooperativeMatrixQ80Tile32, .cooperativeMatrixBF16:
         struct CoopMatBytePC {
           let rows: UInt32
           let outFeatures: UInt32
@@ -379,13 +420,14 @@ import Foundation
           wByteOffset: UInt32(weight.byteOffset),
           yOffset: UInt32(output.byteOffset / 4)
         )
+        let tileDim = selectedKernel == .cooperativeMatrixQ80Tile32 ? 32 : 64
         try pipe.dispatch3(
           xBuf,
           wBuf,
           yBuf,
           pushConstants: pc,
-          groupCountX: UInt32((outFeatures + 63) / 64),
-          groupCountY: UInt32((rows + 63) / 64),
+          groupCountX: UInt32((outFeatures + tileDim - 1) / tileDim),
+          groupCountY: UInt32((rows + tileDim - 1) / tileDim),
           groupCountZ: 1,
           timingLabel: device.isGPUTimingEnabled
             ? "\(selectedKernel.rawValue)[\(outFeatures)x\(inDim)]" : nil
@@ -2972,7 +3014,7 @@ import Foundation
         xBuf,
         yBuf,
         pushConstants: pc,
-        groupCountX: UInt32((count + 255) / 256)
+        groupCountX: UInt32((count + 1023) / 1024)
       )
     }
 
@@ -3017,7 +3059,7 @@ import Foundation
         bBuf,
         yBuf,
         pushConstants: pc,
-        groupCountX: UInt32((count + 255) / 256)
+        groupCountX: UInt32((count + 1023) / 1024)
       )
     }
 

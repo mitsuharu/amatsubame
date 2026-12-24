@@ -148,7 +148,7 @@ for src in "${GLSL_DIR}"/*.comp; do
     fi
 
     target_env="vulkan1.2"
-    if [[ "${base}" == *_coopmat || "${base}" == *_dp4a || "${base}" == *_dp4a_* ]]; then
+    if [[ "${base}" == *_coopmat || "${base}" == *_coopmat32 || "${base}" == *_dp4a || "${base}" == *_dp4a_* ]]; then
       target_env="vulkan1.3"
     fi
 

@@ -1,0 +1,90 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Wave32 環境向け 1-Warp/Group（groupSize == 128 専用）RMSNorm カーネル。
+// Q/K ヘッド単位正規化（groupSize=128）を 1 WG（8 ワープ）で 8 グループ同時処理し、
+// 共有メモリ・barrier() を完全に排除して 128-bit 連続読込・書込を行う。
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint numRows;
+  uint rowWidth;
+  uint groupSize;
+  uint xOffset;
+  uint wByteOffset;
+  uint yOffset;
+  uint wDtypeMode; // 0 = F32, 1 = BF16, 2 = F16
+  float eps;
+  float weightOffset;
+} pc;
+
+vec4 loadWeight4(uint elemIdx) {
+  if (pc.wDtypeMode == 0u) {
+    uint idx = (pc.wByteOffset >> 2u) + elemIdx;
+    return vec4(
+      uintBitsToFloat(wU32[idx + 0u]),
+      uintBitsToFloat(wU32[idx + 1u]),
+      uintBitsToFloat(wU32[idx + 2u]),
+      uintBitsToFloat(wU32[idx + 3u])
+    );
+  }
+  uint byteIdx = pc.wByteOffset + elemIdx * 2u;
+  if ((byteIdx & 2u) == 0u) {
+    uint w0 = wU32[byteIdx >> 2u];
+    uint w1 = wU32[(byteIdx >> 2u) + 1u];
+    if (pc.wDtypeMode == 1u) {
+      return vec4(
+        uintBitsToFloat((w0 & 0xFFFFu) << 16u),
+        uintBitsToFloat(w0 & 0xFFFF0000u),
+        uintBitsToFloat((w1 & 0xFFFFu) << 16u),
+        uintBitsToFloat(w1 & 0xFFFF0000u)
+      );
+    }
+    return vec4(unpackHalf2x16(w0), unpackHalf2x16(w1));
+  }
+  vec4 outW;
+  for (uint k = 0u; k < 4u; ++k) {
+    uint b = byteIdx + k * 2u;
+    uint word = wU32[b >> 2u];
+    uint bits16 = (word >> ((b & 2u) * 8u)) & 0xFFFFu;
+    outW[k] = (pc.wDtypeMode == 1u) ? uintBitsToFloat(bits16 << 16u) : unpackHalf2x16(bits16).x;
+  }
+  return outW;
+}
+
+void main() {
+  uint groupsPerRow = pc.rowWidth / pc.groupSize;
+  uint groupIdx = gl_WorkGroupID.x * 8u + gl_LocalInvocationID.y;
+  if (groupIdx >= pc.numRows * groupsPerRow) {
+    return;
+  }
+
+  uint row = groupIdx / groupsPerRow;
+  uint g = groupIdx % groupsPerRow;
+  uint groupOffset = g * pc.groupSize;
+  uint base = row * pc.rowWidth + groupOffset;
+  uint i = gl_LocalInvocationID.x * 4u;
+
+  uint xIdx = pc.xOffset + base + i;
+  vec4 v = vec4(xData[xIdx], xData[xIdx + 1u], xData[xIdx + 2u], xData[xIdx + 3u]);
+  float sumSq = subgroupAdd(dot(v, v));
+  float invRms = inversesqrt(sumSq / float(pc.groupSize) + pc.eps);
+
+  vec4 w = vec4(pc.weightOffset) + loadWeight4(groupOffset + i);
+  vec4 y = v * (invRms * w);
+  uint yIdx = pc.yOffset + base + i;
+  yData[yIdx + 0u] = y.x;
+  yData[yIdx + 1u] = y.y;
+  yData[yIdx + 2u] = y.z;
+  yData[yIdx + 3u] = y.w;
+}

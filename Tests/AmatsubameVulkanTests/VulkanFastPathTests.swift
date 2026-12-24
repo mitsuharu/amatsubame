@@ -87,7 +87,7 @@ struct VulkanFastPathTests {
         byteOffset: 34
       ) == .cooperativeMatrixQ80
     )
-    // Q8_0 低占有率形状 (tileCount < 32) または Decode (rows < 16) -> Baseline Q8_0 経路（dp4a へ委譲）
+    // Q8_0 低占有率形状 (tileCount32 < 32) -> Baseline Q8_0 経路（dp4a へ委譲）
     #expect(
       try rtxDispatcher.selectLinearKernel(
         rows: 64,
@@ -96,6 +96,36 @@ struct VulkanFastPathTests {
         format: .ggmlQ80,
         byteOffset: 0
       ) == .baselineQ80
+    )
+    // Q8_0 中規模細長形状 (64x64 tileCount < 32 だが 32x32 tileCount >= 32) -> 32x32 CoopMat 経路
+    #expect(
+      try rtxDispatcher.selectLinearKernel(
+        rows: 256,
+        outFeatures: 260,
+        inFeatures: 8192,
+        format: .ggmlQ80,
+        byteOffset: 0
+      ) == .cooperativeMatrixQ80Tile32
+    )
+    // FP32 Prefill (routerGate [256x2048] 等) -> 32x32 CoopMat FP32 経路
+    #expect(
+      try rtxDispatcher.selectLinearKernel(
+        rows: 64,
+        outFeatures: 256,
+        inFeatures: 2048,
+        format: .none(.float32),
+        byteOffset: 0
+      ) == .cooperativeMatrixF32
+    )
+    // Decode (rows < 16) -> Baseline Q8_0 / FP32 経路
+    #expect(
+      try rtxDispatcher.selectLinearKernel(
+        rows: 1,
+        outFeatures: 256,
+        inFeatures: 2048,
+        format: .none(.float32),
+        byteOffset: 0
+      ) == .baselineF32
     )
     #expect(
       try rtxDispatcher.selectLinearKernel(
@@ -2282,6 +2312,156 @@ struct VulkanFastPathTests {
           budget: budget, compressRatio: compressRatio, output: gOut)
         let diff512 = maxAbsDiff(expected, try gpu.downloadFloat32(gOut))
         #expect(diff512 < 2e-4, "GPU Sparse 4099 (groupBudget=512 + ties) mismatch: \(diff512)")
+      }
+    }
+
+    @Test(
+      "Phase 9 PR 2: FP32/Q8_0 32x32 CoopMat・1-Warp RMSNorm・vec4 要素演算が CPU 参照実装と一致する",
+      .enabled(if: isVulkanFastPathEnabled())
+    )
+    func testPhase9NonMoEPrefillCoopMatAndVectorizedKernelsParity() throws {
+      let cpu = CPUBackend()
+      let gpu = try VulkanBackend(enableValidation: true)
+
+      // 1. FP32 32x32 CoopMat (端数行/列: rows=37, out=75, in=128)
+      do {
+        let rows = 37
+        let outF = 75
+        let inF = 128
+        let xVals = (0..<(rows * inF)).map { sin(Float($0) * 0.031) * 0.4 }
+        let wVals = (0..<(outF * inF)).map { cos(Float($0) * 0.019) * 0.3 }
+
+        let cX = try cpu.uploadFloat32(xVals, shape: try TensorShape([rows, inF]))
+        let cWBuf = try cpu.allocate(bytes: wVals.count * 4, usage: .weights)
+        try wVals.withUnsafeBytes { try cpu.upload($0, to: cWBuf, offset: 0) }
+        let cW = try MatrixWeightView(
+          buffer: cWBuf, outFeatures: outF, inFeatures: inF, quantFormat: .none(.float32))
+        let cY = try cpu.allocateTensor(shape: try TensorShape([rows, outF]))
+        try cpu.linear(input: cX, weight: cW, output: cY)
+        let expected = try cpu.downloadFloat32(cY)
+
+        let gX = try gpu.uploadFloat32(xVals, shape: try TensorShape([rows, inF]))
+        let gWBuf = try gpu.allocate(bytes: wVals.count * 4, usage: .weights)
+        try wVals.withUnsafeBytes { try gpu.upload($0, to: gWBuf, offset: 0) }
+        let gW = try MatrixWeightView(
+          buffer: gWBuf, outFeatures: outF, inFeatures: inF, quantFormat: .none(.float32))
+        let gY = try gpu.allocateTensor(shape: try TensorShape([rows, outF]))
+        defer {
+          gpu.release(gX.buffer)
+          gpu.release(gWBuf)
+          gpu.release(gY.buffer)
+        }
+        try gpu.linear(input: gX, weight: gW, output: gY)
+        let actual = try gpu.downloadFloat32(gY)
+        let diff = maxAbsDiff(expected, actual)
+        #expect(diff < 5e-3, "linear_f32_coopmat diff=\(diff)")
+        if gpu.device.cooperativeMatrixF16F32Tile16Enabled {
+          #expect((gpu.dispatcher.dispatchStats()[.cooperativeMatrixF32] ?? 0) >= 1)
+        }
+      }
+
+      // 2. Q8_0 32x32 CoopMat (hc_down 相当の中規模細長形状 + 非4倍数 byteOffset=34)
+      do {
+        let rows = 128
+        let outF = 260
+        let inF = 256
+        let xVals = (0..<(rows * inF)).map { sin(Float($0) * 0.023) * 0.35 }
+        let padBytes = 34
+        let rowBytes = try QuantFormat.ggmlQ80.byteCount(forElementCount: inF)
+        var rawQ8 = [UInt8](repeating: 0xAA, count: padBytes + outF * rowBytes)
+        for o in 0..<outF {
+          for blk in 0..<(inF / 32) {
+            let scaleVal = Float16Bits(0.03125 + Float((o + blk) % 5) * 0.015625).bitPattern
+            let base = padBytes + o * rowBytes + blk * 34
+            rawQ8[base] = UInt8(scaleVal & 0xFF)
+            rawQ8[base + 1] = UInt8(scaleVal >> 8)
+            for k in 0..<32 {
+              let q = Int8(((o * 7 + blk * 13 + k * 5) % 127) - 63)
+              rawQ8[base + 2 + k] = UInt8(bitPattern: q)
+            }
+          }
+        }
+
+        let cX = try cpu.uploadFloat32(xVals, shape: try TensorShape([rows, inF]))
+        let cWBuf = try cpu.allocate(bytes: rawQ8.count, usage: .weights)
+        try rawQ8.withUnsafeBytes { try cpu.upload($0, to: cWBuf, offset: 0) }
+        let cW = try MatrixWeightView(
+          buffer: cWBuf, outFeatures: outF, inFeatures: inF, quantFormat: .ggmlQ80,
+          byteOffset: padBytes)
+        let cY = try cpu.allocateTensor(shape: try TensorShape([rows, outF]))
+        try cpu.linear(input: cX, weight: cW, output: cY)
+        let expected = try cpu.downloadFloat32(cY)
+
+        let gX = try gpu.uploadFloat32(xVals, shape: try TensorShape([rows, inF]))
+        let gWBuf = try gpu.allocate(bytes: rawQ8.count, usage: .weights)
+        try rawQ8.withUnsafeBytes { try gpu.upload($0, to: gWBuf, offset: 0) }
+        let gW = try MatrixWeightView(
+          buffer: gWBuf, outFeatures: outF, inFeatures: inF, quantFormat: .ggmlQ80,
+          byteOffset: padBytes)
+        let gY = try gpu.allocateTensor(shape: try TensorShape([rows, outF]))
+        defer {
+          gpu.release(gX.buffer)
+          gpu.release(gWBuf)
+          gpu.release(gY.buffer)
+        }
+        try gpu.linear(input: gX, weight: gW, output: gY)
+        let actual = try gpu.downloadFloat32(gY)
+        let diff = maxAbsDiff(expected, actual)
+        let maxMag = max(1.0, expected.map(abs).max() ?? 1.0)
+        #expect(diff / maxMag < 2e-3, "linear_q8_0_coopmat32 relDiff=\(diff / maxMag) abs=\(diff)")
+        if gpu.device.cooperativeMatrixF16F32Tile16Enabled {
+          #expect((gpu.dispatcher.dispatchStats()[.cooperativeMatrixQ80Tile32] ?? 0) >= 1)
+        }
+      }
+
+      // 3. 1-Warp RMSNorm (groupSize=128) & vec4 RMSNorm (groupSize=2048) + 4-wide elementwise (奇数長 1027)
+      do {
+        for (rows, width, grp) in [(9, 512, 128), (5, 2048, 2048)] {
+          let xVals = (0..<(rows * width)).map { sin(Float($0) * 0.041) * 1.2 }
+          let wVals = (0..<width).map { cos(Float($0) * 0.029) * 0.25 }
+          let cX = try cpu.uploadFloat32(xVals, shape: try TensorShape([rows, width]))
+          let cW = try cpu.uploadFloat32(wVals, shape: try TensorShape([width]))
+          let cY = try cpu.allocateTensor(shape: try TensorShape([rows, width]))
+          try cpu.rmsNorm(
+            input: cX, weight: cW, eps: 1e-6, weightOffset: 1.0, groupSize: grp, output: cY)
+          let expected = try cpu.downloadFloat32(cY)
+
+          let gX = try gpu.uploadFloat32(xVals, shape: try TensorShape([rows, width]))
+          let gW = try gpu.uploadFloat32(wVals, shape: try TensorShape([width]))
+          let gY = try gpu.allocateTensor(shape: try TensorShape([rows, width]))
+          defer {
+            gpu.release(gX.buffer)
+            gpu.release(gW.buffer)
+            gpu.release(gY.buffer)
+          }
+          try gpu.rmsNorm(
+            input: gX, weight: gW, eps: 1e-6, weightOffset: 1.0, groupSize: grp, output: gY)
+          let diff = maxAbsDiff(expected, try gpu.downloadFloat32(gY))
+          #expect(diff < 1e-4, "rmsNorm(groupSize=\(grp)) diff=\(diff)")
+        }
+
+        let oddCount = 1027
+        let aVals = (0..<oddCount).map { sin(Float($0) * 0.07) * 2.0 }
+        let bVals = (0..<oddCount).map { cos(Float($0) * 0.05) * 1.5 }
+        let shape = try TensorShape([oddCount])
+        let cA = try cpu.uploadFloat32(aVals, shape: shape)
+        let cB = try cpu.uploadFloat32(bVals, shape: shape)
+        let cU = try cpu.allocateTensor(shape: shape)
+        let cBin = try cpu.allocateTensor(shape: shape)
+        try cpu.silu(input: cA, output: cU)
+        try cpu.siluMul(gate: cA, up: cB, output: cBin)
+
+        let gA = try gpu.uploadFloat32(aVals, shape: shape)
+        let gB = try gpu.uploadFloat32(bVals, shape: shape)
+        let gU = try gpu.allocateTensor(shape: shape)
+        let gBin = try gpu.allocateTensor(shape: shape)
+        defer {
+          for v in [gA, gB, gU, gBin] { gpu.release(v.buffer) }
+        }
+        try gpu.silu(input: gA, output: gU)
+        try gpu.siluMul(gate: gA, up: gB, output: gBin)
+        #expect(maxAbsDiff(try cpu.downloadFloat32(cU), try gpu.downloadFloat32(gU)) < 1e-5)
+        #expect(maxAbsDiff(try cpu.downloadFloat32(cBin), try gpu.downloadFloat32(gBin)) < 1e-5)
       }
     }
   #endif

@@ -5,10 +5,8 @@
 //   outResidual[t, s, d] = residual[t, s, d] + blockOut[t, d] * injectScale(t, s)
 //   outNormed[t, s, d]   = outResidual[t, s, d] * invRms(t, s) * (normWeightOffset + normW[s, d])
 //
-// 1 Workgroup（256 スレッド = 8 ワープ）で 1 ストリーム（t, s）の hiddenSize 要素を処理する。
-// hiddenSize <= 2048 の通常ケースでは計算した残差値 v をレジスタ配列（最大 8 要素/スレッド）へ
-// 保持したまま 1 回の barrier() で RMSNorm を完結させるため、outResidual の VRAM 再読込と
-// 層間 79 回の rmsnorm ディスパッチ・フルパイプラインバリアを完全に撤廃する。
+// hiddenSize <= 2048 かつ 4 の倍数では 128-bit 連続 vec4 読込・書込（最大 2 vec4/スレッド）で
+// 帯域効率を高め、1 回の barrier() で RMSNorm を完結させる。
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer ResidualBuf {
@@ -65,6 +63,38 @@ float loadNormWeight(uint elemIdx) {
   return unpackHalf2x16(bits16).x;
 }
 
+vec4 loadNormWeight4(uint elemIdx) {
+  if (pc.normWDtypeMode == 0u) {
+    uint idx = (pc.normWByteOffset >> 2u) + elemIdx;
+    return vec4(
+      uintBitsToFloat(normWU32[idx + 0u]),
+      uintBitsToFloat(normWU32[idx + 1u]),
+      uintBitsToFloat(normWU32[idx + 2u]),
+      uintBitsToFloat(normWU32[idx + 3u])
+    );
+  }
+  uint byteIdx = pc.normWByteOffset + elemIdx * 2u;
+  if ((byteIdx & 2u) == 0u) {
+    uint w0 = normWU32[byteIdx >> 2u];
+    uint w1 = normWU32[(byteIdx >> 2u) + 1u];
+    if (pc.normWDtypeMode == 1u) {
+      return vec4(
+        uintBitsToFloat((w0 & 0xFFFFu) << 16u),
+        uintBitsToFloat(w0 & 0xFFFF0000u),
+        uintBitsToFloat((w1 & 0xFFFFu) << 16u),
+        uintBitsToFloat(w1 & 0xFFFF0000u)
+      );
+    }
+    return vec4(unpackHalf2x16(w0), unpackHalf2x16(w1));
+  }
+  return vec4(
+    loadNormWeight(elemIdx + 0u),
+    loadNormWeight(elemIdx + 1u),
+    loadNormWeight(elemIdx + 2u),
+    loadNormWeight(elemIdx + 3u)
+  );
+}
+
 float reduceSum256(float partial, uint tid) {
   if (gl_SubgroupSize == 32u) {
     float wSum = subgroupAdd(partial);
@@ -105,7 +135,50 @@ void main() {
   float injectScale =
       (pc.postScale > 0.0) ? (pc.postScale / (1.0 + exp(-rawW * pc.preScale))) : rawW;
 
-  if (pc.hiddenSize <= 2048u) {
+  if (pc.hiddenSize <= 2048u && (pc.hiddenSize & 3u) == 0u) {
+    uint vecCount = pc.hiddenSize >> 2u;
+    vec4 cached[2];
+    float partial = 0.0;
+    uint c = 0u;
+    for (uint vIdx = tid; vIdx < vecCount; vIdx += 256u) {
+      uint d = vIdx << 2u;
+      vec4 rv = vec4(
+        residualData[resBase + d + 0u],
+        residualData[resBase + d + 1u],
+        residualData[resBase + d + 2u],
+        residualData[resBase + d + 3u]
+      );
+      vec4 bv = vec4(
+        blockData[blkBase + d + 0u],
+        blockData[blkBase + d + 1u],
+        blockData[blkBase + d + 2u],
+        blockData[blkBase + d + 3u]
+      );
+      vec4 v = rv + bv * injectScale;
+      outResidualData[outResBase + d + 0u] = v.x;
+      outResidualData[outResBase + d + 1u] = v.y;
+      outResidualData[outResBase + d + 2u] = v.z;
+      outResidualData[outResBase + d + 3u] = v.w;
+      cached[c] = v;
+      c += 1u;
+      partial += dot(v, v);
+    }
+
+    float sumSq = reduceSum256(partial, tid);
+    float invRms = inversesqrt(sumSq / float(pc.hiddenSize) + pc.eps);
+
+    uint idx = 0u;
+    for (uint vIdx = tid; vIdx < vecCount; vIdx += 256u) {
+      uint d = vIdx << 2u;
+      vec4 scale = vec4(pc.normWeightOffset) + loadNormWeight4(streamElemOff + d);
+      vec4 nv = cached[idx] * (invRms * scale);
+      outNormedData[outNormBase + d + 0u] = nv.x;
+      outNormedData[outNormBase + d + 1u] = nv.y;
+      outNormedData[outNormBase + d + 2u] = nv.z;
+      outNormedData[outNormBase + d + 3u] = nv.w;
+      idx += 1u;
+    }
+  } else if (pc.hiddenSize <= 2048u) {
     float cached[8];
     float partial = 0.0;
     uint c = 0u;

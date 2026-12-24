@@ -1053,7 +1053,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
           capacity: alloc.logicalByteCount
         )
       }
-      guard !alloc.isHostVisible, byteCount > 0, byteCount <= 16 * 1024 * 1024 else {
+      guard !alloc.isHostVisible, byteCount > 0, byteCount <= 32 * 1024 * 1024 else {
         return false
       }
 
@@ -1063,7 +1063,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       if batchActive || hasAnyInFlight {
         try flushBatchLocked()
       }
-      try ensureUploadStagingLocked(minCapacity: 32 * 1024 * 1024)
+      try ensureUploadStagingLocked(minCapacity: max(32 * 1024 * 1024, byteCount * 2))
       try ensureBatchOpenLocked()
       let slotStagingCapacity = uploadStagingCapacity / 2
       let startOffset = activeBatchSlot * slotStagingCapacity
