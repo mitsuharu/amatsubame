@@ -255,7 +255,7 @@ public final class GGUFFile: Sendable {
   @discardableResult
   public func prefetchRanges(
     _ ranges: [Range<Int>],
-    chunkBytes: Int = 64 * 1024 * 1024,
+    chunkBytes: Int = 16 * 1024 * 1024,
     isCancelled: () -> Bool = { false }
   ) -> Int {
     mappedFile.prefetchRanges(ranges, chunkBytes: chunkBytes, isCancelled: isCancelled)

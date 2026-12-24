@@ -258,7 +258,7 @@ public final class MappedFile: @unchecked Sendable {
   @discardableResult
   public func prefetchRanges(
     _ ranges: [Range<Int>],
-    chunkBytes: Int = 64 * 1024 * 1024,
+    chunkBytes: Int = 16 * 1024 * 1024,
     maxGapBytes: Int = 2 * 1024 * 1024,
     isCancelled: () -> Bool = { false }
   ) -> Int {

@@ -189,27 +189,35 @@ Phase 8 完了後に実施した **Vulkan バックエンド同士の直接対�
 
 ---
 
-## Phase 10: 単 GPU 8〜16 GB VRAM（ハイブリッドオフロード）最適化（進行中）
+## Phase 10: 単 GPU 8〜16 GB VRAM（ハイブリッドオフロード）最適化（完了・PR #103〜#107）
 
-Ubuntu + RTX 4070 12 GB（PR #84 実測）および Windows 1× RTX 5060 Ti 16 GB（PR #101 実測）で明らかになった単機ハイブリッドオフロードのボトルネックを解消し、**単 GPU 12 GB / 16 GB 環境でも Prefill・Decode・初回応答の全面で `llama.cpp` に並ぶ・上回る性能**を目指すフェーズです。
+Ubuntu + RTX 4070 12 GB（PR #84 実測）および Windows 1× RTX 5060 Ti 16 GB（PR #101 実測）で明らかになった単機ハイブリッドオフロードのボトルネックを解消し、**単 GPU 12 GB / 16 GB 環境でも Prefill・Decode・長文 Decode の全面で `llama.cpp` Vulkan に並ぶ・上回る性能**へ到達したフェーズです（詳細数値は [docs/performance.md](performance.md)）。
 
-- **現状の課題**:
-  - 単 GPU オフロード時は全 40 層が `offloadedSource != nil`（スラブ LRU 経路）を通るため、Phase 7・Phase 9 で実装した **CoopMat 32×64×32 グループ化 MoE / 4 ウェーブ完全融合 Decode MoE / 同期削減（`42 waits → 大幅削減`）が 1 層も発動していない**（1× RTX 5060 Ti 定常 `41.2` vs `llama.cpp 47.1 tok/s`、RTX 4070 12 GB `tg64` `30.7–34.3` vs `40.0 tok/s`）。
-  - 長文 Prefill（`pp256` / `pp2048`）で CPU フォールバックするコールド Expert が 1 トークン単位の GEMV で実行され、RTX 4070 12 GB で `pp2048` が `177.4` vs `llama.cpp 742.3 tok/s` に留まっている。
-  - PR #95 の Win32 `MapViewOfFile` 化（および Linux `mmap`）によりロードは `1.36 s` へ爆速化した一方、初回コールド `tg64` のみ `8.86 GB` 分のソフトページフォルトを吸収し `28.2 tok/s`（定常 `41.2 tok/s`）へ一時低下する。
+<details>
+<summary>着手前の課題メモ（PR #84 / #101 実測時点）</summary>
+
+- 単 GPU オフロード時は全 40 層が `offloadedSource != nil`（スラブ LRU 経路）を通るため、Phase 7・Phase 9 で実装した **CoopMat 32×64×32 グループ化 MoE / 4 ウェーブ完全融合 Decode MoE / 同期削減（`42 waits → 大幅削減`）が 1 層も発動していなかった**（1× RTX 5060 Ti 定常 `41.2` vs `llama.cpp 47.1 tok/s`、RTX 4070 12 GB `tg64` `30.7–34.3` vs `40.0 tok/s`）。
+- 長文 Prefill（`pp256` / `pp2048`）で CPU フォールバックするコールド Expert が 1 トークン単位の GEMV で実行され、RTX 4070 12 GB で `pp2048` が `177.4` vs `llama.cpp 742.3 tok/s` に留まっていた。
+- PR #95 の Win32 `MapViewOfFile` 化（および Linux `mmap`）によりロードは `1.36 s` へ爆速化した一方、コールド環境での初回ページフォルト対策と推論中 I/O 競合回避が未整備だった。
+
+</details>
 
 | 順序 | 状態 | 最適化・検証項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
 | **10-1** | 完了（PR #103） | **単 GPU 層単位ハイブリッド配置（前方 N 層 GPU 常駐＋後方層オフロード） & `Qwen4MemoryProfile` 単 GPU 動的配分** | `Qwen4MemoryProfile` の層別非 Expert / Expert 計測・`f16`/`f32` KV 連動ワークスペース予約・汎用カバレッジ基準 `min(0.31, 0.62 * baselineCoverage)` による前方 N 層常駐＋後方層スラブ自動配分・`Qwen4Model` 層単位 `offloadedMoELayers`・CLI `--vram-budget` / `--resident-layers` を実装。1× RTX 5060 Ti 16 GB で `0..<16` 層常駐＋`1,924 slabs` を自動選択し **`tg64` `28.2 → 48.8–51.1 tok/s`（+73〜81%, `llama.cpp` 超過）・`tg16 @ d=2048` `36.4 → 42.8 tok/s`（+17.5%, 119.6%）・`pp64` `217 → 270–280 tok/s`（4.9×）**、12 GB 相当（`11,500 MiB`）でも `0..<8` 層常駐で **`tg16 @ d=2048` +9.0%** を達成 | `61-single-gpu-hybrid-layer-resident-and-memory-profile.md` | **Neon** |
 | **10-2** | 完了（PR #104） | **CPU 側 MoE フォールバックのマルチトークン・バッチ GEMM タイル化** | 全 5 量子化形式（`IQ4_XS`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`）で重みスーパーブロック 1 回展開＋4 行 YMM アンロール、`Q6_K` 16× HSUM 削減、AVX2+FMA `Q8_K` 量子化、`gatheredInputs`/`gatheredQ8K` 撤廃、Wave 1 32 行動的ワークスティーリングを実装。1× 16 GB で **`pp2048` `260.8 → 451.2–465.5 tok/s`（1.78×, `llama.cpp` 比 1.36×）・`pp256` `311 → 444.1 tok/s`（2.65×）・`tg64` `52.41 tok/s`（111.4%）・`tg128` `51.55 tok/s`（109.5%）・`tg16 @ d=2048` 最大 `46.48 tok/s`（129.9%）** と全指標で `llama.cpp` Vulkan を超過。12 GB 相当（`11,500 MiB`）でも **`pp2048` `136.9 → 298.1 tok/s`（2.18×）・`pp256` `172.7 → 279.0 tok/s`（+61.6%）・`tg64` `40.53 tok/s`** を達成 | `62-avx2-batched-moe-gemm-fallback.md` | **Neon** |
-| **10-3** | 完了 | **mmap ページキャッシュ先行ウォームアップ（Linux `madvise` / Windows `PrefetchVirtualMemory`）** | `MappedFile` 範囲指定先読み（Linux/macOS `madvise(MADV_WILLNEED)`・Windows `PrefetchVirtualMemory`・2 MiB ギャップ結合・64 MiB チャンク分割）、`GGUFWeightStore`/`SafetensorsWeightStore` の `prefetchTensors`、`MmapPrefetchWarmup`（オフロード対象層 `R..<L`＋MTP 限定・物理 RAM 50% 上限・`Qwen4Model` ライフサイクル連動キャンセル・`AMATSUBAME_DISABLE_MMAP_PREFETCH=1`）を実装 | `63-mmap-prefetch-warmup.md` | 標準/軽量 |
-| **10-4** | 未着手 | **単 GPU 12 GB / 16 GB 実機統一ベンチマーク & `docs/performance.md` 更新** | Windows 1× RTX 5060 Ti（16 GB および 12 GB 相当）＋別マシン Ubuntu RTX 4070 12 GB でクリーン計測を実施し、`docs/performance.md` §1.0 (B) / §1.2 へ記録 | — | 標準/軽量 |
+| **10-3** | 完了（PR #105・#107） | **mmap ページキャッシュ先行ウォームアップ & 推論中一時停止制御** | `MappedFile` 範囲指定先読み（Linux/macOS `madvise(MADV_WILLNEED)`・Windows `PrefetchVirtualMemory`・2 MiB ギャップ結合・`16 MiB` チャンク分割）、`GGUFWeightStore`/`SafetensorsWeightStore` の `prefetchTensors`、`MmapPrefetchWarmup`（オフロード対象層 `R..<L`＋MTP 限定・物理 RAM 50% 上限・`Qwen4Model` ライフサイクル連動キャンセル・`AMATSUBAME_DISABLE_MMAP_PREFETCH=1`）を実装。さらに PR #106 で判明した完全コールド時の NVMe I/O 競合に対し、PR #107 で `NSCondition` ベースの推論中一時停止（ネスト対応）＋`250 ms` アイドル猶予期間を導入 | `63-mmap-prefetch-warmup.md` | 標準/軽量 |
+| **10-4** | 完了（PR #106） | **単 GPU 12 GB / 16 GB 実機統一ベンチマーク & `docs/performance.md` 更新** | Windows 1× RTX 5060 Ti 16 GB（PR #104）および Ubuntu 26.04 + RTX 4070 12 GB（PR #106、vs Unsloth `llama.cpp b13656` Vulkan `NV_coopmat2`）でクリーン計測を実施し、`docs/performance.md` §1.0 (B)・§1.2 へ記録。Ubuntu RTX 4070 12 GB（`0..<8` 層常駐＋`1,899 slabs`）でロード **`1.22–1.29 s`**、`pp64` **`238.8`**（**2.09×**）、`pp256` **`300.0`**（PR #84 比 +65.6%）、`pp2048` **`310.7`**（+75.1%）、`tg16 @ d=64` **`40.16`**（**123%**）、`tg64` **`36.49–39.82`**（**102–111%**）、`tg16 @ d=2048` **`37.50`**（**139%**）、MTP `draft=3` **`56.11–71.54 tok/s`** を実証 | — | 標準/軽量 |
+
+> **マイルストーン 5 達成（単 GPU 16 GB / 12 GB ハイブリッドオフロード・Vulkan 同士統一比較）**:
+> - **Windows 1× RTX 5060 Ti 16 GB**（vs `llama.cpp b13559` Vulkan）: `pp64` **`292.4`**（**5.14×**）、`pp256` **`444.1`**（**2.65×**）、`pp2048` **`451.2–465.5`**（**1.36×**）、`tg64` **`52.41`**（**111.4%**）、`tg128` **`51.55`**（**109.5%**）、`tg16 @ d=2048` **`39.5–46.5`**（**110–130%**）と **全指標で `llama.cpp` Vulkan を上回る**。
+> - **Ubuntu 26.04 + 1× RTX 4070 12 GB**（vs Unsloth `llama.cpp b13656` Vulkan `NV_coopmat2`）: ロード **`1.22–1.29 s`**、`pp64` **`238.8`**（**2.09×**）、`tg16 @ d=64` **`40.16`**（**123%**）、`tg64` **`36.49–39.82`**（**102–111%**）、`tg128` **`35.75`**（**97.6%**）、`tg16 @ d=2048` **`37.50`**（**139.0%**）、MTP `draft=3` **`56.11–71.54 tok/s`**。
 
 ---
 
 ## Phase X: 次期・将来開発プラン（バックログ）
 
-完了済み Phase 0〜9 および進行中の Phase 10 と明確に分離し、中長期の拡張候補を領域別に管理するバックログです。
+完了済み Phase 0〜10 と明確に分離し、中長期の拡張候補を領域別に管理するバックログです。
 
 ### X-1. アプリ体験・運用基盤の拡張
 

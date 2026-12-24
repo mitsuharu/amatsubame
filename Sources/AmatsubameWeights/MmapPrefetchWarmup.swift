@@ -2,31 +2,97 @@ import Dispatch
 import Foundation
 
 /// モデルロード後にバックグラウンドで実行される mmap ページキャッシュ先行ウォームアップの制御ハンドル。
-/// モデル破棄（アンロード）時に `deinit` から自動キャンセルされ、進行中チャンク完了まで安全に `WeightStore` を保持する。
+///
+/// - 推論実行中（`beginInference()` 〜 `endInference()`）は `NSCondition` で先読みを一時停止し、
+///   完全コールド環境で `madvise(MADV_WILLNEED)` / `PrefetchVirtualMemory` が推論のディスクフォルトと
+///   NVMe I/O 競合を起こすのを防ぐ。
+/// - ロード直後および推論終了後は `idleGraceSeconds`（既定 250 ms）の連続アイドルを確認してから
+///   先読みを開始／再開するため、`bench` / `run` や連続デコードループ中のトークン間隙間でも誤発火しない。
+/// - モデル破棄（`deinit`）時に自動キャンセルされ、進行中チャンク完了まで安全に `WeightStore` を保持する。
 public final class MmapPrefetchHandle: @unchecked Sendable {
-  private let lock = NSLock()
+  private let cond = NSCondition()
   private var cancelled = false
+  private var activeInferenceCount = 0
+  private var lastIdleStart: TimeInterval
   private var completedBytes = 0
+  private let idleGraceSeconds: TimeInterval
   private let group = DispatchGroup()
 
-  public init() {}
+  public init(idleGraceSeconds: TimeInterval = 0.25) {
+    self.idleGraceSeconds = max(0, idleGraceSeconds)
+    self.lastIdleStart = ProcessInfo.processInfo.systemUptime
+  }
 
   public var isCancelled: Bool {
-    lock.lock()
-    defer { lock.unlock() }
+    cond.lock()
+    defer { cond.unlock() }
     return cancelled
   }
 
+  public var isPausedForInference: Bool {
+    cond.lock()
+    defer { cond.unlock() }
+    return activeInferenceCount > 0
+  }
+
   public var prefetchedBytes: Int {
-    lock.lock()
-    defer { lock.unlock() }
+    cond.lock()
+    defer { cond.unlock() }
     return completedBytes
   }
 
+  /// 推論フェーズ開始を通知し、バックグラウンド先読みの次チャンク発行を一時停止する（ネスト対応）。
+  public func beginInference() {
+    cond.lock()
+    activeInferenceCount += 1
+    cond.unlock()
+  }
+
+  /// 推論フェーズ終了を通知する。すべてのネストが終了したらアイドル開始時刻を更新して待機スレッドへ通知する。
+  public func endInference() {
+    cond.lock()
+    if activeInferenceCount > 0 {
+      activeInferenceCount -= 1
+    }
+    if activeInferenceCount == 0 {
+      lastIdleStart = ProcessInfo.processInfo.systemUptime
+      cond.broadcast()
+    }
+    cond.unlock()
+  }
+
+  /// バックグラウンド先読みを永久キャンセルし、待機中のスレッドを即座に起床させる。
   public func cancel() {
-    lock.lock()
+    cond.lock()
     cancelled = true
-    lock.unlock()
+    cond.broadcast()
+    cond.unlock()
+  }
+
+  /// 先読みワーカーが次の 16 MiB チャンクを発行する前に呼び出すゲート。
+  /// 推論中またはアイドル猶予期間内は `NSCondition` でスリープし、キャンセル時は `false` を返す。
+  public func waitUntilReadyToPrefetch() -> Bool {
+    cond.lock()
+    defer { cond.unlock() }
+
+    while true {
+      if cancelled {
+        return false
+      }
+      if activeInferenceCount > 0 {
+        cond.wait()
+        continue
+      }
+      if idleGraceSeconds > 0 {
+        let elapsed = ProcessInfo.processInfo.systemUptime - lastIdleStart
+        let remaining = idleGraceSeconds - elapsed
+        if remaining > 0 {
+          _ = cond.wait(until: Date(timeIntervalSinceNow: remaining))
+          continue
+        }
+      }
+      return true
+    }
   }
 
   public func waitForCompletion() {
@@ -38,9 +104,9 @@ public final class MmapPrefetchHandle: @unchecked Sendable {
   }
 
   fileprivate func finish(bytes: Int) {
-    lock.lock()
+    cond.lock()
     completedBytes = bytes
-    lock.unlock()
+    cond.unlock()
     group.leave()
   }
 
@@ -50,7 +116,7 @@ public final class MmapPrefetchHandle: @unchecked Sendable {
 }
 
 /// 単 GPU ハイブリッドオフロード時の初回コールド実行（ソフト／ハードページフォルト遅延）を抑えるため、
-/// ロード直後にオフロード対象層の MoE Expert テンソルのみを OS ページキャッシュへ非同期先読みする。
+/// ロード直後のアイドル時間にオフロード対象層の MoE Expert テンソルのみを OS ページキャッシュへ非同期先読みする。
 public enum MmapPrefetchWarmup {
   /// ホスト物理 RAM の最大 50% を上限とし、小容量 RAM 環境でのスワップ誘発を防ぐ。
   public static func recommendedMaxPrefetchBytes(
@@ -104,7 +170,9 @@ public enum MmapPrefetchWarmup {
     store: any WeightStore,
     offloadedLayers: Set<Int>,
     mtpLayerCount: Int = 0,
-    maxBytes: Int? = nil
+    maxBytes: Int? = nil,
+    idleGraceSeconds: TimeInterval = 0.25,
+    initiallyPaused: Bool = false
   ) -> MmapPrefetchHandle? {
     if ProcessInfo.processInfo.environment["AMATSUBAME_DISABLE_MMAP_PREFETCH"] == "1" {
       return nil
@@ -120,12 +188,19 @@ public enum MmapPrefetchWarmup {
     let effectiveCap = maxBytes.map { min($0, ramCap) } ?? ramCap
     guard effectiveCap > 0 else { return nil }
 
-    let handle = MmapPrefetchHandle()
+    let handle = MmapPrefetchHandle(idleGraceSeconds: idleGraceSeconds)
+    if initiallyPaused {
+      handle.beginInference()
+    }
     handle.enter()
     // クロージャ内で store を強参照保持することで、先読み中に MappedFile が解放されるのを防ぐ。
     DispatchQueue.global(qos: .utility).async {
+      guard handle.waitUntilReadyToPrefetch() else {
+        handle.finish(bytes: 0)
+        return
+      }
       let bytes = store.prefetchTensors(names, maxBytes: effectiveCap) {
-        handle.isCancelled
+        !handle.waitUntilReadyToPrefetch()
       }
       handle.finish(bytes: bytes)
     }
