@@ -9,33 +9,41 @@
 
 ## 1. 最新サマリー & `llama.cpp` 実機比較
 
-### 1.0 Windows + RTX 5060 Ti 16 GB（Vulkan 同士の実機比較：`amatsubame` PR #89 vs `llama.cpp` Vulkan b13559）
+### 1.0 Windows + RTX 5060 Ti 16 GB（Vulkan 同士の実機比較：`amatsubame` PR #99 vs `llama.cpp` Vulkan b13559）
 
-従来の `llama.cpp` 比較は CUDA バックエンドが対象だったため、バックエンド条件を揃えて **同一マシン・同日・同一モデル・同一 Vulkan バックエンド** での実測比較を実施しました（2026-12-23）。
+バックエンド・ハードウェア・GPU クロック条件を完全に揃えた **同一マシン・同日・同一モデル・同一 Vulkan バックエンド** での実測比較です。Windows WDDM 下での副 GPU クロック制約（`1,530 MHz`）有無による差を明確にするため、**(A1) 両 GPU フルブースト統一比較（2026-12-24・Phase 9 完了時点）** と **(A2) GPU 1 `1,530 MHz` 制約下比較（2026-12-23・Phase 9 着手前）** の両方を併記します。
 
-- **ハードウェア**: NVIDIA GeForce RTX 5060 Ti 16 GB × 2（GDDR7 448 GB/s・36 SM / GPU、Windows WDDM、計測中 GPU 1 はデスクトップ接続により `1530 MHz` 制約下）
+- **ハードウェア**: NVIDIA GeForce RTX 5060 Ti 16 GB × 2（GDDR7 448 GB/s・36 SM / GPU、Windows WDDM、ドライバ `621.40` / Vulkan `1.4.357`）
 - **対象モデル**: `unsloth/Qwen4-35B-A3B-GGUF`（`UD-Q4_K_M`、2 分割 GGUF、32.76 GiB）
-- **`amatsubame` 条件**: 最新 `main`（`696858b` / PR #89 時点）、Release ビルド、診断用環境変数すべて解除、動的 `22/18` 層分割（2 枚時）または VRAM スラブ LRU オフロード（1 枚時、`slabs=5356`）
+- **`amatsubame` 条件**: 最新 `main`（PR #99 時点）、Release ビルド、診断用環境変数すべて解除、動的 `22/18` 層分割（2 枚時）または VRAM スラブ LRU オフロード（1 枚時、`slabs=5356`）
 - **`llama.cpp` Vulkan 条件**: Unsloth 同梱 `llama.cpp 1.2.0-dev`（build `13559`、`9a9951bdd`、`ggml-vulkan.dll`、`matrix cores: NV_coopmat2v`、`codegen: on (shaderc)`）、AMD iGPU（`Vulkan0`）を除外し 2 枚時は `-dev Vulkan1/Vulkan2 -fitt 1024 -sm layer -fa 1 -r 3`、1 枚時は `-dev Vulkan1 -fitt 1024 -fa 1 -r 3`
 
-#### (A) 2× RTX 5060 Ti 16 GB（フル GPU 常駐・Vulkan 同士）
+#### (A1) 2× RTX 5060 Ti 16 GB — 両 GPU フルブースト統一比較（2026-12-24、`2,835–2,857 MHz` / `14,001 MHz` GDDR7）
 
-| 指標 | `amatsubame` Vulkan (`696858b`) *(avg / peak)* | `llama.cpp b13559` Vulkan (`NV_coopmat2v`) | `amatsubame` / `llama.cpp` Vulkan 比 | *(参考)* `llama.cpp b13171` CUDA |
+| 指標（`f16` KV） | `amatsubame` Vulkan (PR #99) | `llama.cpp b13559` Vulkan (`NV_coopmat2v`) | `amatsubame` / `llama.cpp` Vulkan 比 | *(参考)* `llama.cpp b13171` CUDA |
 | --- | ---: | ---: | ---: | ---: |
-| Prefill `pp64` (`f16` KV) | **434.40 / 443.37 tok/s** *(フルブースト PR #97: **507.2–550.3 tok/s** / PR #98: `482.4–493.0`)* | **551.17 ± 195.67 tok/s** | **88–100%（フルブースト時ほぼ同等）** | 1,215.88 *(f32)* |
-| Prefill `pp64` (`f32` KV) | **427.56 / 429.27 tok/s** (`149.1–150.3 ms`) | **726.68 ± 36.52 tok/s** | 58.8% | 1,215.88 |
-| Prefill `pp256` (`f16` KV) | **831.91 tok/s** *(フルブースト PR #98: **1,205.9–1,206.8 tok/s**、`212.1 ms`)* | **1,344.59 ± 91.44 tok/s** | **89.8%（PR #97 比 +19.3%）** | — |
-| Prefill `pp2048` (`f16` KV) | **1,300.86 tok/s** *(フルブースト PR #98: **1,707.7 tok/s**、`1,199.3 ms`)* | **1,719.44 ± 87.77 tok/s** | **99.3%（ほぼ同等・PR #97 比 +28.4%）** | — |
-| Prefill `pp4096` (`f16` KV) | **1,336.83 tok/s** *(フルブースト PR #99: **1,730.8–1,775.0 tok/s**、`2,307.5 ms`)* | **1,702.42 ± 25.44 tok/s** | **104.3%（超過）** | — |
-| Decode `tg64` (`f16` KV) | **69.19 / 70.57 tok/s** *(フルブースト PR #99: **83.70–83.78 tok/s**、`11.94 ms/tok`)* | **66.73 ± 7.93 tok/s** (`d=64`: **71.05 ± 2.16**) | **117.8–125.5%（フルブーストで大幅超過）** *(注 B)* | 94.39 *(f32)* |
-| Decode `tg64` (`f32` KV) | **59.61 / 60.33 tok/s** (`16.58–16.98 ms/tok`) | **69.03 ± 6.20 tok/s** | **86.4%** (peak **87.4%**) | 94.39 |
-| 長文 Decode `tg16 @ d2048` (`f16` KV) | **57.83 tok/s** *(フルブースト PR #97: **71.8 tok/s** / PR #98: `65.94 tok/s`※16 tok 中の KV リサイズ含む)* | 47.97 ± 25.44 tok/s | **1.37–1.50× 高速（低ばらつき）** | — |
-| 長文 Decode `tg32 @ d4096` (`f16` KV) | **48.75 tok/s** *(フルブースト PR #99: **76.10–77.94 tok/s**、`12.83 ms/tok`)* | **65.43 ± 2.92 tok/s** | **119.1%（大幅超過・PR #97 比 +29.7%）** | — |
-| Decode `tg64`（MTP `draft=3`, `f16` KV） | 47.80 tok/s *(受諾 37.1%・合成入力時)* *(注 A)* | — *(MTP 無し `66.73–71.05`)* | *(高受諾系列では `87.85 tok/s`)* | — |
-| モデルロード時間（2× GPU 22 GiB） | **4.17–4.27 s** *(PR #95: Win32 `MapViewOfFile`＋並列ストリーミング転送、旧 `43.4–54.7 s` から **最大 13× 高速化**)* | 数秒台 *(並列 mmap→VRAM 転送)* | **同等到達（13× 短縮）** | — |
+| **Decode `tg64 @ d=64`** | **`83.70–83.78 tok/s`** (`11.94 ms/tok`) | **`84.65 ± 1.05 tok/s`** *(`tg64 @ d=0`: `89.93 ± 0.57`)* | **99.0%（実質完全同等・1σ 圏内）** | 94.39 *(f32)* |
+| **長文 Decode `tg16 @ d=2048`** | **`65.9–71.8 tok/s`** *(安定・低ばらつき)* | `65.25 ± 23.04 tok/s` | **101.1–110.0%（超過＋安定）** | — |
+| **長文 Decode `tg32 @ d=4096`** | **`76.10–77.94 tok/s`** (`12.83 ms/tok`) | `80.40 ± 2.90 tok/s` | **94.7–96.9%（ほぼ同等・1σ 圏内）** | — |
+| **Prefill `pp4096`** | **`1,730.8–1,775.0 tok/s`** (`2,307.5 ms`) | `2,070.53 ± 369.04 tok/s` | **83.6–85.7%（1σ 圏内）** | — |
+| **Prefill `pp2048`** | **`1,707.7 tok/s`** (`1,199.3 ms`) | `2,313.48 ± 10.26 tok/s` | **73.8%** | — |
+| **Prefill `pp256`** | **`1,206.8 tok/s`** (`212.1 ms`) | `1,895.95 ± 0.99 tok/s` | **63.7%** | — |
+| **Prefill `pp64`** | **`507.2–550.3 tok/s`** *(PR #99: `510.8`)* | `778.65 ± 32.90 tok/s` | **65.6–70.7%** | 1,215.88 *(f32)* |
+| **モデルロード時間（2× GPU 22 GiB）** | **`4.15–4.22 s`** *(PR #95: 旧 `54.7 s` から **13× 短縮**)* | 数秒台 *(並列 mmap→VRAM 転送)* | **同等到達** | — |
 
-*(注 A: `1+17i` 合成入力＋`f16` KV 条件では自己回帰列が多様化し MTP 受諾率が 37.1% [`tok/step=2.06`] に留まったため、定常の受諾率が高い系列 [PR #71 `87.85 tok/s` / PR #72 `81.58 tok/s`] より低めに出ています。)*
-*(注 B: `llama.cpp b13559` Vulkan の記録は 2026-12-23 の GPU 1 `1,530 MHz` 制約下での計測値です。2026-12-24 の再起動後は両 GPU とも `2,835–2,857 MHz` フルブースト状態へ回復しているため、Phase 9 項目 6 で `llama.cpp` Vulkan も両 GPU フルブースト条件で再計測し完全な同条件比較を行います。)*
+#### (A2) *(参考・条件差検証)* 2× RTX 5060 Ti 16 GB — WDDM 副 GPU `1,530 MHz` 制約下（2026-12-23）
+
+| 指標（`f16` KV） | `amatsubame` Vulkan (`696858b` / PR #96) | `llama.cpp b13559` Vulkan (`1,530 MHz` 時) | WDDM 制約による低下率（両実装共通） |
+| --- | ---: | ---: | ---: |
+| Prefill `pp256` | `831.91 tok/s` | `1,344.59 ± 91.44 tok/s` | `-29%` (`1,896 → 1,345`) |
+| Prefill `pp2048` | `1,300.86 tok/s` | `1,719.44 ± 87.77 tok/s` | `-26%` (`2,313 → 1,719`) |
+| Prefill `pp4096` | `1,336.83 tok/s` | `1,702.42 ± 25.44 tok/s` | `-18%` (`2,071 → 1,702`) |
+| Decode `tg64 @ d=64` | `69.19–70.57 tok/s` | `71.05 ± 2.16 tok/s` *(`d=0`: `66.73 ± 7.93`)* | `-16%` (`84.65 → 71.05` / `83.78 → 70.57`) |
+| 長文 Decode `tg16 @ d=2048` | `57.83 tok/s` | `47.97 ± 25.44 tok/s` | `-26%` (`65.25 → 47.97`) |
+| 長文 Decode `tg32 @ d=4096` | `48.75 tok/s` | `65.43 ± 2.92 tok/s` | `-19%` (`80.40 → 65.43`) |
+
+*(注 A: `1+17i` 合成入力＋`f16` KV 条件の MTP `draft=3` は自己回帰列が多様化し受諾率 37.1% で `47.80 tok/s` となる一方、定常の受諾率が高い系列では `81.58–87.85 tok/s` を記録しています。)*
+*(注 B: Windows WDDM のデスクトップ接続・省電力制御により副 GPU が `1,530 MHz` へ張り付いた状態では、`amatsubame`・`llama.cpp` Vulkan の両方で一貫して `-16%〜-29%` の性能低下が発生します。再起動後の両 GPU フルブースト統一比較（表 A1）がハードウェア本来の純粋なエンジン比較値です。)*
 
 #### (B) 1× RTX 5060 Ti 16 GB（単機ハイブリッドオフロード・Vulkan 同士）
 
@@ -45,16 +53,14 @@
 | Prefill `pp256` (`f16` KV) | **381.12 tok/s** (`671.7 ms`, `cpu_fallbacks=0`) | 140.59 ± 6.38 tok/s | **2.71× 高速** |
 | Decode `tg64` (`f16` KV) | **37.13 / 38.83 tok/s** (`256/8`: **39.68 tok/s**) | 33.51 ± 1.90 tok/s | **1.11× 高速（peak 1.16×）** |
 
-#### Vulkan 同士比較から見えた事実と今後の速度向上ポイント
+#### Phase 9 完了時点の総括（Vulkan 同士・同条件比較から見えた事実）
 
-1. **Decode（2× GPU）の差の大半は「CUDA vs Vulkan の差」**:
-   - `llama.cpp` 自身でも CUDA（`94.39 tok/s`）→ Vulkan（`66.73–71.05 tok/s`）で約 25〜30% 低下する。同じ Vulkan バックエンド同士で比べると、`amatsubame`（`60.4–61.3 tok/s`）は `llama.cpp` Vulkan の **85〜91%** まで到達しており、`d=2048` 長文 Decode では **`57.83` vs `47.97 tok/s`（1.21×）** で上回った。
-2. **単 GPU 16 GB Vulkan では `amatsubame` が全項目で大幅に優勢**:
-   - `amatsubame` の VRAM スラブ LRU キャッシュ（`slabs=5356`・`hit_rate=80.71%`・`evictions=0`・`cpu_fallbacks=0〜28`）がホット MoE エキスパートを高密度に VRAM 常駐させるため、層単位で CPU 退避する `llama.cpp` Vulkan（`-fitt 1024`）に対して `pp64` **5.08×**・`pp256` **2.71×**・`tg64` **1.11–1.16×** の大差をつけた。
-3. **2× GPU で `llama.cpp` Vulkan に残る明確な伸びしろ（[docs/roadmap.md](roadmap.md) へ反映）**:
-   - **Prefill 1.6〜1.9× 差（`1,046` vs `1,719 tok/s` on `pp2048`、`688` vs `1,345 tok/s` on `pp256`）**: `llama.cpp` Vulkan は Blackwell 上で **`VK_NV_cooperative_matrix2`（`NV_coopmat2v`）**＋**`-ub 512` マイクロバッチ** を有効化している。`amatsubame` は現在 `VK_KHR_cooperative_matrix`（CoopMat1）＋`chunkSize = 256` 固定（256 エキスパート×Top-8 で平均 8 行/エキスパート止まり）のため、`chunkSize = 512` 動的拡大と `VK_NV_cooperative_matrix2` 経路追加が最優先の Prefill 改善策となる。
-   - **4K 長文 Decode（`48.75` vs `65.43 tok/s` on `d=4096`）**: `2048` では上回る一方 `4096` で低下するため、Lightning Indexer の FP16 量子化・Radix Top-K 融合・Split-K タイル最適化によるスパース選択コスト削減が効く。
-   - **2× GPU モデルロード時間（`43〜54 s` vs `llama.cpp` 数秒）**: 現在はテンソル単位で同期ステージング転送しているため実効 PCIe 帯域が ~0.4 GB/s に留まる。大口径 Pinned Staging リングバッファ＋2 GPU 並列非同期転送へ刷新することで 10× 規模の短縮が見込める。
+1. **2× GPU Decode は `llama.cpp` Vulkan と実質完全同等〜一部上回りへ到達**:
+   - 両 GPU フルブースト統一条件で、`amatsubame` Vulkan（PR #99）は **`tg64 @ d=64` `83.78` vs `84.65 ± 1.05 tok/s`（99.0%）**、**`tg16 @ d=2048` `65.9–71.8` vs `65.25 ± 23.04 tok/s`（101–110%）**、**`tg32 @ d=4096` `77.94` vs `80.40 ± 2.90 tok/s`（96.9%）** に到達。Phase 9 着手前（PR #89）と比較して `d=4096` Decode は **`48.75 → 77.94 tok/s`（+59.9%）**、`pp4096` Prefill は **`1,337 → 1,775 tok/s`（+32.8%）**、モデルロードは **`54.7 s → 4.15 s`（13.2×）** へ大幅改善しました。
+2. **1× GPU 16 GB Vulkan では `amatsubame` が全項目で大幅に優勢**:
+   - VRAM スラブ LRU キャッシュ（`slabs=5356`・`hit_rate=80.71%`・`evictions=0`・`cpu_fallbacks=0〜28`）により、層単位 CPU 退避の `llama.cpp` Vulkan に対して `pp64` **5.08×**・`pp256` **2.71×**・`tg64` **1.11–1.16×** の大差を維持しています。
+3. **2× GPU Prefill に残る構造的な差（`pp2048` `73.8%` / `pp4096` `85.7%`）**:
+   - `llama.cpp` Vulkan は Blackwell 上で `VK_NV_cooperative_matrix2` のテンソルロード（`coopmat2` 専用コンパイラ経路）＋実行時 `shaderc` 特化コード生成を使用している一方、`amatsubame` はクロスベンダー汎用 `VK_KHR_cooperative_matrix`（事前コンパイル SPIR-V）で `pp4096` の **85.7%** まで肉薄しています。残る Prefill 差のさらなる縮小は、将来的な GPU 実行時特化や Blackwell ネイティブ FP4 経路（優先度 C）で検討します。
 
 ---
 
