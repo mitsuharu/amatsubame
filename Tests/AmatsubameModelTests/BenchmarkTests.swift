@@ -155,4 +155,58 @@ struct BenchmarkTests {
     }
     #expect(actualTokens == expectedTokens)
   }
+
+  @Test("Per-layer hybrid offload (front resident + back offloaded) produces exact parity on CPU")
+  func testHybridFrontResidentBackOffloadedCPUParity() throws {
+    let fixtureURL = try #require(
+      Bundle.module.url(forResource: "tiny-qwen4", withExtension: nil, subdirectory: "Fixtures")
+    )
+    let configData = try Data(contentsOf: fixtureURL.appendingPathComponent("config.json"))
+    let config = try Qwen4Config.decode(from: configData)
+    let store = try SafetensorsWeightStore(
+      url: fixtureURL.appendingPathComponent("model.safetensors")
+    )
+    let cpu = CPUBackend()
+
+    let gateUpMeta = try #require(
+      store.metadata(for: "model.language_model.layers.0.mlp.experts.gate_up_proj")
+    )
+    let downMeta = try #require(
+      store.metadata(for: "model.language_model.layers.0.mlp.experts.down_proj")
+    )
+    let slabBytes =
+      (gateUpMeta.byteLength / config.numExperts) + (downMeta.byteLength / config.numExperts)
+
+    let policy = try OffloadPolicy(
+      totalVRAMBudgetBytes: UInt64(slabBytes * 16),
+      residentReserveBytes: 0,
+      expertSlabBytes: slabBytes,
+      expertSlabCount: 4,
+      missStrategy: .hybridWarmupCPU
+    )
+    let offloadManager = try OffloadManager(policy: policy, backend: cpu)
+    let context = MoEOffloadContext(offloadManager: offloadManager, cpuFallbackBackend: cpu)
+
+    let hybridModel = try Qwen4Model(
+      config: config,
+      from: store,
+      backend: cpu,
+      moeOffloadContext: context,
+      offloadedMoELayers: Set([2, 3])
+    )
+    #expect(!hybridModel.layers[0].mlp.isOffloaded)
+    #expect(!hybridModel.layers[1].mlp.isOffloaded)
+    #expect(hybridModel.layers[2].mlp.isOffloaded)
+    #expect(hybridModel.layers[3].mlp.isOffloaded)
+
+    let promptTokens = [1, 17, 42, 7, 128, 2, 19, 88]
+    let report = try ModelBenchmark.run(
+      model: hybridModel,
+      config: BenchmarkConfig(promptTokens: promptTokens, decodeTokens: 4, warmupRuns: 0),
+      loadDurationMs: 1.0,
+      offloadManager: offloadManager
+    )
+    #expect(report.generatedTokens == [45, 169, 47, 135])
+    #expect((report.offload?.cacheMisses ?? 0) > 0)
+  }
 }

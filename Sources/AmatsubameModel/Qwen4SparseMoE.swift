@@ -102,6 +102,11 @@ public struct Qwen4SparseMoE: Sendable {
   private let indirect: (gate: ExpertMatrix, up: ExpertMatrix, down: ExpertMatrix)?
   private let offloadedSource: OffloadedExpertSource?
 
+  /// この層の Routed Expert がオフロード（VRAM スラブ＋CPU フォールバック）経路で動作するか。
+  public var isOffloaded: Bool {
+    offloadedSource != nil
+  }
+
   public let sharedGateProj: MatrixWeightView
   public let sharedUpProj: MatrixWeightView
   public let sharedDownProj: MatrixWeightView

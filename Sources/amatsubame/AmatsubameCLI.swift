@@ -96,9 +96,9 @@ struct AmatsubameCLI {
       \(AmatsubameInfo.name) \(AmatsubameInfo.version) (target: \(AmatsubameInfo.targetModel))
       Usage:
         amatsubame inspect <model-dir-or-gguf> [--ple <engram.gguf>] [--tensors]
-        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--image <img.png>] [--mmproj <mmproj.gguf>] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T]
-        amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--json]
-        amatsubame serve [model-dir-or-gguf] [--mmproj <mmproj.gguf>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--open|--window] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K]
+        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--image <img.png>] [--mmproj <mmproj.gguf>] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T]
+        amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--json]
+        amatsubame serve [model-dir-or-gguf] [--mmproj <mmproj.gguf>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--open|--window] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K]
         amatsubame app [model-dir-or-gguf] [--mmproj <mmproj.gguf>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--window|--browser|--no-open] [--window-width W] [--window-height H] [--keep-alive] [--gpus all|<uuid1,uuid2>]
         amatsubame dsh-config [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
         amatsubame harness-config [dsh|codex|opencode|continue|aider|cline] [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
@@ -172,6 +172,8 @@ struct AmatsubameCLI {
     var promptArg: String?
     var backendName = "cpu"
     var offloadSlabs: Int?
+    var vramBudgetMiB: Int?
+    var residentLayers: Int?
     var missStrategyName = "hybrid-warmup"
     var maxTokens = 16
     var temperature: Float = 0.0
@@ -214,6 +216,12 @@ struct AmatsubameCLI {
       case "--offload-slabs":
         idx += 1
         if idx < arguments.count, let v = Int(arguments[idx]) { offloadSlabs = v }
+      case "--vram-budget":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]), v > 0 { vramBudgetMiB = v }
+      case "--resident-layers":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]), v >= 0 { residentLayers = v }
       case "--miss-strategy":
         idx += 1
         if idx < arguments.count { missStrategyName = arguments[idx].lowercased() }
@@ -279,7 +287,10 @@ struct AmatsubameCLI {
       backendName: backendName,
       studioSettings: cliPlacementSettings,
       offloadSlabs: offloadSlabs,
-      missStrategyName: missStrategyName
+      missStrategyName: missStrategyName,
+      kvPrecision: kvPrecision,
+      vramBudgetMiB: vramBudgetMiB,
+      residentLayers: residentLayers
     )
     let config = loaded.config
     let model = loaded.model
@@ -441,6 +452,8 @@ struct AmatsubameCLI {
     var configPath: String?
     var backendName = "auto"
     var offloadSlabs: Int?
+    var vramBudgetMiB: Int?
+    var residentLayers: Int?
     var missStrategyName = "hybrid-warmup"
     var promptTokenCount = 8
     var decodeTokenCount = 8
@@ -475,6 +488,12 @@ struct AmatsubameCLI {
       case "--offload-slabs":
         idx += 1
         if idx < arguments.count, let v = Int(arguments[idx]) { offloadSlabs = v }
+      case "--vram-budget":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]), v > 0 { vramBudgetMiB = v }
+      case "--resident-layers":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]), v >= 0 { residentLayers = v }
       case "--miss-strategy":
         idx += 1
         if idx < arguments.count { missStrategyName = arguments[idx].lowercased() }
@@ -528,7 +547,10 @@ struct AmatsubameCLI {
       backendName: backendName,
       studioSettings: cliPlacementSettings,
       offloadSlabs: offloadSlabs,
-      missStrategyName: missStrategyName
+      missStrategyName: missStrategyName,
+      kvPrecision: kvPrecision,
+      vramBudgetMiB: vramBudgetMiB,
+      residentLayers: residentLayers
     )
     let loadMs = max(0, (BackendProfileCounters.seconds - loadStart) * 1000.0)
 
@@ -594,6 +616,8 @@ struct AmatsubameCLI {
     var backendName = "auto"
     var gpuUUIDs: [String]?
     var offloadSlabs: Int?
+    var vramBudgetMiB: Int?
+    var residentLayers: Int?
     var missStrategyName = "hybrid-warmup"
     var kvPrecision: KVStoragePrecision = .float32
     var kvPageSize = 16
@@ -663,6 +687,12 @@ struct AmatsubameCLI {
           offloadSlabs = v
           hasEngineOverride = true
         }
+      case "--vram-budget":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]), v > 0 { vramBudgetMiB = v }
+      case "--resident-layers":
+        idx += 1
+        if idx < arguments.count, let v = Int(arguments[idx]), v >= 0 { residentLayers = v }
       case "--miss-strategy":
         idx += 1
         if idx < arguments.count {
@@ -726,6 +756,8 @@ struct AmatsubameCLI {
       initialEngineOverrides: initialEngineOverride
     )
 
+    let fixedVRAMBudgetMiB = vramBudgetMiB
+    let fixedResidentLayers = residentLayers
     let backendLoader: ModelSessionManager.ProgressBackendLoader = { req, eng, reportProgress in
       let resolvedKV = KVStoragePrecision(rawValue: eng.kvPrecision.lowercased()) ?? .float32
       let loaded = try loadModelAndConfig(
@@ -736,6 +768,9 @@ struct AmatsubameCLI {
         studioSettings: eng,
         offloadSlabs: eng.offloadSlabs,
         missStrategyName: eng.missStrategy.lowercased(),
+        kvPrecision: resolvedKV,
+        vramBudgetMiB: fixedVRAMBudgetMiB,
+        residentLayers: fixedResidentLayers,
         onProgress: { completed, total, detail in
           let frac = total > 0 ? (Double(completed) / Double(total)) * 0.90 : 0.1
           reportProgress(frac, detail)
@@ -1209,6 +1244,9 @@ struct AmatsubameCLI {
     studioSettings: EngineLoadSettings? = nil,
     offloadSlabs: Int?,
     missStrategyName: String,
+    kvPrecision: KVStoragePrecision = .float32,
+    vramBudgetMiB: Int? = nil,
+    residentLayers: Int? = nil,
     onProgress: (@Sendable (_ completed: Int, _ total: Int, _ detail: String) -> Void)? = nil
   ) throws -> LoadedModel {
     let url = URL(fileURLWithPath: path)
@@ -1240,14 +1278,28 @@ struct AmatsubameCLI {
       ggufStore = nil
     }
 
+    let env = ProcessInfo.processInfo.environment
+    let effectiveBudgetBytes: UInt64? =
+      (vramBudgetMiB ?? env["AMATSUBAME_VRAM_BUDGET_MIB"].flatMap(Int.init))
+      .flatMap { $0 > 0 ? UInt64($0) * 1024 * 1024 : nil }
+    let effectiveResidentLayers: Int? =
+      residentLayers ?? env["AMATSUBAME_RESIDENT_LAYERS"].flatMap(Int.init)
+
     let memoryProfile = Qwen4MemoryProfile.measure(config: config, store: store)
     var placement: GPUPlacement?
     let explicit = studioSettings?.gpuUUIDs
     if studioSettings != nil, backendName != "cpu" {
       let devices = SystemTelemetryCollector.shared.sample(minIntervalSec: 0).gpus
       placement = GPUPlacement(
-        devices: devices, selected: explicit, layerCount: config.numHiddenLayers,
-        memoryProfile: memoryProfile)
+        devices: devices,
+        selected: explicit,
+        layerCount: config.numHiddenLayers,
+        memoryProfile: memoryProfile,
+        kvPrecision: kvPrecision,
+        vramBudgetBytes: effectiveBudgetBytes,
+        explicitResidentLayers: effectiveResidentLayers,
+        explicitOffloadSlabs: offloadSlabs
+      )
       if explicit != nil && placement == nil {
         throw ModelError.invalidSamplingParameter("選択した GPU が見つかりません。エンジン設定を確認してください。")
       }
@@ -1282,6 +1334,9 @@ struct AmatsubameCLI {
 
     var secondary: [Int: any ComputeBackend] = [:]
     var gpuLabels: [String] = []
+    var resolvedSlabCount = offloadSlabs
+    var offloadedMoELayers: Set<Int>?
+
     if let placement {
       for (stageIdx, stage) in placement.stages.enumerated() {
         guard let number = stage.gpu.index else { continue }
@@ -1289,7 +1344,23 @@ struct AmatsubameCLI {
         let weightTag =
           stage.estimatedWeightBytes > 0 ? ", \(formatFixed2(gib)) GiB" : ""
         if stageIdx == 0 {
-          if placement.stages.count > 1 {
+          if stage.usesOffload {
+            let offSet = Set(stage.layers).subtracting(stage.residentMoELayers)
+            offloadedMoELayers = offSet
+            if resolvedSlabCount == nil {
+              resolvedSlabCount = stage.recommendedOffloadSlabs
+            }
+            let slabsShown = resolvedSlabCount ?? stage.recommendedOffloadSlabs
+            if !stage.residentMoELayers.isEmpty {
+              gpuLabels.append(
+                "GPU \(number) (\(stage.residentMoELayers.lowerBound)..<\(stage.residentMoELayers.upperBound) 層常駐 + \(stage.residentMoELayers.upperBound)..<\(stage.layers.upperBound) 層オフロード, \(slabsShown) slabs\(weightTag))"
+              )
+            } else {
+              gpuLabels.append(
+                "GPU \(number) (\(stage.layers.lowerBound)..<\(stage.layers.upperBound) 層オフロード, \(slabsShown) slabs\(weightTag))"
+              )
+            }
+          } else if placement.stages.count > 1 {
             gpuLabels.append(
               "GPU \(number) (\(stage.layers.lowerBound)..<\(stage.layers.upperBound) 層\(weightTag))"
             )
@@ -1305,39 +1376,47 @@ struct AmatsubameCLI {
           )
         }
       }
-    }
-    var resolvedSlabCount = offloadSlabs
-    // 実モデル（例: 20 GB MoE）を 12 GB VRAM GPU で動かす際、--offload-slabs 未指定でも
-    // VRAM 超過を防いで自動的に安全スラブ数を計算する。
-    if resolvedSlabCount == nil, placement?.fullyResident != true,
-      memoryProfile.maxExpertSlabBytes > 0,
-      backend.capabilities.vramBytes > 0,
-      memoryProfile.totalExpertBytes
-        > min(backend.capabilities.vramBytes / 2, placement?.primaryBudget ?? .max)
-    {
-      let reserveForResidentAndKV: UInt64 = 4_500_000_000
-      let availableForSlabs =
-        backend.capabilities.vramBytes > reserveForResidentAndKV
-        ? (backend.capabilities.vramBytes - reserveForResidentAndKV)
-        : (backend.capabilities.vramBytes / 3)
-      // アリーナチャンク確保により maxMemoryAllocationCount (4096) の制約を受けずに VRAM 容量いっぱいまでスラブを配置できる。
-      let maxPossibleSlabs = max(64, (config.numHiddenLayers - secondary.count) * config.numExperts)
-      let autoSlabs = min(
-        maxPossibleSlabs,
-        max(
-          64,
-          Int(
-            min(availableForSlabs, placement?.primaryBudget ?? .max)
-              / UInt64(memoryProfile.maxExpertSlabBytes)))
+    } else if backend.capabilities.vramBytes > 0, memoryProfile.maxExpertSlabBytes > 0 {
+      // CLI 単機実行（`--gpus` 未指定）でも Qwen4MemoryProfile を用いた単 GPU ハイブリッド配置を適用する。
+      // `capabilities.vramBytes` は総 VRAM 値のため、`--vram-budget` 未指定時は OS/WDDM 予約 512 MiB を差し引く。
+      let desktopMargin: UInt64 =
+        backend.capabilities.vramBytes > (2 * 1024 * 1024 * 1024) ? (512 * 1024 * 1024) : 0
+      let rawAvailable = backend.capabilities.vramBytes - desktopMargin
+      let effectiveAvailable =
+        effectiveBudgetBytes.map { min(backend.capabilities.vramBytes, $0) } ?? rawAvailable
+      let hybrid = memoryProfile.planSingleGPUHybrid(
+        availableVRAMBytes: effectiveAvailable,
+        layerRange: 0..<config.numHiddenLayers,
+        includesHead: true,
+        includesTail: true,
+        kvPrecision: kvPrecision,
+        explicitResidentLayers: effectiveResidentLayers,
+        explicitOffloadSlabs: offloadSlabs
       )
-      resolvedSlabCount = autoSlabs
+      if hybrid.usesOffload {
+        offloadedMoELayers = hybrid.offloadedLayerIndices
+        resolvedSlabCount = hybrid.offloadSlabCount
+        let gib = Double(hybrid.estimatedTotalVRAMBytes) / (1024 * 1024 * 1024)
+        if !hybrid.residentLayerRange.isEmpty {
+          gpuLabels.append(
+            "GPU (\(hybrid.residentLayerRange.lowerBound)..<\(hybrid.residentLayerRange.upperBound) 層常駐 + \(hybrid.residentLayerRange.upperBound)..<\(config.numHiddenLayers) 層オフロード, \(hybrid.offloadSlabCount) slabs, \(formatFixed2(gib)) GiB)"
+          )
+        } else {
+          gpuLabels.append(
+            "GPU (0..<\(config.numHiddenLayers) 層オフロード, \(hybrid.offloadSlabCount) slabs, \(formatFixed2(gib)) GiB)"
+          )
+        }
+      }
     }
 
     var offloadManager: OffloadManager?
     var offloadContext: MoEOffloadContext?
-    if let slabCount = resolvedSlabCount, memoryProfile.maxExpertSlabBytes > 0 {
+    let needsOffload =
+      (offloadedMoELayers.map { !$0.isEmpty } ?? false) || (resolvedSlabCount != nil)
+    if needsOffload, memoryProfile.maxExpertSlabBytes > 0 {
+      let slabCount = resolvedSlabCount ?? 0
       let slabBytes = memoryProfile.maxExpertSlabBytes
-      let strategy: ExpertMissStrategy
+      var strategy: ExpertMissStrategy
       switch missStrategyName {
       case "dma": strategy = .dmaToVRAM
       case "hybrid": strategy = .hybridCPUFallback
@@ -1348,10 +1427,13 @@ struct AmatsubameCLI {
           "Unknown --miss-strategy '\(missStrategyName)'. Use dma, hybrid, dma-fallback, or hybrid-warmup."
         )
       }
+      if slabCount == 0 && strategy == .dmaToVRAM {
+        strategy = .hybridCPUFallback
+      }
       let policy = try OffloadPolicy(
-        totalVRAMBudgetBytes: UInt64(slabBytes) * UInt64(max(slabCount, 1)) * 4,
+        totalVRAMBudgetBytes: slabCount > 0 ? UInt64(slabBytes) * UInt64(slabCount) * 4 : 0,
         residentReserveBytes: 0,
-        expertSlabBytes: slabBytes,
+        expertSlabBytes: slabCount > 0 ? slabBytes : 0,
         expertSlabCount: slabCount,
         missStrategy: strategy,
         engramStorageTier: .ram
@@ -1367,6 +1449,7 @@ struct AmatsubameCLI {
       backend: backend,
       layerBackends: secondary,
       moeOffloadContext: offloadContext,
+      offloadedMoELayers: offloadedMoELayers,
       onProgress: onProgress
     )
     return LoadedModel(
