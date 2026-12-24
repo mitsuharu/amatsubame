@@ -2544,4 +2544,126 @@ struct OpenAIServerTests {
     #expect(WebUI.indexHTML.contains("function renderMarkdownInto("))
     #expect(WebUI.indexHTML.contains("編集して再送信"))
   }
+
+  @Test(
+    "Studio developer logs (/api/debug/requests), model profile auto-memory, and image resolution mode"
+  )
+  func testStudioDeveloperLogsModelProfilesAndImageModes() throws {
+    let tmp = FileManager.default.temporaryDirectory
+      .appendingPathComponent("amatsubame-devlogs-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    // 1. OpenAIRouter が /v1/chat/completions と /v1/responses を APIDebugLogStore へ記録し取得/クリアできること
+    let debugLogs = APIDebugLogStore(maxEntries: 50)
+    let router = OpenAIRouter(engine: MockChatEngine(), apiDebugLogs: debugLogs)
+    func invoke(_ req: HTTPRequest) -> (String, Data) {
+      var out = Data()
+      router.handle(request: req) { chunk in
+        out.append(chunk)
+        return true
+      }
+      return splitHTTPResponse(out) ?? ("", Data())
+    }
+
+    let chatBody = Data(
+      #"{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"Hello Inspector"}],"stream":false}"#
+        .utf8
+    )
+    let (cHead, _) = invoke(
+      HTTPRequest(method: "POST", path: "/v1/chat/completions", body: chatBody)
+    )
+    #expect(cHead.contains("200 OK"))
+
+    let respBody = Data(
+      #"{"model":"Qwen4-35B-A3B","input":"Ping Responses API","stream":false}"#.utf8
+    )
+    let (rHead, _) = invoke(
+      HTTPRequest(method: "POST", path: "/v1/responses", body: respBody)
+    )
+    #expect(rHead.contains("200 OK"))
+
+    let (logHead, logBody) = invoke(HTTPRequest(method: "GET", path: "/api/debug/requests"))
+    #expect(logHead.contains("200 OK"))
+    let entries = try JSONDecoder().decode([APIDebugLogEntry].self, from: logBody)
+    #expect(entries.count == 2)
+    #expect(entries[0].endpoint == "/v1/responses")
+    #expect(entries[0].statusCode == 200)
+    #expect(entries[0].requestPreview.contains("Ping Responses API"))
+    #expect(entries[1].endpoint == "/v1/chat/completions")
+    #expect(entries[1].requestPreview.contains("Hello Inspector"))
+
+    let (clrHead, clrBody) = invoke(
+      HTTPRequest(method: "POST", path: "/api/debug/requests/clear")
+    )
+    #expect(clrHead.contains("200 OK"))
+    let afterClear = try JSONDecoder().decode([APIDebugLogEntry].self, from: clrBody)
+    #expect(afterClear.isEmpty)
+
+    // 2. モデルごとの推奨設定自動記憶（ModelProfileSettings）がロード時に自動保存・自動復元されること
+    let modelDir = tmp.appendingPathComponent("Qwen4-Profile-Test", isDirectory: true)
+    try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
+    let mmprojFile = tmp.appendingPathComponent("mmproj-F16.gguf")
+    try Data(repeating: 0, count: 8).write(to: mmprojFile)
+
+    let settingsStore = AppSettingsStore(configURL: tmp.appendingPathComponent("config.json"))
+    var updated = settingsStore.current()
+    updated.imageResizeMode = .high
+    _ = try settingsStore.update(updated)
+    #expect(settingsStore.current().imageResizeMode == .high)
+
+    final class CapturedLoadBox: @unchecked Sendable {
+      let lock = NSLock()
+      var lastKV = ""
+      var lastMMProj: String? = nil
+    }
+    let captured = CapturedLoadBox()
+    let manager = ModelSessionManager(
+      settingsStore: settingsStore,
+      loader: { req, eng in
+        captured.lock.lock()
+        captured.lastKV = eng.kvPrecision
+        captured.lastMMProj = req.mmprojPath
+        captured.lock.unlock()
+        return MockChatEngine()
+      }
+    )
+
+    // 初回ロード: f16 KV + mmproj を明示指定 → modelProfiles へ自動保存される
+    let firstEngine = EngineLoadSettings(backend: "cpu", kvPrecision: "f16")
+    _ = try manager.loadModel(
+      request: ModelLoadRequest(
+        path: modelDir.path,
+        mmprojPath: mmprojFile.path,
+        engine: firstEngine
+      ),
+      asyncLoad: false
+    )
+    let canonicalKey = modelDir.standardizedFileURL.path
+    #expect(settingsStore.current().modelProfiles[canonicalKey]?.engine.kvPrecision == "f16")
+    #expect(settingsStore.current().modelProfiles[canonicalKey]?.mmprojPath == mmprojFile.path)
+
+    // グローバル既定を f32 に変更したうえで engine/mmproj 未指定ロード → モデル別プロファイルから f16 & mmproj が自動復元されること
+    var resetGlobal = settingsStore.current()
+    resetGlobal.engine = EngineLoadSettings(backend: "cpu", kvPrecision: "f32")
+    _ = try settingsStore.update(resetGlobal)
+
+    _ = try manager.loadModel(
+      request: ModelLoadRequest(path: modelDir.path),
+      asyncLoad: false
+    )
+    captured.lock.lock()
+    let restoredKV = captured.lastKV
+    let restoredMM = captured.lastMMProj
+    captured.lock.unlock()
+    #expect(restoredKV == "f16")
+    #expect(restoredMM == mmprojFile.path)
+
+    // 3. Studio HTML に Developer Logs・解像度モード・入力概算バッジが含まれること
+    #expect(WebUI.indexHTML.contains("id=\"devLogsCard\""))
+    #expect(WebUI.indexHTML.contains("id=\"devLogsBody\""))
+    #expect(WebUI.indexHTML.contains("id=\"devLogDetailBox\""))
+    #expect(WebUI.indexHTML.contains("id=\"imageResolutionSelect\""))
+    #expect(WebUI.indexHTML.contains("id=\"draftTokenEstimate\""))
+  }
 }

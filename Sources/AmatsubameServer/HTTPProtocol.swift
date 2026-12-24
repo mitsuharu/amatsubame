@@ -228,6 +228,7 @@ public struct OpenAIRouter: Sendable {
   public let updateManager: AppUpdateManager
   public let sessionStore: ChatSessionStore
   public let responsesStore: ResponsesStore
+  public let apiDebugLogs: APIDebugLogStore
 
   public init(
     engine: any ChatInferenceBackend,
@@ -235,7 +236,8 @@ public struct OpenAIRouter: Sendable {
     telemetryCollector: SystemTelemetryCollector = .shared,
     updateManager: AppUpdateManager = .shared,
     sessionStore: ChatSessionStore = ChatSessionStore(),
-    responsesStore: ResponsesStore = ResponsesStore()
+    responsesStore: ResponsesStore = ResponsesStore(),
+    apiDebugLogs: APIDebugLogStore = APIDebugLogStore()
   ) {
     self.engine = engine
     self.sessionManager = engine as? ModelSessionManager
@@ -244,6 +246,7 @@ public struct OpenAIRouter: Sendable {
     self.updateManager = updateManager
     self.sessionStore = sessionStore
     self.responsesStore = responsesStore
+    self.apiDebugLogs = apiDebugLogs
   }
 
   public init(
@@ -252,7 +255,8 @@ public struct OpenAIRouter: Sendable {
     telemetryCollector: SystemTelemetryCollector = .shared,
     updateManager: AppUpdateManager = .shared,
     sessionStore: ChatSessionStore = ChatSessionStore(),
-    responsesStore: ResponsesStore = ResponsesStore()
+    responsesStore: ResponsesStore = ResponsesStore(),
+    apiDebugLogs: APIDebugLogStore = APIDebugLogStore()
   ) {
     self.engine = sessionManager
     self.sessionManager = sessionManager
@@ -261,6 +265,7 @@ public struct OpenAIRouter: Sendable {
     self.updateManager = updateManager
     self.sessionStore = sessionStore
     self.responsesStore = responsesStore
+    self.apiDebugLogs = apiDebugLogs
   }
 
   // ストリームの場合は writeChunk へ逐次書き出し、非ストリームは一括 HTTPResponse を書き出す。
@@ -337,6 +342,25 @@ public struct OpenAIRouter: Sendable {
       let snapshot = engine.metricsSnapshot()
       _ = writeChunk(
         jsonResponse(statusCode: 200, statusText: "OK", payload: snapshot).serialize()
+      )
+
+    case "/api/debug/requests":
+      guard request.method == "GET" else {
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
+        return
+      }
+      _ = writeChunk(
+        jsonResponse(statusCode: 200, statusText: "OK", payload: apiDebugLogs.list()).serialize()
+      )
+
+    case "/api/debug/requests/clear":
+      guard request.method == "POST" else {
+        _ = writeChunk(methodNotAllowed("Use POST.").serialize())
+        return
+      }
+      apiDebugLogs.clear()
+      _ = writeChunk(
+        jsonResponse(statusCode: 200, statusText: "OK", payload: apiDebugLogs.list()).serialize()
       )
 
     case "/api/monitor":
@@ -1147,6 +1171,35 @@ public struct OpenAIRouter: Sendable {
     let created = Int(Date().timeIntervalSince1970)
     let modelName = chatReq.model ?? engine.modelId
     let streaming = chatReq.stream ?? false
+    let startedAt = ProcessInfo.processInfo.systemUptime
+    let imageCount = chatReq.messages.reduce(0) { $0 + $1.imageURLs.count }
+    let toolDefCount = chatReq.tools?.count ?? 0
+    let reqPreview = APIDebugLogEntry.previewFromMessages(chatReq.messages)
+
+    func recordChatLog(statusCode: Int, summary: GenerationSummary?, error: String? = nil) {
+      let elapsedMs = max(0, (ProcessInfo.processInfo.systemUptime - startedAt) * 1000.0)
+      apiDebugLogs.record(
+        APIDebugLogEntry(
+          endpoint: "/v1/chat/completions",
+          stream: streaming,
+          statusCode: statusCode,
+          model: modelName,
+          messageCount: chatReq.messages.count,
+          imageCount: imageCount,
+          toolDefCount: toolDefCount,
+          toolCallCount: summary?.toolCalls.count ?? 0,
+          toolCallNames: summary?.toolCalls.map(\.function.name) ?? [],
+          promptTokens: summary?.promptTokens ?? 0,
+          cachedTokens: summary?.cachedPromptTokens ?? 0,
+          completionTokens: summary?.completionTokens ?? 0,
+          durationMs: elapsedMs,
+          finishReason: summary?.finishReason ?? (error != nil ? "error" : ""),
+          requestPreview: reqPreview,
+          responsePreview: summary?.fullContent ?? "",
+          errorMessage: error
+        )
+      )
+    }
 
     if streaming {
       guard writeChunk(SSEFormatter.responseHeader) else { return }
@@ -1200,9 +1253,11 @@ public struct OpenAIRouter: Sendable {
           }
           _ = writeChunk(SSEFormatter.doneFrame)
         }
+        recordChatLog(statusCode: 200, summary: summary)
       } catch {
         // SSE ヘッダ送信後のエラーはストリーム終端として安全に閉じる。
         _ = writeChunk(SSEFormatter.doneFrame)
+        recordChatLog(statusCode: 500, summary: nil, error: "\(error)")
       }
       return
     }
@@ -1231,6 +1286,7 @@ public struct OpenAIRouter: Sendable {
         )
       )
       _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: resp).serialize())
+      recordChatLog(statusCode: 200, summary: summary)
     } catch let err as ModelSessionError {
       _ = writeChunk(
         errorResponse(
@@ -1239,6 +1295,7 @@ public struct OpenAIRouter: Sendable {
           message: "\(err)"
         ).serialize()
       )
+      recordChatLog(statusCode: 503, summary: nil, error: "\(err)")
     } catch {
       _ = writeChunk(
         errorResponse(
@@ -1247,6 +1304,7 @@ public struct OpenAIRouter: Sendable {
           message: "\(error)"
         ).serialize()
       )
+      recordChatLog(statusCode: 400, summary: nil, error: "\(error)")
     }
   }
 
@@ -1379,6 +1437,35 @@ public struct OpenAIRouter: Sendable {
     let echoedToolChoice = respReq.toolChoice ?? .string("auto")
     let echoedMetadata = respReq.metadata ?? [:]
     let parallelToolCalls = respReq.parallelToolCalls ?? true
+    let respStartedAt = ProcessInfo.processInfo.systemUptime
+    let respImageCount = chatReq.messages.reduce(0) { $0 + $1.imageURLs.count }
+    let respToolDefCount = chatReq.tools?.count ?? 0
+    let respReqPreview = APIDebugLogEntry.previewFromMessages(chatReq.messages)
+
+    func recordResponsesLog(statusCode: Int, summary: GenerationSummary?, error: String? = nil) {
+      let elapsedMs = max(0, (ProcessInfo.processInfo.systemUptime - respStartedAt) * 1000.0)
+      apiDebugLogs.record(
+        APIDebugLogEntry(
+          endpoint: "/v1/responses",
+          stream: streaming,
+          statusCode: statusCode,
+          model: modelName,
+          messageCount: chatReq.messages.count,
+          imageCount: respImageCount,
+          toolDefCount: respToolDefCount,
+          toolCallCount: summary?.toolCalls.count ?? 0,
+          toolCallNames: summary?.toolCalls.map(\.function.name) ?? [],
+          promptTokens: summary?.promptTokens ?? 0,
+          cachedTokens: summary?.cachedPromptTokens ?? 0,
+          completionTokens: summary?.completionTokens ?? 0,
+          durationMs: elapsedMs,
+          finishReason: summary?.finishReason ?? (error != nil ? "error" : ""),
+          requestPreview: respReqPreview,
+          responsePreview: summary?.fullContent ?? "",
+          errorMessage: error
+        )
+      )
+    }
 
     func makeResponseObject(
       status: String,
@@ -1837,6 +1924,7 @@ public struct OpenAIRouter: Sendable {
             )
           )
         }
+        recordResponsesLog(statusCode: 200, summary: summary)
       } catch {
         let failedResp = makeResponseObject(
           status: "failed",
@@ -1852,6 +1940,7 @@ public struct OpenAIRouter: Sendable {
             response: failedResp
           )
         )
+        recordResponsesLog(statusCode: 500, summary: nil, error: "\(error)")
       }
       return
     }
@@ -1878,6 +1967,7 @@ public struct OpenAIRouter: Sendable {
       )
       storeIfEnabled(resp, summary: summary)
       _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: resp).serialize())
+      recordResponsesLog(statusCode: 200, summary: summary)
     } catch let err as ModelSessionError {
       _ = writeChunk(
         errorResponse(
@@ -1886,6 +1976,7 @@ public struct OpenAIRouter: Sendable {
           message: "\(err)"
         ).serialize()
       )
+      recordResponsesLog(statusCode: 503, summary: nil, error: "\(err)")
     } catch {
       _ = writeChunk(
         errorResponse(
@@ -1894,6 +1985,7 @@ public struct OpenAIRouter: Sendable {
           message: "\(error)"
         ).serialize()
       )
+      recordResponsesLog(statusCode: 400, summary: nil, error: "\(error)")
     }
   }
 

@@ -900,6 +900,48 @@ public enum WebUI {
         }
         .context-meter-fill.warn { background: var(--warn); }
         .context-meter-fill.danger { background: var(--danger); }
+        .context-meter-right {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        .image-res-select {
+          background: var(--bg);
+          color: var(--text);
+          border: 1px solid var(--border);
+          border-radius: 6px;
+          padding: 2px 6px;
+          font-family: var(--mono);
+          font-size: 11px;
+          cursor: pointer;
+        }
+        .dev-log-row { cursor: pointer; }
+        .dev-log-row:hover { background: var(--surface-2); }
+        .dev-log-row.selected { background: var(--accent-soft); }
+        .dev-log-detail {
+          margin-top: 12px;
+          padding: 12px 14px;
+          background: var(--bg);
+          border: 1px solid var(--border);
+          border-radius: 8px;
+          font-family: var(--mono);
+          font-size: 12px;
+          display: none;
+        }
+        .dev-log-detail.show { display: block; }
+        .dev-log-detail pre {
+          margin: 6px 0 10px;
+          padding: 8px 10px;
+          background: var(--surface);
+          border: 1px solid var(--border);
+          border-radius: 6px;
+          white-space: pre-wrap;
+          word-break: break-word;
+          color: var(--code-text);
+          max-height: 180px;
+          overflow-y: auto;
+        }
         .text-attachments-bar {
           display: flex;
           flex-wrap: wrap;
@@ -1663,8 +1705,17 @@ public enum WebUI {
                   <div id="contextMeterFill" class="context-meter-fill"></div>
                 </div>
                 <span id="contextSparseTag" class="tag">Dense (&lt;2,048)</span>
+                <span id="draftTokenEstimate" class="tag">入力概算: ~0 tok</span>
               </div>
-              <span id="contextCacheText">Prompt Cache: 待機中</span>
+              <div class="context-meter-right">
+                <label for="imageResolutionSelect" style="font-size:11px;">画像解像度:</label>
+                <select id="imageResolutionSelect" class="image-res-select" title="画像添付時のリサイズ最大辺（高精細ほど細かい文字を読み取りやすくなります）">
+                  <option value="light">軽量 (512px)</option>
+                  <option value="standard" selected>標準 (1024px)</option>
+                  <option value="high">高精細 (1536px)</option>
+                </select>
+                <span id="contextCacheText">Prompt Cache: 待機中</span>
+              </div>
             </div>
             <div id="imageAttachmentsBar" class="image-attachments-bar" style="display:none;"></div>
             <div id="textAttachmentsBar" class="text-attachments-bar" style="display:none;"></div>
@@ -1816,6 +1867,60 @@ public enum WebUI {
                     <tr><td colspan="9" style="color:var(--muted);">まだ推論リクエストがありません。チャットや外部ハーネスから推論を実行するとここに記録されます。</td></tr>
                   </tbody>
                 </table>
+              </div>
+            </div>
+            <!-- Developer Logs: OpenAI API Request Inspector -->
+            <div class="card" id="devLogsCard">
+              <div class="card-header">
+                <h3>API リクエスト・インスペクタ（Developer Logs）</h3>
+                <div class="item-actions">
+                  <select id="devLogsFilterSelect" style="background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:7px; padding:4px 8px; font-size:12px;">
+                    <option value="all" selected>すべて</option>
+                    <option value="chat">/v1/chat/completions</option>
+                    <option value="responses">/v1/responses</option>
+                    <option value="tools">tool_calls あり</option>
+                    <option value="errors">エラーのみ</option>
+                  </select>
+                  <button id="devLogsRefreshBtn" class="sm" type="button">更新</button>
+                  <button id="devLogsClearBtn" class="sm danger" type="button">ログクリア</button>
+                </div>
+              </div>
+              <p class="card-desc">
+                Codex CLI・<code>dsh</code>・OpenCode・Cline・Studio から受信した直近 50 件の API リクエストを記録します。行をクリックすると入力/出力プレビューとツール呼び出し詳細を確認できます。
+              </p>
+              <div style="overflow-x:auto;">
+                <table class="req-table">
+                  <thead>
+                    <tr>
+                      <th>時刻</th>
+                      <th>API</th>
+                      <th>Status</th>
+                      <th>モデル</th>
+                      <th>In / Cache / Out</th>
+                      <th>画像 / Tools</th>
+                      <th>所要時間</th>
+                      <th>終了理由</th>
+                    </tr>
+                  </thead>
+                  <tbody id="devLogsBody">
+                    <tr><td colspan="8" style="color:var(--muted);">まだ API リクエストログがありません。</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div id="devLogDetailBox" class="dev-log-detail">
+                <div class="card-header" style="margin-bottom:8px;">
+                  <strong id="devLogDetailTitle">リクエスト詳細</strong>
+                  <button id="devLogCopyJsonBtn" class="sm" type="button">JSON コピー</button>
+                </div>
+                <div id="devLogDetailMeta" style="color:var(--muted); margin-bottom:6px;"></div>
+                <div>Request Preview:</div>
+                <pre id="devLogDetailReq"></pre>
+                <div>Response Preview:</div>
+                <pre id="devLogDetailResp"></pre>
+                <div id="devLogDetailErrWrap" style="display:none; color:var(--danger);">
+                  <div>Error:</div>
+                  <pre id="devLogDetailErr"></pre>
+                </div>
               </div>
             </div>
           </div>
@@ -2360,6 +2465,7 @@ public enum WebUI {
                 showToast("モデル読み込み完了: " + st.loaded_model_id);
                 refreshLocalModels();
                 refreshDshConfig();
+                refreshSettings().then(() => applyRememberedModelProfile(st.loaded_model_path));
               } else if (prevStatus === "loading" && st.status === "error") {
                 showBanner("error", "モデル読み込みに失敗しました: " + (st.last_error || ""));
               }
@@ -2548,6 +2654,12 @@ public enum WebUI {
             const visionTag = m.has_vision
               ? `<span class="tag ok" title="${escapeHTML(m.mmproj_path || "mmproj 検出済み")}">Vision 対応</span>`
               : "";
+            const hasSavedProfile = Boolean(
+              currentSettings && currentSettings.model_profiles && currentSettings.model_profiles[m.path]
+            );
+            const profileTag = hasSavedProfile
+              ? `<span class="tag" title="このモデルで前回使用した GPU / KV / mmproj / プリセット設定を自動復元します">設定記憶済み</span>`
+              : "";
             const loadedTag = m.is_loaded ? `<span class="tag ok">読み込み済み</span>` : "";
             item.innerHTML = `
               <div class="model-meta">
@@ -2556,6 +2668,7 @@ public enum WebUI {
                   ${quantTag}
                   ${archTag}
                   ${visionTag}
+                  ${profileTag}
                   <span class="tag">${escapeHTML(m.format.toUpperCase())} · ${m.file_count} file · ${fmtSize(m.total_bytes)}</span>
                   ${loadedTag}
                 </div>
@@ -3044,6 +3157,9 @@ public enum WebUI {
             if (s.send_shortcut) {
               applySendShortcut(s.send_shortcut, false);
             }
+            if (s.image_resize_mode && el("imageResolutionSelect")) {
+              el("imageResolutionSelect").value = s.image_resize_mode;
+            }
 
             if (s.engine) {
               el("engBackend").value = s.engine.backend || "auto";
@@ -3234,6 +3350,7 @@ public enum WebUI {
             if (found) {
               applySamplingValues(found.sampling, true);
               renderSamplingPresets(val);
+              rememberActiveModelPreset(val);
               showToast(`プリセット「${found.name}」を適用しました`);
             }
           } else {
@@ -3241,10 +3358,47 @@ public enum WebUI {
             if (found) {
               applySamplingValues(found.sampling, !found.keepSystemPrompt);
               renderSamplingPresets(val);
+              rememberActiveModelPreset(val);
               showToast(`プリセット「${found.name}」を適用しました`);
             }
           }
         });
+
+        function rememberActiveModelPreset(presetId) {
+          if (!currentSession || !currentSession.loaded_model_path || !currentSettings) return;
+          const key = currentSession.loaded_model_path;
+          currentSettings.model_profiles = currentSettings.model_profiles || {};
+          const existing = currentSettings.model_profiles[key] || {
+            engine: collectSettingsFromForm().engine,
+            mmproj_path: null,
+          };
+          currentSettings.model_profiles[key] = {
+            ...existing,
+            sampling_preset_id: presetId,
+            updated_at: Math.floor(Date.now() / 1000),
+          };
+          saveSettings(false);
+        }
+
+        function applyRememberedModelProfile(modelPath) {
+          if (!modelPath || !currentSettings || !currentSettings.model_profiles) return;
+          const prof = currentSettings.model_profiles[modelPath];
+          if (!prof || !prof.sampling_preset_id) return;
+          const pid = prof.sampling_preset_id;
+          if (pid.startsWith("builtin:")) {
+            const b = BUILTIN_SAMPLING_PRESETS.find((p) => p.id === pid);
+            if (b) {
+              applySamplingValues(b.sampling, !b.keepSystemPrompt);
+              renderSamplingPresets(pid);
+            }
+          } else if (pid.startsWith("user:")) {
+            const u = userSamplingPresets.find((p) => "user:" + p.id === pid);
+            if (u) {
+              applySamplingValues(u.sampling, true);
+              renderSamplingPresets(pid);
+            }
+          }
+        }
 
         ["systemPrompt", "reasoningEffort", "maxTokens", "temperature", "topP", "topK", "minP"].forEach((id) => {
           const node = el(id);
@@ -3330,9 +3484,11 @@ public enum WebUI {
             },
             sampling: readSamplingFromForm(),
             sampling_presets: userSamplingPresets,
+            model_profiles: (currentSettings && currentSettings.model_profiles) || {},
             last_loaded_model_path: currentSession ? currentSession.loaded_model_path : null,
             update_channel: (el("updateChannelSelect") && el("updateChannelSelect").value) || (currentSettings && currentSettings.update_channel) || "stable",
             send_shortcut: sendShortcutMode,
+            image_resize_mode: (el("imageResolutionSelect") && el("imageResolutionSelect").value) || "standard",
           };
         }
 
@@ -3509,10 +3665,17 @@ public enum WebUI {
             total += estimateTokensRough(m.content || "") + 6;
             if (Array.isArray(m.images)) total += m.images.length * 256;
           }
-          total += estimateTokensRough(el("prompt") ? el("prompt").value : "");
-          total += pendingImages.length * 256;
+          let draftTokens = estimateTokensRough(el("prompt") ? el("prompt").value : "");
+          const resMode = (el("imageResolutionSelect") && el("imageResolutionSelect").value) || "standard";
+          const perImgTok = resMode === "light" ? 128 : resMode === "high" ? 576 : 256;
+          draftTokens += pendingImages.length * perImgTok;
           for (const f of pendingTextFiles) {
-            total += estimateTokensRough(f.content || "") + 16;
+            draftTokens += estimateTokensRough(f.content || "") + 16;
+          }
+          total += draftTokens;
+          const draftEl = el("draftTokenEstimate");
+          if (draftEl) {
+            draftEl.textContent = `入力概算: ~${draftTokens.toLocaleString()} tok`;
           }
           const pct = Math.min(100, (total / budget) * 100);
           textEl.textContent = `コンテキスト: ~${total.toLocaleString()} / ${budget.toLocaleString()} tok (${pct.toFixed(1)}%)`;
@@ -3830,7 +3993,8 @@ public enum WebUI {
               const img = new Image();
               img.onerror = () => reject(new Error("非対応の画像形式です"));
               img.onload = () => {
-                const maxEdge = 1024;
+                const mode = (el("imageResolutionSelect") && el("imageResolutionSelect").value) || "standard";
+                const maxEdge = mode === "light" ? 512 : mode === "high" ? 1536 : 1024;
                 let w = img.naturalWidth || img.width;
                 let h = img.naturalHeight || img.height;
                 if (w > maxEdge || h > maxEdge) {
@@ -4601,6 +4765,14 @@ public enum WebUI {
         }
         el("prompt").addEventListener("input", updateContextMeter);
         el("systemPrompt").addEventListener("input", updateContextMeter);
+        if (el("imageResolutionSelect")) {
+          el("imageResolutionSelect").addEventListener("change", () => {
+            updateContextMeter();
+            if (currentSettings) saveSettings(false);
+            const label = el("imageResolutionSelect").selectedOptions[0]?.textContent || "";
+            showToast("画像リサイズ解像度を変更しました: " + label);
+          });
+        }
         el("prompt").addEventListener("paste", (e) => {
           const items = e.clipboardData && e.clipboardData.items;
           if (!items) return;
@@ -5227,9 +5399,115 @@ public enum WebUI {
         el("jumpEngineSettingsBtn").addEventListener("click", () => switchTab("settings"));
         el("jumpModelsFromAboutBtn").addEventListener("click", () => switchTab("models"));
 
+        let devLogsCache = [];
+        let selectedDevLogId = null;
+
+        function renderDevLogsTable() {
+          const tbody = el("devLogsBody");
+          if (!tbody) return;
+          const mode = el("devLogsFilterSelect") ? el("devLogsFilterSelect").value : "all";
+          const filtered = devLogsCache.filter((entry) => {
+            if (mode === "chat") return entry.endpoint === "/v1/chat/completions";
+            if (mode === "responses") return entry.endpoint === "/v1/responses";
+            if (mode === "tools") return (entry.tool_call_count || 0) > 0;
+            if (mode === "errors") return entry.status_code >= 400 || Boolean(entry.error_message);
+            return true;
+          });
+          if (!filtered.length) {
+            tbody.innerHTML = `<tr><td colspan="8" style="color:var(--muted);">該当する API リクエストログはありません。</td></tr>`;
+            return;
+          }
+          tbody.innerHTML = "";
+          for (const entry of filtered) {
+            const tr = document.createElement("tr");
+            tr.className = "dev-log-row" + (entry.id === selectedDevLogId ? " selected" : "");
+            const d = new Date((entry.timestamp || 0) * 1000);
+            const tStr = d.toLocaleTimeString("ja-JP", { hour12: false });
+            const epShort = entry.endpoint === "/v1/responses" ? "responses" : "chat";
+            const streamBadge = entry.stream ? "SSE" : "JSON";
+            const statusClass = entry.status_code >= 400 ? "color:var(--danger);font-weight:700;" : "color:var(--ok);font-weight:700;";
+            const toolsText = `${entry.image_count || 0} img / ${entry.tool_call_count || 0} call`;
+            tr.innerHTML = `
+              <td>${escapeHTML(tStr)}</td>
+              <td>${escapeHTML(epShort)} <span class="tag">${streamBadge}</span></td>
+              <td style="${statusClass}">${entry.status_code}</td>
+              <td>${escapeHTML(entry.model || "-")}</td>
+              <td>${entry.prompt_tokens} / ${entry.cached_tokens} / ${entry.completion_tokens}</td>
+              <td>${escapeHTML(toolsText)}</td>
+              <td>${(entry.duration_ms || 0).toFixed(0)} ms</td>
+              <td>${escapeHTML(entry.finish_reason || "-")}</td>
+            `;
+            tr.addEventListener("click", () => {
+              selectedDevLogId = entry.id;
+              renderDevLogsTable();
+              showDevLogDetail(entry);
+            });
+            tbody.appendChild(tr);
+          }
+        }
+
+        function showDevLogDetail(entry) {
+          const box = el("devLogDetailBox");
+          if (!box || !entry) return;
+          box.classList.add("show");
+          el("devLogDetailTitle").textContent = `${entry.endpoint} (${entry.status_code} · ${entry.id})`;
+          const toolNames = Array.isArray(entry.tool_call_names) && entry.tool_call_names.length
+            ? ` · tools: ${entry.tool_call_names.join(", ")}`
+            : "";
+          el("devLogDetailMeta").textContent =
+            `model=${entry.model} · messages=${entry.message_count} · images=${entry.image_count} · prompt=${entry.prompt_tokens} (cached ${entry.cached_tokens}) · completion=${entry.completion_tokens} · ${(entry.duration_ms || 0).toFixed(1)} ms${toolNames}`;
+          el("devLogDetailReq").textContent = entry.request_preview || "(empty)";
+          el("devLogDetailResp").textContent = entry.response_preview || "(empty)";
+          if (entry.error_message) {
+            el("devLogDetailErrWrap").style.display = "block";
+            el("devLogDetailErr").textContent = entry.error_message;
+          } else {
+            el("devLogDetailErrWrap").style.display = "none";
+          }
+        }
+
+        async function refreshDevLogs() {
+          try {
+            const res = await fetch("/api/debug/requests", { cache: "no-store" });
+            if (!res.ok) return;
+            devLogsCache = await res.json();
+            renderDevLogsTable();
+          } catch (_) {}
+        }
+
+        if (el("devLogsFilterSelect")) {
+          el("devLogsFilterSelect").addEventListener("change", renderDevLogsTable);
+        }
+        if (el("devLogsRefreshBtn")) {
+          el("devLogsRefreshBtn").addEventListener("click", refreshDevLogs);
+        }
+        if (el("devLogsClearBtn")) {
+          el("devLogsClearBtn").addEventListener("click", async () => {
+            try {
+              const res = await fetch("/api/debug/requests/clear", { method: "POST" });
+              if (res.ok) {
+                devLogsCache = [];
+                selectedDevLogId = null;
+                renderDevLogsTable();
+                if (el("devLogDetailBox")) el("devLogDetailBox").classList.remove("show");
+                showToast("API リクエストログをクリアしました");
+              }
+            } catch (_) {}
+          });
+        }
+        if (el("devLogCopyJsonBtn")) {
+          el("devLogCopyJsonBtn").addEventListener("click", () => {
+            const target = devLogsCache.find((e) => e.id === selectedDevLogId);
+            if (target) copyText(JSON.stringify(target, null, 2), "API ログ JSON");
+          });
+        }
+
         async function refreshMonitor() {
           try {
-            const res = await fetch("/api/monitor", { cache: "no-store" });
+            const [res] = await Promise.all([
+              fetch("/api/monitor", { cache: "no-store" }),
+              refreshDevLogs(),
+            ]);
             if (!res.ok) return;
             lastMonitorData = await res.json();
             renderMonitorDashboard(lastMonitorData);
