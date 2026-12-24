@@ -244,8 +244,9 @@ Ubuntu + RTX 4070 12 GB（PR #84 実測）および Windows 1× RTX 5060 Ti 16 G
    - **Apple Silicon NEON / Accelerate（`CAmatsubameSIMD` ARM64 経路）**: CPU フォールバックや小規模演算の NEON SIMD 最適化。
    - **ネイティブ配布体験**: macOS `.app` バンドル（添付済みの `amatsubame-macOS-1024.png` / `AppIcon.icns` 適用）、メニューバー常駐または独立ウィンドウ起動、Homebrew Formula / `.dmg` 配布、macOS 向けシステム監視（メモリ・GPU テレメトリ）。
 2. **他モデルアーキテクチャ対応（例: `deepseek41` / DeepSeek v4.1 Flash、Qwen3 等）**: `AmatsubameModel` にモデルグラフ抽象化を導入し、`ModelManager` で自動切替できるように拡張。
-3. **ネイティブ FP4 経路（RTX 5000 Blackwell 等）**: `Capability` 判定による次世代量子化カーネル自動切替。
-4. **公式パッケージ・ストア配布（中期〜長期・希望含む）**:
+3. **低量子化（Q1〜Q3 系）および追加 GGUF 量子化型対応**: 16〜32 GB RAM / 8 GB VRAM 級の省メモリ環境（Mac 32 GB や小型 GPU 等）向けに、`Q2_K` / `Q3_K` / `IQ1_*` / `IQ2_*` / `IQ3_*`（および必要に応じ `Q8_K` 等）の GGML デクォンタイズ・CPU / GPU カーネルを追加対応。
+4. **ネイティブ FP4 経路（RTX 5000 Blackwell 等）**: `Capability` 判定による次世代量子化カーネル自動切替。
+5. **公式パッケージ・ストア配布（中期〜長期・希望含む）**:
    - **Ubuntu `.deb` パッケージ / APT リポジトリ（PPA）配布**: `dpkg` / `apt install amatsubame` でシステム標準のパッケージ管理・依存解決・デスクトップランチャー登録・更新を完結できるようにする。
    - **Windows 公式ストア / `winget` 配布（将来希望）**: まず `winget` 公式マニフェスト登録（`winget install amatsubame`）を検討し、コード署名・MSIX パッケージング体制が整った段階で **Microsoft Store** 公開も視野に入れる。
    - **macOS 公式ストア / Homebrew Cask 配布（将来希望）**: `MetalBackend` と `.app` バンドル・公証済み `.dmg` が整った段階で Homebrew Cask 配布を行い、将来的に **Mac App Store** 公開（サンドボックス制約下での `NSOpenPanel` / Security-Scoped Bookmarks 設計を含む）も検討する。
