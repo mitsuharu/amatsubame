@@ -230,6 +230,8 @@ Ubuntu + RTX 4070 12 GB（PR #84 実測）および Windows 1× RTX 5060 Ti 16 G
 
 ### X-2. さらなる推論高速化アイデア（将来検討）
 
+- **12 GB 単 GPU 向け長文 Prefill の動的 GPU ストリーミング MoE 経路**: Ubuntu RTX 4070 12 GB で唯一 `llama.cpp b13656` と差が残っている長文 Prefill（`pp2048`: `310.7` vs `636.6 tok/s`）をさらに縮めるため、大バッチ Prefill（例: `seq >= 128`）に限りオフロード層のコールド Expert 重みを一時ステージング経由で GPU へストリーミングし、CoopMat 32×64×32 で一括実行する動的切替経路（Decode・短文は従来通り前方常駐＋AVX2 バッチ CPU フォールバックを維持）。
+- **AMD / Intel GPU（Wave64 等）向け Vulkan Subgroup 最適化・実機検証**: X-1 の非 NVIDIA GPU 列挙と合わせ、AMD RDNA（`subgroupSize == 64`）や Intel Xe 環境での Subgroup 還元・Split-K FlashDecoding・CoopMat 経路のチューニングとベンチマーク検証。
 - **GPU 間 P2P 直接転送（Vulkan External Memory）**: 連続層分割後の Decode で GPU 間を跨ぐデータは 1 トークンあたり 32 KB × 1 回のみ（ホスト Pinned 経由でも 10 µs 未満）であり、Windows GeForce WDDM 上での複雑性に対して効果が小さいため保留。
 - **Tensor Parallelism（層内分割）**: 1 層あたり AllReduce 2 回（計 80 同期/tok）が PCIe + Windows WDDM で逆効果になりやすいため、大規模バッチ向けとして後回し。
 - **Prompt Caching 発展（マルチセッション Radix Tree + ディスク永続化）**: 複数エージェント並列接続時に複数セッションのプレフィックスを同時に保持し、サーバー再起動後もシステムプロンプトキャッシュを即時復元する拡張。
