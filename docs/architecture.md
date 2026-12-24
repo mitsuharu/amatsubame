@@ -128,34 +128,63 @@ amatsubame/
 │   └── dependabot.yml              # GitHub Actions 等の月次更新
 ├── docs/
 │   ├── setup.md                    # 必要パッケージ・環境構築ガイド
-│   ├── architecture.md             # 本書（アーキテクチャ設計）
+│   ├── architecture.md             # 本書（アーキテクチャ設計・利用言語・依存構成）
+│   ├── performance.md              # 実機ベンチマーク履歴・llama.cpp 比較・標準計測手順
 │   ├── roadmap.md                  # PR 分割ロードマップ
-│   └── learn/                      # PR と同期した学習教材（01〜）
+│   ├── release.md                  # リリース手順（バージョン一元管理・プリビルド配布）
+│   └── learn/                      # PR と同期した学習教材（00〜）
 ├── Shaders/
-│   ├── glsl/                       # GLSL Compute Shader ソース（.comp）
-│   ├── spv/                        # ビルド済み SPIR-V（またはビルドスクリプト生成）
+│   ├── glsl/                       # GLSL Compute Shader ソース（.comp / .glsl）
+│   ├── spv/                        # ビルド済み SPIR-V（.spv）
 │   └── compile.sh                  # glslc による SPIR-V コンパイル & spirv-val 検証
 ├── Sources/
-│   ├── AmatsubameCore/             # TensorShape, DType, QuantFormat, Qwen4Config, Error
-│   ├── AmatsubameWeights/          # WeightStore, SafetensorsReader (mmap), PackFormat, (Optional GGUFImporter)
+│   ├── CAmatsubameSIMD/            # x86_64 AVX2 + FMA CPU 量子化 GEMM カーネル（C 1 ファイル）
+│   ├── AmatsubameCore/             # TensorShape, DType, QuantFormat, Qwen4Config, FastCPUQuantGEMM, Error
+│   ├── AmatsubameWeights/          # WeightStore, Safetensors / GGUF (mmap), MmapPrefetchWarmup
 │   ├── AmatsubameTokenizer/        # BPE (tiktoken / tokenizer.json), Qwen4ChatEncoder
 │   ├── AmatsubameBackend/          # ComputeBackend プロトコル, DeviceCapabilities, OffloadManager, ExpertLRUCache
-│   ├── AmatsubameCPU/              # 参照実装 CPUBackend（FP32 / BF16 / FP16 / Q4 / FP8）
+│   ├── AmatsubameCPU/              # 参照実装 CPUBackend（FP32 / BF16 / FP16 / 量子化 / AVX2）
 │   ├── CVulkan/                    # systemLibrary（Linux/Windows 向け Vulkan C バインディング）
 │   ├── AmatsubameVulkan/           # VulkanBackend（Device, Allocator, PipelineCache, Capability Dispatcher）
-│   ├── AmatsubameModel/            # Qwen4Model（HC, GatedDeltaNet, SparseAttn+Indexer, MoE, PLE, MTP）, Cache, Sampler
-│   ├── AmatsubameServer/           # OpenAI API 互換 HTTP サーバー（/v1/chat/completions SSE, /v1/models）
-│   └── amatsubame/                 # CLI エントリポイント（inspect / run / serve / bench / pack）
+│   ├── AmatsubameModel/            # Qwen4Model（HC, GatedDeltaNet, SparseAttn+Indexer, MoE, PLE, MTP, Vision）, Cache, Sampler
+│   ├── AmatsubameServer/           # OpenAI / Responses API 互換 HTTP サーバー, Studio WebUI, DesktopWindowLauncher
+│   └── amatsubame/                 # CLI エントリポイント（inspect / run / serve / app / bench / update / uninstall）
 ├── Tests/
-│   ├── AmatsubameCoreTests/        # Tier 1: Config, Tensor, Quant 単体テスト
-│   ├── AmatsubameWeightsTests/     # Tier 1: Safetensors / mmap 境界値テスト
+│   ├── AmatsubameCoreTests/        # Tier 1: Config, Tensor, Quant, AVX2 GEMM 単体テスト
+│   ├── AmatsubameWeightsTests/     # Tier 1: Safetensors / GGUF / mmap 先読み境界値テスト
 │   ├── AmatsubameTokenizerTests/   # Tier 1: BPE / Chat template テスト
-│   ├── AmatsubameModelTests/       # Tier 1 & Tier 2: Tiny Qwen4 E2E + Golden Parity
-│   ├── AmatsubameVulkanTests/      # Tier 3: Lavapipe / RTX 4070 シェーダー・演算一致テスト
-│   └── AmatsubameServerTests/      # Tier 1: OpenAI API / SSE ストリーミングテスト
+│   ├── AmatsubameModelTests/       # Tier 1 & Tier 2: Tiny Qwen4 E2E + Golden Parity + Vision テスト
+│   ├── AmatsubameVulkanTests/      # Tier 3: Lavapipe / 実機 GPU シェーダー・演算一致テスト
+│   └── AmatsubameServerTests/      # Tier 1: OpenAI / Responses API・Studio・マルチ GPU 配置テスト
 └── Tools/
-    └── reference/                  # Python (uv) PyTorch リファレンス & Tiny モデル / Golden 生成スクリプト
+    └── reference/                  # Python (PyTorch) リファレンス & Tiny モデル / Golden 生成スクリプト（テスト生成専用・実行時不使用）
 ```
+
+### 4.1 実装言語と依存ライブラリ構成（外部依存ゼロ方針）
+
+`amatsubame` は **推論コアから HTTP サーバー・画像デコーダ・Web UI まで外部サードパーティ製パッケージ依存ゼロ**（`Package.swift` の外部 SwiftPM 依存 0 個、`llama.cpp`・PyTorch・SwiftNIO・zlib・libpng・npm 等を一切使わない）で構成し、GPU 計算や CPU SIMD など Swift だけでは表現できない低レイヤーのみ最小限の他言語を併用しています。
+
+#### 利用言語と役割
+
+| 言語 | 主な配置場所 | 用途・採用理由 |
+| --- | --- | --- |
+| **Swift 6.x** | `Sources/`・`Tests/` | **本体すべて**。Qwen4 モデルグラフ（HC / GatedDeltaNet / Sparse Attention / MoE / Engram / MTP / Vision Encoder）、量子化・オフロード・マルチ GPU 層配分、Prompt Caching、純 Swift 画像デコーダ（PNG/JPEG/BMP/PPM・zlib 展開含む）、BPE トークナイザ、GGUF/Safetensors ローダー、HTTP / OpenAI / Responses API サーバー、CLI |
+| **GLSL（→ SPIR-V）** | `Shaders/glsl/` → `Shaders/spv/` | **Vulkan Compute シェーダー**。RMSNorm、GatedDeltaNet、GQA / Sparse Attention、CoopMat / `dp4a` 量子化 GEMM・MoE 融合カーネルを GLSL で記述し、事前コンパイル済み SPIR-V（`.spv`）として同梱 |
+| **C（+ ヘッダ）** | `Sources/CAmatsubameSIMD/`・`Sources/CVulkan/` | ① `amatsubame_simd.c`: Swift から直接呼び出せない **x86_64 AVX2 + FMA イントリンシック**（オフロード時の CPU バッチ MoE GEMM および `Q8_K` 量子化）<br>② `CVulkan/shim.h`: システムの Vulkan C API（`<vulkan/vulkan.h>`）を Swift から呼ぶための薄い橋渡し |
+| **HTML / CSS / バニラ JS** | `Sources/AmatsubameServer/WebUI.swift` | **Studio Web アプリ UI**（チャット・オフライン Markdown 描画・Canvas PNG 書き出し・モニター・モデル管理）。フレームワークや CDN を使わず単一バイナリへ埋め込み |
+| **Bash / PowerShell** | `Scripts/`・`Shaders/compile.sh` | インストーラ、自己更新、プリビルド配布アーカイブ生成、シェーダーコンパイル（推論実行時には不使用） |
+| **Python（PyTorch）** | `Tools/reference/` | **Tier 2 数値一致テスト（Golden Parity）のフィクスチャ生成専用**。推論実行時・通常ビルド時には一切使用しない |
+
+#### 依存ライブラリ（OS 標準＋システム API のみ）
+
+- **外部パッケージ（SwiftPM / npm / 外部 C・C++ ライブラリ）**: **0 個**
+- **GPU ランタイム**: システムの **Vulkan ローダー**（Linux: `libvulkan`、Windows: `vulkan-1.lib` / `vulkan-1.dll`）。シェーダー再コンパイル時のみ `glslc` / `spirv-tools` を使用。
+- **OS 標準フレームワーク / C ランタイム**:
+  - 共通: Swift 標準ライブラリ、`Foundation`、`Dispatch`（Linux は `FoundationNetworking`）
+  - Linux: `Glibc`（`mmap` / `madvise` / POSIX ソケット / `dlopen`）。`amatsubame app` のネイティブウィンドウは環境にあれば実行時 `dlopen` で `libwebkit2gtk` を利用（ビルド時ヘッダ依存ゼロ）
+  - Windows: `WinSDK` / `ucrt`（`MapViewOfFile` / `PrefetchVirtualMemory` / Winsock2 等）。`amatsubame app` は Edge / Chrome `--app=` モードを起動
+  - macOS: `Darwin`、`AppKit` + `WebKit`（`WKWebView` による `amatsubame app` ネイティブウィンドウ）
+- **実行時の補助外部コマンド（任意）**: `nvidia-smi`（GPU VRAM・温度・電力監視と UUID 取得）、`git`（ソースビルド版の `amatsubame update` 時）
 
 ---
 
