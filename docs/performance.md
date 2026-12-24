@@ -22,15 +22,15 @@
 
 | 指標 | `amatsubame` Vulkan (`696858b`) *(avg / peak)* | `llama.cpp b13559` Vulkan (`NV_coopmat2v`) | `amatsubame` / `llama.cpp` Vulkan 比 | *(参考)* `llama.cpp b13171` CUDA |
 | --- | ---: | ---: | ---: | ---: |
-| Prefill `pp64` (`f16` KV) | **434.40 / 443.37 tok/s** *(フルブースト PR #97: **507.2–550.3 tok/s**)* | **551.17 ± 195.67 tok/s** | **92.0–99.8%（フルブースト時ほぼ同等）** | 1,215.88 *(f32)* |
+| Prefill `pp64` (`f16` KV) | **434.40 / 443.37 tok/s** *(フルブースト PR #97: **507.2–550.3 tok/s** / PR #98: `482.4–493.0`)* | **551.17 ± 195.67 tok/s** | **88–100%（フルブースト時ほぼ同等）** | 1,215.88 *(f32)* |
 | Prefill `pp64` (`f32` KV) | **427.56 / 429.27 tok/s** (`149.1–150.3 ms`) | **726.68 ± 36.52 tok/s** | 58.8% | 1,215.88 |
-| Prefill `pp256` (`f16` KV) | **831.91 tok/s** *(フルブースト PR #97: **1,011.2 tok/s**、`253.2 ms`)* | **1,344.59 ± 91.44 tok/s** | 75.2% *(フルブースト)* | — |
-| Prefill `pp2048` (`f16` KV) | **1,300.86 tok/s** *(フルブースト PR #97: **1,325–1,340 tok/s**)* | **1,719.44 ± 87.77 tok/s** | 77.9% *(フルブースト)* | — |
-| Prefill `pp4096` (`f16` KV) | **1,336.83 tok/s** *(フルブースト PR #97: **1,521.1 avg / 1,533.1 peak tok/s**、`2,671 ms`)* | **1,702.42 ± 25.44 tok/s** | **89.3–90.1%（フルブースト PR #96 比 +8.8%）** | — |
-| Decode `tg64` (`f16` KV) | **69.19 / 70.57 tok/s** *(フルブースト PR #97: **82.10 tok/s**、`12.18 ms/tok`)* | **66.73 ± 7.93 tok/s** (`d=64`: **71.05 ± 2.16**) | **115.6–123.0%（フルブーストで大幅超過）** *(注 B)* | 94.39 *(f32)* |
+| Prefill `pp256` (`f16` KV) | **831.91 tok/s** *(フルブースト PR #98: **1,205.9–1,206.8 tok/s**、`212.1 ms`)* | **1,344.59 ± 91.44 tok/s** | **89.8%（PR #97 比 +19.3%）** | — |
+| Prefill `pp2048` (`f16` KV) | **1,300.86 tok/s** *(フルブースト PR #98: **1,707.7 tok/s**、`1,199.3 ms`)* | **1,719.44 ± 87.77 tok/s** | **99.3%（ほぼ同等・PR #97 比 +28.4%）** | — |
+| Prefill `pp4096` (`f16` KV) | **1,336.83 tok/s** *(フルブースト PR #98: **1,745.7–1,766.5 tok/s**、`2,318.8 ms`)* | **1,702.42 ± 25.44 tok/s** | **103.8%（超過・PR #97 比 +16.1%）** | — |
+| Decode `tg64` (`f16` KV) | **69.19 / 70.57 tok/s** *(フルブースト PR #98: **82.12–82.24 tok/s**、`12.16 ms/tok`)* | **66.73 ± 7.93 tok/s** (`d=64`: **71.05 ± 2.16**) | **115.8–123.2%（フルブーストで大幅超過）** *(注 B)* | 94.39 *(f32)* |
 | Decode `tg64` (`f32` KV) | **59.61 / 60.33 tok/s** (`16.58–16.98 ms/tok`) | **69.03 ± 6.20 tok/s** | **86.4%** (peak **87.4%**) | 94.39 |
-| 長文 Decode `tg16 @ d2048` (`f16` KV) | **57.83 tok/s** *(フルブースト PR #97: **70.5–71.8 tok/s**、`13.93 ms/tok`)* | 47.97 ± 25.44 tok/s | **1.47–1.50× 高速（低ばらつき）** | — |
-| 長文 Decode `tg32 @ d4096` (`f16` KV) | **48.75 tok/s** *(フルブースト PR #97: **57.5–60.1 tok/s**、`16.6–17.4 ms/tok`)* | **65.43 ± 2.92 tok/s** | 87.9–91.9% *(フルブースト)* | — |
+| 長文 Decode `tg16 @ d2048` (`f16` KV) | **57.83 tok/s** *(フルブースト PR #97: **71.8 tok/s** / PR #98: `65.94 tok/s`※16 tok 中の KV リサイズ含む)* | 47.97 ± 25.44 tok/s | **1.37–1.50× 高速（低ばらつき）** | — |
+| 長文 Decode `tg32 @ d4096` (`f16` KV) | **48.75 tok/s** *(フルブースト PR #98: **75.86–76.45 tok/s**、`13.08 ms/tok`)* | **65.43 ± 2.92 tok/s** | **116.8%（大幅超過・PR #97 比 +27.2%）** | — |
 | Decode `tg64`（MTP `draft=3`, `f16` KV） | 47.80 tok/s *(受諾 37.1%・合成入力時)* *(注 A)* | — *(MTP 無し `66.73–71.05`)* | *(高受諾系列では `87.85 tok/s`)* | — |
 | モデルロード時間（2× GPU 22 GiB） | **4.17–4.27 s** *(PR #95: Win32 `MapViewOfFile`＋並列ストリーミング転送、旧 `43.4–54.7 s` から **最大 13× 高速化**)* | 数秒台 *(並列 mmap→VRAM 転送)* | **同等到達（13× 短縮）** | — |
 
@@ -168,6 +168,7 @@
 | **PR #95（Phase 9-1）** | 2026-12-24 | *(推論経路不変)* | *(推論経路不変)* | **モデルロード `54.72 s → 4.65–6.32 s`（最大 11.7×）**・ヒープ RAM **-32 GiB** | 2× GPU 並列ストリーミング DMA | Win32 真の `MapViewOfFile`（`Data.mappedIfSafe` 32 GiB 全量ヒープコピー解消）・64 MiB 永続ダブルバッファリング転送・マルチ GPU 並列層ロード | [56-win32-mmap-and-parallel-vram-upload.md](learn/56-win32-mmap-and-parallel-vram-upload.md) |
 | **PR #96（Phase 9-2）** | 2026-12-24 | 441.48 tok/s (`145.0 ms`) *(フルブースト: `487.7`)* | `256`: **831.91** *(FB: `1,019.3`)* / `2048`: **1,300.86** *(FB: `1,376.4`)* / **`4096`: 1,336.83** *(FB: `1,409.6`)* | **69.19–70.57 tok/s** *(FB: `81.9 tok/s`)* | 2 waits (1+1) | FP32 / Q8_0 32×32 CoopMat（占有率ゲート付き）・1-Warp `rmsnorm_warp`・vec4 `rmsnorm`/`hc_stream_inject_rmsnorm`/`elementwise`・3 KiB `moe_group_tiles_32`（256 vs 512 実測検証） | [57-vulkan-prefill-coopmat32-and-vec4-kernels.md](learn/57-vulkan-prefill-coopmat32-and-vec4-kernels.md) |
 | **PR #97（Phase 9-3）** | 2026-12-24 | **507.2–550.3 tok/s** *(フルブースト、PR #96 `487.7` 比 +4〜13%)* | `256`: 1,011.2 / `2048`: 1,325–1,340 / **`4096`: 1,521.1 avg (peak 1,533.1、PR #96 `1,409.6` 比 +7.9〜8.8%)** | **82.10 tok/s** (`12.18 ms/tok`) / `d2048`: **71.78** / `d4096`: **57.5–60.1** | 2 waits (1+1)・Sync/GPU-AV 0 エラー | GQA 8-Head 共有 SMEM タイリング Prefill Attention（`TILE_KV=16`・`uvec4` 128-bit・ローカルメモリスピルゼロ：`gqa_attention_sparse` `426.9 → 168.5 ms` **2.53×**・`gqa_attention` `170.7 → ~60 ms` **~2.8×**）＋真の 128-bit `vec4[]` SSBO 化（RMSNorm・HC Inject・Elementwise）＋Blackwell CoopMat2 / `BN=128` 実測検証 | [58-gqa8-shared-smem-attention-and-vec4-ssbo.md](learn/58-gqa8-shared-smem-attention-and-vec4-ssbo.md) |
+| **PR #98（Phase 9-4）** | 2026-12-24 | 482.4–493.0 tok/s *(フルブースト)* | **`256`: 1,206.8 (+19.3%) / `2048`: 1,707.7 (+28.4%) / `4096`: 1,745.7–1,766.5 tok/s (+16.1%、`2,318.8 ms`)** | **`tg64`: 82.12–82.24 tok/s (`12.16 ms/tok`) / `d4096`: 75.86–76.45 tok/s (`13.08 ms/tok`, +27.2%)** | 2 waits (1+1)・Sync Validation 0 エラー・Decode `rawFree=0` | `indexer_score_groups_vec4`（128-bit 1-warp/group）・Subgroup `indexer_select_groups`（45→15 バリア）・GQA-8 共有 SMEM Split-K（Dense/Sparse）・永続スクラッチ再利用・マルチ GPU 非同期チャンク Prefill ハンドオフ・3 層バッファプール（`.state` 除外＋Tiny/Medium/Large 分離）＆再利用バッファ `COMPUTE->TRANSFER` バリア修正 | [59-vulkan-sparse-decode-gqa8-splitk-and-async-prefill.md](learn/59-vulkan-sparse-decode-gqa8-splitk-and-async-prefill.md) |
 
 ### 2.2 Series A: RTX 4070 12 GB 単機ハイブリッド最適化（PR #25〜#30）
 

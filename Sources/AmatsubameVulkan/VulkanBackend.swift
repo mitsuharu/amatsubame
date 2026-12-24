@@ -62,6 +62,10 @@ import Foundation
     public func clearPendingDeferredUpload() {
       device.clearPendingDeferredUpload()
     }
+
+    public func submitDeferredStageNonBlocking() throws {
+      try device.submitDeferredBatchNonBlocking()
+    }
   }
   import CVulkan
 
@@ -74,6 +78,82 @@ import Foundation
     public var capabilities: DeviceCapabilities { device.capabilities }
 
     let pipelines: VulkanPipelineCache
+
+    // 長コンテキスト Decode / Prefill 毎トークンの一時バッファ確保・解放チャーン（40 回/tok）を
+    // 排除するための永続再利用スクラッチスロット。
+    private let scratchLock = NSLock()
+    private var sparseScoresScratch: (buffer: DeviceBuffer, capacity: Int)?
+    private var sparseSelectedScratch: (buffer: DeviceBuffer, capacity: Int)?
+    private var splitKPartialOutScratch: (buffer: DeviceBuffer, capacity: Int)?
+    private var splitKPartialLSEScratch: (buffer: DeviceBuffer, capacity: Int)?
+
+    deinit {
+      scratchLock.lock()
+      let bufs = [
+        sparseScoresScratch?.buffer,
+        sparseSelectedScratch?.buffer,
+        splitKPartialOutScratch?.buffer,
+        splitKPartialLSEScratch?.buffer,
+      ]
+      sparseScoresScratch = nil
+      sparseSelectedScratch = nil
+      splitKPartialOutScratch = nil
+      splitKPartialLSEScratch = nil
+      scratchLock.unlock()
+      for b in bufs.compactMap({ $0 }) {
+        device.releaseBuffer(b)
+      }
+    }
+
+    private enum PersistentScratchKind {
+      case sparseScores
+      case sparseSelected
+      case splitKPartialOut
+      case splitKPartialLSE
+    }
+
+    private func persistentScratchBuffer(
+      _ kind: PersistentScratchKind,
+      minBytes: Int
+    ) throws -> DeviceBuffer {
+      let needed = max(minBytes, 256)
+      scratchLock.lock()
+      let current: (buffer: DeviceBuffer, capacity: Int)?
+      switch kind {
+      case .sparseScores: current = sparseScoresScratch
+      case .sparseSelected: current = sparseSelectedScratch
+      case .splitKPartialOut: current = splitKPartialOutScratch
+      case .splitKPartialLSE: current = splitKPartialLSEScratch
+      }
+      if let current, current.capacity >= needed {
+        scratchLock.unlock()
+        return current.buffer
+      }
+      scratchLock.unlock()
+
+      let newBuf = try device.allocateBuffer(bytes: needed, usage: .storage)
+      scratchLock.lock()
+      let old: DeviceBuffer?
+      switch kind {
+      case .sparseScores:
+        old = sparseScoresScratch?.buffer
+        sparseScoresScratch = (newBuf, needed)
+      case .sparseSelected:
+        old = sparseSelectedScratch?.buffer
+        sparseSelectedScratch = (newBuf, needed)
+      case .splitKPartialOut:
+        old = splitKPartialOutScratch?.buffer
+        splitKPartialOutScratch = (newBuf, needed)
+      case .splitKPartialLSE:
+        old = splitKPartialLSEScratch?.buffer
+        splitKPartialLSEScratch = (newBuf, needed)
+      }
+      scratchLock.unlock()
+      if let old {
+        device.releaseBuffer(old)
+      }
+      return newBuf
+    }
 
     public init(
       device: VulkanDevice,
@@ -1563,17 +1643,26 @@ import Foundation
         headDim <= 256, headDim.isMultiple(of: 2),
         k.byteOffset.isMultiple(of: 4), v.byteOffset.isMultiple(of: 4)
       {
-        let numSplits = min(32, max(4, validKeyCount / 128))
-        let partialOutBuf = try device.allocateBuffer(
-          bytes: numQHeads * numSplits * headDim * 4,
-          usage: .storage
+        let useGQA8SplitK =
+          kvIsF16
+          && headDim == 256
+          && numKVHeads > 0
+          && numQHeads == numKVHeads * 8
+          && q.byteOffset.isMultiple(of: 16)
+          && k.byteOffset.isMultiple(of: 16)
+          && v.byteOffset.isMultiple(of: 16)
+        let numSplits =
+          useGQA8SplitK
+          ? min(32, max(8, validKeyCount / 64))
+          : min(32, max(4, validKeyCount / 128))
+        let partialOutBuf = try persistentScratchBuffer(
+          .splitKPartialOut,
+          minBytes: numQHeads * numSplits * headDim * 4
         )
-        defer { device.releaseBuffer(partialOutBuf) }
-        let partialLSEBuf = try device.allocateBuffer(
-          bytes: numQHeads * numSplits * 2 * 4,
-          usage: .storage
+        let partialLSEBuf = try persistentScratchBuffer(
+          .splitKPartialLSE,
+          minBytes: numQHeads * numSplits * 2 * 4
         )
-        defer { device.releaseBuffer(partialLSEBuf) }
         struct SplitKStage1PC {
           let totalKVLen: UInt32
           let validKeyCount: UInt32
@@ -1594,7 +1683,7 @@ import Foundation
           let numSplits: UInt32
         }
         let stage1Pipe = try pipelines.pipeline(
-          named: "gqa_attention_splitk_stage1",
+          named: useGQA8SplitK ? "gqa_attention_splitk_gqa8_stage1" : "gqa_attention_splitk_stage1",
           bindingCount: 5,
           pushConstantSize: MemoryLayout<SplitKStage1PC>.size
         )
@@ -1621,7 +1710,7 @@ import Foundation
             kvIsF16: kvIsF16 ? 1 : 0,
             numSplits: UInt32(numSplits)
           ),
-          groupCountX: UInt32(numQHeads),
+          groupCountX: UInt32(useGQA8SplitK ? numKVHeads : numQHeads),
           groupCountY: UInt32(numSplits),
           writeBindingMask: (1 << 3) | (1 << 4)
         )
@@ -1793,11 +1882,11 @@ import Foundation
       }
 
       // 1a. GPU 上で全因果完了グループの Lightning Indexer スコアを並列算出する。
-      let scoresBuf = try device.allocateBuffer(
-        bytes: seqLen * maxCompleteGroups * 4,
-        usage: .storage
+      //     永続スクラッチバッファを再利用し、毎トークン 10 層分の確保・解放チャーンをゼロにする。
+      let scoresBuf = try persistentScratchBuffer(
+        .sparseScores,
+        minBytes: seqLen * maxCompleteGroups * 4
       )
-      defer { device.releaseBuffer(scoresBuf) }
 
       struct ScorePC {
         let seqLen: UInt32
@@ -1811,8 +1900,15 @@ import Foundation
         let qOffset: UInt32
         let kOffset: UInt32
       }
+      let useVec4Score =
+        device.capabilities.subgroupSize == 32
+        && idxHeadDim == 128
+        && idxNumKVHeads == 1
+        && idxNumHeads <= 8
+        && indexerQ.byteOffset.isMultiple(of: 16)
+        && indexerGroupK.byteOffset.isMultiple(of: 16)
       let scorePipe = try pipelines.pipeline(
-        named: "indexer_score_groups",
+        named: useVec4Score ? "indexer_score_groups_vec4" : "indexer_score_groups",
         bindingCount: 3,
         pushConstantSize: MemoryLayout<ScorePC>.size
       )
@@ -1833,17 +1929,17 @@ import Foundation
           qOffset: UInt32(indexerQ.byteOffset / 4),
           kOffset: UInt32(indexerGroupK.byteOffset / 4)
         ),
-        groupCountX: UInt32((maxCompleteGroups + 127) / 128),
+        groupCountX: UInt32(
+          useVec4Score ? (maxCompleteGroups + 3) / 4 : (maxCompleteGroups + 127) / 128),
         groupCountY: UInt32(seqLen),
         writeBindingMask: (1 << 2)
       )
 
       // 1b. 4 パス IEEE-754 Radix Top-K + Bitonic Sort で上位 groupBudget グループを昇順抽出する。
-      let selectedGroupsBuf = try device.allocateBuffer(
-        bytes: seqLen * groupBudget * 4,
-        usage: .storage
+      let selectedGroupsBuf = try persistentScratchBuffer(
+        .sparseSelected,
+        minBytes: seqLen * groupBudget * 4
       )
-      defer { device.releaseBuffer(selectedGroupsBuf) }
 
       struct SelectPC {
         let seqLen: UInt32
@@ -1888,17 +1984,26 @@ import Foundation
         headDim <= 256, headDim.isMultiple(of: 2),
         k.byteOffset.isMultiple(of: 4), v.byteOffset.isMultiple(of: 4)
       {
-        let numSplits = min(32, max(4, totalSelected / 128))
-        let partialOutBuf = try device.allocateBuffer(
-          bytes: numQHeads * numSplits * headDim * 4,
-          usage: .storage
+        let useGQA8SparseSplitK =
+          kvIsF16
+          && headDim == 256
+          && numKVHeads > 0
+          && numQHeads == numKVHeads * 8
+          && q.byteOffset.isMultiple(of: 16)
+          && k.byteOffset.isMultiple(of: 16)
+          && v.byteOffset.isMultiple(of: 16)
+        let numSplits =
+          useGQA8SparseSplitK
+          ? min(32, max(8, totalSelected / 64))
+          : min(32, max(4, totalSelected / 128))
+        let partialOutBuf = try persistentScratchBuffer(
+          .splitKPartialOut,
+          minBytes: numQHeads * numSplits * headDim * 4
         )
-        defer { device.releaseBuffer(partialOutBuf) }
-        let partialLSEBuf = try device.allocateBuffer(
-          bytes: numQHeads * numSplits * 2 * 4,
-          usage: .storage
+        let partialLSEBuf = try persistentScratchBuffer(
+          .splitKPartialLSE,
+          minBytes: numQHeads * numSplits * 2 * 4
         )
-        defer { device.releaseBuffer(partialLSEBuf) }
         struct SparseSplitKStage1PC {
           let totalKVLen: UInt32
           let validTokens: UInt32
@@ -1921,7 +2026,9 @@ import Foundation
           let numSplits: UInt32
         }
         let stage1Pipe = try pipelines.pipeline(
-          named: "gqa_attention_sparse_splitk_stage1",
+          named: useGQA8SparseSplitK
+            ? "gqa_attention_sparse_splitk_gqa8_stage1"
+            : "gqa_attention_sparse_splitk_stage1",
           bindingCount: 6,
           pushConstantSize: MemoryLayout<SparseSplitKStage1PC>.size
         )
@@ -1950,7 +2057,7 @@ import Foundation
             compressRatio: UInt32(compressRatio),
             groupBudget: UInt32(groupBudget)
           ),
-          groupCountX: UInt32(numQHeads),
+          groupCountX: UInt32(useGQA8SparseSplitK ? numKVHeads : numQHeads),
           groupCountY: UInt32(numSplits),
           writeBindingMask: (1 << 4) | (1 << 5)
         )

@@ -164,10 +164,20 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       }
     }
     private var freeBufferPool: [Int: PooledBufferBucket] = [:]
-    private var pooledByteCount: Int = 0
+    private var tinyPooledByteCount: Int = 0
+    private var mediumPooledByteCount: Int = 0
+    private var largePooledByteCount: Int = 0
+    private let tinyPoolThresholdBytes: Int = 256 * 1024
+    private let mediumPoolThresholdBytes: Int = 1 * 1024 * 1024
     private let maxPoolableBufferBytes: Int = 64 * 1024 * 1024
-    // 16 GB VRAM GPU で WDDM システム RAM 追い出しを起こさないよう、待機プール総量を 64 MiB に抑える。
-    private let maxTotalPoolBytes: Int = 64 * 1024 * 1024
+    // 16 GB VRAM GPU で WDDM システム RAM 追い出しや vkAllocateMemory 枯渇を起こさないよう
+    // サイズ帯別に 3 層で上限枠を分離する。
+    // - Tiny (<= 256 KiB): Decode 時の全高頻度スクラッチ（計 < 4 MiB）を Prefill の 512 KiB〜16 MiB バッファから完全隔離。
+    // - Medium (512 KiB〜1 MiB): pp64/pp128 中間バッファおよび lm_head 出力用。
+    // - Large (2 MiB〜64 MiB): 256 トークン複スロット Prefill 用。
+    private let maxTinyPoolBytes: Int = 12 * 1024 * 1024
+    private let maxMediumPoolBytes: Int = 24 * 1024 * 1024
+    private let maxLargePoolBytes: Int = 96 * 1024 * 1024
 
     // コマンドバッファのバッチ記録状態（queueLock 保護下）。
     private var batchActive: Bool = false
@@ -483,7 +493,9 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         bucket.head < bucket.items.count ? Array(bucket.items[bucket.head...]) : []
       }
       freeBufferPool.removeAll()
-      pooledByteCount = 0
+      tinyPooledByteCount = 0
+      mediumPooledByteCount = 0
+      largePooledByteCount = 0
       bufferLock.unlock()
 
       for alloc in remaining {
@@ -525,7 +537,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     }
 
     private func isPoolable(usage: BufferUsage, allocatedBytes: Int) -> Bool {
-      !usage.contains(.staging) && !usage.contains(.weights)
+      // .state（KV キャッシュ・Indexer K・GDN 再帰状態）は倍増リサイズ時に旧サイズを再利用しない。
+      // プールへ入れると 4〜8 MiB の旧 KV バッファが 64 MiB 上限を占有し、Decode 時の
+      // 極小 .storage スクラッチが毎回 vkAllocateMemory / vkFreeMemory へ陥るため除外する。
+      !usage.contains(.staging) && !usage.contains(.weights) && !usage.contains(.state)
         && allocatedBytes <= maxPoolableBufferBytes
     }
 
@@ -537,8 +552,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       // 常にバッファ境界内へ収めるため 4 バイト境界に切り上げて確保する。
       let minAllocBytes = (max(bytes, 4) + 3) & ~3
       let wantStaging = usage.contains(.staging)
-      let usePool =
-        !wantStaging && !usage.contains(.weights) && minAllocBytes <= maxPoolableBufferBytes
+      let usePool = isPoolable(usage: usage, allocatedBytes: minAllocBytes)
       let allocBytes = usePool ? Self.nextPowerOfTwo(minAllocBytes) : minAllocBytes
 
       if usePool {
@@ -546,7 +560,13 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         // FIFO 順で最も古く解放されたバッファを O(1) で優先再利用することで、
         // 直前のディスパッチが参照中のバッファでの不要な WAR/WAW パイプラインバリアを回避する。
         if let reused = freeBufferPool[allocBytes]?.popFirst() {
-          pooledByteCount -= reused.allocatedByteCount
+          if reused.allocatedByteCount <= tinyPoolThresholdBytes {
+            tinyPooledByteCount -= reused.allocatedByteCount
+          } else if reused.allocatedByteCount <= mediumPoolThresholdBytes {
+            mediumPooledByteCount -= reused.allocatedByteCount
+          } else {
+            largePooledByteCount -= reused.allocatedByteCount
+          }
           let id = nextBufferId
           nextBufferId &+= 1
           allocations[id] = BufferAllocation(
@@ -618,25 +638,48 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       )
     }
 
-    private func recycleOrDestroyAllocation(_ alloc: BufferAllocation) {
-      if isPoolable(usage: alloc.usage, allocatedBytes: alloc.allocatedByteCount) {
-        bufferLock.lock()
-        if pooledByteCount + alloc.allocatedByteCount <= maxTotalPoolBytes {
-          let pooled = PooledRawBuffer(
-            buffer: alloc.buffer,
-            memory: alloc.memory,
-            allocatedByteCount: alloc.allocatedByteCount,
-            isHostVisible: alloc.isHostVisible
-          )
-          freeBufferPool[alloc.allocatedByteCount, default: PooledBufferBucket()].append(pooled)
-          pooledByteCount += alloc.allocatedByteCount
-          bufferLock.unlock()
-          return
-        }
-        bufferLock.unlock()
+    // bufferLock を保持した状態で呼び出す。
+    // 極小（<= 256 KiB）・中（<= 1 MiB）・大（> 1 MiB）で上限枠を分離しているため、
+    // O(1) で判定でき、Prefill バッファが Decode スクラッチを追い出して vkAllocateMemory へ陥る現象を防ぐ。
+    private func tryPoolBufferLocked(_ alloc: BufferAllocation) -> Bool {
+      guard isPoolable(usage: alloc.usage, allocatedBytes: alloc.allocatedByteCount) else {
+        return false
       }
-      vkDestroyBuffer(device, alloc.buffer, nil)
-      vkFreeMemory(device, alloc.memory, nil)
+      if alloc.allocatedByteCount <= tinyPoolThresholdBytes {
+        guard tinyPooledByteCount + alloc.allocatedByteCount <= maxTinyPoolBytes else {
+          return false
+        }
+        tinyPooledByteCount += alloc.allocatedByteCount
+      } else if alloc.allocatedByteCount <= mediumPoolThresholdBytes {
+        guard mediumPooledByteCount + alloc.allocatedByteCount <= maxMediumPoolBytes else {
+          return false
+        }
+        mediumPooledByteCount += alloc.allocatedByteCount
+      } else {
+        guard largePooledByteCount + alloc.allocatedByteCount <= maxLargePoolBytes else {
+          return false
+        }
+        largePooledByteCount += alloc.allocatedByteCount
+      }
+      let pooled = PooledRawBuffer(
+        buffer: alloc.buffer,
+        memory: alloc.memory,
+        allocatedByteCount: alloc.allocatedByteCount,
+        isHostVisible: alloc.isHostVisible
+      )
+      freeBufferPool[alloc.allocatedByteCount, default: PooledBufferBucket()].append(pooled)
+      return true
+    }
+
+    // queueLock 保持下（waitSlotLocked）から呼び出す。
+    private func recycleOrDestroyAllocation(_ alloc: BufferAllocation) {
+      bufferLock.lock()
+      let pooled = tryPoolBufferLocked(alloc)
+      bufferLock.unlock()
+      if !pooled {
+        vkDestroyBuffer(device, alloc.buffer, nil)
+        vkFreeMemory(device, alloc.memory, nil)
+      }
     }
 
     public func releaseBuffer(_ buffer: DeviceBuffer) {
@@ -657,18 +700,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         // 同一コマンドバッファ内でのみ使われた .storage スクラッチは、次回利用時に
         // dirtyReadBuffers / dirtyWriteBuffers による WAR/WAW バリアが自動挿入されるため
         // 即座にプールへ返却し、20 層バッチ実行時のピーク VRAM 膨張を防ぐ。
-        if alloc.usage == .storage, !usedByOtherInFlight,
-          isPoolable(usage: alloc.usage, allocatedBytes: alloc.allocatedByteCount),
-          pooledByteCount + alloc.allocatedByteCount <= maxTotalPoolBytes
-        {
-          let pooled = PooledRawBuffer(
-            buffer: alloc.buffer,
-            memory: alloc.memory,
-            allocatedByteCount: alloc.allocatedByteCount,
-            isHostVisible: alloc.isHostVisible
-          )
-          freeBufferPool[alloc.allocatedByteCount, default: PooledBufferBucket()].append(pooled)
-          pooledByteCount += alloc.allocatedByteCount
+        if alloc.usage == .storage, !usedByOtherInFlight, tryPoolBufferLocked(alloc) {
           bufferLock.unlock()
           queueLock.unlock()
           return
@@ -686,25 +718,13 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         slotPendingReleases[activeBatchSlot].append(alloc)
         queueLock.unlock()
       } else {
-        if isPoolable(usage: alloc.usage, allocatedBytes: alloc.allocatedByteCount),
-          pooledByteCount + alloc.allocatedByteCount <= maxTotalPoolBytes
-        {
-          let pooled = PooledRawBuffer(
-            buffer: alloc.buffer,
-            memory: alloc.memory,
-            allocatedByteCount: alloc.allocatedByteCount,
-            isHostVisible: alloc.isHostVisible
-          )
-          freeBufferPool[alloc.allocatedByteCount, default: PooledBufferBucket()].append(pooled)
-          pooledByteCount += alloc.allocatedByteCount
-          bufferLock.unlock()
-          queueLock.unlock()
-          return
-        }
+        let pooled = tryPoolBufferLocked(alloc)
         bufferLock.unlock()
         queueLock.unlock()
-        vkDestroyBuffer(device, alloc.buffer, nil)
-        vkFreeMemory(device, alloc.memory, nil)
+        if !pooled {
+          vkDestroyBuffer(device, alloc.buffer, nil)
+          vkFreeMemory(device, alloc.memory, nil)
+        }
       }
     }
 
@@ -866,7 +886,11 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
             .copyMemory(
               from: UnsafeRawBufferPointer(start: srcBase.advanced(by: copied), count: chunkBytes)
             )
-          if dirtyWriteBuffers.contains(dstKey) || dirtyReadBuffers.contains(dstKey) {
+          // 同一バッチ内で直前バリア以前に Compute が参照・書込した再利用バッファへ
+          // Copy Engine（vkCmdCopyBuffer）が先行書込する競合を防ぐため slotTouchedBuffers も確認する。
+          if dirtyWriteBuffers.contains(dstKey) || dirtyReadBuffers.contains(dstKey)
+            || slotTouchedBuffers[activeBatchSlot].contains(dstKey)
+          {
             insertFullPipelineBarrier(cmd: batchCommandBuffer, includeTransfer: true)
             dirtyReadBuffers.removeAll(keepingCapacity: true)
             dirtyWriteBuffers.removeAll(keepingCapacity: true)
@@ -923,8 +947,9 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
           throw VulkanError.invalidDispatch(reason: "Download staging buffer unavailable.")
         }
         try ensureBatchOpenLocked()
-        let srcKey = UInt(bitPattern: alloc.buffer)
-        if dirtyWriteBuffers.contains(srcKey) {
+        // Compute Shader 書き込み後に別 Compute が参照して dirtyWriteBuffers から消えていた場合でも、
+        // Copy Engine 転送（vkCmdCopyBuffer）へのメモリ可視性を確実に保証するためバリアを挿入する。
+        if batchCommandCount > 0 {
           insertFullPipelineBarrier(cmd: batchCommandBuffer, includeTransfer: true)
           dirtyReadBuffers.removeAll(keepingCapacity: true)
           dirtyWriteBuffers.removeAll(keepingCapacity: true)
@@ -969,7 +994,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       }
       try ensureBatchOpenLocked()
       let srcKey = UInt(bitPattern: alloc.buffer)
-      if dirtyWriteBuffers.contains(srcKey) {
+      // Compute -> Transfer(Copy Engine) 間の可視性を取りこぼさないよう常にバリアを挿入する。
+      if batchCommandCount > 0 {
         insertFullPipelineBarrier(cmd: batchCommandBuffer, includeTransfer: true)
         dirtyReadBuffers.removeAll(keepingCapacity: true)
         dirtyWriteBuffers.removeAll(keepingCapacity: true)
@@ -1060,7 +1086,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       queueLock.lock()
       defer { queueLock.unlock() }
       guard pendingPreSubmitHook == nil else { return false }
-      if batchActive || hasAnyInFlight {
+      // アクティブスロットに未投入コマンドがある場合のみ先にフラッシュし、
+      // 反対スロットが飛行中（前チャンク実行中）の場合は完了待ちせず空きスロットへ先行記録して
+      // マルチ GPU チャンク間のパイプライン並列重複を維持する。
+      if batchActive {
         try flushBatchLocked()
       }
       try ensureUploadStagingLocked(minCapacity: max(32 * 1024 * 1024, byteCount * 2))
@@ -1138,9 +1167,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         throw VulkanError.invalidDispatch(reason: "Download staging buffer unavailable.")
       }
       try ensureBatchOpenLocked()
-      let key1 = UInt(bitPattern: alloc1.buffer)
-      let key2 = UInt(bitPattern: alloc2.buffer)
-      if dirtyWriteBuffers.contains(key1) || dirtyWriteBuffers.contains(key2) {
+      if batchCommandCount > 0 {
         insertFullPipelineBarrier(cmd: batchCommandBuffer, includeTransfer: true)
         dirtyReadBuffers.removeAll(keepingCapacity: true)
         dirtyWriteBuffers.removeAll(keepingCapacity: true)
@@ -1525,6 +1552,17 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       // 遅延ステージングアップロード待ちのバッチは全コマンドを 1 バッチへまとめて記録し、
       // 最終フラッシュ直前に前段 GPU から受け取って 1 回の vkQueueSubmit で即投入する。
       guard batchActive, pendingPreSubmitHook == nil else { return }
+      try submitActiveBatchNonBlockingLocked()
+      activeBatchSlot = 1 - activeBatchSlot
+      slotEpochs[activeBatchSlot] &+= 1
+    }
+
+    // 遅延ステージングアップロード付きバッチを、前段 GPU からのコピーを完了させた直後に
+    // 非ブロッキング投入して次スロットへ切り替える（マルチ GPU チャンク Prefill 並列重複用）。
+    public func submitDeferredBatchNonBlocking() throws {
+      queueLock.lock()
+      defer { queueLock.unlock() }
+      guard batchActive else { return }
       try submitActiveBatchNonBlockingLocked()
       activeBatchSlot = 1 - activeBatchSlot
       slotEpochs[activeBatchSlot] &+= 1
