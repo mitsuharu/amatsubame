@@ -18,18 +18,18 @@
 - **`amatsubame` 条件**: 最新 `main`（PR #99 時点）、Release ビルド、診断用環境変数すべて解除、動的 `22/18` 層分割（2 枚時）または VRAM スラブ LRU オフロード（1 枚時、`slabs=5356`）
 - **`llama.cpp` Vulkan 条件**: Unsloth 同梱 `llama.cpp 1.2.0-dev`（build `13559`、`9a9951bdd`、`ggml-vulkan.dll`、`matrix cores: NV_coopmat2v`、`codegen: on (shaderc)`）、AMD iGPU（`Vulkan0`）を除外し 2 枚時は `-dev Vulkan1/Vulkan2 -fitt 1024 -sm layer -fa 1 -r 3`、1 枚時は `-dev Vulkan1 -fitt 1024 -fa 1 -r 3`
 
-#### (A1) 2× RTX 5060 Ti 16 GB — 両 GPU フルブースト統一比較（2026-12-24、`2,835–2,857 MHz` / `14,001 MHz` GDDR7）
+#### (A1) 2× RTX 5060 Ti 16 GB — 両 GPU フルブースト統一比較（2026-12-25、`2,835–2,857 MHz` / `14,001 MHz` GDDR7）
 
-| 指標（`f16` KV） | `amatsubame` Vulkan (PR #99) | `llama.cpp b13559` Vulkan (`NV_coopmat2v`) | `amatsubame` / `llama.cpp` Vulkan 比 | *(参考)* `llama.cpp b13171` CUDA |
-| --- | ---: | ---: | ---: | ---: |
-| **Decode `tg64 @ d=64`** | **`83.70–83.78 tok/s`** (`11.94 ms/tok`) | **`84.65 ± 1.05 tok/s`** *(`tg64 @ d=0`: `89.93 ± 0.57`)* | **99.0%（実質完全同等・1σ 圏内）** | 94.39 *(f32)* |
-| **長文 Decode `tg16 @ d=2048`** | **`65.9–71.8 tok/s`** *(安定・低ばらつき)* | `65.25 ± 23.04 tok/s` | **101.1–110.0%（超過＋安定）** | — |
-| **長文 Decode `tg32 @ d=4096`** | **`76.10–77.94 tok/s`** (`12.83 ms/tok`) | `80.40 ± 2.90 tok/s` | **94.7–96.9%（ほぼ同等・1σ 圏内）** | — |
-| **Prefill `pp4096`** | **`1,730.8–1,775.0 tok/s`** (`2,307.5 ms`) | `2,070.53 ± 369.04 tok/s` | **83.6–85.7%（1σ 圏内）** | — |
-| **Prefill `pp2048`** | **`1,707.7 tok/s`** (`1,199.3 ms`) | `2,313.48 ± 10.26 tok/s` | **73.8%** | — |
-| **Prefill `pp256`** | **`1,206.8 tok/s`** (`212.1 ms`) | `1,895.95 ± 0.99 tok/s` | **63.7%** | — |
-| **Prefill `pp64`** | **`507.2–550.3 tok/s`** *(PR #99: `510.8`)* | `778.65 ± 32.90 tok/s` | **65.6–70.7%** | 1,215.88 *(f32)* |
-| **モデルロード時間（2× GPU 22 GiB）** | **`4.15–4.22 s`** *(PR #95: 旧 `54.7 s` から **13× 短縮**)* | 数秒台 *(並列 mmap→VRAM 転送)* | **同等到達** | — |
+| 指標（`f16` KV） | `amatsubame` Vulkan (**PR #113 / Phase 11-1**) | `amatsubame` Vulkan (PR #99) | `llama.cpp b13559` Vulkan (`NV_coopmat2v`) | **PR #113 / `llama.cpp` Vulkan 比** | *(参考)* `llama.cpp b13171` CUDA |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Decode `tg64 @ d=64`** | **`83.84 tok/s`** (`11.93 ms/tok`) | `83.70–83.78 tok/s` | **`84.65 ± 1.05 tok/s`** *(`tg64 @ d=0`: `89.93 ± 0.57`)* | **99.0%（理論帯域上限圏・1σ 圏内）** | 94.39 *(f32)* |
+| **長文 Decode `tg16 @ d=2048`** | **`65.9–71.8 tok/s`** *(安定・低ばらつき)* | `65.9–71.8 tok/s` | `65.25 ± 23.04 tok/s` | **101.1–110.0%（超過＋安定）** | — |
+| **長文 Decode `tg32 @ d=4096`** | **`78.09 tok/s`** (`12.80 ms/tok`) | `76.10–77.94 tok/s` | `80.40 ± 2.90 tok/s` | **97.1%（実質同等・1σ 圏内）** | — |
+| **Prefill `pp4096`** | **`1,982.9–1,990.2 tok/s`** (`2,058.1 ms`, **+12.1%**) | `1,730.8–1,775.0 tok/s` | `2,070.53 ± 369.04 tok/s` | **96.1%（実質同等・1σ 圏内!!）** | — |
+| **Prefill `pp2048`** | **`1,892.8–1,895.4 tok/s`** (`1,080.5 ms`, **+11.0%**) | `1,707.7 tok/s` | `2,313.48 ± 10.26 tok/s` | **81.9%** *(旧 73.8%)* | — |
+| **Prefill `pp256`** | **`1,232.3 tok/s`** (`207.7 ms`, +2.0%) | `1,206.8 tok/s` | `1,895.95 ± 0.99 tok/s` | **65.0%** | — |
+| **Prefill `pp64`** | **`523.4 tok/s`** (`122.3 ms`, +2.5%) | `507.2–550.3 tok/s` | `778.65 ± 32.90 tok/s` | **67.2%** | 1,215.88 *(f32)* |
+| **モデルロード時間（2× GPU 22 GiB）** | **`4.17–4.24 s`** *(旧 `54.7 s` から **13× 短縮**)* | `4.15–4.22 s` | 数秒台 *(並列 mmap→VRAM 転送)* | **同等到達** | — |
 
 #### (A2) *(参考・条件差検証)* 2× RTX 5060 Ti 16 GB — WDDM 副 GPU `1,530 MHz` 制約下（2026-12-23）
 
@@ -59,14 +59,17 @@
 
 *(注 C: Phase 10-1（PR #103: 前方 N 層常駐ハイブリッド配置）と Phase 10-2（AVX2 マルチトークン・バッチ GEMM タイル化＋`Q6_K` 16× HSUM 削減＋AVX2 `Q8_K` 量子化＋`gatheredQ8K` 撤廃＋Wave 1 動的ワークスティーリング）により、1× RTX 5060 Ti 16 GB で **全項目（`pp64` 5.14×・`pp256` 2.65×・`pp2048` 1.36×・`tg64` 111.4%・`tg128` 109.5%・`tg16 @ d=2048` 110–130%）において `llama.cpp` Vulkan を完全に上回り**ました。12 GB 相当シミュレート（`--vram-budget 11500`・自動配置 `0..<8` 層常駐 + `1,776 slabs`）でも Phase 10-1 比で **`pp2048` `136.9 → 298.1 tok/s`（2.18×）、`pp256` `172.7 → 279.0 tok/s`（+61.6%）、`pp64` `170.4 → 223.3 tok/s`（+31%）、`tg64` `38.2 → 40.53 tok/s`、`tg128` `36.7 → 40.48 tok/s`、`tg16 @ d=2048` `35.5 → 38.17 tok/s`** へ大幅向上しています。)*
 
-#### Phase 9〜10-2 時点の総括（Vulkan 同士・同条件比較から見えた事実）
+#### Phase 9〜11-1 時点の総括（Vulkan 同士比較とハードウェア理論限界への到達状況）
 
-1. **2× GPU Decode は `llama.cpp` Vulkan と実質完全同等〜一部上回りへ到達**:
-   - 両 GPU フルブースト統一条件で、`amatsubame` Vulkan（PR #99 / Phase 10-1 時点リグレッションなし `83.87 tok/s`）は **`tg64 @ d=64` `83.78–83.87` vs `84.65 ± 1.05 tok/s`（99.1%）**、**`tg16 @ d=2048` `65.9–71.8` vs `65.25 ± 23.04 tok/s`（101–110%）**、**`tg32 @ d=4096` `77.94` vs `80.40 ± 2.90 tok/s`（96.9%）** に到達。Phase 9 着手前（PR #89）と比較して `d=4096` Decode は **`48.75 → 77.94 tok/s`（+59.9%）**、`pp4096` Prefill は **`1,337 → 1,775 tok/s`（+32.8%）**、モデルロードは **`54.7 s → 4.15 s`（13.2×）** へ大幅改善しました。
-2. **1× GPU 16 GB Vulkan では Phase 10-1/10-2 により Prefill・Decode・長文 Decode の全項目で `llama.cpp` Vulkan を全面勝利**:
-   - 前方 16 層全エキスパート GPU 常駐＋後方 24 層スラブ LRU（`1,924 slabs`）＋AVX2 マルチトークン・バッチ GEMM により、`llama.cpp` Vulkan に対して **`pp64` 5.14×・`pp256` 2.65×・`pp2048` 1.32–1.36×・`tg64` 111.4%（`52.41` vs `47.06 tok/s`）・`tg128` 109.5%・`tg16 @ d=2048` 110.3–129.9%（`39.5–46.5` vs `35.8 tok/s`）** と全指標で上回りました。12 GB 相当（`11,500 MiB`）でも `tg64 = 40.53 tok/s`・`pp2048 = 298.1 tok/s`（2.18×）を達成しています。
-3. **2× GPU Prefill に残る構造的な差（`pp2048` `73.8%` / `pp4096` `85.7%`）**:
-   - `llama.cpp` Vulkan は Blackwell 上で `VK_NV_cooperative_matrix2` のテンソルロード（`coopmat2` 専用コンパイラ経路）＋実行時 `shaderc` 特化コード生成を使用している一方、`amatsubame` はクロスベンダー汎用 `VK_KHR_cooperative_matrix`（事前コンパイル SPIR-V）で `pp4096` の **85.7%** まで肉薄しています。残る Prefill 差のさらなる縮小は、将来的な GPU 実行時特化や Blackwell ネイティブ FP4 経路（優先度 C）で検討します。
+1. **2× GPU Decode は GDDR7 理論帯域の天井圏（Vulkan 上限近傍）へ到達**:
+   - 両 GPU フルブースト統一条件で **`tg64 @ d=64` `83.84` vs `llama.cpp` `84.65 ± 1.05 tok/s`（99.0%）**、**`tg16 @ d=2048` `65.9–71.8` vs `65.25 ± 23.04 tok/s`（101–110%）**、**`tg32 @ d=4096` `78.09` vs `80.40 ± 2.90 tok/s`（97.1%）**。
+   - 主要 GEMV カーネル（`linear_q8_0_vec4` 等）はすでに **GDDR7 理論帯域（448 GB/s）の 96%** に達しており、同期回数も GPU あたり最小の **1 wait（計 2 waits）** です。汎用 Vulkan のまま小カーネル融合をさらに詰めても残り余地は数％（`0.3–0.6 ms/tok`）程度であり、ここを超えるには量子化ビット数自体の削減（Blackwell ネイティブ FP4）や別バックエンド（CUDA / Metal）などの構造変化が必要です。
+2. **2× GPU 長文 Prefill は PR #113 で `pp4096` が `1,990 tok/s`（`llama.cpp` Vulkan `NV_coopmat2v` 比 96.1%）へ到達**:
+   - Q4_K / Q5_K CoopMat の真の 128-bit `uvec4` ロード化（`LDG.E.128`）・不要な重み `clamp` 削減・`forwardIndirectMoERoutedPrefill` による `tilesBuf` 共有により、`pp4096` は **`1,775 → 1,983–1,990 tok/s`（+12.1%）**、`pp2048` は **`1,708 → 1,893–1,895 tok/s`（+11.0%、対 `llama.cpp` 81.9%）** へ躍進。
+   - なお Blackwell SM120 実測で、24〜29 KiB 級の SMEM 二重バッファリングや直接グローバル `coopMatStore` は SM 占有率・ライトコンバイン低下で逆効果であることも確認済みです。残る `pp64`〜`pp2048` の差は、`llama.cpp` 側の NVIDIA 専用 `VK_NV_cooperative_matrix2` テンソルロード＋実行時 `shaderc` 特化コード生成に由来します。
+3. **1× GPU 16 GB Vulkan では全指標で `llama.cpp` Vulkan を全面超過、残る最大伸び代は 12 GB 単 GPU の長文 Prefill**:
+   - 1× RTX 5060 Ti 16 GB では `pp64` **5.14×**・`pp256` **2.65×**・`pp2048` **1.36×**・`tg64` **111.4%**・`tg128` **109.5%**・`tg16 @ d=2048` **110–130%** と全項目で超過。
+   - 12 GB 単 GPU（RTX 4070）で唯一残る明確な伸び代は長文 Prefill（`pp2048` `310.7` vs `636.6 tok/s`）であり、次段 **Phase 11-2（動的 GPU ストリーミング MoE Prefill）** で解消を狙います。
 
 ---
 
@@ -182,6 +185,7 @@
 | **PR #97（Phase 9-3）** | 2026-12-24 | **507.2–550.3 tok/s** *(フルブースト、PR #96 `487.7` 比 +4〜13%)* | `256`: 1,011.2 / `2048`: 1,325–1,340 / **`4096`: 1,521.1 avg (peak 1,533.1、PR #96 `1,409.6` 比 +7.9〜8.8%)** | **82.10 tok/s** (`12.18 ms/tok`) / `d2048`: **71.78** / `d4096`: **57.5–60.1** | 2 waits (1+1)・Sync/GPU-AV 0 エラー | GQA 8-Head 共有 SMEM タイリング Prefill Attention（`TILE_KV=16`・`uvec4` 128-bit・ローカルメモリスピルゼロ：`gqa_attention_sparse` `426.9 → 168.5 ms` **2.53×**・`gqa_attention` `170.7 → ~60 ms` **~2.8×**）＋真の 128-bit `vec4[]` SSBO 化（RMSNorm・HC Inject・Elementwise）＋Blackwell CoopMat2 / `BN=128` 実測検証 | [58-gqa8-shared-smem-attention-and-vec4-ssbo.md](learn/58-gqa8-shared-smem-attention-and-vec4-ssbo.md) |
 | **PR #98（Phase 9-4）** | 2026-12-24 | 482.4–493.0 tok/s *(フルブースト)* | **`256`: 1,206.8 (+19.3%) / `2048`: 1,707.7 (+28.4%) / `4096`: 1,745.7–1,766.5 tok/s (+16.1%、`2,318.8 ms`)** | **`tg64`: 82.12–82.24 tok/s (`12.16 ms/tok`) / `d4096`: 75.86–76.45 tok/s (`13.08 ms/tok`, +27.2%)** | 2 waits (1+1)・Sync Validation 0 エラー・Decode `rawFree=0` | `indexer_score_groups_vec4`（128-bit 1-warp/group）・Subgroup `indexer_select_groups`（45→15 バリア）・GQA-8 共有 SMEM Split-K（Dense/Sparse）・永続スクラッチ再利用・マルチ GPU 非同期チャンク Prefill ハンドオフ・3 層バッファプール（`.state` 除外＋Tiny/Medium/Large 分離）＆再利用バッファ `COMPUTE->TRANSFER` バリア修正 | [59-vulkan-sparse-decode-gqa8-splitk-and-async-prefill.md](learn/59-vulkan-sparse-decode-gqa8-splitk-and-async-prefill.md) |
 | **PR #99（Phase 9-5）** | 2026-12-24 | 510.8 tok/s *(フルブースト)* | `4096`: **1,730.8–1,775.0 tok/s** (`2,307.5 ms`) | **`tg64`: 83.70–83.78 tok/s (`11.94 ms/tok`, +1.9%) / `d4096`: 76.10–77.94 tok/s (`12.83 ms/tok`, +2.0%)** | 2 waits (1+1)・-160 ディスパッチ・-40 バリア/tok | Shared Expert 融合 `linear_q8_0_gate_up_silu_vec4`（40 層計 `0.18 ms`, 3.1×・Wave 2 `sharedDownProj` 並列化）＋MoE 融合 `linear_<fmt>_moe_down_reduce_dp4a`（全 4 形式・2 列同時先発行・`sigmoidScaleRows`+`moe_reduce_weighted_id`+64 KiB 往復撤廃・4 ウェーブ化） | [60-vulkan-decode-moe-down-reduce-and-shared-gate-up-fusion.md](learn/60-vulkan-decode-moe-down-reduce-and-shared-gate-up-fusion.md) |
+| **PR #113（Phase 11-1）** | 2026-12-25 | **523.4 tok/s** (`122.3 ms`, +2.5%) | `256`: **1,232.3** / `2048`: **1,892.8–1,895.4 (+11.0%)** / **`4096`: 1,982.9–1,990.2 tok/s (+12.1%, 対 `llama.cpp` 96.1%)** | **`tg64`: 83.84 tok/s (`11.93 ms/tok`) / `d4096`: 78.09 tok/s (`12.80 ms/tok`, 97.1%)** | 2 waits (1+1)・-40 `moe_group_tiles`/chunk | `Q4_K`/`Q5_K` MoE CoopMat の真の 128-bit `uvec4` ロード化（`LDG.E.128`）・重みデクォンタイズ `clamp` 削減・`forwardIndirectMoERoutedPrefill` による `tilesBuf` 共有（Blackwell SMEM 二重バッファ・直接 `coopMatStore` は実測不採用） | [64-prefill-coopmat-uvec4-and-tile-sharing.md](learn/64-prefill-coopmat-uvec4-and-tile-sharing.md) |
 
 ### 2.2 Series A: RTX 4070 12 GB 単機ハイブリッド最適化（PR #25〜#105）
 

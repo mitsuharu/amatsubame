@@ -67,10 +67,10 @@ void storeSubtile(
 
 void storeI8x4Scaled(uint dstIdx, uint qWord, float d) {
   int iw = int(qWord);
-  sB[dstIdx + 0u] = float16_t(clamp(d * float(bitfieldExtract(iw, 0, 8)), -65504.0, 65504.0));
-  sB[dstIdx + 1u] = float16_t(clamp(d * float(bitfieldExtract(iw, 8, 8)), -65504.0, 65504.0));
-  sB[dstIdx + 2u] = float16_t(clamp(d * float(bitfieldExtract(iw, 16, 8)), -65504.0, 65504.0));
-  sB[dstIdx + 3u] = float16_t(clamp(d * float(bitfieldExtract(iw, 24, 8)), -65504.0, 65504.0));
+  sB[dstIdx + 0u] = float16_t(d * float(bitfieldExtract(iw, 0, 8)));
+  sB[dstIdx + 1u] = float16_t(d * float(bitfieldExtract(iw, 8, 8)));
+  sB[dstIdx + 2u] = float16_t(d * float(bitfieldExtract(iw, 16, 8)));
+  sB[dstIdx + 3u] = float16_t(d * float(bitfieldExtract(iw, 24, 8)));
 }
 
 void main() {
