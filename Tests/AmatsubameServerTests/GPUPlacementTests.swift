@@ -275,9 +275,15 @@ struct GPUPlacementTests {
       layerCount: 3, numExperts: 4, mtpLayerCount: 1, store: store)
     #expect(profile.headResidentBytes == 0)
     #expect(profile.layerResidentBytes == [1_380_000, 1_500_000, 200_000])
+    #expect(profile.layerExpertBytes == [1_280_000, 1_500_000, 0])
+    #expect(profile.layerNonExpertBytes == [100_000, 0, 200_000])
     #expect(profile.tailResidentBytes == 505_600_000)
+    #expect(profile.tailExpertBytes == 600_000)
+    #expect(profile.tailNonExpertBytes == 505_000_000)
+    #expect(profile.alwaysResidentBytes == 505_300_000)
     #expect(profile.maxExpertSlabBytes == (900_000 + 600_000) / 4)
     #expect(profile.totalExpertBytes == 1_280_000 + 1_500_000 + 600_000)
+    #expect(profile.numExperts == 4)
 
     // 非量子化埋め込み（BF16）の場合は headResidentBytes へ計上される。
     let bf16Store = StubWeightStore(metas: [
@@ -287,5 +293,121 @@ struct GPUPlacementTests {
     let bf16Profile = Qwen4MemoryProfile.measure(
       layerCount: 3, numExperts: 4, mtpLayerCount: 0, store: bf16Store)
     #expect(bf16Profile.headResidentBytes == 800_000)
+  }
+
+  @Test("単 GPU 8〜16 GB ハイブリッド配置が KV 精度と実 VRAM に応じて前方常駐層とスラブ数を最適配分する")
+  func singleGPUHybridPlanning() throws {
+    let mib: UInt64 = 1024 * 1024
+    let gib: UInt64 = 1024 * mib
+    // 実モデル Qwen4-35B-A3B UD-Q4_K_M 相当（40 層、非 Expert ~50 MiB/層、Expert ~460〜560 MiB/層、
+    // 末尾 lm_head+finalMixer ~500 MiB + MTP 非 Expert ~60 MiB + MTP Expert ~480 MiB）
+    let nonExpPerLayer: UInt64 = 50 * mib
+    let layerExperts: [UInt64] = (0..<40).map { i in
+      (i < 24 ? 460 : 540) * mib
+    }
+    let layerTotals = layerExperts.map { $0 + nonExpPerLayer }
+    let mtpExpertBytes: UInt64 = 480 * mib
+    let tailTotalBytes: UInt64 = 560 * mib + mtpExpertBytes
+    let maxSlabBytes = Int((540 * mib) / 256)
+    let profile = Qwen4MemoryProfile(
+      layerResidentBytes: layerTotals,
+      layerExpertBytes: layerExperts,
+      headResidentBytes: 0,
+      tailResidentBytes: tailTotalBytes,
+      tailExpertBytes: mtpExpertBytes,
+      maxExpertSlabBytes: maxSlabBytes,
+      totalExpertBytes: layerExperts.reduce(0, +) + mtpExpertBytes,
+      numExperts: 256
+    )
+
+    // 1. 16 GB 単機（f16 KV vs f32 KV）: 前方 N 層が GPU 常駐し、f16 KV は f32 KV より多く載る。
+    let p16f16 = profile.planSingleGPUHybrid(
+      availableVRAMBytes: 15_500 * mib,
+      kvPrecision: .float16
+    )
+    let p16f32 = profile.planSingleGPUHybrid(
+      availableVRAMBytes: 15_500 * mib,
+      kvPrecision: .float32
+    )
+    #expect(p16f16.usesOffload)
+    #expect(p16f16.residentLayerRange.count >= 12)
+    #expect(p16f16.offloadSlabCount >= 1000)
+    #expect(p16f16.estimatedTotalVRAMBytes + p16f16.workspaceReserveBytes <= 15_500 * mib)
+    #expect(p16f32.estimatedTotalVRAMBytes + p16f32.workspaceReserveBytes <= 15_500 * mib)
+    #expect(
+      p16f16.residentLayerRange.count > p16f32.residentLayerRange.count
+        || p16f16.offloadSlabCount > p16f32.offloadSlabCount
+    )
+
+    // 2. 12 GB 単機（RTX 4070 相当、空き ~11.2 GiB）: 前方 N 層常駐＋後方層スラブで安全予算内に収まる。
+    let p12 = profile.planSingleGPUHybrid(
+      availableVRAMBytes: 11_500 * mib,
+      kvPrecision: .float16
+    )
+    #expect(p12.usesOffload)
+    #expect(p12.residentLayerRange.count >= 4)
+    #expect(p12.offloadSlabCount >= 500)
+    #expect(p12.estimatedTotalVRAMBytes + p12.workspaceReserveBytes <= 11_500 * mib)
+    #expect(
+      Set(p12.residentLayerRange).union(p12.offloadedLayerIndices) == Set(0..<40)
+    )
+    #expect(Set(p12.residentLayerRange).isDisjoint(with: p12.offloadedLayerIndices))
+
+    // 3. 8 GB 単機（タイト VRAM）: アンダーフローせず安全に計画でき、前方常駐層とスラブの双方を確保する。
+    let p8 = profile.planSingleGPUHybrid(
+      availableVRAMBytes: 7_500 * mib,
+      kvPrecision: .float16
+    )
+    #expect(p8.usesOffload)
+    #expect(p8.residentLayerRange.count >= 2)
+    #expect(p8.offloadSlabCount >= 500)
+    #expect(p8.estimatedTotalVRAMBytes + p8.workspaceReserveBytes <= 7_500 * mib)
+
+    // 4. 32 GB 単機（モデル全体が収容可能）: オフロード無効・全 40 層常駐。
+    let p32 = profile.planSingleGPUHybrid(
+      availableVRAMBytes: 30 * gib,
+      kvPrecision: .float16
+    )
+    #expect(!p32.usesOffload)
+    #expect(p32.residentLayerRange == 0..<40)
+    #expect(p32.offloadedLayerIndices.isEmpty)
+    #expect(p32.offloadSlabCount == 0)
+
+    // 5. 明示オーバーライド: `--resident-layers 40` は予算内へ安全クランプ、`--offload-slabs` 単独は R=0 互換。
+    let clamped = profile.planSingleGPUHybrid(
+      availableVRAMBytes: 11_500 * mib,
+      kvPrecision: .float16,
+      explicitResidentLayers: 40
+    )
+    #expect(clamped.residentLayerRange.count < 40)
+    #expect(clamped.estimatedTotalVRAMBytes + clamped.workspaceReserveBytes <= 11_500 * mib)
+
+    let legacySlabs = profile.planSingleGPUHybrid(
+      availableVRAMBytes: 11_500 * mib,
+      kvPrecision: .float16,
+      explicitOffloadSlabs: 2000
+    )
+    #expect(legacySlabs.residentLayerRange.isEmpty)
+    #expect(legacySlabs.offloadSlabCount == 2000)
+
+    // 6. GPUPlacement 単 GPU 統合 & `--vram-budget` 上限適用
+    let single16 = [
+      GPUHardwareMetrics(
+        name: "RTX 5060 Ti", index: 0, uuid: "g0", vramUsedBytes: 256 * mib,
+        vramTotalBytes: 16 * gib)
+    ]
+    let placement12Cap = try #require(
+      GPUPlacement(
+        devices: single16,
+        selected: ["g0"],
+        layerCount: 40,
+        memoryProfile: profile,
+        kvPrecision: .float16,
+        vramBudgetBytes: 11_500 * mib
+      ))
+    #expect(!placement12Cap.fullyResident)
+    #expect(placement12Cap.stages.count == 1)
+    #expect(placement12Cap.stages[0].residentMoELayers == p12.residentLayerRange)
+    #expect(placement12Cap.stages[0].recommendedOffloadSlabs == p12.offloadSlabCount)
   }
 }

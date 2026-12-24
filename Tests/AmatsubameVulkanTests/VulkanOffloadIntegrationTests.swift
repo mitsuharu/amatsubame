@@ -262,4 +262,85 @@ struct VulkanOffloadIntegrationTests {
     )
     #expect(hybridTokens == cpuTokens)
   }
+
+  @Test(
+    "Single-GPU hybrid front-resident layers + back-offloaded layers match PyTorch Golden and CPU",
+    .enabled(if: isVulkanOffloadTestEnabled())
+  )
+  func testSingleGPUHybridFrontResidentLayersParity() throws {
+    let fixtureDir = offloadFixtureDir()
+    let configData = try Data(contentsOf: fixtureDir.appendingPathComponent("config.json"))
+    let config = try Qwen4Config.decode(from: configData)
+    let modelStore = try SafetensorsWeightStore(
+      url: fixtureDir.appendingPathComponent("model.safetensors")
+    )
+    let goldenStore = try SafetensorsWeightStore(
+      url: fixtureDir.appendingPathComponent("golden.safetensors")
+    )
+
+    let inputIds = try WeightLoader.loadInt64Array(named: "input_ids", from: goldenStore).map {
+      Int($0)
+    }
+    let goldenLogits = try goldenStore.loadFloat32(for: "logits")
+
+    let gpu = try VulkanBackend(enableValidation: true)
+    let cpu = CPUBackend()
+
+    let gateUpMeta = try #require(
+      modelStore.metadata(for: "model.language_model.layers.0.mlp.experts.gate_up_proj")
+    )
+    let downMeta = try #require(
+      modelStore.metadata(for: "model.language_model.layers.0.mlp.experts.down_proj")
+    )
+    let slabBytes =
+      (gateUpMeta.byteLength / config.numExperts) + (downMeta.byteLength / config.numExperts)
+
+    // 前半 2 層（0, 1）は全エキスパート GPU 常駐、後半 2 層（2, 3）のみスラブ LRU＋CPU フォールバックで実行。
+    let policy = try OffloadPolicy(
+      totalVRAMBudgetBytes: UInt64(slabBytes * 16),
+      residentReserveBytes: UInt64(slabBytes * 4),
+      expertSlabBytes: slabBytes,
+      expertSlabCount: 4,
+      missStrategy: .hybridWarmupCPU,
+      engramStorageTier: .ram
+    )
+    let offloadManager = try OffloadManager(policy: policy, backend: gpu)
+    let context = MoEOffloadContext(offloadManager: offloadManager, cpuFallbackBackend: cpu)
+
+    let hybridModel = try Qwen4Model(
+      config: config,
+      from: modelStore,
+      backend: gpu,
+      moeOffloadContext: context,
+      offloadedMoELayers: Set([2, 3])
+    )
+    let cpuModel = try Qwen4Model(config: config, from: modelStore, backend: cpu)
+
+    // 前半 2 層は常駐・後半 2 層のみオフロードになっていること
+    #expect(!hybridModel.layers[0].mlp.isOffloaded)
+    #expect(!hybridModel.layers[1].mlp.isOffloaded)
+    #expect(hybridModel.layers[2].mlp.isOffloaded)
+    #expect(hybridModel.layers[3].mlp.isOffloaded)
+
+    var cache: Qwen4Cache? = hybridModel.makeCache()
+    let logits = try hybridModel.forward(inputIds: inputIds, cache: &cache)
+    let err = maxAbsDiff(logits, goldenLogits)
+    #expect(err < 1e-4, "Hybrid front-resident layers vs PyTorch Golden maxAbsDiff=\(err)")
+
+    let cpuTokens = try cpuModel.generate(
+      promptTokens: inputIds,
+      maxNewTokens: 4,
+      parameters: .greedy
+    )
+    let gpuTokens = try hybridModel.generate(
+      promptTokens: inputIds,
+      maxNewTokens: 4,
+      parameters: .greedy
+    )
+    #expect(gpuTokens == cpuTokens)
+
+    let stats = offloadManager.stats()
+    #expect(stats.cacheMisses > 0)
+    #expect(stats.currentPinnedSlabs == 0)
+  }
 }

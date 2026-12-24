@@ -217,6 +217,7 @@ public struct Qwen4Model: Sendable {
     secondaryMoEBackends: [Int: any ComputeBackend] = [:],
     layerBackends: [Int: any ComputeBackend] = [:],
     moeOffloadContext: MoEOffloadContext? = nil,
+    offloadedMoELayers: Set<Int>? = nil,
     onProgress: (@Sendable (_ completed: Int, _ total: Int, _ detail: String) -> Void)? = nil
   ) throws {
     try config.validate()
@@ -309,7 +310,10 @@ public struct Qwen4Model: Sendable {
           continue
         }
         let isOutputOwner = oid == outputBackendId
-        let offloadCtx: MoEOffloadContext? = oid == primaryBackendId ? moeOffloadContext : nil
+        let isPrimaryOwner = oid == primaryBackendId
+        let mtpOffloadCtx: MoEOffloadContext? =
+          (isPrimaryOwner && (offloadedMoELayers.map { !$0.isEmpty } ?? true))
+          ? moeOffloadContext : nil
         group.enter()
         queue.async {
           defer { group.leave() }
@@ -320,13 +324,16 @@ public struct Qwen4Model: Sendable {
               state.lock.unlock()
               if aborted { return }
 
+              let layerOffloadCtx: MoEOffloadContext? =
+                (isPrimaryOwner && (offloadedMoELayers?.contains(layerIndex) ?? true))
+                ? moeOffloadContext : nil
               let layer = try Qwen4DecoderLayer(
                 config: config,
                 layerIndex: layerIndex,
                 from: store,
                 onto: owner,
                 secondary: nil,
-                moeOffloadContext: offloadCtx
+                moeOffloadContext: layerOffloadCtx
               )
               state.lock.lock()
               state.layers[layerIndex] = layer
@@ -362,7 +369,7 @@ public struct Qwen4Model: Sendable {
                   mtpConfig: mtpConfig,
                   from: store,
                   onto: owner,
-                  moeOffloadContext: offloadCtx
+                  moeOffloadContext: mtpOffloadCtx
                 )
               } else {
                 mtpMod = nil
@@ -406,6 +413,10 @@ public struct Qwen4Model: Sendable {
       seqLayers.reserveCapacity(config.numHiddenLayers)
       for layerIndex in 0..<config.numHiddenLayers {
         let owner = layerBackends[layerIndex] ?? backend
+        let layerOffloadCtx: MoEOffloadContext? =
+          ((owner as AnyObject) === (backend as AnyObject)
+            && (offloadedMoELayers?.contains(layerIndex) ?? true))
+          ? moeOffloadContext : nil
         seqLayers.append(
           try Qwen4DecoderLayer(
             config: config,
@@ -413,8 +424,7 @@ public struct Qwen4Model: Sendable {
             from: store,
             onto: owner,
             secondary: secondaryMoEBackends[layerIndex],
-            moeOffloadContext: (owner as AnyObject) === (backend as AnyObject)
-              ? moeOffloadContext : nil
+            moeOffloadContext: layerOffloadCtx
           )
         )
         onProgress?(
@@ -440,13 +450,16 @@ public struct Qwen4Model: Sendable {
         onto: outputBackend
       )
       if let mtpConfig = config.mtp, Qwen4MTPModule.hasWeights(in: store) {
+        let mtpOffloadCtx: MoEOffloadContext? =
+          ((outputBackend as AnyObject) === (backend as AnyObject)
+            && (offloadedMoELayers.map { !$0.isEmpty } ?? true))
+          ? moeOffloadContext : nil
         loadedMTP = try Qwen4MTPModule(
           config: config,
           mtpConfig: mtpConfig,
           from: store,
           onto: outputBackend,
-          moeOffloadContext: (outputBackend as AnyObject) === (backend as AnyObject)
-            ? moeOffloadContext : nil
+          moeOffloadContext: mtpOffloadCtx
         )
       } else {
         loadedMTP = nil
@@ -459,9 +472,15 @@ public struct Qwen4Model: Sendable {
     var kickFlags = [Bool](repeating: false, count: loadedLayers.count)
     var stageStart = 0
     while stageStart < loadedLayers.count {
+      // オフロード層はルーター同期で自然に submit されるため、早期 kick は連続する GPU 常駐層のみ対象とする。
+      if loadedLayers[stageStart].mlp.isOffloaded {
+        stageStart += 1
+        continue
+      }
       let stageBackend = loadedLayers[stageStart].backend as AnyObject
       var stageEnd = stageStart + 1
       while stageEnd < loadedLayers.count,
+        !loadedLayers[stageEnd].mlp.isOffloaded,
         (loadedLayers[stageEnd].backend as AnyObject) === stageBackend
       {
         stageEnd += 1

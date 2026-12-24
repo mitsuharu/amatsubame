@@ -5,6 +5,10 @@ public struct GPULayerStage: Sendable {
   public let gpu: GPUHardwareMetrics
   public let layers: Range<Int>
   public let usesOffload: Bool
+  /// このステージ内で全エキスパートを GPU 常駐とする連続層範囲（`usesOffload == false` 時は `layers` と一致）。
+  public let residentMoELayers: Range<Int>
+  /// このステージのオフロード層向けに確保する推奨 VRAM スラブ数（`usesOffload == false` 時は 0）。
+  public let recommendedOffloadSlabs: Int
   /// このステージ GPU に常駐する重みバイト見積り（先頭は `headBytes`、末尾は `tailBytes` を含む）。
   public let estimatedWeightBytes: UInt64
 
@@ -12,11 +16,16 @@ public struct GPULayerStage: Sendable {
     gpu: GPUHardwareMetrics,
     layers: Range<Int>,
     usesOffload: Bool,
+    residentMoELayers: Range<Int>? = nil,
+    recommendedOffloadSlabs: Int = 0,
     estimatedWeightBytes: UInt64 = 0
   ) {
     self.gpu = gpu
     self.layers = layers
     self.usesOffload = usesOffload
+    self.residentMoELayers =
+      residentMoELayers ?? (usesOffload ? (layers.lowerBound..<layers.lowerBound) : layers)
+    self.recommendedOffloadSlabs = recommendedOffloadSlabs
     self.estimatedWeightBytes = estimatedWeightBytes
   }
 }
@@ -66,7 +75,11 @@ public struct GPUPlacement: Sendable {
     devices: [GPUHardwareMetrics],
     selected: [String]?,
     layerCount: Int,
-    memoryProfile: Qwen4MemoryProfile
+    memoryProfile: Qwen4MemoryProfile,
+    kvPrecision: KVStoragePrecision = .float16,
+    vramBudgetBytes: UInt64? = nil,
+    explicitResidentLayers: Int? = nil,
+    explicitOffloadSlabs: Int? = nil
   ) {
     self.init(
       devices: devices,
@@ -76,7 +89,12 @@ public struct GPUPlacement: Sendable {
       maxLayerBytes: memoryProfile.maxLayerResidentBytes,
       layerBytes: memoryProfile.layerResidentBytes,
       headBytes: memoryProfile.headResidentBytes,
-      tailBytes: memoryProfile.tailResidentBytes
+      tailBytes: memoryProfile.tailResidentBytes,
+      memoryProfile: memoryProfile,
+      kvPrecision: kvPrecision,
+      vramBudgetBytes: vramBudgetBytes,
+      explicitResidentLayers: explicitResidentLayers,
+      explicitOffloadSlabs: explicitOffloadSlabs
     )
   }
 
@@ -88,12 +106,21 @@ public struct GPUPlacement: Sendable {
     maxLayerBytes: UInt64,
     layerBytes: [UInt64]? = nil,
     headBytes: UInt64 = 0,
-    tailBytes: UInt64 = 0
+    tailBytes: UInt64 = 0,
+    memoryProfile: Qwen4MemoryProfile? = nil,
+    kvPrecision: KVStoragePrecision = .float16,
+    vramBudgetBytes: UInt64? = nil,
+    explicitResidentLayers: Int? = nil,
+    explicitOffloadSlabs: Int? = nil
   ) {
     let allowed = selected.map { Set($0) }
     func freeVRAM(_ gpu: GPUHardwareMetrics) -> UInt64 {
       let total = gpu.vramTotalBytes ?? 0
-      return total - min(total, gpu.vramUsedBytes ?? 0)
+      let rawFree = total - min(total, gpu.vramUsedBytes ?? 0)
+      if let cap = vramBudgetBytes {
+        return min(rawFree, cap)
+      }
+      return rawFree
     }
     let candidates = devices.filter { gpu in
       guard let id = gpu.uuid else { return false }
@@ -132,14 +159,60 @@ public struct GPUPlacement: Sendable {
         )
       }
       if plan.isEmpty {
-        plan = [
-          GPULayerStage(
-            gpu: first,
-            layers: 0..<count,
-            usesOffload: totalModelBytes > primaryUsable,
-            estimatedWeightBytes: totalModelBytes
+        if let profile = memoryProfile,
+          profile.layerExpertBytes.contains(where: { $0 > 0 })
+        {
+          let hybrid = profile.planSingleGPUHybrid(
+            availableVRAMBytes: available,
+            layerRange: 0..<count,
+            includesHead: true,
+            includesTail: true,
+            kvPrecision: kvPrecision,
+            explicitResidentLayers: explicitResidentLayers,
+            explicitOffloadSlabs: explicitOffloadSlabs
           )
-        ]
+          plan = [
+            GPULayerStage(
+              gpu: first,
+              layers: 0..<count,
+              usesOffload: hybrid.usesOffload,
+              residentMoELayers: hybrid.residentLayerRange,
+              recommendedOffloadSlabs: hybrid.offloadSlabCount,
+              estimatedWeightBytes: hybrid.estimatedTotalVRAMBytes
+            )
+          ]
+        } else {
+          plan = [
+            GPULayerStage(
+              gpu: first,
+              layers: 0..<count,
+              usesOffload: totalModelBytes > primaryUsable,
+              estimatedWeightBytes: totalModelBytes
+            )
+          ]
+        }
+      } else if let firstStage = plan.first, firstStage.usesOffload,
+        let profile = memoryProfile,
+        profile.layerExpertBytes.contains(where: { $0 > 0 })
+      {
+        // マルチ GPU スピル時の主 GPU ステージでも、前方 N 層を全エキスパート常駐化して同期を減らす。
+        let hybrid = profile.planSingleGPUHybrid(
+          availableVRAMBytes: available,
+          layerRange: firstStage.layers,
+          includesHead: true,
+          includesTail: plan.count == 1,
+          kvPrecision: kvPrecision,
+          explicitResidentLayers: explicitResidentLayers,
+          explicitOffloadSlabs: explicitOffloadSlabs
+        )
+        plan[0] = GPULayerStage(
+          gpu: firstStage.gpu,
+          layers: firstStage.layers,
+          usesOffload: hybrid.usesOffload,
+          residentMoELayers: hybrid.residentLayerRange,
+          recommendedOffloadSlabs: hybrid.offloadSlabCount,
+          estimatedWeightBytes: hybrid.estimatedTotalVRAMBytes
+        )
       }
       stages = plan
       secondaryLayers = plan.dropFirst().map { ($0.gpu, $0.layers) }
