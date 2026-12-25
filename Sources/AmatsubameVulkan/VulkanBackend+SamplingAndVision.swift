@@ -790,7 +790,49 @@ import Foundation
           actual: "\(qkvCombined.shape)"
         )
       }
+      guard numHeads > 0, numKVHeads > 0, headDim > 0,
+        rotaryDim >= 0, rotaryDim <= headDim, rotaryDim.isMultiple(of: 2)
+      else {
+        throw BackendError.shapeMismatch(
+          operation: "fusedAttnQKVSplitNormRoPE",
+          expected: "valid headDim/rotaryDim (even, <= headDim)",
+          actual: "heads=\(numHeads), kvHeads=\(numKVHeads), d=\(headDim), rotary=\(rotaryDim)"
+        )
+      }
+      guard qNormWeight.shape.elementCount == headDim, kNormWeight.shape.elementCount == headDim
+      else {
+        throw BackendError.shapeMismatch(
+          operation: "fusedAttnQKVSplitNormRoPE.normWeight",
+          expected: "[\(headDim)]",
+          actual: "qNorm=\(qNormWeight.shape), kNorm=\(kNormWeight.shape)"
+        )
+      }
       let seqLen = qkvCombined.shape.dimensions[0]
+      guard qOut.shape.elementCount == seqLen * numHeads * headDim,
+        kOut.shape.elementCount == seqLen * numKVHeads * headDim,
+        vOut.shape.elementCount == seqLen * numKVHeads * headDim,
+        gateOut.shape.elementCount == seqLen * numHeads * headDim
+      else {
+        throw BackendError.shapeMismatch(
+          operation: "fusedAttnQKVSplitNormRoPE.outputs",
+          expected: "seqLen=\(seqLen), q/gate=\(numHeads * headDim), k/v=\(numKVHeads * headDim)",
+          actual: "q=\(qOut.shape), k=\(kOut.shape), v=\(vOut.shape), g=\(gateOut.shape)"
+        )
+      }
+      guard qkvCombined.byteOffset.isMultiple(of: 4),
+        qNormWeight.byteOffset.isMultiple(of: 4),
+        kNormWeight.byteOffset.isMultiple(of: 4),
+        qOut.byteOffset.isMultiple(of: 4),
+        kOut.byteOffset.isMultiple(of: 4),
+        vOut.byteOffset.isMultiple(of: 4),
+        gateOut.byteOffset.isMultiple(of: 4)
+      else {
+        throw BackendError.shapeMismatch(
+          operation: "fusedAttnQKVSplitNormRoPE.alignment",
+          expected: "4-byte aligned byteOffset for all 7 tensors",
+          actual: "qkv=\(qkvCombined.byteOffset), q=\(qOut.byteOffset)"
+        )
+      }
       if seqLen == 0 { return }
 
       let (qkvBuf, qnBuf, knBuf) = try device.lookupBuffers(

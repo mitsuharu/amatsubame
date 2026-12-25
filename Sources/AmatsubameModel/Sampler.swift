@@ -77,8 +77,14 @@ public struct SamplingParameters: Sendable, Equatable {
     guard frequencyPenalty.isFinite && frequencyPenalty >= -2.0 && frequencyPenalty <= 2.0 else {
       throw ModelError.invalidSamplingParameter("frequencyPenalty must be in [-2.0, 2.0].")
     }
-    guard repetitionPenalty.isFinite && repetitionPenalty > 0.0 else {
-      throw ModelError.invalidSamplingParameter("repetitionPenalty must be > 0.")
+    guard
+      repetitionPenalty.isFinite
+        && repetitionPenalty >= 0.01
+        && repetitionPenalty <= 100.0
+    else {
+      throw ModelError.invalidSamplingParameter(
+        "repetitionPenalty must be in [0.01, 100.0]."
+      )
     }
   }
 }

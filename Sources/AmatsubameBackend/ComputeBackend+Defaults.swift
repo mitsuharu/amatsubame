@@ -10,7 +10,7 @@ import Foundation
 #endif
 
 extension ComputeBackend {
-  // MARK: - Qwen4 蝗ｺ譛画ｼ皮ｮ励・譌｢螳壼盾辣ｧ螳溯｣・ｼ・PUBackend 遲峨〒縺昴・縺ｾ縺ｾ蛻ｩ逕ｨ蜿ｯ閭ｽ・・
+  // MARK: - Qwen4 固有演算の既定参照実装（CPUBackend 等でそのまま利用可能）
 
   public func elementwiseScale(input: TensorView, scale: Float, output: TensorView) throws {
     let vals = try downloadFloat32(input)
@@ -1398,8 +1398,8 @@ extension ComputeBackend {
       let abBase = t * numVHeads
       let outTimeBase = t * valueDim
       for hv in 0..<numVHeads {
-        // HF Safetensors 縺ｯ repeat_interleave・・v / gvaRepeat・峨・
-        // GGUF 縺ｯ ggml_repeat_4d 貅匁侠縺ｮ繧ｿ繧､繝ｫ驟咲ｽｮ・・v % numKHeads・峨〒 V 繝倥ャ繝峨′荳ｦ縺ｶ縲・
+        // HF Safetensors は repeat_interleave（hv / gvaRepeat）、
+        // GGUF は ggml_repeat_4d 準拠のタイル配置（hv % numKHeads）で V ヘッドが並ぶ。
         let hk = tiledKeyHeads ? (hv % numKHeads) : (hv / gvaRepeat)
         let qStart = convBase + hk * headKDim
         let kStart = convBase + keyDim + hk * headKDim

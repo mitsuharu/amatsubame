@@ -30,6 +30,56 @@ public enum WeightLoader {
     return try TensorView(buffer: buffer, shape: meta.shape, dtype: dtype)
   }
 
+  // 小規模な正規化ベクトル（q_norm / k_norm 等）を Float32 に正規化してロードする。
+  // BF16 / FP16 Safetensors チェックポイントでも Float32 専用融合カーネルが透過動作するようにする。
+  public static func loadTensorAsFloat32(
+    named name: String,
+    expectedShape: [Int],
+    from store: any WeightStore,
+    onto backend: any ComputeBackend
+  ) throws -> TensorView {
+    guard let meta = store.metadata(for: name) else {
+      throw ModelError.missingTensor(name)
+    }
+    guard meta.shape.dimensions == expectedShape else {
+      throw ModelError.unexpectedTensorShape(
+        tensor: name,
+        expected: expectedShape,
+        actual: meta.shape.dimensions
+      )
+    }
+    guard case .none(let dtype) = meta.quantFormat else {
+      throw WeightsError.unsupportedFloatConversion(tensor: name, format: meta.quantFormat)
+    }
+    if dtype == .float32 {
+      let buffer = try backend.allocate(bytes: meta.byteLength, usage: .weights)
+      try store.withTensorBytes(for: name) { raw in
+        try backend.upload(raw, to: buffer, offset: 0)
+      }
+      return try TensorView(buffer: buffer, shape: meta.shape, dtype: .float32)
+    }
+    let count = meta.shape.elementCount
+    let floats: [Float] = try store.withTensorBytes(for: name) { raw in
+      var out = [Float](repeating: 0, count: count)
+      switch dtype {
+      case .bfloat16:
+        for i in 0..<count {
+          let bits = UInt16(raw[i * 2]) | (UInt16(raw[i * 2 + 1]) << 8)
+          out[i] = BFloat16Bits(bitPattern: bits).floatValue
+        }
+      case .float16:
+        for i in 0..<count {
+          let bits = UInt16(raw[i * 2]) | (UInt16(raw[i * 2 + 1]) << 8)
+          out[i] = Float16Bits(bitPattern: bits).floatValue
+        }
+      default:
+        throw WeightsError.unsupportedFloatConversion(tensor: name, format: meta.quantFormat)
+      }
+      return out
+    }
+    return try backend.uploadFloat32(floats, shape: meta.shape, usage: .weights)
+  }
+
   public static func loadMatrix(
     named name: String,
     outFeatures: Int,

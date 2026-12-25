@@ -149,13 +149,13 @@ public struct Qwen4SparseAttention: Sendable {
       from: store,
       onto: backend
     )
-    self.qNorm = try WeightLoader.loadTensor(
+    self.qNorm = try WeightLoader.loadTensorAsFloat32(
       named: "\(prefix).q_norm.weight",
       expectedShape: [headDim],
       from: store,
       onto: backend
     )
-    self.kNorm = try WeightLoader.loadTensor(
+    self.kNorm = try WeightLoader.loadTensorAsFloat32(
       named: "\(prefix).k_norm.weight",
       expectedShape: [headDim],
       from: store,
