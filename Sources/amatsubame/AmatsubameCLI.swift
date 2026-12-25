@@ -1570,7 +1570,10 @@ struct AmatsubameCLI {
             + "\(encoder.config.projectionDim)d on \(devName))"
         )
         return encoder
-      } catch where preferGPU && !(primaryVisionBackend is CPUBackend) {
+      } catch {
+        guard preferGPU && !(primaryVisionBackend is CPUBackend) else {
+          throw error
+        }
         let cpu = CPUBackend()
         let encoder = try Qwen4VisionEncoder(contentsOf: url, backend: cpu)
         print(
