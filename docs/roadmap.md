@@ -215,9 +215,21 @@ Ubuntu + RTX 4070 12 GB（PR #84 実測）および Windows 1× RTX 5060 Ti 16 G
 
 ---
 
+## Phase 11: 残る明確な伸び代の回収 — Prefill 徹底高速化 & 体感速度拡張（進行中）
+
+Decode が 2× GPU・1× 16 GB・1× 12 GB のすべてで Vulkan 理論帯域近傍（`llama.cpp` Vulkan 比 97〜139%）へ到達したのを受け、**まだ明確な伸び代が残る 3 領域**（① 2× GPU 長文 Prefill、② 12 GB 単 GPU の長文 Prefill、③ MTP 検証／マルチセッション Prompt Caching の体感速度）を集中的に詰めるフェーズです。
+
+| 順序 | 状態 | 最適化・拡張項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
+| **11-1** | 完了（PR #113） | **2× GPU Prefill 高速化（`uvec4` `LDG.E.128` K-Quant CoopMat・重み `clamp` 削減・`tilesBuf` 共有）** | `Q4_K`/`Q5_K` MoE CoopMat の真の 128-bit `uvec4` ロード化、`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`Q8_0` CoopMat の不要な重み `clamp` 削減、`forwardIndirectMoERoutedPrefill` による Gate+Up/Down 間 `tilesBuf` 共有（-40 `moe_group_tiles`/chunk）を実装。2× RTX 5060 Ti で **`pp4096` `1,775 → 1,983–1,990 tok/s`（+12.1%, `llama.cpp` 比 96.1%）・`pp2048` `1,708 → 1,893–1,895 tok/s`（+11.0%, 81.9%）・`pp256` `1,232.3`・`pp64` `523.4 tok/s`** を達成（Blackwell SMEM 二重バッファ・直接 `coopMatStore` は実測不採用） | `64-prefill-coopmat-uvec4-and-tile-sharing.md` | **Neon** |
+| **11-2** | 次 PR | **12 GB 単 GPU 長文 Prefill の動的 GPU ストリーミング MoE 経路** | 大バッチ Prefill（`seq >= 128` 等）に限り、オフロード層の重いコールド Expert 群を一時ストリーミング用デバイスバッファへ非同期 DMA 転送しつつ GPU CoopMat（`forwardIndirectMoERoutedPrefill`）で一括実行し、軽量 Expert を CPU AVX2 と並列処理する（ホット Decode スラブの LRU 追い出しゼロ・定常 VRAM 増ゼロ）。RTX 4070 12 GB の `pp2048`（`310.7` vs `636.6 tok/s`）を大幅短縮 | `65-dynamic-gpu-streaming-moe-prefill.md` | **Neon** |
+| **11-3** | 未着手 | **体感速度のアルゴリズム・アーキテクチャ拡張（MTP 検証最適化 / マルチセッション Prompt Caching）** | ① MTP 投機的デコードの検証バッチ（`seq = 2..4`）専用カーネル最適化・Studio 常用体験の強化、② マルチセッション Radix Tree + ディスク永続 Prompt Caching による複数エージェント並列接続・再起動後 TTFT 10× 短縮 | — | **Neon** |
+
+---
+
 ## Phase X: 次期・将来開発プラン（バックログ）
 
-完了済み Phase 0〜10 と明確に分離し、中長期の拡張候補を領域別に管理するバックログです。
+完了済み Phase 0〜10 および進行中の Phase 11 と明確に分離し、中長期の拡張候補を領域別に管理するバックログです。
 
 ### X-1. アプリ体験・運用基盤の拡張
 
@@ -230,11 +242,10 @@ Ubuntu + RTX 4070 12 GB（PR #84 実測）および Windows 1× RTX 5060 Ti 16 G
 
 ### X-2. さらなる推論高速化アイデア（将来検討）
 
-- **12 GB 単 GPU 向け長文 Prefill の動的 GPU ストリーミング MoE 経路**: Ubuntu RTX 4070 12 GB で唯一 `llama.cpp b13656` と差が残っている長文 Prefill（`pp2048`: `310.7` vs `636.6 tok/s`）をさらに縮めるため、大バッチ Prefill（例: `seq >= 128`）に限りオフロード層のコールド Expert 重みを一時ステージング経由で GPU へストリーミングし、CoopMat 32×64×32 で一括実行する動的切替経路（Decode・短文は従来通り前方常駐＋AVX2 バッチ CPU フォールバックを維持）。
+- **NVIDIA 専用 `VK_NV_cooperative_matrix2` テンソルレイアウト本格対応 / 実行時特化**: 汎用 `VK_KHR_cooperative_matrix` で `pp4096` 96.1% まで到達済みだが、`pp64`〜`pp2048` の残り差を詰める場合の NVIDIA 固有高速経路候補（クロスベンダー保守性とのトレードオフを要検討）。
 - **AMD / Intel GPU（Wave64 等）向け Vulkan Subgroup 最適化・実機検証**: X-1 の非 NVIDIA GPU 列挙と合わせ、AMD RDNA（`subgroupSize == 64`）や Intel Xe 環境での Subgroup 還元・Split-K FlashDecoding・CoopMat 経路のチューニングとベンチマーク検証。
 - **GPU 間 P2P 直接転送（Vulkan External Memory）**: 連続層分割後の Decode で GPU 間を跨ぐデータは 1 トークンあたり 32 KB × 1 回のみ（ホスト Pinned 経由でも 10 µs 未満）であり、Windows GeForce WDDM 上での複雑性に対して効果が小さいため保留。
 - **Tensor Parallelism（層内分割）**: 1 層あたり AllReduce 2 回（計 80 同期/tok）が PCIe + Windows WDDM で逆効果になりやすいため、大規模バッチ向けとして後回し。
-- **Prompt Caching 発展（マルチセッション Radix Tree + ディスク永続化）**: 複数エージェント並列接続時に複数セッションのプレフィックスを同時に保持し、サーバー再起動後もシステムプロンプトキャッシュを即時復元する拡張。
 - **マルチ GPU クロック制御 / サーマル実態に応じた重み再配分**: Windows WDDM 下の副 GPU クロック制約や異種 GPU の実測ステップ時間に応じて、起動後またはベンチ結果から層境界を自動微調整する拡張。
 
 ### X-3. 対応プラットフォーム・モデル・公式配布拡大

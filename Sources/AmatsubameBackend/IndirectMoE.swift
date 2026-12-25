@@ -51,6 +51,18 @@ public protocol IndirectMoEBackend: ComputeBackend {
     topK: Int, output: TensorView) throws
   func moeReduceWeightedDevice(
     accum: TensorView, expertOutputs: TensorView, topkPacked: DeviceBuffer, topK: Int) throws
+  // Prefill（seqLen >= 2）向けの間接 Routed MoE 一括実行。
+  // gate+up+SiLU と down 射影で Expert グルーピングタイル記述子（tilesBuf）を 1 回だけ生成して共有し、
+  // 層あたり moe_group_tiles ディスパッチ・バッファ確保・フルバリアを半減する。
+  func forwardIndirectMoERoutedPrefill(
+    input: TensorView,
+    gate: ExpertMatrix,
+    up: ExpertMatrix,
+    down: ExpertMatrix,
+    topkPacked: DeviceBuffer,
+    topK: Int,
+    accum: TensorView
+  ) throws
   // Decode（seqLen == 1）向け 5 ウェーブ並列 MoE 実行（Shared Expert と Routed Expert をオーバーラップし、
   // gate_up 直接 Q8_1 出力＋既存高並列 dp4a_id down 射影でバリア数を 8 → 4 へ半減する）。非対応時は nil。
   func forwardIndirectMoEDecode(
@@ -69,6 +81,30 @@ public protocol IndirectMoEBackend: ComputeBackend {
 }
 
 extension IndirectMoEBackend {
+  public func forwardIndirectMoERoutedPrefill(
+    input: TensorView,
+    gate: ExpertMatrix,
+    up: ExpertMatrix,
+    down: ExpertMatrix,
+    topkPacked: DeviceBuffer,
+    topK: Int,
+    accum: TensorView
+  ) throws {
+    let seqLen = input.shape.dimensions[0]
+    let totalSlots = seqLen * topK
+    let act = try allocateTensor(shape: try TensorShape([totalSlots, gate.first.outFeatures]))
+    defer { release(act.buffer) }
+    let out = try allocateTensor(shape: try TensorShape([totalSlots, down.first.outFeatures]))
+    defer { release(out.buffer) }
+    try linearIndirectGateUpSiLU(
+      input: input, gate: gate, up: up, topkPacked: topkPacked, topK: topK, output: act)
+    try linearIndirectExperts(
+      input: act, perSlotInput: true, matrix: down, topkPacked: topkPacked, topK: topK, output: out
+    )
+    try moeReduceWeightedDevice(
+      accum: accum, expertOutputs: out, topkPacked: topkPacked, topK: topK)
+  }
+
   public func forwardIndirectMoEDecode(
     hiddenStates: TensorView,
     routerGate: MatrixWeightView,

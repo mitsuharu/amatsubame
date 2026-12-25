@@ -418,7 +418,6 @@ public struct Qwen4SparseMoE: Sendable {
         var startToken = 0
         while startToken < seqLen {
           let chunkLen = min(maxChunkTokens, seqLen - startToken)
-          let totalSlots = chunkLen * kCount
           let chunkLogits = try TensorView(
             buffer: routerLogits.buffer,
             shape: try TensorShape([chunkLen, numExperts]),
@@ -441,19 +440,15 @@ public struct Qwen4SparseMoE: Sendable {
           defer { gpu.release(packed) }
           try gpu.moeRouterTopKDevice(
             logits: chunkLogits, topK: kCount, normalizeWeights: normTopKProb, outPacked: packed)
-          let act = try gpu.allocateTensor(
-            shape: try TensorShape([totalSlots, moeIntermediateSize]))
-          defer { gpu.release(act.buffer) }
-          let out = try gpu.allocateTensor(shape: try TensorShape([totalSlots, hiddenSize]))
-          defer { gpu.release(out.buffer) }
-          try gpu.linearIndirectGateUpSiLU(
-            input: chunkHidden, gate: indirect.gate, up: indirect.up, topkPacked: packed,
-            topK: kCount, output: act)
-          try gpu.linearIndirectExperts(
-            input: act, perSlotInput: true, matrix: indirect.down, topkPacked: packed,
-            topK: kCount, output: out)
-          try gpu.moeReduceWeightedDevice(
-            accum: chunkAccum, expertOutputs: out, topkPacked: packed, topK: kCount)
+          try gpu.forwardIndirectMoERoutedPrefill(
+            input: chunkHidden,
+            gate: indirect.gate,
+            up: indirect.up,
+            down: indirect.down,
+            topkPacked: packed,
+            topK: kCount,
+            accum: chunkAccum
+          )
           startToken += chunkLen
         }
         return accumView

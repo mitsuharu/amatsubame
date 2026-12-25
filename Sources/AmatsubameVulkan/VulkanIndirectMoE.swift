@@ -134,10 +134,10 @@ import AmatsubameCore
       else { return nil }
       switch format {
       case .ggmlQ4K:
-        guard byteOffset.isMultiple(of: 4), expertStride.isMultiple(of: 4) else { return nil }
+        guard byteOffset.isMultiple(of: 16), expertStride.isMultiple(of: 16) else { return nil }
         return "linear_q4_k_moe"
       case .ggmlQ5K:
-        guard byteOffset.isMultiple(of: 4), expertStride.isMultiple(of: 4) else { return nil }
+        guard byteOffset.isMultiple(of: 16), expertStride.isMultiple(of: 16) else { return nil }
         return "linear_q5_k_moe"
       case .ggmlQ6K:
         return "linear_q6_k_moe"
@@ -586,6 +586,109 @@ import AmatsubameCore
         groupCountX: UInt32((width + 255) / 256),
         groupCountY: UInt32(seqLen),
         writeBindingMask: 1)
+    }
+
+    public func forwardIndirectMoERoutedPrefill(
+      input: TensorView,
+      gate: ExpertMatrix,
+      up: ExpertMatrix,
+      down: ExpertMatrix,
+      topkPacked: DeviceBuffer,
+      topK: Int,
+      accum: TensorView
+    ) throws {
+      let seqLen = input.shape.dimensions[0]
+      let totalSlots = seqLen * topK
+      let gw = gate.first
+      let uw = up.first
+      let dw = down.first
+      let act = try allocateTensor(shape: try TensorShape([totalSlots, gw.outFeatures]))
+      defer { release(act.buffer) }
+      let out = try allocateTensor(shape: try TensorShape([totalSlots, dw.outFeatures]))
+      defer { release(out.buffer) }
+
+      // gate+up+SiLU と down の双方が CoopMat K-Quant 対象なら、
+      // moe_group_tiles を 1 回だけ発行して tilesBuf を両射影で共有する。
+      // seqLen <= 64 では 1 Expert あたり平均 <= 2 行となるため、
+      // 実測比較用に dp4a 4 行グルーピング経路へフォールバックする閾値を制御できる。
+      if seqLen >= 16, gate.count <= 256, totalSlots <= 8192,
+        gw.quantFormat == uw.quantFormat,
+        let gateCoopBase = coopMatMoEKQuantBaseName(
+          for: gw.quantFormat, inFeatures: gw.inFeatures,
+          byteOffset: gw.byteOffset, expertStride: gate.stride),
+        coopMatMoEKQuantBaseName(
+          for: uw.quantFormat, inFeatures: uw.inFeatures,
+          byteOffset: uw.byteOffset, expertStride: up.stride) != nil,
+        let downCoopBase = coopMatMoEKQuantBaseName(
+          for: dw.quantFormat, inFeatures: dw.inFeatures,
+          byteOffset: dw.byteOffset, expertStride: down.stride)
+      {
+        let useTile32 = seqLen >= 128 || totalSlots > 2048
+        let (tilesBuf, maxTiles) =
+          useTile32
+          ? try groupMoETiles32(
+            topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: gate.count)
+          : try groupMoETiles16(
+            topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: gate.count)
+        defer { device.releaseBuffer(tilesBuf) }
+
+        struct CoopFusedPC {
+          let outFeatures, inFeatures, xOffset, wByteOffset: UInt32
+          let yOffset, expertStride, inputFlags: UInt32
+          let upByteOffset, upExpertStride: UInt32
+        }
+        let fusedPC = CoopFusedPC(
+          outFeatures: UInt32(gw.outFeatures), inFeatures: UInt32(gw.inFeatures),
+          xOffset: UInt32(input.byteOffset / 4), wByteOffset: UInt32(gw.byteOffset),
+          yOffset: UInt32(act.byteOffset / 4), expertStride: UInt32(gate.stride),
+          inputFlags: UInt32(topK),
+          upByteOffset: UInt32(uw.byteOffset), upExpertStride: UInt32(up.stride))
+        let fusedPipe = try pipelines.pipeline(
+          named: gateCoopBase + (useTile32 ? "_gate_up_coopmat32" : "_gate_up_coopmat"),
+          bindingCount: 5,
+          pushConstantSize: MemoryLayout<CoopFusedPC>.size)
+        let (inVk, gwVk, actVk, tilesVk, uwVk) = try device.lookupBuffers(
+          input.buffer, gw.buffer, act.buffer, tilesBuf, uw.buffer)
+        try fusedPipe.dispatch5(
+          inVk, gwVk, actVk, tilesVk, uwVk, pushConstants: fusedPC,
+          groupCountX: UInt32((gw.outFeatures + 63) / 64),
+          groupCountY: 1,
+          groupCountZ: UInt32(maxTiles),
+          writeBindingMask: 4)
+
+        struct CoopPC {
+          let outFeatures, inFeatures, xOffset, wByteOffset: UInt32
+          let yOffset, expertStride, inputFlags: UInt32
+        }
+        let downPC = CoopPC(
+          outFeatures: UInt32(dw.outFeatures), inFeatures: UInt32(dw.inFeatures),
+          xOffset: UInt32(act.byteOffset / 4), wByteOffset: UInt32(dw.byteOffset),
+          yOffset: UInt32(out.byteOffset / 4), expertStride: UInt32(down.stride),
+          inputFlags: UInt32(topK) | 0x8000_0000)
+        let downPipe = try pipelines.pipeline(
+          named: downCoopBase + (useTile32 ? "_coopmat32" : "_coopmat"),
+          bindingCount: 4,
+          pushConstantSize: MemoryLayout<CoopPC>.size)
+        let (dwVk, outVk) = try device.lookupBuffers(dw.buffer, out.buffer)
+        try downPipe.dispatch4(
+          actVk, dwVk, outVk, tilesVk, pushConstants: downPC,
+          groupCountX: UInt32((dw.outFeatures + 63) / 64),
+          groupCountY: 1,
+          groupCountZ: UInt32(maxTiles),
+          writeBindingMask: 4)
+
+        try moeReduceWeightedDevice(
+          accum: accum, expertOutputs: out, topkPacked: topkPacked, topK: topK)
+        return
+      }
+
+      try linearIndirectGateUpSiLU(
+        input: input, gate: gate, up: up, topkPacked: topkPacked, topK: topK, output: act)
+      try linearIndirectExperts(
+        input: act, perSlotInput: true, matrix: down, topkPacked: topkPacked, topK: topK,
+        output: out)
+      try moeReduceWeightedDevice(
+        accum: accum, expertOutputs: out, topkPacked: topkPacked, topK: topK)
     }
 
     private func moeDecodeQ81FormatPrefix(
