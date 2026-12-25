@@ -810,7 +810,13 @@ struct AmatsubameCLI {
         offloadManager: loaded.offloadManager,
         kvPrecision: resolvedKV,
         kvPageSize: eng.kvPageSize,
-        promptCacheConfig: promptCacheConfig
+        promptCacheConfig: promptCacheConfig,
+        speculative: eng.speculative,
+        draftTokens: eng.draftTokens,
+        speculativeSettingsProvider: {
+          let current = settingsStore.current().engine
+          return (current.speculative, current.draftTokens)
+        }
       )
     }
 

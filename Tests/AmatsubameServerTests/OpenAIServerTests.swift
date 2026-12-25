@@ -2670,4 +2670,234 @@ struct OpenAIServerTests {
     #expect(WebUI.indexHTML.contains("id=\"imageResolutionSelect\""))
     #expect(WebUI.indexHTML.contains("id=\"draftTokenEstimate\""))
   }
+
+  @Test("Phase 12-2: Qwen4ChatEngine の MTP 投機的ストリーミングが通常生成と一致し動的切替・キャッシュ整合を保つ")
+  func testChatEngineSpeculativeStreamingAndDynamicToggle() throws {
+    let fixtureDir = tinyQwen4FixtureDir()
+    let configData = try Data(contentsOf: fixtureDir.appendingPathComponent("config.json"))
+    let config = try Qwen4Config.decode(from: configData)
+    let baseStore = try SafetensorsWeightStore(
+      url: fixtureDir.appendingPathComponent("model.safetensors")
+    )
+
+    // Layer 3 重みを再利用して mtp.* 重みを合成する最小オーバーレイ（サーバー側 E2E 検証用）
+    final class ServerMTPOverlayStore: WeightStore {
+      let base: any WeightStore
+      let aliases: [String: String]
+      let extras: [String: (TensorMetadata, Data)]
+      let tensorNames: [String]
+
+      init(base: any WeightStore, config: Qwen4Config) throws {
+        self.base = base
+        let l3 = "model.language_model.layers.3"
+        let m0 = "mtp.layers.0"
+        let fm = "model.language_model.hyper_connection_mixer"
+        let mfm = "mtp.hyper_connection_mixer"
+        let suffixes = [
+          "attn_hyper_connection.hc_norm.weight",
+          "attn_hyper_connection.input_mix_weight_down.weight",
+          "attn_hyper_connection.input_mix_weight_up.weight",
+          "attn_hyper_connection.block_inject_weight.weight",
+          "self_attn.q_proj.weight",
+          "self_attn.k_proj.weight",
+          "self_attn.v_proj.weight",
+          "self_attn.o_proj.weight",
+          "self_attn.q_norm.weight",
+          "self_attn.k_norm.weight",
+          "mlp_hyper_connection.hc_norm.weight",
+          "mlp_hyper_connection.input_mix_weight_down.weight",
+          "mlp_hyper_connection.input_mix_weight_up.weight",
+          "mlp_hyper_connection.block_inject_weight.weight",
+          "mlp.gate.weight",
+          "mlp.experts.gate_up_proj",
+          "mlp.experts.down_proj",
+          "mlp.shared_expert.gate_proj.weight",
+          "mlp.shared_expert.up_proj.weight",
+          "mlp.shared_expert.down_proj.weight",
+          "mlp.shared_expert_gate.weight",
+        ]
+        var a: [String: String] = [:]
+        for s in suffixes { a["\(m0).\(s)"] = "\(l3).\(s)" }
+        for s in [
+          "hc_norm.weight",
+          "input_mix_weight_down.weight",
+          "input_mix_weight_up.weight",
+        ] {
+          a["\(mfm).\(s)"] = "\(fm).\(s)"
+        }
+        self.aliases = a
+
+        func f32Data(_ vals: [Float]) -> Data {
+          vals.withUnsafeBytes { Data($0) }
+        }
+        let h = config.hiddenSize
+        let hcW = config.hyperConnectionWidth
+        var ex: [String: (TensorMetadata, Data)] = [:]
+        let embNorm = [Float](repeating: 0, count: h)
+        ex["mtp.pre_fc_norm_embedding.weight"] = (
+          TensorMetadata(
+            name: "mtp.pre_fc_norm_embedding.weight",
+            shape: try TensorShape([h]),
+            quantFormat: .none(.float32),
+            byteOffset: 0,
+            byteLength: h * 4
+          ),
+          f32Data(embNorm)
+        )
+        let hidNorm = [Float](repeating: 0, count: hcW)
+        ex["mtp.pre_fc_norm_hidden.weight"] = (
+          TensorMetadata(
+            name: "mtp.pre_fc_norm_hidden.weight",
+            shape: try TensorShape([hcW]),
+            quantFormat: .none(.float32),
+            byteOffset: 0,
+            byteLength: hcW * 4
+          ),
+          f32Data(hidNorm)
+        )
+        var eh = [Float](repeating: 0, count: h * h * 2)
+        for r in 0..<h {
+          eh[r * (h * 2) + r] = 0.5
+          eh[r * (h * 2) + h + r] = 0.5
+        }
+        ex["mtp.eh_proj.weight"] = (
+          TensorMetadata(
+            name: "mtp.eh_proj.weight",
+            shape: try TensorShape([h, h * 2]),
+            quantFormat: .none(.float32),
+            byteOffset: 0,
+            byteLength: eh.count * 4
+          ),
+          f32Data(eh)
+        )
+        self.extras = ex
+        self.tensorNames = Array(Set(base.tensorNames + a.keys + ex.keys)).sorted()
+      }
+
+      func metadata(for name: String) -> TensorMetadata? {
+        if let e = extras[name] { return e.0 }
+        if let src = aliases[name] { return base.metadata(for: src) }
+        return base.metadata(for: name)
+      }
+
+      func withTensorBytes<R>(
+        for name: String,
+        _ body: (UnsafeRawBufferPointer) throws -> R
+      ) throws -> R {
+        if let e = extras[name] { return try e.1.withUnsafeBytes(body) }
+        if let src = aliases[name] { return try base.withTensorBytes(for: src, body) }
+        return try base.withTensorBytes(for: name, body)
+      }
+    }
+
+    let mtpStore = try ServerMTPOverlayStore(base: baseStore, config: config)
+    let baseModel = try Qwen4Model(config: config, from: mtpStore, backend: CPUBackend())
+    let specModel = try Qwen4Model(config: config, from: mtpStore, backend: CPUBackend())
+    #expect(specModel.hasMTP)
+
+    final class ToggleBox: @unchecked Sendable {
+      let lock = NSLock()
+      var enabled = true
+      var draftTokens = 3
+    }
+    let toggle = ToggleBox()
+
+    let baseEngine = Qwen4ChatEngine(
+      modelId: "tiny-qwen4",
+      model: baseModel,
+      tokenizer: nil,
+      kvPrecision: .float16,
+      speculative: false
+    )
+    let specEngine = Qwen4ChatEngine(
+      modelId: "tiny-qwen4",
+      model: specModel,
+      tokenizer: nil,
+      kvPrecision: .float16,
+      speculative: true,
+      draftTokens: 3,
+      speculativeSettingsProvider: {
+        toggle.lock.lock()
+        defer { toggle.lock.unlock() }
+        return (toggle.enabled, toggle.draftTokens)
+      }
+    )
+
+    // 1. Greedy Turn 1 & Turn 2（Prompt Cache ヒット込み）で非投機エンジンと完全一致
+    let req1 = ChatCompletionRequest(
+      model: "tiny-qwen4",
+      messages: [
+        OpenAIChatMessage(role: "system", content: "SystemPromptABCDEF"),
+        OpenAIChatMessage(role: "user", content: "HelloWorld1234"),
+      ],
+      temperature: 0.0,
+      maxTokens: 8,
+      stream: true
+    )
+    var baseStream1 = ""
+    var specStream1 = ""
+    let baseSum1 = try baseEngine.streamChatCompletion(request: req1) { ev in
+      if let c = ev.contentDelta { baseStream1 += c }
+      return true
+    }
+    let specSum1 = try specEngine.streamChatCompletion(request: req1) { ev in
+      if let c = ev.contentDelta { specStream1 += c }
+      return true
+    }
+    #expect(specSum1.fullContent == baseSum1.fullContent)
+    #expect(specStream1 == baseStream1)
+    #expect(specSum1.completionTokens == 8)
+
+    // Turn 2: 同一プレフィックス + 追記メッセージ（Prompt Cache 再利用 + MTP キャッシュ同期）
+    let req2 = ChatCompletionRequest(
+      model: "tiny-qwen4",
+      messages: [
+        OpenAIChatMessage(role: "system", content: "SystemPromptABCDEF"),
+        OpenAIChatMessage(role: "user", content: "HelloWorld1234"),
+        OpenAIChatMessage(role: "assistant", content: "Reply"),
+        OpenAIChatMessage(role: "user", content: "FollowUp"),
+      ],
+      temperature: 0.0,
+      maxTokens: 6,
+      stream: true
+    )
+    let baseSum2 = try baseEngine.streamChatCompletion(request: req2) { _ in true }
+    let specSum2 = try specEngine.streamChatCompletion(request: req2) { _ in true }
+    #expect(specSum2.fullContent == baseSum2.fullContent)
+    #expect(specSum2.cachedPromptTokens > 0)
+
+    // 2. クライアント途中キャンセル時でもキャッシュが壊れず後続リクエストが一致すること
+    var cancelCount = 0
+    let cancelSum = try specEngine.streamChatCompletion(request: req1) { _ in
+      cancelCount += 1
+      return cancelCount < 2
+    }
+    #expect(cancelSum.finishReason == "cancelled")
+
+    // 3. 確率的サンプリング（temperature = 0.7, topK = 4）+ 動的 OFF -> ON 切替でも正常生成すること
+    let stochReq = ChatCompletionRequest(
+      model: "tiny-qwen4",
+      messages: [OpenAIChatMessage(role: "user", content: "StochasticTest")],
+      temperature: 0.7,
+      topP: 0.9,
+      topK: 4,
+      maxTokens: 6,
+      stream: true,
+      seed: 123
+    )
+    let stochOn = try specEngine.streamChatCompletion(request: stochReq) { _ in true }
+    #expect(stochOn.completionTokens == 6)
+
+    toggle.lock.lock()
+    toggle.enabled = false
+    toggle.lock.unlock()
+    let afterOff = try specEngine.streamChatCompletion(request: req1) { _ in true }
+    #expect(afterOff.fullContent == baseSum1.fullContent)
+
+    toggle.lock.lock()
+    toggle.enabled = true
+    toggle.lock.unlock()
+    let afterReOn = try specEngine.streamChatCompletion(request: req1) { _ in true }
+    #expect(afterReOn.fullContent == baseSum1.fullContent)
+  }
 }

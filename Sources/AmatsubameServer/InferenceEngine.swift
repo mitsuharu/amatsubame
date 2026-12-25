@@ -86,6 +86,8 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
   private let kvPrecision: KVStoragePrecision
   private let kvPageSize: Int
   private let promptCache: Qwen4PromptCache
+  private let speculativeSettingsProvider: @Sendable () -> (enabled: Bool, draftTokens: Int)
+  private var speculativeSession: Qwen4SpeculativeSession?
   private let chatEncoder = Qwen4ChatEncoder()
   private let inferenceLock = NSLock()
   private let metricsLock = NSLock()
@@ -115,7 +117,10 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     offloadManager: OffloadManager? = nil,
     kvPrecision: KVStoragePrecision = .float32,
     kvPageSize: Int = 16,
-    promptCacheConfig: Qwen4PromptCacheConfig = Qwen4PromptCacheConfig()
+    promptCacheConfig: Qwen4PromptCacheConfig = Qwen4PromptCacheConfig(),
+    speculative: Bool = false,
+    draftTokens: Int = 3,
+    speculativeSettingsProvider: (@Sendable () -> (enabled: Bool, draftTokens: Int))? = nil
   ) {
     self.modelId = modelId
     self.backendDescription = deviceSummary ?? model.backend.capabilities.deviceName
@@ -125,6 +130,14 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     self.offloadManager = offloadManager
     self.kvPrecision = kvPrecision
     self.kvPageSize = max(1, kvPageSize)
+    let staticSpeculative = speculative
+    let staticDraftTokens = min(max(1, draftTokens), 16)
+    self.speculativeSettingsProvider =
+      speculativeSettingsProvider ?? { (staticSpeculative, staticDraftTokens) }
+    self.speculativeSession =
+      model.hasMTP
+      ? Qwen4SpeculativeSession(model: model, kvPrecision: kvPrecision)
+      : nil
     let resolvedCacheConfig: Qwen4PromptCacheConfig
     if promptCacheConfig.modelFingerprint.isEmpty {
       let fp = PromptCacheDiskStore.makeModelFingerprint(
@@ -144,6 +157,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     inferenceLock.lock()
     defer { inferenceLock.unlock() }
     promptCache.invalidate(clearDisk: clearDisk)
+    speculativeSession?.invalidate()
   }
 
   public func flushPromptCacheToDisk() {
@@ -504,42 +518,65 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
         explicitBoundaries: explicitBoundaries
       )
     }
-    let prefillOut = try model.forwardPrefillSuffix(
-      suffixTokens: suffixTokens,
-      cache: &cache,
-      checkpointAtAbsoluteTokenCounts: checkpointTargets,
-      greedyArgmaxOnly: isGreedy,
-      samplingParameters: isGreedy ? nil : params,
-      embeddingInjections: visionInjections
-    )
+    let specConfig = speculativeSettingsProvider()
+    let activeDraftTokens = min(max(1, specConfig.draftTokens), 16)
+    let useSpeculative =
+      specConfig.enabled
+      && speculativeSession != nil
+      && maxNewTokens > 1
+
+    let nextToken: Int
+    let capturedPrefillCheckpoints: [(tokenCount: Int, snapshot: Qwen4StepStateSnapshot)]
+    if useSpeculative, let specSession = speculativeSession {
+      let specPrefill = try specSession.beginRequest(
+        promptTokens: promptTokens,
+        reusedTokens: reusedTokens,
+        cache: &cache,
+        checkpointAtAbsoluteTokenCounts: checkpointTargets,
+        parameters: params,
+        generator: &rng,
+        embeddingInjections: visionInjections
+      )
+      nextToken = specPrefill.firstToken
+      capturedPrefillCheckpoints = specPrefill.capturedCheckpoints
+    } else {
+      speculativeSession?.invalidate()
+      let prefillOut = try model.forwardPrefillSuffix(
+        suffixTokens: suffixTokens,
+        cache: &cache,
+        checkpointAtAbsoluteTokenCounts: checkpointTargets,
+        greedyArgmaxOnly: isGreedy,
+        samplingParameters: isGreedy ? nil : params,
+        embeddingInjections: visionInjections
+      )
+      capturedPrefillCheckpoints = prefillOut.capturedCheckpoints
+      if isGreedy, let greedyToken = prefillOut.greedyTokenId {
+        nextToken = greedyToken
+      } else if let topK = prefillOut.lastTokenTopK {
+        nextToken = try TokenSampler.sample(
+          topKResult: topK,
+          parameters: params,
+          generator: &rng
+        )
+      } else {
+        nextToken = try TokenSampler.sample(
+          logits: prefillOut.lastTokenLogits,
+          parameters: params,
+          generator: &rng
+        )
+      }
+    }
     let ttftMs = max(0, (ProcessInfo.processInfo.systemUptime - prefillStart) * 1000.0)
     let prefillTPS = ttftMs > 0 ? (Double(suffixTokens.count) / (ttftMs / 1000.0)) : 0
     var processedTokenHistory = promptTokens
     var allCheckpoints = retainedCheckpoints
-    for (tokenCount, snapshot) in prefillOut.capturedCheckpoints {
+    for (tokenCount, snapshot) in capturedPrefillCheckpoints {
       allCheckpoints.append(
         PromptPrefixCheckpoint(
           tokenCount: tokenCount,
           snapshot: snapshot,
           isPinned: systemBoundary == tokenCount
         )
-      )
-    }
-
-    var nextToken: Int
-    if isGreedy, let greedyToken = prefillOut.greedyTokenId {
-      nextToken = greedyToken
-    } else if let topK = prefillOut.lastTokenTopK {
-      nextToken = try TokenSampler.sample(
-        topKResult: topK,
-        parameters: params,
-        generator: &rng
-      )
-    } else {
-      nextToken = try TokenSampler.sample(
-        logits: prefillOut.lastTokenLogits,
-        parameters: params,
-        generator: &rng
       )
     }
 
@@ -550,13 +587,10 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     lastKVCacheBytes = UInt64(cache?.totalKVCacheBytes ?? 0)
     metricsLock.unlock()
 
-    let decodeStart = ProcessInfo.processInfo.systemUptime
-    var decodeStepCount = 0
-
-    for step in 0..<maxNewTokens {
-      if stopIds.contains(nextToken) {
+    func consumeToken(_ tok: Int) throws -> Bool {
+      if stopIds.contains(tok) {
         finishReason = "stop"
-        break
+        return false
       }
       completionTokens += 1
 
@@ -564,7 +598,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       if let tokenizer {
         // 4 バイト UTF-8（絵文字や一部漢字）が複数 BPE トークンへ分割されるため、
         // 不完全な UTF-8 置換文字 (U+FFFD) が消えるまで最大 4 トークン分を結合してから送出する。
-        pendingDecodeTokens.append(nextToken)
+        pendingDecodeTokens.append(tok)
         let candidate = tokenizer.decode(pendingDecodeTokens, skipSpecialTokens: false)
         if candidate.contains("\u{FFFD}") && pendingDecodeTokens.count < 4 {
           piece = ""
@@ -573,7 +607,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
           pendingDecodeTokens.removeAll(keepingCapacity: true)
         }
       } else {
-        piece = "[\(nextToken)]"
+        piece = "[\(tok)]"
       }
 
       let chunks = parser.push(piece)
@@ -596,36 +630,77 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       }
       if cancelled {
         finishReason = "cancelled"
-        break
+        return false
       }
 
       if !stopStrings.isEmpty, stopStrings.contains(where: { fullContent.contains($0) }) {
         finishReason = "stop"
-        break
+        return false
       }
 
-      if step + 1 < maxNewTokens {
-        let fedToken = nextToken
-        if isGreedy {
-          nextToken = try model.forwardLastTokenGreedy(inputIds: [fedToken], cache: &cache)
+      return completionTokens < maxNewTokens
+    }
+
+    let decodeStart = ProcessInfo.processInfo.systemUptime
+    var decodeStepCount = 0
+
+    if maxNewTokens > 0 {
+      var keepGoing = try consumeToken(nextToken)
+      if keepGoing {
+        if useSpeculative, let specSession = speculativeSession {
+          var draftRng = SeededGenerator(seed: params.seed ^ 0xA5A5_5A5A_1234_5678)
+          while keepGoing && completionTokens < maxNewTokens {
+            let remaining = maxNewTokens - completionTokens
+            let stepMetrics = try specSession.step(
+              cache: &cache,
+              draftTokens: activeDraftTokens,
+              maxAdditionalTokens: remaining,
+              parameters: params,
+              generator: &rng,
+              draftGenerator: &draftRng,
+              onEmittedToken: consumeToken
+            )
+            processedTokenHistory.append(contentsOf: stepMetrics.processedTokensAdded)
+            decodeStepCount += stepMetrics.emittedCount
+            let nowElapsed = max(0.001, ProcessInfo.processInfo.systemUptime - decodeStart)
+            let runningTPS = Double(decodeStepCount) / nowElapsed
+            metricsLock.lock()
+            activeGeneratedTokens = completionTokens
+            liveDecodeTokensPerSec = runningTPS
+            if runningTPS > peakDecodeTokensPerSec { peakDecodeTokensPerSec = runningTPS }
+            lastKVCacheBytes = UInt64(cache?.totalKVCacheBytes ?? 0)
+            metricsLock.unlock()
+            if stepMetrics.stoppedEarly {
+              keepGoing = false
+            }
+          }
         } else {
-          nextToken = try model.forwardLastTokenSampled(
-            inputIds: [fedToken],
-            cache: &cache,
-            parameters: params,
-            generator: &rng
-          )
+          var currentToken = nextToken
+          while keepGoing && completionTokens < maxNewTokens {
+            let fedToken = currentToken
+            if isGreedy {
+              currentToken = try model.forwardLastTokenGreedy(inputIds: [fedToken], cache: &cache)
+            } else {
+              currentToken = try model.forwardLastTokenSampled(
+                inputIds: [fedToken],
+                cache: &cache,
+                parameters: params,
+                generator: &rng
+              )
+            }
+            processedTokenHistory.append(fedToken)
+            decodeStepCount += 1
+            let nowElapsed = max(0.001, ProcessInfo.processInfo.systemUptime - decodeStart)
+            let runningTPS = Double(decodeStepCount) / nowElapsed
+            metricsLock.lock()
+            activeGeneratedTokens = completionTokens
+            liveDecodeTokensPerSec = runningTPS
+            if runningTPS > peakDecodeTokensPerSec { peakDecodeTokensPerSec = runningTPS }
+            lastKVCacheBytes = UInt64(cache?.totalKVCacheBytes ?? 0)
+            metricsLock.unlock()
+            keepGoing = try consumeToken(currentToken)
+          }
         }
-        processedTokenHistory.append(fedToken)
-        decodeStepCount += 1
-        let nowElapsed = max(0.001, ProcessInfo.processInfo.systemUptime - decodeStart)
-        let runningTPS = Double(decodeStepCount) / nowElapsed
-        metricsLock.lock()
-        activeGeneratedTokens = completionTokens
-        liveDecodeTokensPerSec = runningTPS
-        if runningTPS > peakDecodeTokensPerSec { peakDecodeTokensPerSec = runningTPS }
-        lastKVCacheBytes = UInt64(cache?.totalKVCacheBytes ?? 0)
-        metricsLock.unlock()
       }
     }
 
