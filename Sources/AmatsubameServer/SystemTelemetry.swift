@@ -1,6 +1,10 @@
 import AmatsubameModel
 import Foundation
 
+#if os(Windows)
+  import WinSDK
+#endif
+
 // リアルタイムパフォーマンスモニター向けの GPU / CPU / RAM ハードウェアメトリクス。
 public struct GPUHardwareMetrics: Sendable, Codable, Equatable {
   public let index: Int?
@@ -129,6 +133,26 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
         ramTotal = mem.totalBytes
         ramUsed = mem.usedBytes
       }
+    #elseif os(Windows)
+      var idleFT = FILETIME()
+      var kernelFT = FILETIME()
+      var userFT = FILETIME()
+      if GetSystemTimes(&idleFT, &kernelFT, &userFT) {
+        let idle = Self.fileTimeToUInt64(idleFT)
+        // Win32 GetSystemTimes の kernelTime は idleTime を含むため、total = kernel + user とする。
+        let total = Self.fileTimeToUInt64(kernelFT) &+ Self.fileTimeToUInt64(userFT)
+        let ticks = (total: total, idle: idle)
+        newCPUTicks = ticks
+        if let prevCPU {
+          cpuPercent = Self.computeCPUUsagePercent(previous: prevCPU, current: ticks)
+        }
+      }
+      var memStatus = MEMORYSTATUSEX()
+      memStatus.dwLength = DWORD(MemoryLayout<MEMORYSTATUSEX>.size)
+      if GlobalMemoryStatusEx(&memStatus) {
+        ramTotal = memStatus.ullTotalPhys
+        ramUsed = memStatus.ullTotalPhys &- min(memStatus.ullTotalPhys, memStatus.ullAvailPhys)
+      }
     #endif
 
     let gpus = smiPath.map { Self.queryNvidiaSmi(executablePath: $0) } ?? []
@@ -151,6 +175,12 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
   }
 
   // MARK: - テスト可能な純粋パーサ群
+
+  #if os(Windows)
+    private static func fileTimeToUInt64(_ ft: FILETIME) -> UInt64 {
+      (UInt64(ft.dwHighDateTime) << 32) | UInt64(ft.dwLowDateTime)
+    }
+  #endif
 
   public static func parseNvidiaSmiCSV(_ output: String) -> GPUHardwareMetrics? {
     parseNvidiaDevices(output).first

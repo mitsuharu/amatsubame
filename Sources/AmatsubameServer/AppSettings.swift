@@ -255,8 +255,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
     self.engine = engine
     self.sampling = sampling
     self.samplingPresets = samplingPresets
-    self.modelProfiles = modelProfiles
-    self.lastLoadedModelPath = lastLoadedModelPath
+    self.modelProfiles = Self.normalizeModelProfiles(modelProfiles)
+    self.lastLoadedModelPath = lastLoadedModelPath.map(Self.normalizePathKey)
     self.updateChannel = updateChannel
     self.sendShortcut = sendShortcut
     self.imageResizeMode = imageResizeMode
@@ -284,11 +284,13 @@ public struct AppSettings: Sendable, Codable, Equatable {
       ?? DefaultSamplingSettings()
     self.samplingPresets =
       try container.decodeIfPresent([SamplingPreset].self, forKey: .samplingPresets) ?? []
-    self.modelProfiles =
+    let rawProfiles =
       try container.decodeIfPresent([String: ModelProfileSettings].self, forKey: .modelProfiles)
       ?? [:]
+    self.modelProfiles = Self.normalizeModelProfiles(rawProfiles)
     self.lastLoadedModelPath = try container.decodeIfPresent(
-      String.self, forKey: .lastLoadedModelPath)
+      String.self, forKey: .lastLoadedModelPath
+    ).map(Self.normalizePathKey)
     self.updateChannel =
       try container.decodeIfPresent(UpdateChannel.self, forKey: .updateChannel) ?? .stable
     self.sendShortcut =
@@ -331,15 +333,68 @@ public struct AppSettings: Sendable, Codable, Equatable {
     return deduplicatePaths(dirs)
   }
 
+  // Windows の `\` / `/` 混在や末尾スラッシュ差異を吸収して一貫したキーへ正規化する。
+  public static func normalizePathKey(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "" }
+    let expanded = (trimmed as NSString).expandingTildeInPath
+    var normalized = expanded.replacingOccurrences(of: "\\", with: "/")
+    while normalized.count > 1 && normalized.hasSuffix("/") {
+      // Windows ドライブ直下 ("C:/") は末尾スラッシュを保持する。
+      if normalized.count == 3,
+        let second = normalized.dropFirst().first, second == ":"
+      {
+        break
+      }
+      normalized.removeLast()
+    }
+    if normalized.count >= 2 {
+      let chars = Array(normalized)
+      if chars[1] == ":", chars[0].isASCII && chars[0].isLetter {
+        normalized = String(chars[0]).uppercased() + String(normalized.dropFirst())
+      }
+    }
+    return normalized
+  }
+
+  // `\` / `/` の表記揺れで二重登録された model_profiles を最新 updatedAt 優先で自動統合する。
+  // 新しい側に samplingPresetId / mmprojPath が欠落している場合は古い側から引き継ぐ。
+  public static func normalizeModelProfiles(
+    _ profiles: [String: ModelProfileSettings]
+  ) -> [String: ModelProfileSettings] {
+    var merged: [String: ModelProfileSettings] = [:]
+    for (rawKey, profile) in profiles {
+      let key = normalizePathKey(rawKey)
+      guard !key.isEmpty else { continue }
+      if let existing = merged[key] {
+        let newer = profile.updatedAt >= existing.updatedAt ? profile : existing
+        let older = profile.updatedAt >= existing.updatedAt ? existing : profile
+        merged[key] = ModelProfileSettings(
+          engine: newer.engine,
+          mmprojPath: newer.mmprojPath ?? older.mmprojPath,
+          samplingPresetId: newer.samplingPresetId ?? older.samplingPresetId,
+          updatedAt: max(newer.updatedAt, older.updatedAt)
+        )
+      } else {
+        merged[key] = profile
+      }
+    }
+    return merged
+  }
+
   public static func deduplicatePaths(_ paths: [String]) -> [String] {
     var seen: Set<String> = []
     var result: [String] = []
     for raw in paths {
-      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !trimmed.isEmpty else { continue }
-      let expanded = (trimmed as NSString).expandingTildeInPath
-      if seen.insert(expanded).inserted {
-        result.append(expanded)
+      let normalized = normalizePathKey(raw)
+      guard !normalized.isEmpty else { continue }
+      #if os(Windows)
+        let dedupKey = normalized.lowercased()
+      #else
+        let dedupKey = normalized
+      #endif
+      if seen.insert(dedupKey).inserted {
+        result.append(normalized)
       }
     }
     return result
@@ -387,6 +442,30 @@ public final class AppSettingsStore: Sendable {
 
   @discardableResult
   public func update(_ newSettings: AppSettings) throws -> AppSettings {
+    try cached.withLock { current in
+      let sanitized = try Self.sanitizeAndWrite(newSettings, to: configURL)
+      current = sanitized
+      return sanitized
+    }
+  }
+
+  // 設定の読み取り・変更・ディスク保存を単一ロック内で原子的に実行し、
+  // バックグラウンドモデル読込と UI 設定保存の競合によるロストアップデートを防ぐ。
+  @discardableResult
+  public func mutate(_ transform: (inout AppSettings) throws -> Void) throws -> AppSettings {
+    try cached.withLock { current in
+      var draft = current
+      try transform(&draft)
+      let sanitized = try Self.sanitizeAndWrite(draft, to: configURL)
+      current = sanitized
+      return sanitized
+    }
+  }
+
+  private static func sanitizeAndWrite(
+    _ newSettings: AppSettings,
+    to configURL: URL
+  ) throws -> AppSettings {
     try newSettings.engine.validateGPUSelection()
     var sanitized = newSettings
     sanitized.modelsDirs = AppSettings.deduplicatePaths(newSettings.modelsDirs)
@@ -397,7 +476,11 @@ public final class AppSettingsStore: Sendable {
     sanitized.downloadDir =
       dlTrimmed.isEmpty
       ? (sanitized.modelsDirs.first ?? AppSettings.defaultUserModelsDir())
-      : (dlTrimmed as NSString).expandingTildeInPath
+      : AppSettings.normalizePathKey(dlTrimmed)
+    sanitized.modelProfiles = AppSettings.normalizeModelProfiles(newSettings.modelProfiles)
+    sanitized.lastLoadedModelPath = newSettings.lastLoadedModelPath.map(
+      AppSettings.normalizePathKey
+    )
     sanitized.engine.kvPageSize = max(1, sanitized.engine.kvPageSize)
     sanitized.engine.draftTokens = max(1, sanitized.engine.draftTokens)
     sanitized.sampling.maxTokens = max(1, sanitized.sampling.maxTokens)
@@ -425,8 +508,6 @@ public final class AppSettingsStore: Sendable {
     let dir = configURL.deletingLastPathComponent()
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     try data.write(to: configURL, options: [.atomic])
-
-    cached.withLock { $0 = sanitized }
     return sanitized
   }
 }

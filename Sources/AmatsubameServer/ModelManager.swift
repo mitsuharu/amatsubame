@@ -382,7 +382,9 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
       throw ModelSessionError.modelNotFound(expandedPath)
     }
 
-    let canonicalModelPath = URL(fileURLWithPath: expandedPath).standardizedFileURL.path
+    let canonicalModelPath = AppSettings.normalizePathKey(
+      URL(fileURLWithPath: expandedPath).standardizedFileURL.path
+    )
     let currentSettings = settingsStore.current()
     let savedProfile = currentSettings.modelProfiles[canonicalModelPath]
     let resolvedSettings = request.engine ?? savedProfile?.engine ?? currentSettings.engine
@@ -439,16 +441,16 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
         self.activeEngineSettings = resolvedSettings
         self.stateLock.unlock()
 
-        var updated = self.settingsStore.current()
-        updated.engine = resolvedSettings
-        updated.lastLoadedModelPath = expandedPath
-        let priorPreset = updated.modelProfiles[canonicalModelPath]?.samplingPresetId
-        updated.modelProfiles[canonicalModelPath] = ModelProfileSettings(
-          engine: resolvedSettings,
-          mmprojPath: resolvedMMProjPath,
-          samplingPresetId: priorPreset
-        )
-        _ = try? self.settingsStore.update(updated)
+        _ = try? self.settingsStore.mutate { updated in
+          updated.engine = resolvedSettings
+          updated.lastLoadedModelPath = canonicalModelPath
+          let priorPreset = updated.modelProfiles[canonicalModelPath]?.samplingPresetId
+          updated.modelProfiles[canonicalModelPath] = ModelProfileSettings(
+            engine: resolvedSettings,
+            mmprojPath: resolvedMMProjPath,
+            samplingPresetId: priorPreset
+          )
+        }
       } catch {
         self.stateLock.lock()
         self.activeBackend = nil
@@ -471,21 +473,70 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
 
   // MARK: - ローカルモデル探索
 
+  // 分割シャードファイル指定（`*-00001-of-00002.gguf`）から見やすいモデル表示名を得る。
+  public static func displayModelName(for path: String) -> String {
+    let url = URL(fileURLWithPath: path)
+    let ext = url.pathExtension.lowercased()
+    guard ext == "gguf" || ext == "gguf_file" else {
+      return url.lastPathComponent
+    }
+    let stem = url.deletingPathExtension().lastPathComponent
+    if let ofRange = stem.range(of: "-of-", options: .backwards) {
+      let totalStr = stem[ofRange.upperBound...]
+      let beforeOf = stem[..<ofRange.lowerBound]
+      if let idxDash = beforeOf.lastIndex(of: "-") {
+        let idxStr = beforeOf[beforeOf.index(after: idxDash)...]
+        if idxStr.count >= 4, totalStr.count >= 4,
+          idxStr.allSatisfy(\.isNumber), totalStr.allSatisfy(\.isNumber)
+        {
+          let prefix = String(beforeOf[..<idxDash])
+          if !prefix.isEmpty { return prefix }
+        }
+      }
+    }
+    return stem
+  }
+
   public func scanLocalModels() -> [LocalModelEntry] {
     let settings = settingsStore.current()
     stateLock.lock()
-    let currentLoadedPath = loadedModelPath.map {
-      URL(fileURLWithPath: $0).standardizedFileURL.path
-    }
+    let rawLoadedPath = loadedModelPath
     stateLock.unlock()
+
+    let currentLoadedPath = rawLoadedPath.map {
+      AppSettings.normalizePathKey(URL(fileURLWithPath: $0).standardizedFileURL.path)
+    }
+    let currentLoadedURL = currentLoadedPath.map { URL(fileURLWithPath: $0) }
+    let currentLoadedIsGGUFFile: Bool = {
+      guard let ext = currentLoadedURL?.pathExtension.lowercased() else { return false }
+      return ext == "gguf" || ext == "gguf_file"
+    }()
+    let currentLoadedParentDir: String? =
+      currentLoadedIsGGUFFile
+      ? currentLoadedURL.map {
+        AppSettings.normalizePathKey($0.deletingLastPathComponent().standardizedFileURL.path)
+      }
+      : nil
+    let currentLoadedShards: Set<String> = {
+      guard currentLoadedIsGGUFFile, let url = currentLoadedURL else { return [] }
+      return Set(
+        GGUFWeightStore.resolveSplitShardURLs(for: url).map {
+          AppSettings.normalizePathKey($0.standardizedFileURL.path)
+        }
+      )
+    }()
 
     var entries: [LocalModelEntry] = []
     var seenPaths: Set<String> = []
+    var loadedMatched = false
     let fm = FileManager.default
 
     func addEntry(_ entry: LocalModelEntry) {
-      let canonical = URL(fileURLWithPath: entry.path).standardizedFileURL.path
+      let canonical = AppSettings.normalizePathKey(
+        URL(fileURLWithPath: entry.path).standardizedFileURL.path
+      )
       guard seenPaths.insert(canonical).inserted else { return }
+      if entry.isLoaded { loadedMatched = true }
       entries.append(entry)
     }
 
@@ -531,7 +582,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
         let total = mainGGUFs.reduce(UInt64(0)) { acc, file in
           acc + Self.fileSize(at: file)
         }
-        let canonical = dirURL.standardizedFileURL.path
+        let canonical = AppSettings.normalizePathKey(dirURL.standardizedFileURL.path)
         let name = dirURL.lastPathComponent
         let arch = Self.peekGGUFArchitecture(at: mainGGUFs[0])
         let splitCheck = GGUFWeightStore.inspectSplitShards(for: mainGGUFs[0])
@@ -541,6 +592,9 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
           ? "incomplete-shards (missing \(splitCheck.missing.count)/\(splitCheck.expectedTotal))"
           : arch
         let mmprojURL = Qwen4VisionEncoder.discoverMMProjURL(near: dirURL)
+        let isLoadedMatch =
+          canonical == currentLoadedPath
+          || (currentLoadedIsGGUFFile && canonical == currentLoadedParentDir)
         addEntry(
           LocalModelEntry(
             id: canonical,
@@ -553,7 +607,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
               ?? Self.extractQuantHint(from: mainGGUFs[0].lastPathComponent),
             architecture: effectiveArch,
             isSupported: !hasMissingShards && Self.isSupportedArchitecture(arch),
-            isLoaded: canonical == currentLoadedPath,
+            isLoaded: isLoadedMatch,
             hasVision: mmprojURL != nil,
             mmprojPath: mmprojURL?.path
           )
@@ -573,8 +627,8 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
             visitedSplitFiles.insert(shard.standardizedFileURL.path)
           }
           let primary = shards.first ?? file
-          let primaryCanonical = primary.standardizedFileURL.path
-          let name = primary.deletingPathExtension().lastPathComponent
+          let primaryCanonical = AppSettings.normalizePathKey(primary.standardizedFileURL.path)
+          let name = Self.displayModelName(for: primary.path)
           let total = shards.reduce(UInt64(0)) { acc, s in acc + Self.fileSize(at: s) }
           let arch = Self.peekGGUFArchitecture(at: primary)
           let effectiveArch =
@@ -582,6 +636,9 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
             ? "incomplete-shards (missing \(inspection.missing.count)/\(inspection.expectedTotal))"
             : arch
           let mmprojURL = Qwen4VisionEncoder.discoverMMProjURL(near: primary)
+          let isLoadedMatch =
+            primaryCanonical == currentLoadedPath
+            || currentLoadedShards.contains(primaryCanonical)
           addEntry(
             LocalModelEntry(
               id: primaryCanonical,
@@ -593,7 +650,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
               quantHint: Self.extractQuantHint(from: name),
               architecture: effectiveArch,
               isSupported: !hasMissingShards && Self.isSupportedArchitecture(arch),
-              isLoaded: primaryCanonical == currentLoadedPath,
+              isLoaded: isLoadedMatch,
               hasVision: mmprojURL != nil,
               mmprojPath: mmprojURL?.path
             )
@@ -605,7 +662,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
         let total = safetensorsFiles.reduce(UInt64(0)) { acc, file in
           acc + Self.fileSize(at: file)
         }
-        let canonical = dirURL.standardizedFileURL.path
+        let canonical = AppSettings.normalizePathKey(dirURL.standardizedFileURL.path)
         let name = dirURL.lastPathComponent
         let arch = Self.peekConfigArchitecture(at: dirURL.appendingPathComponent("config.json"))
         let mmprojURL = Qwen4VisionEncoder.discoverMMProjURL(near: dirURL)
@@ -642,17 +699,24 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
     }
 
     // ロード済みモデルが探索ディレクトリ外にあっても一覧に表示する。
-    if let loadedPath = currentLoadedPath, !seenPaths.contains(loadedPath) {
+    // シャードファイル起動時に親ディレクトリカードと既に紐付いた場合は重複追加しない。
+    if let loadedPath = currentLoadedPath, !loadedMatched, !seenPaths.contains(loadedPath) {
       let loadedURL = URL(fileURLWithPath: loadedPath)
+      let displayName = Self.displayModelName(for: loadedPath)
+      let shards =
+        currentLoadedIsGGUFFile
+        ? GGUFWeightStore.resolveSplitShardURLs(for: loadedURL)
+        : [loadedURL]
+      let total = shards.reduce(UInt64(0)) { acc, s in acc + Self.fileSize(at: s) }
       addEntry(
         LocalModelEntry(
           id: loadedPath,
-          name: loadedURL.lastPathComponent,
+          name: displayName,
           path: loadedPath,
-          format: loadedURL.pathExtension.lowercased() == "gguf" ? "gguf" : "directory",
-          fileCount: 1,
-          totalBytes: Self.fileSize(at: loadedURL),
-          quantHint: Self.extractQuantHint(from: loadedURL.lastPathComponent),
+          format: currentLoadedIsGGUFFile ? "gguf" : "directory",
+          fileCount: shards.count,
+          totalBytes: total,
+          quantHint: Self.extractQuantHint(from: displayName),
           isLoaded: true
         )
       )
