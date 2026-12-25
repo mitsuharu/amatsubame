@@ -182,33 +182,72 @@ void main() {
       // Prefill/Verify 2-4 行タイル化ペア展開経路（分岐・ワープ発散ゼロ）
       uint wRowWord = wRowBase >> 2u;
       uint totalPairLanes = (numBlocks >> 1u) << 3u;
-      for (uint lane = laneId; lane < totalPairLanes; lane += 32u) {
-        uint pairIdx = lane >> 3u;
-        uint qIdx = lane & 7u;
-        uint iBase = qIdx << 2u;
-        uint pairWord = wRowWord + pairIdx * 17u;
+      if (gl_SubgroupSize == 32u) {
+        uint pairBaseLane = laneId & ~7u;
+        uint nextLane = min(laneId + 1u, pairBaseLane + 7u);
+        for (uint lane = laneId; lane < totalPairLanes; lane += 32u) {
+          uint pairIdx = lane >> 3u;
+          uint qIdx = lane & 7u;
+          uint iBase = qIdx << 2u;
+          uint pairWord = wRowWord + pairIdx * 17u;
 
-        float d0 = unpackHalf2x16(wU32[pairWord]).x;
-        uint u0 = wU32[pairWord + qIdx];
-        uint u1 = wU32[pairWord + qIdx + 1u];
-        vec4 w0 = unpackI8x4((u0 >> 16u) | (u1 << 16u)) * d0;
+          // 8 レーンペア内で u0 を subgroupShuffle 共有し、グローバル重みロードを 5 -> 3 回へ削減しつつ 2-4 行で再利用する。
+          uint u0 = wU32[pairWord + qIdx];
+          uint w8 = wU32[pairWord + 8u];
+          uint u2 = wU32[pairWord + 9u + qIdx];
 
-        float d1 = unpackHalf2x16(wU32[pairWord + 8u] >> 16u).x;
-        vec4 w1 = unpackI8x4(wU32[pairWord + 9u + qIdx]) * d1;
+          float d0 = unpackHalf2x16(subgroupShuffle(u0, pairBaseLane)).x;
+          uint nextU0 = subgroupShuffle(u0, nextLane);
+          uint u1 = (qIdx == 7u) ? w8 : nextU0;
+          vec4 w0 = unpackI8x4((u0 >> 16u) | (u1 << 16u)) * d0;
 
-        uint xOff0 = xBase0 + (pairIdx << 6u) + iBase;
-        acc0 += dot(loadX4(xOff0), w0) + dot(loadX4(xOff0 + 32u), w1);
-        if (rCount > 1u) {
-          uint xOff1 = xOff0 + pc.inFeatures;
-          acc1 += dot(loadX4(xOff1), w0) + dot(loadX4(xOff1 + 32u), w1);
+          float d1 = unpackHalf2x16(w8 >> 16u).x;
+          vec4 w1 = unpackI8x4(u2) * d1;
+
+          uint xOff0 = xBase0 + (pairIdx << 6u) + iBase;
+          acc0 += dot(loadX4(xOff0), w0) + dot(loadX4(xOff0 + 32u), w1);
+          if (rCount > 1u) {
+            uint xOff1 = xOff0 + pc.inFeatures;
+            acc1 += dot(loadX4(xOff1), w0) + dot(loadX4(xOff1 + 32u), w1);
+          }
+          if (rCount > 2u) {
+            uint xOff2 = xOff0 + pc.inFeatures * 2u;
+            acc2 += dot(loadX4(xOff2), w0) + dot(loadX4(xOff2 + 32u), w1);
+          }
+          if (rCount > 3u) {
+            uint xOff3 = xOff0 + pc.inFeatures * 3u;
+            acc3 += dot(loadX4(xOff3), w0) + dot(loadX4(xOff3 + 32u), w1);
+          }
         }
-        if (rCount > 2u) {
-          uint xOff2 = xOff0 + pc.inFeatures * 2u;
-          acc2 += dot(loadX4(xOff2), w0) + dot(loadX4(xOff2 + 32u), w1);
-        }
-        if (rCount > 3u) {
-          uint xOff3 = xOff0 + pc.inFeatures * 3u;
-          acc3 += dot(loadX4(xOff3), w0) + dot(loadX4(xOff3 + 32u), w1);
+      } else {
+        for (uint lane = laneId; lane < totalPairLanes; lane += 32u) {
+          uint pairIdx = lane >> 3u;
+          uint qIdx = lane & 7u;
+          uint iBase = qIdx << 2u;
+          uint pairWord = wRowWord + pairIdx * 17u;
+
+          float d0 = unpackHalf2x16(wU32[pairWord]).x;
+          uint u0 = wU32[pairWord + qIdx];
+          uint u1 = wU32[pairWord + qIdx + 1u];
+          vec4 w0 = unpackI8x4((u0 >> 16u) | (u1 << 16u)) * d0;
+
+          float d1 = unpackHalf2x16(wU32[pairWord + 8u] >> 16u).x;
+          vec4 w1 = unpackI8x4(wU32[pairWord + 9u + qIdx]) * d1;
+
+          uint xOff0 = xBase0 + (pairIdx << 6u) + iBase;
+          acc0 += dot(loadX4(xOff0), w0) + dot(loadX4(xOff0 + 32u), w1);
+          if (rCount > 1u) {
+            uint xOff1 = xOff0 + pc.inFeatures;
+            acc1 += dot(loadX4(xOff1), w0) + dot(loadX4(xOff1 + 32u), w1);
+          }
+          if (rCount > 2u) {
+            uint xOff2 = xOff0 + pc.inFeatures * 2u;
+            acc2 += dot(loadX4(xOff2), w0) + dot(loadX4(xOff2 + 32u), w1);
+          }
+          if (rCount > 3u) {
+            uint xOff3 = xOff0 + pc.inFeatures * 3u;
+            acc3 += dot(loadX4(xOff3), w0) + dot(loadX4(xOff3 + 32u), w1);
+          }
         }
       }
     } else {

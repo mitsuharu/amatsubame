@@ -57,9 +57,19 @@ import AmatsubameCore
       isIndirect: Bool = false
     ) -> String? {
       guard device.integerDotProduct4x8Enabled, inFeatures >= 256 else { return nil }
-      // 非間接経路では 1〜3 行の極小バッチで毎回 quantize_q8_1 + フルバリアを挟むと
-      // オーバーヘッドが上回るため、Prefill/Verify の rows >= 4 と間接 MoE に限定して dp4a を使う。
-      guard isIndirect || rows >= 4 else { return nil }
+      // 非間接経路:
+      // - Q8_0 は linear_q8_0_vec4 が subgroupShuffle 3 ロード＋4 行重み共有を quantize_q8_1 ゼロで
+      //   実行できるため、MTP 検証バッチ（rows = 2..4）では dp4a（毎回 quantize_q8_1 + フルバリア）を
+      //   使わず rows >= 8 に限定する。
+      // - K-Quant（Q4_K/Q5_K/Q6_K/IQ4_XS）の非間接重み（MTP ドラフト層など）は通常スカラー展開が重いため、
+      //   大出力行列（out >= 2048）では rows >= 1 から dp4a を有効化する。
+      if !isIndirect {
+        if kernel == .baselineQ80 {
+          guard rows >= 8 else { return nil }
+        } else {
+          guard rows >= 4 else { return nil }
+        }
+      }
       let minOut = isIndirect ? 512 : 64
       guard outFeatures >= minOut else { return nil }
       switch kernel {
@@ -676,6 +686,95 @@ import AmatsubameCore
           groupCountY: 1,
           groupCountZ: UInt32(maxTiles),
           writeBindingMask: 4)
+
+        try moeReduceWeightedDevice(
+          accum: accum, expertOutputs: out, topkPacked: topkPacked, topK: topK)
+        return
+      }
+
+      // MTP 検証バッチ（seqLen = 2..15）では dp4a 4 行グルーピング経路でも
+      // moe_group_tiles を 1 回だけ生成して Gate+Up と Down で tilesBuf を共有し、
+      // 40 層分の余剰グルーピングディスパッチ・バッファ確保・フルバリアを半減する。
+      let gKernel = try dispatcher.selectLinearKernel(
+        rows: 1, outFeatures: gw.outFeatures, inFeatures: gw.inFeatures, format: gw.quantFormat,
+        byteOffset: gw.byteOffset)
+      let dKernel = try dispatcher.selectLinearKernel(
+        rows: 1, outFeatures: dw.outFeatures, inFeatures: dw.inFeatures, format: dw.quantFormat,
+        byteOffset: dw.byteOffset)
+      if seqLen >= 2, gate.count <= 256, totalSlots <= 2048,
+        gw.quantFormat == uw.quantFormat,
+        let gateDp4a = dp4aLinearKernelName(
+          for: gKernel, rows: 1, outFeatures: gw.outFeatures, inFeatures: gw.inFeatures,
+          byteOffset: gw.byteOffset, expertStride: gate.stride, isIndirect: true),
+        dp4aLinearKernelName(
+          for: gKernel, rows: 1, outFeatures: uw.outFeatures, inFeatures: uw.inFeatures,
+          byteOffset: uw.byteOffset, expertStride: up.stride, isIndirect: true) != nil,
+        let downDp4a = dp4aLinearKernelName(
+          for: dKernel, rows: 1, outFeatures: dw.outFeatures, inFeatures: dw.inFeatures,
+          byteOffset: dw.byteOffset, expertStride: down.stride, isIndirect: true)
+      {
+        let (tilesBuf, maxTiles) = try groupMoETiles(
+          topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: gate.count)
+        defer { device.releaseBuffer(tilesBuf) }
+
+        let qInBuf = try quantizeInputQ81(input: input, rows: seqLen, inDim: gw.inFeatures)
+        defer { device.releaseBuffer(qInBuf) }
+        let guGroups = (gw.outFeatures + 3) / 4
+        let guWidth = min(guGroups, 32768)
+        let guQRowWords = (gw.inFeatures / 32) * 10
+        let guPackedStride: UInt32 = UInt32(guQRowWords) | (UInt32(topK) << 24)
+        struct FusedPC {
+          let rows, outFeatures, inFeatures, x, weight, y: UInt32
+          let width, stride, inputStride, upWeight, upStride: UInt32
+        }
+        let guPC = FusedPC(
+          rows: 1, outFeatures: UInt32(gw.outFeatures),
+          inFeatures: UInt32(gw.inFeatures),
+          x: 0, weight: UInt32(gw.byteOffset), y: UInt32(act.byteOffset / 4),
+          width: UInt32(guWidth), stride: UInt32(gate.stride),
+          inputStride: guPackedStride,
+          upWeight: UInt32(uw.byteOffset), upStride: UInt32(up.stride))
+        let guPipe = try pipelines.pipeline(
+          named: gateDp4a + "_gate_up_grouped_id", bindingCount: 5,
+          pushConstantSize: MemoryLayout<FusedPC>.size)
+        let (qInVk, gwVk, actVk, tilesVk, uwVk) = try device.lookupBuffers(
+          qInBuf, gw.buffer, act.buffer, tilesBuf, uw.buffer)
+        try guPipe.dispatch5(
+          qInVk, gwVk, actVk, tilesVk, uwVk, pushConstants: guPC,
+          groupCountX: UInt32(guWidth),
+          groupCountY: UInt32((guGroups + guWidth - 1) / guWidth),
+          groupCountZ: UInt32(maxTiles),
+          writeBindingMask: 4)
+        dispatcher.recordDispatch(gKernel)
+
+        let qActBuf = try quantizeInputQ81(input: act, rows: totalSlots, inDim: dw.inFeatures)
+        defer { device.releaseBuffer(qActBuf) }
+        let dGroups = (dw.outFeatures + 3) / 4
+        let dWidth = min(dGroups, 32768)
+        let dQRowWords = (dw.inFeatures / 32) * 10
+        let dPackedStride: UInt32 = UInt32(dQRowWords) | (UInt32(topK) << 24) | 0x8000_0000
+        struct DownPC {
+          let rows, outFeatures, inFeatures, x, weight, y: UInt32
+          let width, stride, inputStride: UInt32
+        }
+        let dPC = DownPC(
+          rows: 1, outFeatures: UInt32(dw.outFeatures),
+          inFeatures: UInt32(dw.inFeatures),
+          x: 0, weight: UInt32(dw.byteOffset), y: UInt32(out.byteOffset / 4),
+          width: UInt32(dWidth), stride: UInt32(down.stride),
+          inputStride: dPackedStride)
+        let dPipe = try pipelines.pipeline(
+          named: downDp4a + "_grouped_id", bindingCount: 4,
+          pushConstantSize: MemoryLayout<DownPC>.size)
+        let (qActVk, dwVk, outVk) = try device.lookupBuffers(
+          qActBuf, dw.buffer, out.buffer)
+        try dPipe.dispatch4(
+          qActVk, dwVk, outVk, tilesVk, pushConstants: dPC,
+          groupCountX: UInt32(dWidth),
+          groupCountY: UInt32((dGroups + dWidth - 1) / dWidth),
+          groupCountZ: UInt32(maxTiles),
+          writeBindingMask: 4)
+        dispatcher.recordDispatch(dKernel)
 
         try moeReduceWeightedDevice(
           accum: accum, expertOutputs: out, topkPacked: topkPacked, topK: topK)

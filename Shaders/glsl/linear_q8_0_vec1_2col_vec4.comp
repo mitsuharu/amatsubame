@@ -28,8 +28,13 @@ layout(push_constant) uniform PushConstants {
   uint outColStride;
 } pc;
 
+#ifdef BATCH4
+shared float sWarp0[4][8];
+shared float sWarp1[4][8];
+#else
 shared float sWarp0[8];
 shared float sWarp1[8];
+#endif
 
 vec4 unpackI8x4(uint word) {
   int iw = int(word);
@@ -63,6 +68,130 @@ void main() {
   uint pairBaseLane = warpLane & ~7u;
   uint nextLane = min(warpLane + 1u, pairBaseLane + 7u);
 
+#ifdef BATCH4
+  uint rowBase = gl_WorkGroupID.z * 4u;
+  if (rowBase >= pc.rows) {
+    return;
+  }
+  uint rCount = min(4u, pc.rows - rowBase);
+  uint xRowVecStride = pc.inFeatures >> 2u;
+  uint xRowBase = xVecBase + rowBase * xRowVecStride;
+
+  float acc0_0 = 0.0;
+  float acc0_1 = 0.0;
+  float acc0_2 = 0.0;
+  float acc0_3 = 0.0;
+  float acc1_0 = 0.0;
+  float acc1_1 = 0.0;
+  float acc1_2 = 0.0;
+  float acc1_3 = 0.0;
+
+  for (uint lane = tid; lane < totalPairLanes; lane += 256u) {
+    uint pairIdx = lane >> 3u;
+    uint qIdx = lane & 7u;
+    uint pairOff = pairIdx * 17u;
+
+    uint pw0 = wRow0 + pairOff;
+    uint u0a = wU32[pw0 + qIdx];
+    uint w8a = wU32[pw0 + 8u];
+    uint u2a = wU32[pw0 + 9u + qIdx];
+    float d0a = unpackHalf2x16(subgroupShuffle(u0a, pairBaseLane)).x;
+    uint nextU0a = subgroupShuffle(u0a, nextLane);
+    uint u1a = (qIdx == 7u) ? w8a : nextU0a;
+    vec4 w0a = unpackI8x4((u0a >> 16u) | (u1a << 16u)) * d0a;
+    float d1a = unpackHalf2x16(w8a >> 16u).x;
+    vec4 w1a = unpackI8x4(u2a) * d1a;
+
+    vec4 w0b = vec4(0.0);
+    vec4 w1b = vec4(0.0);
+    if (hasCol1) {
+      uint pw1 = wRow1 + pairOff;
+      uint u0b = wU32[pw1 + qIdx];
+      uint w8b = wU32[pw1 + 8u];
+      uint u2b = wU32[pw1 + 9u + qIdx];
+      float d0b = unpackHalf2x16(subgroupShuffle(u0b, pairBaseLane)).x;
+      uint nextU0b = subgroupShuffle(u0b, nextLane);
+      uint u1b = (qIdx == 7u) ? w8b : nextU0b;
+      w0b = unpackI8x4((u0b >> 16u) | (u1b << 16u)) * d0b;
+      float d1b = unpackHalf2x16(w8b >> 16u).x;
+      w1b = unpackI8x4(u2b) * d1b;
+    }
+
+    uint xPairOff = xRowBase + (pairIdx << 4u) + qIdx;
+    vec4 x0 = xData4[xPairOff];
+    vec4 x1 = xData4[xPairOff + 8u];
+    acc0_0 += dot(x0, w0a) + dot(x1, w1a);
+    if (hasCol1) { acc1_0 += dot(x0, w0b) + dot(x1, w1b); }
+
+    if (rCount > 1u) {
+      uint xp = xPairOff + xRowVecStride;
+      vec4 r0 = xData4[xp];
+      vec4 r1 = xData4[xp + 8u];
+      acc0_1 += dot(r0, w0a) + dot(r1, w1a);
+      if (hasCol1) { acc1_1 += dot(r0, w0b) + dot(r1, w1b); }
+    }
+    if (rCount > 2u) {
+      uint xp = xPairOff + xRowVecStride * 2u;
+      vec4 r0 = xData4[xp];
+      vec4 r1 = xData4[xp + 8u];
+      acc0_2 += dot(r0, w0a) + dot(r1, w1a);
+      if (hasCol1) { acc1_2 += dot(r0, w0b) + dot(r1, w1b); }
+    }
+    if (rCount > 3u) {
+      uint xp = xPairOff + xRowVecStride * 3u;
+      vec4 r0 = xData4[xp];
+      vec4 r1 = xData4[xp + 8u];
+      acc0_3 += dot(r0, w0a) + dot(r1, w1a);
+      if (hasCol1) { acc1_3 += dot(r0, w0b) + dot(r1, w1b); }
+    }
+  }
+
+  uint wIdx = tid >> 5u;
+  float ws0_0 = subgroupAdd(acc0_0);
+  float ws1_0 = subgroupAdd(acc1_0);
+  if (warpLane == 0u) {
+    sWarp0[0][wIdx] = ws0_0;
+    sWarp1[0][wIdx] = ws1_0;
+  }
+  if (rCount > 1u) {
+    float ws0_1 = subgroupAdd(acc0_1);
+    float ws1_1 = subgroupAdd(acc1_1);
+    if (warpLane == 0u) {
+      sWarp0[1][wIdx] = ws0_1;
+      sWarp1[1][wIdx] = ws1_1;
+    }
+  }
+  if (rCount > 2u) {
+    float ws0_2 = subgroupAdd(acc0_2);
+    float ws1_2 = subgroupAdd(acc1_2);
+    if (warpLane == 0u) {
+      sWarp0[2][wIdx] = ws0_2;
+      sWarp1[2][wIdx] = ws1_2;
+    }
+  }
+  if (rCount > 3u) {
+    float ws0_3 = subgroupAdd(acc0_3);
+    float ws1_3 = subgroupAdd(acc1_3);
+    if (warpLane == 0u) {
+      sWarp0[3][wIdx] = ws0_3;
+      sWarp1[3][wIdx] = ws1_3;
+    }
+  }
+  barrier();
+
+  if (tid < rCount) {
+    uint r = tid;
+    uint yRow = pc.yOffset + (rowBase + r) * pc.outFeatures;
+    float total0 = ((sWarp0[r][0] + sWarp0[r][1]) + (sWarp0[r][2] + sWarp0[r][3]))
+                 + ((sWarp0[r][4] + sWarp0[r][5]) + (sWarp0[r][6] + sWarp0[r][7]));
+    yData[yRow + col0] = total0;
+    if (hasCol1) {
+      float total1 = ((sWarp1[r][0] + sWarp1[r][1]) + (sWarp1[r][2] + sWarp1[r][3]))
+                   + ((sWarp1[r][4] + sWarp1[r][5]) + (sWarp1[r][6] + sWarp1[r][7]));
+      yData[yRow + col1] = total1;
+    }
+  }
+#else
   float acc0 = 0.0;
   float acc1 = 0.0;
 
@@ -121,4 +250,5 @@ void main() {
       yData[pc.yOffset + col1] = total1;
     }
   }
+#endif
 }

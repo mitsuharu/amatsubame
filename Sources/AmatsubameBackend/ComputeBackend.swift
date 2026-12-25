@@ -293,7 +293,30 @@ public protocol ComputeBackend: Sendable {
     output: TensorView
   ) throws
 
+  func gatedDeltaNetRecurrenceWithSnapshots(
+    convOut: TensorView,
+    rawA: TensorView,
+    rawB: TensorView,
+    aLog: TensorView,
+    dtBias: TensorView,
+    numKHeads: Int,
+    numVHeads: Int,
+    headKDim: Int,
+    headVDim: Int,
+    tiledKeyHeads: Bool,
+    state: TensorView,
+    snapshotStates: [TensorView],
+    output: TensorView
+  ) throws
+
   func argmaxRows(logits: TensorView) throws -> [Int]
+
+  func splitLastDim(
+    input: TensorView,
+    firstCols: Int,
+    first: TensorView,
+    second: TensorView
+  ) throws
 }
 
 // 連続層マルチ GPU で、前段 GPU の実行完了を待つ間に次段 GPU のコマンドバッファを先行記録するための
@@ -1059,6 +1082,127 @@ extension ComputeBackend {
     }
     try attnOut.withUnsafeBytes { raw in
       try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
+
+  public func splitLastDim(
+    input: TensorView,
+    firstCols: Int,
+    first: TensorView,
+    second: TensorView
+  ) throws {
+    guard input.shape.rank == 2 else {
+      throw BackendError.shapeMismatch(
+        operation: "splitLastDim",
+        expected: "rank 2",
+        actual: "\(input.shape)"
+      )
+    }
+    let rows = input.shape.dimensions[0]
+    let totalCols = input.shape.dimensions[1]
+    let secondCols = totalCols - firstCols
+    guard firstCols >= 0, secondCols >= 0,
+      first.shape.dimensions == [rows, firstCols],
+      second.shape.dimensions == [rows, secondCols]
+    else {
+      throw BackendError.shapeMismatch(
+        operation: "splitLastDim",
+        expected: "[\(rows), \(firstCols)] + [\(rows), \(secondCols)]",
+        actual: "\(first.shape) + \(second.shape)"
+      )
+    }
+    if rows == 0 || totalCols == 0 { return }
+    let src = try downloadFloat32(input)
+    var dstA = [Float](repeating: 0, count: rows * firstCols)
+    var dstB = [Float](repeating: 0, count: rows * secondCols)
+    for r in 0..<rows {
+      let sBase = r * totalCols
+      let aBase = r * firstCols
+      let bBase = r * secondCols
+      for c in 0..<firstCols { dstA[aBase + c] = src[sBase + c] }
+      for c in 0..<secondCols { dstB[bBase + c] = src[sBase + firstCols + c] }
+    }
+    try dstA.withUnsafeBytes { try upload($0, to: first.buffer, offset: first.byteOffset) }
+    try dstB.withUnsafeBytes { try upload($0, to: second.buffer, offset: second.byteOffset) }
+  }
+
+  public func gatedDeltaNetRecurrenceWithSnapshots(
+    convOut: TensorView,
+    rawA: TensorView,
+    rawB: TensorView,
+    aLog: TensorView,
+    dtBias: TensorView,
+    numKHeads: Int,
+    numVHeads: Int,
+    headKDim: Int,
+    headVDim: Int,
+    tiledKeyHeads: Bool,
+    state: TensorView,
+    snapshotStates: [TensorView],
+    output: TensorView
+  ) throws {
+    let seqLen = convOut.shape.dimensions[0]
+    if seqLen == 0 || numVHeads == 0 { return }
+    if seqLen == 1 || snapshotStates.isEmpty {
+      try gatedDeltaNetRecurrence(
+        convOut: convOut,
+        rawA: rawA,
+        rawB: rawB,
+        aLog: aLog,
+        dtBias: dtBias,
+        numKHeads: numKHeads,
+        numVHeads: numVHeads,
+        headKDim: headKDim,
+        headVDim: headVDim,
+        tiledKeyHeads: tiledKeyHeads,
+        state: state,
+        output: output
+      )
+      return
+    }
+    let convDim = convOut.shape.dimensions[1]
+    let convRowShape = try TensorShape([1, convDim])
+    let abRowShape = try TensorShape([1, numVHeads])
+    let outRowShape = try TensorShape([numVHeads, headVDim])
+    let convRowBytes = convDim * 4
+    let abRowBytes = numVHeads * 4
+    let outRowBytes = numVHeads * headVDim * 4
+    for t in 0..<seqLen {
+      let stepConv = try TensorView(
+        buffer: convOut.buffer, shape: convRowShape, dtype: .float32,
+        byteOffset: convOut.byteOffset + t * convRowBytes)
+      let stepA = try TensorView(
+        buffer: rawA.buffer, shape: abRowShape, dtype: .float32,
+        byteOffset: rawA.byteOffset + t * abRowBytes)
+      let stepB = try TensorView(
+        buffer: rawB.buffer, shape: abRowShape, dtype: .float32,
+        byteOffset: rawB.byteOffset + t * abRowBytes)
+      let stepOut = try TensorView(
+        buffer: output.buffer, shape: outRowShape, dtype: .float32,
+        byteOffset: output.byteOffset + t * outRowBytes)
+      try gatedDeltaNetRecurrence(
+        convOut: stepConv,
+        rawA: stepA,
+        rawB: stepB,
+        aLog: aLog,
+        dtBias: dtBias,
+        numKHeads: numKHeads,
+        numVHeads: numVHeads,
+        headKDim: headKDim,
+        headVDim: headVDim,
+        tiledKeyHeads: tiledKeyHeads,
+        state: state,
+        output: stepOut
+      )
+      if t < snapshotStates.count {
+        try copyTensorSlice(
+          srcK: state,
+          srcV: nil,
+          dstK: snapshotStates[t].buffer,
+          dstV: nil,
+          dstElementOffset: 0
+        )
+      }
     }
   }
 

@@ -28,6 +28,17 @@ layout(set = 0, binding = 5) buffer StateBuf {
 layout(set = 0, binding = 6) writeonly buffer OutBuf {
   float outData[];
 };
+#ifdef CAPTURE_SNAPSHOTS
+layout(set = 0, binding = 7) writeonly buffer Snap0Buf {
+  float snap0Data[];
+};
+layout(set = 0, binding = 8) writeonly buffer Snap1Buf {
+  float snap1Data[];
+};
+layout(set = 0, binding = 9) writeonly buffer Snap2Buf {
+  float snap2Data[];
+};
+#endif
 
 layout(push_constant) uniform PushConstants {
   uint seqLen;
@@ -64,6 +75,24 @@ void storeState4(uint base, uint stride, uint kOff, vec4 v) {
   stateData[base + (kOff + 2u) * stride] = v.z;
   stateData[base + (kOff + 3u) * stride] = v.w;
 }
+
+#ifdef CAPTURE_SNAPSHOTS
+#define STORE_SNAP4(BUF, base, stride, kOff, v) \
+  BUF[(base) + ((kOff) + 0u) * (stride)] = (v).x; \
+  BUF[(base) + ((kOff) + 1u) * (stride)] = (v).y; \
+  BUF[(base) + ((kOff) + 2u) * (stride)] = (v).z; \
+  BUF[(base) + ((kOff) + 3u) * (stride)] = (v).w
+
+#define STORE_SNAP_ALL(BUF) \
+  STORE_SNAP4(BUF, colBase, vStride, kStart + 0u, s0); \
+  STORE_SNAP4(BUF, colBase, vStride, kStart + 4u, s1); \
+  STORE_SNAP4(BUF, colBase, vStride, kStart + 8u, s2); \
+  STORE_SNAP4(BUF, colBase, vStride, kStart + 12u, s3); \
+  STORE_SNAP4(BUF, colBase, vStride, kStart + 16u, s4); \
+  STORE_SNAP4(BUF, colBase, vStride, kStart + 20u, s5); \
+  STORE_SNAP4(BUF, colBase, vStride, kStart + 24u, s6); \
+  STORE_SNAP4(BUF, colBase, vStride, kStart + 28u, s7)
+#endif
 
 void main() {
   uint hv = gl_WorkGroupID.x;
@@ -215,6 +244,17 @@ void main() {
         uint outHeadBase = pc.outOffset + t * valueDim + hv * pc.headVDim;
         outData[outHeadBase + dv] = sWarp[0][lane] + sWarp[1][lane] + sWarp[2][lane] + sWarp[3][lane];
       }
+#ifdef CAPTURE_SNAPSHOTS
+      if (validDv && t + 1u < pc.seqLen) {
+        if (t == 0u) {
+          STORE_SNAP_ALL(snap0Data);
+        } else if (t == 1u) {
+          STORE_SNAP_ALL(snap1Data);
+        } else if (t == 2u) {
+          STORE_SNAP_ALL(snap2Data);
+        }
+      }
+#endif
       barrier();
     }
 
@@ -291,6 +331,17 @@ void main() {
         uint idx = stateBase + dk * pc.headVDim + dv;
         float updated = stateData[idx] * decay + kShared[dk] * delta;
         stateData[idx] = updated;
+#ifdef CAPTURE_SNAPSHOTS
+        if (t + 1u < pc.seqLen) {
+          if (t == 0u) {
+            snap0Data[idx] = updated;
+          } else if (t == 1u) {
+            snap1Data[idx] = updated;
+          } else if (t == 2u) {
+            snap2Data[idx] = updated;
+          }
+        }
+#endif
         oVal += updated * qShared[dk];
       }
       outData[outHeadBase + dv] = oVal;

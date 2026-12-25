@@ -133,8 +133,11 @@ for src in "${GLSL_DIR}"/*.comp; do
     linear_f32|linear_q4_k|linear_q5_k|linear_q6_k|linear_iq4_nl|linear_iq4_xs) variants+=("_id") ;;
     linear_q8_0) variants+=("_id" "_vec4") ;;
     linear_q8_0_vec1) variants+=("_vec4") ;;
+    linear_q8_0_vec1_2col_vec4) variants+=("_r4") ;;
     rmsnorm|hc_stream_inject_rmsnorm|elementwise_unary|elementwise_binary) variants+=("_vec4") ;;
     hc_up_sigmoid_mul_mean_q8_0) variants+=("_4warp") ;;
+    gated_deltanet_step) variants+=("_snap") ;;
+    kv_cache_append) variants+=("_vec4") ;;
     linear_q4_k_dp4a|linear_q5_k_dp4a|linear_q6_k_dp4a|linear_q8_0_dp4a|linear_iq4_xs_dp4a) variants+=("_id" "_gate_up_id" "_grouped_id" "_gate_up_grouped_id") ;;
   esac
   for suffix in "${variants[@]}"; do
@@ -144,11 +147,15 @@ for src in "${GLSL_DIR}"/*.comp; do
     if [[ "$suffix" == "_vec4" ]]; then
       if [[ "$name" == "rmsnorm" || "$name" == "hc_stream_inject_rmsnorm" || "$name" == "elementwise_unary" || "$name" == "elementwise_binary" ]]; then
         flags+=(-DVEC4_IO)
+      elif [[ "$name" == "kv_cache_append" ]]; then
+        flags+=(-DVEC4_COPY)
       else
         flags+=(-DVEC4_INPUT)
       fi
     fi
     if [[ "$suffix" == "_4warp" ]]; then flags+=(-DSTREAM_PARALLEL); fi
+    if [[ "$suffix" == "_r4" ]]; then flags+=(-DBATCH4); fi
+    if [[ "$suffix" == "_snap" ]]; then flags+=(-DCAPTURE_SNAPSHOTS); fi
     if [[ "$suffix" == "_gate_up_id" ]]; then flags+=(-DEXPERT_ID -DFUSED_GATE_UP); fi
     if [[ "$suffix" == "_grouped_id" ]]; then flags+=(-DEXPERT_ID -DGROUPED_TILES); fi
     if [[ "$suffix" == "_gate_up_grouped_id" ]]; then flags+=(-DEXPERT_ID -DFUSED_GATE_UP -DGROUPED_TILES); fi
