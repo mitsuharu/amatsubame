@@ -1,3 +1,4 @@
+import AmatsubameCore
 import Foundation
 
 // 外部ハーネス（Codex CLI / dsh / OpenCode / Cline）や Studio から受信した
@@ -103,33 +104,30 @@ public struct APIDebugLogEntry: Sendable, Codable, Equatable {
 }
 
 // 直近の OpenAI API リクエストをメモリ内に有界保持するスレッドセーフストア。
-public final class APIDebugLogStore: @unchecked Sendable {
+public final class APIDebugLogStore: Sendable {
   public let maxEntries: Int
-  private let lock = NSLock()
-  private var entries: [APIDebugLogEntry] = []
+  private let entries = LockedBox<[APIDebugLogEntry]>([])
 
   public init(maxEntries: Int = 50) {
     self.maxEntries = max(1, maxEntries)
   }
 
   public func record(_ entry: APIDebugLogEntry) {
-    lock.lock()
-    entries.insert(entry, at: 0)
-    if entries.count > maxEntries {
-      entries.removeLast(entries.count - maxEntries)
+    entries.withLock { list in
+      list.insert(entry, at: 0)
+      if list.count > maxEntries {
+        list.removeLast(list.count - maxEntries)
+      }
     }
-    lock.unlock()
   }
 
   public func list() -> [APIDebugLogEntry] {
-    lock.lock()
-    defer { lock.unlock() }
-    return entries
+    entries.read()
   }
 
   public func clear() {
-    lock.lock()
-    entries.removeAll(keepingCapacity: true)
-    lock.unlock()
+    entries.withLock { list in
+      list.removeAll(keepingCapacity: true)
+    }
   }
 }

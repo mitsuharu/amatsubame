@@ -1,3 +1,4 @@
+import AmatsubameCore
 import AmatsubameModel
 import Foundation
 
@@ -346,10 +347,9 @@ public struct AppSettings: Sendable, Codable, Equatable {
 }
 
 // スレッドセーフな設定読み書きストア。
-public final class AppSettingsStore: @unchecked Sendable {
+public final class AppSettingsStore: Sendable {
   public let configURL: URL
-  private let lock = NSLock()
-  private var cached: AppSettings
+  private let cached: LockedBox<AppSettings>
 
   public init(
     configURL: URL = AppSettings.defaultConfigURL(),
@@ -378,13 +378,11 @@ public final class AppSettingsStore: @unchecked Sendable {
     if let overrides = initialEngineOverrides {
       loaded.engine = overrides
     }
-    self.cached = loaded
+    self.cached = LockedBox(loaded)
   }
 
   public func current() -> AppSettings {
-    lock.lock()
-    defer { lock.unlock() }
-    return cached
+    cached.read()
   }
 
   @discardableResult
@@ -428,9 +426,7 @@ public final class AppSettingsStore: @unchecked Sendable {
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     try data.write(to: configURL, options: [.atomic])
 
-    lock.lock()
-    cached = sanitized
-    lock.unlock()
+    cached.withLock { $0 = sanitized }
     return sanitized
   }
 }

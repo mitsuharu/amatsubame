@@ -1,4 +1,5 @@
 import AmatsubameBackend
+import AmatsubameCore
 import AmatsubameModel
 import Foundation
 
@@ -369,15 +370,18 @@ public struct MonitorDashboardSnapshot: Sendable, Codable, Equatable {
 }
 
 // 直近 120 サンプル（約 2 分間）の時系列履歴と PCIe DMA 瞬時帯域を保持するスレッドセーフリングバッファ。
-public final class MonitorHistoryRecorder: @unchecked Sendable {
+public final class MonitorHistoryRecorder: Sendable {
+  private struct State: Sendable {
+    var points: [MonitorSamplePoint] = []
+    var lastUptime: TimeInterval = 0
+    var lastDMABytes: UInt64 = 0
+    var lastDMAMBPerSec: Double = 0
+    var lastFallbacks: UInt64?
+    var lastModel: String?
+  }
+
   public let maxPoints: Int
-  private let lock = NSLock()
-  private var points: [MonitorSamplePoint] = []
-  private var lastUptime: TimeInterval = 0
-  private var lastDMABytes: UInt64 = 0
-  private var lastDMAMBPerSec: Double = 0
-  private var lastFallbacks: UInt64?
-  private var lastModel: String?
+  private let state = LockedBox(State())
 
   static func fallbackRate(previous: UInt64?, current: UInt64?, elapsed: Double) -> Double? {
     guard let previous, let current, current >= previous, elapsed > 0 else { return nil }
@@ -389,11 +393,11 @@ public final class MonitorHistoryRecorder: @unchecked Sendable {
   }
 
   public func clear() {
-    lock.lock()
-    points.removeAll(keepingCapacity: true)
-    lastFallbacks = nil
-    lastDMAMBPerSec = 0
-    lock.unlock()
+    state.withLock { s in
+      s.points.removeAll(keepingCapacity: true)
+      s.lastFallbacks = nil
+      s.lastDMAMBPerSec = 0
+    }
   }
 
   public func record(
@@ -404,59 +408,68 @@ public final class MonitorHistoryRecorder: @unchecked Sendable {
     let epoch = Int(Date().timeIntervalSince1970)
     let currDMABytes = metrics.offload?.bytesTransferredToVRAM ?? 0
 
-    lock.lock()
-    let dt = lastUptime > 0 ? (now - lastUptime) : 0
-    var dmaMBs = lastDMAMBPerSec
-    if dt >= 0.2 {
-      if currDMABytes >= lastDMABytes {
-        let deltaMB = Double(currDMABytes - lastDMABytes) / (1024.0 * 1024.0)
-        dmaMBs = deltaMB / dt
-      } else {
+    let (dmaMBs, snapshotHistory): (Double, [MonitorSamplePoint]) = state.withLock { s in
+      let dt = s.lastUptime > 0 ? (now - s.lastUptime) : 0
+      var dmaMBs = s.lastDMAMBPerSec
+      if dt >= 0.2 {
+        if currDMABytes >= s.lastDMABytes {
+          let deltaMB = Double(currDMABytes - s.lastDMABytes) / (1024.0 * 1024.0)
+          dmaMBs = deltaMB / dt
+        } else {
+          dmaMBs = 0
+        }
+        s.lastDMAMBPerSec = dmaMBs
+        s.lastDMABytes = currDMABytes
+      } else if s.lastUptime == 0 {
+        s.lastDMABytes = currDMABytes
         dmaMBs = 0
       }
-      lastDMAMBPerSec = dmaMBs
-      lastDMABytes = currDMABytes
-    } else if lastUptime == 0 {
-      lastDMABytes = currDMABytes
-      dmaMBs = 0
-    }
 
-    let shouldAppend = points.isEmpty || dt >= 0.75
-    if shouldAppend {
-      let count = metrics.offload?.cpuFallbacks
-      let rate = Self.fallbackRate(
-        previous: lastModel == metrics.model ? lastFallbacks : nil, current: count, elapsed: dt)
-      lastFallbacks = count
-      lastModel = metrics.model
-      lastUptime = now
-      let activeDecodeTPS =
-        metrics.isGenerating
-        ? metrics.liveDecodeTokensPerSec
-        : metrics.lastDecodeTokensPerSec
-      let point = MonitorSamplePoint(
-        timestampEpochSec: epoch,
-        phase: metrics.currentPhase,
-        decodeTokensPerSec: activeDecodeTPS,
-        prefillTokensPerSec: metrics.lastPrefillTokensPerSec,
-        gpuUtilPercent: hardware.gpu?.utilizationPercent,
-        gpuTempC: hardware.gpu?.temperatureC,
-        gpuPowerWatts: hardware.gpu?.powerWatts,
-        vramUsedMiB: hardware.gpu?.vramUsedBytes.map { Double($0) / (1024.0 * 1024.0) },
-        cpuUsagePercent: hardware.cpuUsagePercent,
-        ramUsedGiB: hardware.ramUsedBytes.map { Double($0) / (1024.0 * 1024.0 * 1024.0) },
-        rssGiB: hardware.processRSSBytes.map { Double($0) / (1024.0 * 1024.0 * 1024.0) },
-        cacheHitRatePercent: metrics.offload.map { $0.hitRate * 100.0 },
-        dmaMBPerSec: dmaMBs,
-        gpus: hardware.gpus,
-        cpuFallbacksPerSecond: rate
-      )
-      points.append(point)
-      if points.count > maxPoints {
-        points.removeFirst(points.count - maxPoints)
+      let shouldAppend = s.points.isEmpty || dt >= 0.75
+      if shouldAppend {
+        let count = metrics.offload?.cpuFallbacks
+        let rate = Self.fallbackRate(
+          previous: s.lastModel == metrics.model ? s.lastFallbacks : nil,
+          current: count,
+          elapsed: dt
+        )
+        s.lastFallbacks = count
+        s.lastModel = metrics.model
+        s.lastUptime = now
+        let activeDecodeTPS =
+          metrics.isGenerating
+          ? metrics.liveDecodeTokensPerSec
+          : metrics.lastDecodeTokensPerSec
+        let point = MonitorSamplePoint(
+          timestampEpochSec: epoch,
+          phase: metrics.currentPhase,
+          decodeTokensPerSec: activeDecodeTPS,
+          prefillTokensPerSec: metrics.lastPrefillTokensPerSec,
+          gpuUtilPercent: hardware.gpu?.utilizationPercent,
+          gpuTempC: hardware.gpu?.temperatureC,
+          gpuPowerWatts: hardware.gpu?.powerWatts,
+          vramUsedMiB: hardware.gpu?.vramUsedBytes.map {
+            Double($0) / (1024.0 * 1024.0)
+          },
+          cpuUsagePercent: hardware.cpuUsagePercent,
+          ramUsedGiB: hardware.ramUsedBytes.map {
+            Double($0) / (1024.0 * 1024.0 * 1024.0)
+          },
+          rssGiB: hardware.processRSSBytes.map {
+            Double($0) / (1024.0 * 1024.0 * 1024.0)
+          },
+          cacheHitRatePercent: metrics.offload.map { $0.hitRate * 100.0 },
+          dmaMBPerSec: dmaMBs,
+          gpus: hardware.gpus,
+          cpuFallbacksPerSecond: rate
+        )
+        s.points.append(point)
+        if s.points.count > maxPoints {
+          s.points.removeFirst(s.points.count - maxPoints)
+        }
       }
+      return (dmaMBs, s.points)
     }
-    let snapshotHistory = points
-    lock.unlock()
 
     return MonitorDashboardSnapshot(
       metrics: metrics,

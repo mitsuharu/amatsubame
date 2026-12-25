@@ -1,3 +1,4 @@
+import AmatsubameCore
 import Foundation
 
 // OpenAI Responses API（POST /v1/responses, GET/DELETE /v1/responses/{id}）の型定義・
@@ -889,44 +890,45 @@ public struct StoredResponseEntry: Sendable {
   public let conversationMessages: [OpenAIChatMessage]
 }
 
-public final class ResponsesStore: @unchecked Sendable {
-  private let lock = NSLock()
+public final class ResponsesStore: Sendable {
+  private struct State: Sendable {
+    var order: [String] = []
+    var entries: [String: StoredResponseEntry] = [:]
+  }
+
   private let maxEntries: Int
-  private var order: [String] = []
-  private var entries: [String: StoredResponseEntry] = [:]
+  private let state = LockedBox(State())
 
   public init(maxEntries: Int = 256) {
     self.maxEntries = max(1, maxEntries)
   }
 
   public func save(response: ResponsesObject, conversationMessages: [OpenAIChatMessage]) {
-    lock.lock()
-    defer { lock.unlock() }
-    if entries[response.id] == nil {
-      order.append(response.id)
-    }
-    entries[response.id] = StoredResponseEntry(
-      response: response,
-      conversationMessages: conversationMessages
-    )
-    while order.count > maxEntries {
-      let oldest = order.removeFirst()
-      entries.removeValue(forKey: oldest)
+    state.withLock { s in
+      if s.entries[response.id] == nil {
+        s.order.append(response.id)
+      }
+      s.entries[response.id] = StoredResponseEntry(
+        response: response,
+        conversationMessages: conversationMessages
+      )
+      while s.order.count > maxEntries {
+        let oldest = s.order.removeFirst()
+        s.entries.removeValue(forKey: oldest)
+      }
     }
   }
 
   public func get(id: String) -> StoredResponseEntry? {
-    lock.lock()
-    defer { lock.unlock() }
-    return entries[id]
+    state.withLock { $0.entries[id] }
   }
 
   @discardableResult
   public func delete(id: String) -> Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    guard entries.removeValue(forKey: id) != nil else { return false }
-    order.removeAll { $0 == id }
-    return true
+    state.withLock { s in
+      guard s.entries.removeValue(forKey: id) != nil else { return false }
+      s.order.removeAll { $0 == id }
+      return true
+    }
   }
 }
