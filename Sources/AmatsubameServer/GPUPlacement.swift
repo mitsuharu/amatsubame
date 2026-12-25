@@ -79,7 +79,8 @@ public struct GPUPlacement: Sendable {
     kvPrecision: KVStoragePrecision = .float16,
     vramBudgetBytes: UInt64? = nil,
     explicitResidentLayers: Int? = nil,
-    explicitOffloadSlabs: Int? = nil
+    explicitOffloadSlabs: Int? = nil,
+    extraHeadBytes: UInt64 = 0
   ) {
     self.init(
       devices: devices,
@@ -88,13 +89,14 @@ public struct GPUPlacement: Sendable {
       expertBytes: memoryProfile.totalExpertBytes,
       maxLayerBytes: memoryProfile.maxLayerResidentBytes,
       layerBytes: memoryProfile.layerResidentBytes,
-      headBytes: memoryProfile.headResidentBytes,
+      headBytes: memoryProfile.headResidentBytes &+ extraHeadBytes,
       tailBytes: memoryProfile.tailResidentBytes,
       memoryProfile: memoryProfile,
       kvPrecision: kvPrecision,
       vramBudgetBytes: vramBudgetBytes,
       explicitResidentLayers: explicitResidentLayers,
-      explicitOffloadSlabs: explicitOffloadSlabs
+      explicitOffloadSlabs: explicitOffloadSlabs,
+      extraHeadBytes: extraHeadBytes
     )
   }
 
@@ -111,7 +113,8 @@ public struct GPUPlacement: Sendable {
     kvPrecision: KVStoragePrecision = .float16,
     vramBudgetBytes: UInt64? = nil,
     explicitResidentLayers: Int? = nil,
-    explicitOffloadSlabs: Int? = nil
+    explicitOffloadSlabs: Int? = nil,
+    extraHeadBytes: UInt64 = 0
   ) {
     let allowed = selected.map { Set($0) }
     func freeVRAM(_ gpu: GPUHardwareMetrics) -> UInt64 {
@@ -162,8 +165,10 @@ public struct GPUPlacement: Sendable {
         if let profile = memoryProfile,
           profile.layerExpertBytes.contains(where: { $0 > 0 })
         {
+          let effectiveSingleAvailable =
+            available > extraHeadBytes ? available - extraHeadBytes : 0
           let hybrid = profile.planSingleGPUHybrid(
-            availableVRAMBytes: available,
+            availableVRAMBytes: effectiveSingleAvailable,
             layerRange: 0..<count,
             includesHead: true,
             includesTail: true,
@@ -178,7 +183,7 @@ public struct GPUPlacement: Sendable {
               usesOffload: hybrid.usesOffload,
               residentMoELayers: hybrid.residentLayerRange,
               recommendedOffloadSlabs: hybrid.offloadSlabCount,
-              estimatedWeightBytes: hybrid.estimatedTotalVRAMBytes
+              estimatedWeightBytes: hybrid.estimatedTotalVRAMBytes &+ extraHeadBytes
             )
           ]
         } else {
@@ -196,8 +201,10 @@ public struct GPUPlacement: Sendable {
         profile.layerExpertBytes.contains(where: { $0 > 0 })
       {
         // マルチ GPU スピル時の主 GPU ステージでも、前方 N 層を全エキスパート常駐化して同期を減らす。
+        let effectiveSingleAvailable =
+          available > extraHeadBytes ? available - extraHeadBytes : 0
         let hybrid = profile.planSingleGPUHybrid(
-          availableVRAMBytes: available,
+          availableVRAMBytes: effectiveSingleAvailable,
           layerRange: firstStage.layers,
           includesHead: true,
           includesTail: plan.count == 1,
@@ -211,7 +218,7 @@ public struct GPUPlacement: Sendable {
           usesOffload: hybrid.usesOffload,
           residentMoELayers: hybrid.residentLayerRange,
           recommendedOffloadSlabs: hybrid.offloadSlabCount,
-          estimatedWeightBytes: hybrid.estimatedTotalVRAMBytes
+          estimatedWeightBytes: hybrid.estimatedTotalVRAMBytes &+ extraHeadBytes
         )
       }
       stages = plan

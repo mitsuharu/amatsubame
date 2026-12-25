@@ -96,7 +96,7 @@ struct AmatsubameCLI {
       \(AmatsubameInfo.name) \(AmatsubameInfo.version) (target: \(AmatsubameInfo.targetModel))
       Usage:
         amatsubame inspect <model-dir-or-gguf> [--ple <engram.gguf>] [--tensors]
-        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--image <img.png>] [--mmproj <mmproj.gguf>] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T]
+        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--image <img.png>] [--mmproj <mmproj.gguf>] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--min-p P] [--presence-penalty P] [--frequency-penalty F] [--repetition-penalty R] [--seed S]
         amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--json]
         amatsubame serve [model-dir-or-gguf] [--mmproj <mmproj.gguf>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--open|--window] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K]
         amatsubame app [model-dir-or-gguf] [--mmproj <mmproj.gguf>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--window|--browser|--no-open] [--window-width W] [--window-height H] [--keep-alive] [--gpus all|<uuid1,uuid2>]
@@ -139,7 +139,7 @@ struct AmatsubameCLI {
       throw WeightsError.noWeightsFound(path: targetPath)
     }
 
-    let ggufURLs = discoverGGUFFiles(at: url, isDirectory: isDir.boolValue, plePath: plePathArg)
+    let ggufURLs = try discoverGGUFFiles(at: url, isDirectory: isDir.boolValue, plePath: plePathArg)
     if !ggufURLs.isEmpty {
       let store = try GGUFWeightStore(urls: ggufURLs)
       if let extracted = try? GGUFConfigExtractor.extract(from: store) {
@@ -180,6 +180,9 @@ struct AmatsubameCLI {
     var topK = 20
     var topP: Float = 0.95
     var minP: Float = 0.0
+    var presencePenalty: Float = 0.0
+    var frequencyPenalty: Float = 0.0
+    var repetitionPenalty: Float = 1.0
     var seed: UInt64 = 42
     var useSpeculative = false
     var draftTokens = 3
@@ -246,6 +249,15 @@ struct AmatsubameCLI {
       case "--min-p":
         idx += 1
         if idx < arguments.count, let v = Float(arguments[idx]) { minP = v }
+      case "--presence-penalty":
+        idx += 1
+        if idx < arguments.count, let v = Float(arguments[idx]) { presencePenalty = v }
+      case "--frequency-penalty":
+        idx += 1
+        if idx < arguments.count, let v = Float(arguments[idx]) { frequencyPenalty = v }
+      case "--repetition-penalty":
+        idx += 1
+        if idx < arguments.count, let v = Float(arguments[idx]) { repetitionPenalty = v }
       case "--seed":
         idx += 1
         if idx < arguments.count, let v = UInt64(arguments[idx]) { seed = v }
@@ -276,8 +288,13 @@ struct AmatsubameCLI {
       throw WeightsError.noWeightsFound(path: "<missing model directory>")
     }
 
+    // CLI でも `--gpus` 未指定かつ単 GPU 手動制約（`--vram-budget` 等）がない場合は
+    // `serve` と同じく全独立 GPU を自動活用する。
+    let hasSingleGPUOverride =
+      (vramBudgetMiB != nil || residentLayers != nil || offloadSlabs != nil)
+    let useAutoPlacement = cliGPUPlacement || (backendName != "cpu" && !hasSingleGPUOverride)
     let cliPlacementSettings: EngineLoadSettings? =
-      cliGPUPlacement
+      useAutoPlacement
       ? EngineLoadSettings(backend: backendName, gpuUUIDs: cliGPUUUIDs)
       : nil
     let loaded = try loadModelAndConfig(
@@ -290,7 +307,9 @@ struct AmatsubameCLI {
       missStrategyName: missStrategyName,
       kvPrecision: kvPrecision,
       vramBudgetMiB: vramBudgetMiB,
-      residentLayers: residentLayers
+      residentLayers: residentLayers,
+      reserveVisionMMProjPath: mmprojPath,
+      shouldDiscoverVision: !imagePaths.isEmpty
     )
     let config = loaded.config
     let model = loaded.model
@@ -301,8 +320,12 @@ struct AmatsubameCLI {
       topK: topK,
       topP: topP,
       minP: minP,
+      presencePenalty: presencePenalty,
+      frequencyPenalty: frequencyPenalty,
+      repetitionPenalty: repetitionPenalty,
       seed: seed
     )
+    try params.validate()
     var stopIds: Set<Int> = []
     if let eos = config.eosTokenId {
       stopIds.insert(eos)
@@ -322,11 +345,12 @@ struct AmatsubameCLI {
           kvPageSize: kvPageSize
         )
         print("generated_tokens: \(result.tokens)")
+        let acceptPct = String(format: "%.1f", result.metrics.acceptanceRate * 100)
+        let tokPerStep = String(format: "%.2f", result.metrics.tokensPerVerifyStep)
         print(
           "speculative: drafter=\(result.metrics.drafterName) "
             + "accepted=\(result.metrics.acceptedTokens)/\(result.metrics.draftedTokens) "
-            + "(\(String(format: "%.1f", result.metrics.acceptanceRate * 100))%) "
-            + "tok/step=\(String(format: "%.2f", result.metrics.tokensPerVerifyStep))"
+            + "(\(acceptPct)%) tok/step=\(tokPerStep)"
         )
       } else {
         let generated = try model.generate(
@@ -390,6 +414,8 @@ struct AmatsubameCLI {
       }
       var cache: Qwen4Cache? = model.makeCache(kvPrecision: kvPrecision, kvPageSize: kvPageSize)
       let isGreedy = (params.temperature == 0 || params.topK == 1)
+      let penaltyCfg = params.logitPenaltyConfig
+      var generatedCounts: [Int: Int] = [:]
       var rng = SeededGenerator(seed: params.seed)
       let prefill = try model.forwardPrefillSuffix(
         suffixTokens: rendered.tokens,
@@ -397,23 +423,32 @@ struct AmatsubameCLI {
         greedyArgmaxOnly: isGreedy,
         embeddingInjections: injections
       )
-      var nextToken: Int =
-        if isGreedy, let g = prefill.greedyTokenId {
-          g
-        } else {
-          try TokenSampler.sample(
-            logits: prefill.lastTokenLogits, parameters: params, generator: &rng)
-        }
+      var nextToken: Int
+      if isGreedy, let g = prefill.greedyTokenId {
+        nextToken = g
+      } else {
+        nextToken = try TokenSampler.sample(
+          logits: prefill.lastTokenLogits, parameters: params, generator: &rng
+        )
+      }
       var generated: [Int] = []
       for step in 0..<maxTokens {
         if stopIds.contains(nextToken) { break }
         generated.append(nextToken)
+        if penaltyCfg.isActive {
+          generatedCounts[nextToken, default: 0] += 1
+        }
         if step + 1 < maxTokens {
-          if isGreedy {
+          if isGreedy && !penaltyCfg.isActive {
             nextToken = try model.forwardLastTokenGreedy(inputIds: [nextToken], cache: &cache)
           } else {
-            let logits = try model.forwardLastTokenLogits(inputIds: [nextToken], cache: &cache)
-            nextToken = try TokenSampler.sample(logits: logits, parameters: params, generator: &rng)
+            nextToken = try model.forwardLastTokenSampled(
+              inputIds: [nextToken],
+              cache: &cache,
+              parameters: params,
+              generator: &rng,
+              penaltyTokenCounts: generatedCounts
+            )
           }
         }
       }
@@ -536,8 +571,11 @@ struct AmatsubameCLI {
     }
 
     let loadStart = BackendProfileCounters.seconds
+    let hasSingleGPUOverride =
+      (vramBudgetMiB != nil || residentLayers != nil || offloadSlabs != nil)
+    let useAutoPlacement = cliGPUPlacement || (backendName != "cpu" && !hasSingleGPUOverride)
     let cliPlacementSettings: EngineLoadSettings? =
-      cliGPUPlacement
+      useAutoPlacement
       ? EngineLoadSettings(backend: backendName, gpuUUIDs: cliGPUUUIDs)
       : nil
     let loaded = try loadModelAndConfig(
@@ -771,6 +809,8 @@ struct AmatsubameCLI {
         kvPrecision: resolvedKV,
         vramBudgetMiB: fixedVRAMBudgetMiB,
         residentLayers: fixedResidentLayers,
+        reserveVisionMMProjPath: req.mmprojPath,
+        shouldDiscoverVision: true,
         onProgress: { completed, total, detail in
           let frac = total > 0 ? (Double(completed) / Double(total)) * 0.90 : 0.1
           reportProgress(frac, detail)
@@ -1228,35 +1268,39 @@ struct AmatsubameCLI {
     let model: Qwen4Model
     let offloadManager: OffloadManager?
     let ggufStore: GGUFWeightStore?
+    let visionReservedOnGPU: Bool
   }
 
   private static func discoverGGUFFiles(
     at url: URL,
     isDirectory: Bool,
     plePath: String?
-  ) -> [URL] {
-    var urls: [URL] = []
-    if !isDirectory {
-      if url.pathExtension == "gguf" || url.pathExtension == "gguf_file" {
-        // `*-00001-of-0000N.gguf` の単一指定時も同一ディレクトリの全シャードを自動解決する。
-        urls.append(contentsOf: GGUFWeightStore.resolveSplitShardURLs(for: url))
-      }
-    } else if let entries = try? FileManager.default.contentsOfDirectory(
-      at: url,
-      includingPropertiesForKeys: nil
-    ) {
-      let shards = entries.filter {
-        $0.pathExtension == "gguf" || $0.pathExtension == "gguf_file"
-      }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-      urls.append(contentsOf: shards)
+  ) throws -> [URL] {
+    try GGUFWeightStore.discoverModelGGUFURLs(at: url, isDirectory: isDirectory, plePath: plePath)
+  }
+
+  // mmproj ファイル実サイズ + ViT 活性スクラッチ余裕（256 MiB）を見積もる。
+  private static func estimateVisionReserveBytes(
+    modelPath: String,
+    explicitMMProjPath: String?,
+    shouldDiscover: Bool
+  ) -> UInt64 {
+    let mmURL: URL?
+    if let explicit = explicitMMProjPath, !explicit.trimmingCharacters(in: .whitespaces).isEmpty {
+      mmURL = URL(fileURLWithPath: explicit)
+    } else if shouldDiscover {
+      mmURL = Qwen4VisionEncoder.discoverMMProjURL(near: URL(fileURLWithPath: modelPath))
+    } else {
+      mmURL = nil
     }
-    if let plePath {
-      let pleURL = URL(fileURLWithPath: plePath)
-      if !urls.contains(where: { $0.standardizedFileURL == pleURL.standardizedFileURL }) {
-        urls.append(pleURL)
-      }
+    guard let url = mmURL,
+      let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+      let size = attrs[.size] as? NSNumber,
+      size.uint64Value > 0
+    else {
+      return 0
     }
-    return urls
+    return size.uint64Value &+ (256 * 1024 * 1024)
   }
 
   private static func loadModelAndConfig(
@@ -1270,6 +1314,8 @@ struct AmatsubameCLI {
     kvPrecision: KVStoragePrecision = .float32,
     vramBudgetMiB: Int? = nil,
     residentLayers: Int? = nil,
+    reserveVisionMMProjPath: String? = nil,
+    shouldDiscoverVision: Bool = false,
     onProgress: (@Sendable (_ completed: Int, _ total: Int, _ detail: String) -> Void)? = nil
   ) throws -> LoadedModel {
     let url = URL(fileURLWithPath: path)
@@ -1281,7 +1327,7 @@ struct AmatsubameCLI {
     let store: any WeightStore
     let ggufStore: GGUFWeightStore?
     let config: Qwen4Config
-    let ggufURLs = discoverGGUFFiles(at: url, isDirectory: isDir.boolValue, plePath: plePath)
+    let ggufURLs = try discoverGGUFFiles(at: url, isDirectory: isDir.boolValue, plePath: plePath)
     if !ggufURLs.isEmpty {
       let opened = try GGUFWeightStore(urls: ggufURLs)
       store = opened
@@ -1309,10 +1355,22 @@ struct AmatsubameCLI {
       residentLayers ?? env["AMATSUBAME_RESIDENT_LAYERS"].flatMap(Int.init)
 
     let memoryProfile = Qwen4MemoryProfile.measure(config: config, store: store)
+    let rawVisionReserve = estimateVisionReserveBytes(
+      modelPath: path,
+      explicitMMProjPath: reserveVisionMMProjPath,
+      shouldDiscover: shouldDiscoverVision
+    )
+    var visionReservedOnGPU = false
     var placement: GPUPlacement?
     let explicit = studioSettings?.gpuUUIDs
     if studioSettings != nil, backendName != "cpu" {
       let devices = SystemTelemetryCollector.shared.sample(minIntervalSec: 0).gpus
+      let primaryVRAM = devices.compactMap(\.vramTotalBytes).max() ?? 0
+      let canFitVisionOnGPU =
+        rawVisionReserve > 0 && primaryVRAM >= (8 * 1024 * 1024 * 1024)
+        && primaryVRAM > rawVisionReserve &+ (4 * 1024 * 1024 * 1024)
+      let appliedVisionReserve: UInt64 = canFitVisionOnGPU ? rawVisionReserve : 0
+      visionReservedOnGPU = canFitVisionOnGPU
       placement = GPUPlacement(
         devices: devices,
         selected: explicit,
@@ -1321,7 +1379,8 @@ struct AmatsubameCLI {
         kvPrecision: kvPrecision,
         vramBudgetBytes: effectiveBudgetBytes,
         explicitResidentLayers: effectiveResidentLayers,
-        explicitOffloadSlabs: offloadSlabs
+        explicitOffloadSlabs: offloadSlabs,
+        extraHeadBytes: appliedVisionReserve
       )
       if explicit != nil && placement == nil {
         throw ModelError.invalidSamplingParameter("選択した GPU が見つかりません。エンジン設定を確認してください。")
@@ -1405,8 +1464,15 @@ struct AmatsubameCLI {
       let desktopMargin: UInt64 =
         backend.capabilities.vramBytes > (2 * 1024 * 1024 * 1024) ? (512 * 1024 * 1024) : 0
       let rawAvailable = backend.capabilities.vramBytes - desktopMargin
-      let effectiveAvailable =
+      let baseAvailable =
         effectiveBudgetBytes.map { min(backend.capabilities.vramBytes, $0) } ?? rawAvailable
+      let canFitVisionOnGPU =
+        rawVisionReserve > 0 && baseAvailable > rawVisionReserve &+ (4 * 1024 * 1024 * 1024)
+      let effectiveAvailable =
+        canFitVisionOnGPU ? (baseAvailable - rawVisionReserve) : baseAvailable
+      if canFitVisionOnGPU {
+        visionReservedOnGPU = true
+      }
       let hybrid = memoryProfile.planSingleGPUHybrid(
         availableVRAMBytes: effectiveAvailable,
         layerRange: 0..<config.numHiddenLayers,
@@ -1480,7 +1546,8 @@ struct AmatsubameCLI {
       config: config,
       model: model,
       offloadManager: offloadManager,
-      ggufStore: ggufStore
+      ggufStore: ggufStore,
+      visionReservedOnGPU: visionReservedOnGPU
     )
   }
 
@@ -1489,16 +1556,33 @@ struct AmatsubameCLI {
     explicitMMProjPath: String?,
     loaded: LoadedModel
   ) throws -> Qwen4VisionEncoder? {
-    // 低 VRAM オフロード稼働時は ~900MB の mmproj が MoE スラブ用 VRAM を圧迫しないよう CPU 側へ配置する。
-    let visionBackend: any ComputeBackend =
-      (loaded.offloadManager != nil) ? CPUBackend() : loaded.model.backend
+    // VRAM 予算に mmproj 分を確保済み（12/16 GB 単 GPU 含む）または全層常駐時は
+    // GPU 上で Vision Encoder を実行する。極端な低 VRAM 環境や GPU 確保失敗時のみ CPU へフォールバック。
+    let preferGPU = loaded.visionReservedOnGPU || (loaded.offloadManager == nil)
+    let primaryVisionBackend: any ComputeBackend = preferGPU ? loaded.model.backend : CPUBackend()
+
+    func loadWithFallback(from url: URL) throws -> Qwen4VisionEncoder {
+      do {
+        let encoder = try Qwen4VisionEncoder(contentsOf: url, backend: primaryVisionBackend)
+        let devName = primaryVisionBackend.capabilities.deviceName
+        print(
+          "  vision encoder: \(url.lastPathComponent) (\(encoder.config.blockCount) layers, "
+            + "\(encoder.config.projectionDim)d on \(devName))"
+        )
+        return encoder
+      } catch where preferGPU && !(primaryVisionBackend is CPUBackend) {
+        let cpu = CPUBackend()
+        let encoder = try Qwen4VisionEncoder(contentsOf: url, backend: cpu)
+        print(
+          "  vision encoder: \(url.lastPathComponent) (\(encoder.config.blockCount) layers, "
+            + "\(encoder.config.projectionDim)d on \(cpu.capabilities.deviceName) [GPU fallback])"
+        )
+        return encoder
+      }
+    }
+
     if let explicit = explicitMMProjPath, !explicit.trimmingCharacters(in: .whitespaces).isEmpty {
-      let mmURL = URL(fileURLWithPath: explicit)
-      let encoder = try Qwen4VisionEncoder(contentsOf: mmURL, backend: visionBackend)
-      print(
-        "  vision encoder: \(mmURL.lastPathComponent) (\(encoder.config.blockCount) layers, \(encoder.config.projectionDim)d on \(visionBackend.capabilities.deviceName))"
-      )
-      return encoder
+      return try loadWithFallback(from: URL(fileURLWithPath: explicit))
     }
     guard
       let discovered = Qwen4VisionEncoder.discoverMMProjURL(near: URL(fileURLWithPath: modelPath))
@@ -1506,11 +1590,7 @@ struct AmatsubameCLI {
       return nil
     }
     do {
-      let encoder = try Qwen4VisionEncoder(contentsOf: discovered, backend: visionBackend)
-      print(
-        "  vision encoder: \(discovered.lastPathComponent) (\(encoder.config.blockCount) layers, \(encoder.config.projectionDim)d on \(visionBackend.capabilities.deviceName))"
-      )
-      return encoder
+      return try loadWithFallback(from: discovered)
     } catch {
       // 自動検出した mmproj が別モデル向け・破損等で読み込めない場合でもテキスト推論は継続させる。
       FileHandle.standardError.write(
