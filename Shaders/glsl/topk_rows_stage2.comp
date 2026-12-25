@@ -40,11 +40,7 @@ shared uint sOutCount;
 shared uint sThresholdBucket;
 shared uint sGreaterCount;
 
-uint floatToOrderedUint(float v) {
-  float norm = (v == 0.0) ? 0.0 : v;
-  uint bits = floatBitsToUint(norm);
-  return ((bits & 0x80000000u) != 0u) ? ~bits : (bits | 0x80000000u);
-}
+#include "common/radix_float.glsl"
 
 bool comesBefore(uint ordA, uint idA, uint ordB, uint idB) {
   if (idA == 0xFFFFFFFFu) { return false; }

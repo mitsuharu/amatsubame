@@ -40,12 +40,12 @@ generate_manifest() {
   local src
   while IFS= read -r src; do
     [[ -n "${src}" ]] || continue
-    local rel="glsl/$(basename "${src}")"
+    local rel="${src#${GLSL_DIR}/}"
     local hash
     hash="$(tr -d '\r' < "${src}" | sha256sum | awk '{print $1}')"
-    printf '%s  %s\n' "${hash}" "${rel}" >> "${out_file}"
+    printf '%s  glsl/%s\n' "${hash}" "${rel}" >> "${out_file}"
   done < <(
-    for f in "${GLSL_DIR}"/*.comp "${GLSL_DIR}"/*.glsl; do
+    for f in "${GLSL_DIR}"/*.comp "${GLSL_DIR}"/*.glsl "${GLSL_DIR}"/common/*.glsl; do
       [[ -e "${f}" ]] && printf '%s\n' "${f}"
     done | LC_ALL=C sort
   )

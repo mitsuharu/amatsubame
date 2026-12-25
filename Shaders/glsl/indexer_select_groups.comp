@@ -37,10 +37,7 @@ shared uint sOutCount;
 shared uint sThresholdBucket;
 shared uint sGreaterCount;
 
-uint nonNegFloatBits(float v) {
-  float clamped = max(v, 0.0);
-  return (clamped == 0.0) ? 0u : floatBitsToUint(clamped);
-}
+#include "common/radix_float.glsl"
 
 void main() {
   uint qIdx = gl_WorkGroupID.x;

@@ -37,14 +37,7 @@ const float IQ4NL_LUT[16] = float[16](
 
 shared float sdata[64];
 
-uint readU8(uint byteIdx) {
-  uint word = wU32[byteIdx >> 2u];
-  return (word >> ((byteIdx & 3u) * 8u)) & 0xFFu;
-}
-
-uint readU16LE(uint byteIdx) {
-  return readU8(byteIdx) | (readU8(byteIdx + 1u) << 8u);
-}
+#include "common/kquant_unpack.glsl"
 
 void main() {
   uint outCol = gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride;
