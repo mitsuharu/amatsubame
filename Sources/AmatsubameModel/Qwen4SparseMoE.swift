@@ -1,6 +1,7 @@
 import AmatsubameBackend
 import AmatsubameCore
 import AmatsubameWeights
+import Foundation
 
 public struct ExpertSelection: Sendable, Equatable {
   public let expertIndex: Int
@@ -1275,22 +1276,244 @@ public struct Qwen4SparseMoE: Sendable {
     }
 
     if !cpuFallbackItems.isEmpty, let offloadedSource {
-      // Prefill/Verify でも記録済み GPU ヒットウェーブを非同期送信し、CPU ミス実行と完全重複させる。
-      try backend.kickPendingWork()
-      if lazyHostInput == nil {
-        lazyHostInput = try backend.downloadFloat32(hiddenStates)
-      }
-      let cpuAccum = try runExpertsBatchOnCPUFallback(
+      // Phase 11-2: 長文 Prefill（seqLen >= 32）ではトークン集中度の高いコールド Expert を
+      // 一時 GPU バッファ（ピンポン 2×<=16 MiB）へ動的ストリーミングして CoopMat Tensor Core 実行し、
+      // 残りの軽量コールド Expert のみを CPU AVX2 と並列重複実行する（LRU 追い出し 0・定常 VRAM 増 0）。
+      let remainingCPUItems = try streamColdExpertsOnGPUIfEligible(
         items: cpuFallbackItems,
-        hiddenStates: lazyHostInput!,
+        hiddenStates: hiddenStates,
+        accumView: accumView,
         seqLen: seqLen,
-        source: offloadedSource
+        source: offloadedSource,
+        backend: backend
       )
-      let cpuView = try backend.uploadFloat32(cpuAccum, shape: hiddenStates.shape)
-      defer { backend.release(cpuView.buffer) }
-      try backend.elementwiseAdd(lhs: accumView, rhs: cpuView, output: accumView)
+      if !remainingCPUItems.isEmpty {
+        // 記録済み GPU ヒット＋ストリーミングウェーブを非同期送信し、CPU ミス実行と完全重複させる。
+        try backend.kickPendingWork()
+        if lazyHostInput == nil {
+          lazyHostInput = try backend.downloadFloat32(hiddenStates)
+        }
+        let cpuAccum = try runExpertsBatchOnCPUFallback(
+          items: remainingCPUItems,
+          hiddenStates: lazyHostInput!,
+          seqLen: seqLen,
+          source: offloadedSource
+        )
+        let cpuView = try backend.uploadFloat32(cpuAccum, shape: hiddenStates.shape)
+        defer { backend.release(cpuView.buffer) }
+        try backend.elementwiseAdd(lhs: accumView, rhs: cpuView, output: accumView)
+      }
     }
     return accumView
+  }
+
+  private static let disableStreamingPrefill: Bool =
+    ProcessInfo.processInfo.environment["AMATSUBAME_DISABLE_STREAMING_PREFILL"] == "1"
+
+  private static let streamingPrefillMinTokensOverride: Int? = {
+    if let raw = ProcessInfo.processInfo.environment["AMATSUBAME_STREAM_PREFILL_MIN_TOKENS"],
+      let v = Int(raw), v >= 1
+    {
+      return v
+    }
+    return nil
+  }()
+
+  private static let streamingPrefillMiniBatchBytes: Int = {
+    if let raw = ProcessInfo.processInfo.environment["AMATSUBAME_STREAM_PREFILL_BATCH_MB"],
+      let mb = Int(raw), (4...32).contains(mb)
+    {
+      return mb * 1024 * 1024
+    }
+    // VulkanDevice の 64 MiB ダブルバッファステージング（32 MiB/スロット）に 1 ミニバッチを収めることで、
+    // メガ Expert 群（最大 16 Expert ≈ 29.6 MiB）をフェンス待ちなしの単一非同期サブミットで GPU へ投入し、
+    // 残りの軽量コールド Expert の CPU AVX2 並列実行と 100% 重複させる。
+    return 30 * 1024 * 1024
+  }()
+
+  private func streamColdExpertsOnGPUIfEligible(
+    items: [CPUFallbackItem],
+    hiddenStates: TensorView,
+    accumView: TensorView,
+    seqLen: Int,
+    source: OffloadedExpertSource,
+    backend: any ComputeBackend
+  ) throws -> [CPUFallbackItem] {
+    guard !Self.disableStreamingPrefill,
+      seqLen >= 32,
+      hiddenSize >= 256, hiddenSize.isMultiple(of: 256),
+      moeIntermediateSize >= 256, moeIntermediateSize.isMultiple(of: 256),
+      let gpu = backend as? any IndirectMoEBackend,
+      gpu.supportsFastMoEStreaming
+    else {
+      return items
+    }
+
+    // Qwen4 MoE の Zipf 偏りにより、上位の集中 Expert（割当数 >= 3/16 * seqLen、例: seq=256 で >= 48、
+    // seq=128 で >= 24）が CPU AVX2 の 1 スレッド/Expert 並列において深刻なストラグラーになる。
+    // これら高集中コールド Expert のみを GPU CoopMat32 へ動的ストリーミングし、
+    // 残りの均一な軽量 Expert 群を全 CPU コア並列実行と重複させることで PCIe 帯域と CPU を最適両立する。
+    let minTokens = Self.streamingPrefillMinTokensOverride ?? max(16, (seqLen * 3) / 16)
+    var streamCandidates: [CPUFallbackItem] = []
+    var cpuTail: [CPUFallbackItem] = []
+    streamCandidates.reserveCapacity(items.count)
+    cpuTail.reserveCapacity(items.count)
+    for item in items {
+      if item.tokenIndices.count >= minTokens {
+        streamCandidates.append(item)
+      } else {
+        cpuTail.append(item)
+      }
+    }
+    guard !streamCandidates.isEmpty else { return items }
+
+    // トークン集中度の高い重い Expert から順にストリームすることで、
+    // 先行ミニバッチで CoopMat32（32 行タイル）の最大スループットを引き出す。
+    streamCandidates.sort {
+      if $0.tokenIndices.count != $1.tokenIndices.count {
+        return $0.tokenIndices.count > $1.tokenIndices.count
+      }
+      return $0.expertIndex < $1.expertIndex
+    }
+
+    let slabBytes = source.slabByteLength
+    guard slabBytes > 0 else { return items }
+    let maxExpertsPerMiniBatch = max(
+      1, min(16, Self.streamingPrefillMiniBatchBytes / slabBytes))
+    let allocBytes = min(streamCandidates.count, maxExpertsPerMiniBatch) * slabBytes
+
+    // 2 本のピンポン .storage バッファ（VulkanDevice プール再利用対象）を確保し、
+    // 前ミニバッチの CoopMat 実行と次ミニバッチの DMA 転送のバッファ競合を防ぐ。
+    // VRAM が極端に逼迫して確保失敗した場合は全件を安全に CPU へフォールバックする。
+    let pingBuf: DeviceBuffer
+    do {
+      pingBuf = try gpu.allocate(bytes: allocBytes, usage: .storage)
+    } catch {
+      return items
+    }
+    defer { gpu.release(pingBuf) }
+
+    let needsPong = streamCandidates.count > maxExpertsPerMiniBatch
+    let pongBuf: DeviceBuffer? =
+      needsPong ? (try? gpu.allocate(bytes: allocBytes, usage: .storage)) : nil
+    defer {
+      if let pongBuf { gpu.release(pongBuf) }
+    }
+
+    var batchIndex = 0
+    var cursor = 0
+    while cursor < streamCandidates.count {
+      let end = min(streamCandidates.count, cursor + maxExpertsPerMiniBatch)
+      let slice = streamCandidates[cursor..<end]
+      cursor = end
+      let count = slice.count
+      let targetBuf = (batchIndex & 1 == 1 && pongBuf != nil) ? pongBuf! : pingBuf
+      batchIndex += 1
+
+      let gMat: ExpertMatrix?
+      let uMat: ExpertMatrix?
+      let dMat: ExpertMatrix?
+
+      switch source.gateUpLayout {
+      case .split(let gKey, let uKey, let gFormat, let uFormat, let gSlice, let uSlice):
+        guard gFormat == uFormat else {
+          cpuTail.append(contentsOf: slice)
+          continue
+        }
+        let upBase = count * gSlice
+        let downBase = upBase + count * uSlice
+        // gate / up / down の全スライスを 1 回の単一 vkCmdCopyBuffer で連続転送し、
+        // スライス間バリア（従来 23 回/ミニバッチ）と転送コマンド分割を完全に排除する。
+        try source.store.withTensorBytes(for: gKey) { gRaw in
+          try source.store.withTensorBytes(for: uKey) { uRaw in
+            try source.store.withTensorBytes(for: source.downKey) { dRaw in
+              var segments: [UnsafeRawBufferPointer] = []
+              segments.reserveCapacity(count * 3)
+              for item in slice {
+                let s = item.expertIndex * gSlice
+                segments.append(UnsafeRawBufferPointer(rebasing: gRaw[s..<(s + gSlice)]))
+              }
+              for item in slice {
+                let s = item.expertIndex * uSlice
+                segments.append(UnsafeRawBufferPointer(rebasing: uRaw[s..<(s + uSlice)]))
+              }
+              for item in slice {
+                let s = item.expertIndex * source.downSliceBytes
+                segments.append(
+                  UnsafeRawBufferPointer(rebasing: dRaw[s..<(s + source.downSliceBytes)]))
+              }
+              try gpu.uploadContiguousSegments(segments, to: targetBuf, offset: 0)
+            }
+          }
+        }
+        let gFirst = try MatrixWeightView(
+          buffer: targetBuf, outFeatures: moeIntermediateSize, inFeatures: hiddenSize,
+          quantFormat: gFormat, byteOffset: 0)
+        let uFirst = try MatrixWeightView(
+          buffer: targetBuf, outFeatures: moeIntermediateSize, inFeatures: hiddenSize,
+          quantFormat: uFormat, byteOffset: upBase)
+        let dFirst = try MatrixWeightView(
+          buffer: targetBuf, outFeatures: hiddenSize, inFeatures: moeIntermediateSize,
+          quantFormat: source.downFormat, byteOffset: downBase)
+        gMat = ExpertMatrix(first: gFirst, stride: gSlice, count: count)
+        uMat = ExpertMatrix(first: uFirst, stride: uSlice, count: count)
+        dMat = ExpertMatrix(first: dFirst, stride: source.downSliceBytes, count: count)
+
+      case .fused(let guKey, let guFormat, let guSlice):
+        let halfSlice = guSlice / 2
+        let downBase = count * guSlice
+        try source.store.withTensorBytes(for: guKey) { guRaw in
+          try source.store.withTensorBytes(for: source.downKey) { dRaw in
+            var segments: [UnsafeRawBufferPointer] = []
+            segments.reserveCapacity(count * 2)
+            for item in slice {
+              let s = item.expertIndex * guSlice
+              segments.append(UnsafeRawBufferPointer(rebasing: guRaw[s..<(s + guSlice)]))
+            }
+            for item in slice {
+              let s = item.expertIndex * source.downSliceBytes
+              segments.append(
+                UnsafeRawBufferPointer(rebasing: dRaw[s..<(s + source.downSliceBytes)]))
+            }
+            try gpu.uploadContiguousSegments(segments, to: targetBuf, offset: 0)
+          }
+        }
+        let gFirst = try MatrixWeightView(
+          buffer: targetBuf, outFeatures: moeIntermediateSize, inFeatures: hiddenSize,
+          quantFormat: guFormat, byteOffset: 0)
+        let uFirst = try MatrixWeightView(
+          buffer: targetBuf, outFeatures: moeIntermediateSize, inFeatures: hiddenSize,
+          quantFormat: guFormat, byteOffset: halfSlice)
+        let dFirst = try MatrixWeightView(
+          buffer: targetBuf, outFeatures: hiddenSize, inFeatures: moeIntermediateSize,
+          quantFormat: source.downFormat, byteOffset: downBase)
+        gMat = ExpertMatrix(first: gFirst, stride: guSlice, count: count)
+        uMat = ExpertMatrix(first: uFirst, stride: guSlice, count: count)
+        dMat = ExpertMatrix(first: dFirst, stride: source.downSliceBytes, count: count)
+      }
+
+      guard let gMat, let uMat, let dMat else {
+        cpuTail.append(contentsOf: slice)
+        continue
+      }
+
+      let localAssignments: [[(token: Int, weight: Float)]] = slice.map { item in
+        zip(item.tokenIndices, item.tokenWeights).map { (token: $0, weight: $1) }
+      }
+      let handled = try gpu.forwardStreamedMoEMiniBatch(
+        input: hiddenStates,
+        gate: gMat,
+        up: uMat,
+        down: dMat,
+        assignmentsByLocalExpert: localAssignments,
+        accum: accumView
+      )
+      if !handled {
+        cpuTail.append(contentsOf: slice)
+      }
+    }
+
+    return cpuTail
   }
 
   // ホットエキスパートを VRAM スラブへ事前ロードする（hybridCPUFallback 運用向け）。

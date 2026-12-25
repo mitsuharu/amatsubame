@@ -914,6 +914,120 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       }
     }
 
+    // 複数の連続セグメント（例: MoE ミニバッチの B 個の gate/up/down スライス）を
+    // 永続マップ済みピン留めステージングスロットへ連続パックし、スライス間バリアゼロの
+    // 単一 vkCmdCopyBuffer で転送する。
+    public func uploadContiguousSegments(
+      _ segments: [UnsafeRawBufferPointer],
+      to buffer: DeviceBuffer,
+      offset: Int
+    ) throws {
+      var totalBytes = 0
+      for seg in segments {
+        totalBytes += seg.count
+      }
+      if totalBytes == 0 { return }
+
+      let alloc = try lookupAllocation(for: buffer)
+      let (end, overflow) = offset.addingReportingOverflow(totalBytes)
+      guard offset >= 0, !overflow, end <= alloc.logicalByteCount else {
+        throw VulkanError.outOfBoundsAccess(
+          offset: offset,
+          length: totalBytes,
+          capacity: alloc.logicalByteCount
+        )
+      }
+
+      if alloc.isHostVisible {
+        var cursor = offset
+        for seg in segments where !seg.isEmpty {
+          try upload(seg, to: buffer, offset: cursor)
+          cursor += seg.count
+        }
+        return
+      }
+
+      let transferStart = profiling ? BackendProfileCounters.seconds : 0
+      defer { if profiling { recordTransfer(transferStart, upload: totalBytes) } }
+
+      queueLock.lock()
+      defer { queueLock.unlock() }
+      let desiredStagingCapacity =
+        totalBytes > 16 * 1024 * 1024 ? 64 * 1024 * 1024 : 32 * 1024 * 1024
+      try ensureUploadStagingLocked(minCapacity: desiredStagingCapacity)
+      let slotStagingCapacity = uploadStagingCapacity / 2
+      guard totalBytes <= slotStagingCapacity else {
+        // 1 スロット上限（32 MiB）を超える場合は通常の分割アップロードへフォールバックする。
+        queueLock.unlock()
+        var cursor = offset
+        do {
+          for seg in segments where !seg.isEmpty {
+            try upload(seg, to: buffer, offset: cursor)
+            cursor += seg.count
+          }
+        } catch {
+          queueLock.lock()
+          throw error
+        }
+        queueLock.lock()
+        return
+      }
+
+      let dstKey = UInt(bitPattern: alloc.buffer)
+      let alignedCursor = (uploadStagingCursor + 15) & ~15
+      let spaceInCurrentSlot = slotStagingCapacity - alignedCursor
+      let needsSlotSwap =
+        totalBytes > spaceInCurrentSlot || batchCommandCount >= maxBatchCommands
+      if needsSlotSwap {
+        if batchActive && pendingPreSubmitHook == nil {
+          try submitActiveBatchNonBlockingLocked()
+          activeBatchSlot = 1 - activeBatchSlot
+          slotEpochs[activeBatchSlot] &+= 1
+        } else {
+          try flushBatchLocked()
+        }
+      }
+      try ensureBatchOpenLocked()
+      let curAligned = (uploadStagingCursor + 15) & ~15
+      let slotBaseOffset = activeBatchSlot * slotStagingCapacity
+      let startOffset = slotBaseOffset + curAligned
+      guard let dstPtr = uploadStagingPtr, let stagingBuf = uploadStagingBuffer else {
+        throw VulkanError.invalidDispatch(reason: "Upload staging buffer unavailable.")
+      }
+
+      var writeCursor = 0
+      for seg in segments where !seg.isEmpty {
+        guard let srcBase = seg.baseAddress else { continue }
+        UnsafeMutableRawBufferPointer(
+          start: dstPtr.advanced(by: startOffset + writeCursor), count: seg.count
+        )
+        .copyMemory(from: UnsafeRawBufferPointer(start: srcBase, count: seg.count))
+        writeCursor += seg.count
+      }
+
+      if dirtyWriteBuffers.contains(dstKey) || dirtyReadBuffers.contains(dstKey)
+        || slotTouchedBuffers[activeBatchSlot].contains(dstKey)
+      {
+        insertFullPipelineBarrier(cmd: batchCommandBuffer, includeTransfer: true)
+        dirtyReadBuffers.removeAll(keepingCapacity: true)
+        dirtyWriteBuffers.removeAll(keepingCapacity: true)
+        hasPendingTransferWrite = false
+      }
+      var region = VkBufferCopy(
+        srcOffset: VkDeviceSize(startOffset),
+        dstOffset: VkDeviceSize(offset),
+        size: VkDeviceSize(totalBytes)
+      )
+      vkCmdCopyBuffer(batchCommandBuffer, stagingBuf, alloc.buffer, 1, &region)
+      if !dirtyWriteBuffers.contains(dstKey) {
+        dirtyWriteBuffers.append(dstKey)
+      }
+      hasPendingTransferWrite = true
+      slotTouchedBuffers[activeBatchSlot].insert(dstKey)
+      uploadStagingCursor = curAligned + totalBytes
+      batchCommandCount += 1
+    }
+
     public func download(
       from buffer: DeviceBuffer,
       offset: Int,
@@ -2518,6 +2632,14 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
     public func upload(
       _ data: UnsafeRawBufferPointer,
+      to buffer: DeviceBuffer,
+      offset: Int
+    ) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func uploadContiguousSegments(
+      _ segments: [UnsafeRawBufferPointer],
       to buffer: DeviceBuffer,
       offset: Int
     ) throws {
