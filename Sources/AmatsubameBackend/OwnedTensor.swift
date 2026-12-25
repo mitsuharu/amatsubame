@@ -3,7 +3,7 @@ import AmatsubameCore
 // Swift 6 の非コピー所有型（~Copyable）によるデバイスバッファの自動寿命管理。
 // スコープ脱出時（正常 return / throw 双方）に `deinit` が確実に `backend.release` を呼び、
 // 手動 `defer { backend.release(...) }` の書き忘れや例外経路での VRAM リーク・二重解放を防ぐ。
-public struct OwnedBuffer: ~Copyable {
+public struct OwnedBuffer: ~Copyable, Sendable {
   private var storage: DeviceBuffer?
   private let backend: any CoreComputeBackend
 
@@ -33,7 +33,7 @@ public struct OwnedBuffer: ~Copyable {
 }
 
 // `TensorView` とその背後にある `DeviceBuffer` の単独所有権を束ねる `~Copyable` ラッパー。
-public struct OwnedTensor: ~Copyable {
+public struct OwnedTensor: ~Copyable, Sendable {
   private var viewStorage: TensorView?
   private let backend: any CoreComputeBackend
 

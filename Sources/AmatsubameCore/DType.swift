@@ -285,8 +285,10 @@ public enum Q8KVBlockLayout {
           var packed: UInt32 = 0
           for lane in 0..<4 {
             let x = floats[blkBase + (w << 2) + lane]
-            let rounded = Int((x * invScale).rounded(.toNearestOrEven))
-            let clamped = max(-127, min(127, rounded))
+            let scaled = x * invScale
+            let clampedFloat: Float =
+              scaled.isNaN ? 0.0 : min(127.0, max(-127.0, scaled.rounded(.toNearestOrEven)))
+            let clamped = Int(clampedFloat)
             let byte = UInt32(UInt8(bitPattern: Int8(clamped)))
             packed |= byte << UInt32(lane * 8)
           }

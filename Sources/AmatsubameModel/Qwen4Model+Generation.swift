@@ -396,8 +396,13 @@ extension Qwen4Model {
           generator: &generator
         )
       }
+      var generatedCounts: [Int: Int] = [:]
+      let penaltyCfg = parameters.logitPenaltyConfig
       generated.append(currentToken)
       historyTokens.append(currentToken)
+      if penaltyCfg.isActive {
+        generatedCounts[currentToken, default: 0] += 1
+      }
       onToken?(currentToken)
 
       var verifySteps = 1
@@ -430,6 +435,7 @@ extension Qwen4Model {
             count: draftCount,
             parameters: parameters,
             generator: &draftGenerator,
+            penaltyTokenCounts: generatedCounts,
             model: self
           )
         } else {
@@ -440,8 +446,11 @@ extension Qwen4Model {
         var verifyBatch: [Int] = []
         verifyBatch.reserveCapacity(k + 1)
         verifyBatch.append(currentToken)
+        var draftAddedIds: [Int] = []
+        draftAddedIds.reserveCapacity(k)
         for step in draftSteps {
           verifyBatch.append(step.tokenId)
+          draftAddedIds.append(step.tokenId)
         }
 
         let baseProcessed = cache?.processedTokens ?? 0
@@ -453,7 +462,10 @@ extension Qwen4Model {
           captureStepSnapshots: k > 0,
           lastTokenOnly: false,
           greedyArgmaxOnly: isGreedy,
-          topKRequest: isGreedy ? nil : parameters
+          topKRequest: isGreedy ? nil : parameters,
+          penaltyConfig: penaltyCfg.isActive ? penaltyCfg : nil,
+          penaltyTokenCounts: generatedCounts,
+          penaltyRowAddedTokens: draftAddedIds
         )
         guard let batchHyperView = verifyOut.finalHyperHiddenView else {
           throw ModelError.invalidCacheState("Missing finalHyperHiddenView from verification.")
@@ -524,6 +536,9 @@ extension Qwen4Model {
         for tok in verdict.emittedTokens {
           generated.append(tok)
           historyTokens.append(tok)
+          if penaltyCfg.isActive {
+            generatedCounts[tok, default: 0] += 1
+          }
           onToken?(tok)
           if stopTokenIds.contains(tok) || generated.count >= maxNewTokens {
             hitStop = true
@@ -579,8 +594,13 @@ extension Qwen4Model {
       parameters: parameters,
       generator: &generator
     )
+    var genericGeneratedCounts: [Int: Int] = [:]
+    let genericPenaltyCfg = parameters.logitPenaltyConfig
     generated.append(currentToken)
     historyTokens.append(currentToken)
+    if genericPenaltyCfg.isActive {
+      genericGeneratedCounts[currentToken, default: 0] += 1
+    }
     onToken?(currentToken)
 
     var verifySteps = 1
@@ -643,9 +663,27 @@ extension Qwen4Model {
         throw ModelError.invalidCacheState("Missing finalHyperHidden from verification batch.")
       }
 
+      var targetVerifyLogits = verifyOut.logits
+      if genericPenaltyCfg.isActive {
+        var rowCounts = genericGeneratedCounts
+        for row in 0..<(k + 1) {
+          let rowStart = row * vocabSize
+          var rowSlice = Array(targetVerifyLogits[rowStart..<(rowStart + vocabSize)])
+          TokenSampler.applyPenalties(
+            logits: &rowSlice,
+            tokenCounts: rowCounts,
+            parameters: parameters
+          )
+          targetVerifyLogits.replaceSubrange(rowStart..<(rowStart + vocabSize), with: rowSlice)
+          if row < k {
+            rowCounts[draftSteps[row].tokenId, default: 0] += 1
+          }
+        }
+      }
+
       let verdict = try SpeculativeVerifier.verify(
         draftSteps: draftSteps,
-        targetLogits: verifyOut.logits,
+        targetLogits: targetVerifyLogits,
         vocabSize: vocabSize,
         parameters: parameters,
         generator: &generator
@@ -683,6 +721,9 @@ extension Qwen4Model {
       for tok in verdict.emittedTokens {
         generated.append(tok)
         historyTokens.append(tok)
+        if genericPenaltyCfg.isActive {
+          genericGeneratedCounts[tok, default: 0] += 1
+        }
         onToken?(tok)
         if stopTokenIds.contains(tok) || generated.count >= maxNewTokens {
           hitStop = true

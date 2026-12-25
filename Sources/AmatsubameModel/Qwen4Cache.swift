@@ -594,6 +594,17 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
     }
   }
 
+  public func clearLayer(layerIndex: Int) {
+    lock.lock()
+    defer { lock.unlock() }
+    if var entry = layers[layerIndex] {
+      entry.seqLen = 0
+      entry.indexerSeqLen = 0
+      entry.indexerCompleteGroups = 0
+      layers[layerIndex] = entry
+    }
+  }
+
   public func truncateAll(to newSeqLen: Int) {
     lock.lock()
     defer { lock.unlock() }
@@ -891,8 +902,16 @@ public struct LayerKVSnapshot: Sendable, Equatable {
 
   public func sliced(to newSeqLen: Int) -> LayerKVSnapshot {
     let clamped = max(0, min(seqLen, newSeqLen))
-    let elemBytes = (storageDType == .float16) ? 2 : 4
-    let keepBytes = clamped * numKVHeads * headDim * elemBytes
+    let tokenBytes: Int
+    switch storageDType {
+    case .float16:
+      tokenBytes = numKVHeads * headDim * 2
+    case .int8:
+      tokenBytes = numKVHeads * Q8KVBlockLayout.headRowBytes(headDim: headDim)
+    default:
+      tokenBytes = numKVHeads * headDim * 4
+    }
+    let keepBytes = clamped * tokenBytes
     let clampedIdx = max(0, min(indexerSeqLen, newSeqLen))
     let keepIdxBytes = clampedIdx * indexerRowDim * 4
     return LayerKVSnapshot(
@@ -1265,6 +1284,7 @@ public struct Qwen4Cache: Sendable {
   public mutating func restoreFromFullSnapshot(_ full: Qwen4FullPrefixSnapshot) throws {
     for layerIdx in kvCaches.keys.sorted() {
       guard let snap = full.kvLayers[layerIdx] else {
+        attentionDeviceKVByLayer[layerIdx]?.clearLayer(layerIndex: layerIdx)
         kvCaches[layerIdx]?.reset()
         continue
       }
@@ -1274,7 +1294,9 @@ public struct Qwen4Cache: Sendable {
         kvCaches[layerIdx]?.reset()
         continue
       }
-      // CPU ホスト KV キャッシュ（または storageDType 不一致時）へ復元
+      // CPU ホスト KV キャッシュ（または storageDType 不一致時）へフォールバック復元する際は、
+      // 旧セッションの GPU KV が残って混入しないよう該当層の GPU KV を確実にクリアする。
+      attentionDeviceKVByLayer[layerIdx]?.clearLayer(layerIndex: layerIdx)
       kvCaches[layerIdx]?.reset()
       if snap.seqLen > 0 {
         let elemCount = snap.seqLen * snap.numKVHeads * snap.headDim
