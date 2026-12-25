@@ -257,7 +257,8 @@ struct PromptPrefixCacheTests {
   func multiSessionRadixTreeSwitchAndDiskPersistenceParity() throws {
     let model = try loadTinyModel()
     let tempDir = FileManager.default.temporaryDirectory
-      .appendingPathComponent("amatsubame-prompt-cache-test-\(UUID().uuidString)", isDirectory: true)
+      .appendingPathComponent(
+        "amatsubame-prompt-cache-test-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: tempDir) }
 
     let fpA = PromptCacheDiskStore.makeModelFingerprint(

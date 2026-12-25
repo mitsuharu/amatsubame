@@ -175,7 +175,8 @@ public final class PromptCacheDiskStore: @unchecked Sendable {
       \.diskKey)
     for key in victims {
       if let removed = entriesByKey.removeValue(forKey: key) {
-        totalBytesStored = totalBytesStored >= removed.byteSize
+        totalBytesStored =
+          totalBytesStored >= removed.byteSize
           ? totalBytesStored - removed.byteSize : 0
       }
     }
@@ -249,7 +250,8 @@ public final class PromptCacheDiskStore: @unchecked Sendable {
       for victim in candidates {
         guard totalBytesStored > maxBytes else { break }
         if let removed = entriesByKey.removeValue(forKey: victim.diskKey) {
-          totalBytesStored = totalBytesStored >= removed.byteSize
+          totalBytesStored =
+            totalBytesStored >= removed.byteSize
             ? totalBytesStored - removed.byteSize : 0
           evictedKeys.append(removed.diskKey)
         }
@@ -266,7 +268,8 @@ public final class PromptCacheDiskStore: @unchecked Sendable {
   private func removeEntry(diskKey: String) {
     lock.lock()
     if let removed = entriesByKey.removeValue(forKey: diskKey) {
-      totalBytesStored = totalBytesStored >= removed.byteSize
+      totalBytesStored =
+        totalBytesStored >= removed.byteSize
         ? totalBytesStored - removed.byteSize : 0
       persistIndexLocked()
     }

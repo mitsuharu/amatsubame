@@ -315,7 +315,8 @@ public final class Qwen4PromptCache: @unchecked Sendable {
     statistics.checkpointBytes = 0
 
     // Radix Tree からも最長一致する RAM / Disk ノード候補を事前探索する。
-    let radixCandidate: (node: RadixPrefixNode, ramSnapshot: Qwen4FullPrefixSnapshot?, diskKey: String?)?
+    let radixCandidate:
+      (node: RadixPrefixNode, ramSnapshot: Qwen4FullPrefixSnapshot?, diskKey: String?)?
     if maxReusable > 0, let matched = longestMatchLocked(tokens: promptTokens, limit: maxReusable) {
       accessClock &+= 1
       matched.lastAccessSeq = accessClock
@@ -730,7 +731,8 @@ public final class Qwen4PromptCache: @unchecked Sendable {
     if radixRAMBytes > config.maxRadixRAMBytes {
       var ramNodes: [RadixPrefixNode] = []
       collectStoredNodesLocked(from: radixRoot, into: &ramNodes)
-      let candidates = ramNodes
+      let candidates =
+        ramNodes
         .filter { $0 !== node && $0.fullSnapshot != nil }
         .sorted { lhs, rhs in
           if lhs.isPinned != rhs.isPinned { return !lhs.isPinned }

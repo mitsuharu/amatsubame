@@ -1234,8 +1234,12 @@ public struct Qwen4Cache: Sendable {
             return out
           }
         } else {
-          kFloats = snap.kRawBytes.withUnsafeBytes { Array($0.bindMemory(to: Float.self).prefix(elemCount)) }
-          vFloats = snap.vRawBytes.withUnsafeBytes { Array($0.bindMemory(to: Float.self).prefix(elemCount)) }
+          kFloats = snap.kRawBytes.withUnsafeBytes {
+            Array($0.bindMemory(to: Float.self).prefix(elemCount))
+          }
+          vFloats = snap.vRawBytes.withUnsafeBytes {
+            Array($0.bindMemory(to: Float.self).prefix(elemCount))
+          }
         }
         try kvCaches[layerIdx]?.append(keys: kFloats, values: vFloats, tokenCount: snap.seqLen)
       }
