@@ -371,33 +371,23 @@ public struct Qwen4GatedDeltaNet: Sendable {
         coreView = allocatedCore
       } else {
         // 投機的デコード検証バッチ GPU 常駐経路:
-        // 各トークン位置をゼロコピーの byteOffset スライスで GPU 上直接更新し、
-        // gatherRows / copyTensorSlice と PCIe 往復を完全に排除する。
+        // Conv1D は 96 KiB の履歴スナップショットのみを 128-bit コピーで保存し、
+        // 2 MiB の再帰状態 S は 1 ディスパッチの gatedDeltaNetRecurrenceWithSnapshots で
+        // レジスタ常駐実行しながら中間スナップショットへ直接書き出す（kv_cache_append コピーを完全排除）。
         let allocatedCore = try backend.allocateTensor(shape: normShape)
-        let stepConv = try backend.allocateTensor(shape: try TensorShape([1, convDim]))
-        defer { backend.release(stepConv.buffer) }
+        let allConvOut = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
+        defer { backend.release(allConvOut.buffer) }
 
         let qkvRowShape = try TensorShape([1, convDim])
-        let abRowShape = try TensorShape([1, numVHeads])
-        let coreRowShape = try TensorShape([numVHeads, headVDim])
         let qkvRowBytes = convDim * 4
-        let abRowBytes = numVHeads * 4
-        let coreRowBytes = numVHeads * headVDim * 4
         do {
           for t in 0..<seqLen {
             let stepQKV = try TensorView(
               buffer: qkvView.buffer, shape: qkvRowShape, dtype: .float32,
               byteOffset: qkvView.byteOffset + t * qkvRowBytes)
-            let stepA = try TensorView(
-              buffer: aView.buffer, shape: abRowShape, dtype: .float32,
-              byteOffset: aView.byteOffset + t * abRowBytes)
-            let stepB = try TensorView(
-              buffer: bView.buffer, shape: abRowShape, dtype: .float32,
-              byteOffset: bView.byteOffset + t * abRowBytes)
-            let stepCore = try TensorView(
-              buffer: allocatedCore.buffer, shape: coreRowShape, dtype: .float32,
-              byteOffset: allocatedCore.byteOffset + t * coreRowBytes)
-
+            let stepConv = try TensorView(
+              buffer: allConvOut.buffer, shape: qkvRowShape, dtype: .float32,
+              byteOffset: allConvOut.byteOffset + t * qkvRowBytes)
             try backend.causalConv1DSiLU(
               input: stepQKV,
               weight: conv1dWeightView,
@@ -406,24 +396,28 @@ public struct Qwen4GatedDeltaNet: Sendable {
               updateHistory: true,
               output: stepConv
             )
-            try backend.gatedDeltaNetRecurrence(
-              convOut: stepConv,
-              rawA: stepA,
-              rawB: stepB,
-              aLog: aLogView,
-              dtBias: dtBiasView,
-              numKHeads: numKHeads,
-              numVHeads: numVHeads,
-              headKDim: headKDim,
-              headVDim: headVDim,
-              tiledKeyHeads: usesTiledKeyHeads,
-              state: devState.recurrentState,
-              output: stepCore
-            )
             if t + 1 < seqLen {
-              try deviceStateBox.captureSnapshot(layerIndex: layerIndex, slotIndex: t)
+              try deviceStateBox.captureConvHistorySnapshot(layerIndex: layerIndex, slotIndex: t)
             }
           }
+          let snapStates = try deviceStateBox.ensureSnapshotBuffers(
+            layerIndex: layerIndex, count: max(0, seqLen - 1)
+          ).map(\.recurrentState)
+          try backend.gatedDeltaNetRecurrenceWithSnapshots(
+            convOut: allConvOut,
+            rawA: aView,
+            rawB: bView,
+            aLog: aLogView,
+            dtBias: dtBiasView,
+            numKHeads: numKHeads,
+            numVHeads: numVHeads,
+            headKDim: headKDim,
+            headVDim: headVDim,
+            tiledKeyHeads: usesTiledKeyHeads,
+            state: devState.recurrentState,
+            snapshotStates: snapStates,
+            output: allocatedCore
+          )
         } catch {
           backend.release(allocatedCore.buffer)
           throw error

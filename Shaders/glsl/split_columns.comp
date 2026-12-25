@@ -1,0 +1,43 @@
+#version 450
+
+// 2D テンソル [rows, firstCols + secondCols] を最終次元で 2 つの連続テンソル
+// [rows, firstCols] と [rows, secondCols] へ分割コピーする軽量カーネル。
+// HyperConnection の結合重み（[260, 8192] = down 256 + inject 4）を seqLen >= 2 でも
+// 1 回の線形射影で計算した後に極小コピー（4 KiB）で分離するために使用する。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer SrcBuf {
+  float srcData[];
+};
+layout(set = 0, binding = 1) writeonly buffer DstABuf {
+  float dstAData[];
+};
+layout(set = 0, binding = 2) writeonly buffer DstBBuf {
+  float dstBData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint firstCols;
+  uint secondCols;
+  uint srcOffset;
+  uint dstAOffset;
+  uint dstBOffset;
+} pc;
+
+void main() {
+  uint totalCols = pc.firstCols + pc.secondCols;
+  uint total = pc.rows * totalCols;
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= total) {
+    return;
+  }
+  uint row = idx / totalCols;
+  uint col = idx - row * totalCols;
+  float v = srcData[pc.srcOffset + idx];
+  if (col < pc.firstCols) {
+    dstAData[pc.dstAOffset + row * pc.firstCols + col] = v;
+  } else {
+    dstBData[pc.dstBOffset + row * pc.secondCols + (col - pc.firstCols)] = v;
+  }
+}

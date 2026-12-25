@@ -199,31 +199,56 @@ public struct HyperConnection: Sendable {
     }
 
     // 2. 低ランク混合重みと残差注入重みの線形射影
-    //    Decode (seqLen == 1) かつ結合重みがある場合は 1 回の linear で [1, 260] を一括計算し、
-    //    4 出力列の極小カーネル（1 WG / 46 SM 低占有率）を完全に排除する。
+    //    結合重み（[260, 8192]）がある場合は全 seqLen で 1 回の linear に統合し、
+    //    4 出力列の極小カーネル（1 WG 低占有率・MTP 検証で ~3.6 ms、Prefill で ~20 ms 滞留）を完全に排除する。
     let downRaw: TensorView
     let injectRaw: TensorView?
     let fusedOutBuf: TensorView?
     let ownsSeparateDown: Bool
-    if seqLen == 1, let fusedWeight = downInjectFusedWeight {
+    if let fusedWeight = downInjectFusedWeight {
       let combined = try backend.allocateTensor(
-        shape: try TensorShape([1, hcLowrank + hcCount])
+        shape: try TensorShape([seqLen, hcLowrank + hcCount])
       )
       try backend.linear(input: normed, weight: fusedWeight, output: combined)
-      fusedOutBuf = combined
-      ownsSeparateDown = false
-      downRaw = try TensorView(
-        buffer: combined.buffer,
-        shape: try TensorShape([1, hcLowrank]),
-        dtype: .float32,
-        byteOffset: combined.byteOffset
-      )
-      injectRaw = try TensorView(
-        buffer: combined.buffer,
-        shape: try TensorShape([1, hcCount]),
-        dtype: .float32,
-        byteOffset: combined.byteOffset + hcLowrank * 4
-      )
+      if seqLen == 1 {
+        fusedOutBuf = combined
+        ownsSeparateDown = false
+        downRaw = try TensorView(
+          buffer: combined.buffer,
+          shape: try TensorShape([1, hcLowrank]),
+          dtype: .float32,
+          byteOffset: combined.byteOffset
+        )
+        injectRaw = try TensorView(
+          buffer: combined.buffer,
+          shape: try TensorShape([1, hcCount]),
+          dtype: .float32,
+          byteOffset: combined.byteOffset + hcLowrank * 4
+        )
+      } else {
+        defer { backend.release(combined.buffer) }
+        fusedOutBuf = nil
+        ownsSeparateDown = true
+        let dRaw = try backend.allocateTensor(
+          shape: try TensorShape([seqLen, hcLowrank]))
+        do {
+          let iRaw = try backend.allocateTensor(
+            shape: try TensorShape([seqLen, hcCount]))
+          do {
+            try backend.splitLastDim(
+              input: combined, firstCols: hcLowrank, first: dRaw, second: iRaw
+            )
+            downRaw = dRaw
+            injectRaw = iRaw
+          } catch {
+            backend.release(iRaw.buffer)
+            throw error
+          }
+        } catch {
+          backend.release(dRaw.buffer)
+          throw error
+        }
+      }
     } else {
       fusedOutBuf = nil
       ownsSeparateDown = true

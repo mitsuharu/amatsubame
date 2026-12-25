@@ -7,6 +7,20 @@
 //   2 = FP16 -> FP16 32-bit そのままコピー (count = ペア数 = 要素数 / 2, src/dstOffset = uint ペア)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef VEC4_COPY
+layout(set = 0, binding = 0) readonly buffer KSrcBuf {
+  uvec4 kSrc[];
+};
+layout(set = 0, binding = 1) readonly buffer VSrcBuf {
+  uvec4 vSrc[];
+};
+layout(set = 0, binding = 2) writeonly buffer KDstBuf {
+  uvec4 kDst[];
+};
+layout(set = 0, binding = 3) writeonly buffer VDstBuf {
+  uvec4 vDst[];
+};
+#else
 layout(set = 0, binding = 0) readonly buffer KSrcBuf {
   uint kSrc[];
 };
@@ -19,6 +33,7 @@ layout(set = 0, binding = 2) writeonly buffer KDstBuf {
 layout(set = 0, binding = 3) writeonly buffer VDstBuf {
   uint vDst[];
 };
+#endif
 
 layout(push_constant) uniform PushConstants {
   uint count;
@@ -40,6 +55,12 @@ void main() {
   if (idx >= pc.count) {
     return;
   }
+#ifdef VEC4_COPY
+  kDst[pc.dstOffset + idx] = kSrc[pc.srcKOffset + idx];
+  if (pc.copyBoth != 0u) {
+    vDst[pc.dstOffset + idx] = vSrc[pc.srcVOffset + idx];
+  }
+#else
   if (pc.mode == 1u) {
     uint sK = pc.srcKOffset + (idx << 1u);
     kDst[pc.dstOffset + idx] = packF32PairToF16(kSrc[sK], kSrc[sK + 1u]);
@@ -53,4 +74,5 @@ void main() {
       vDst[pc.dstOffset + idx] = vSrc[pc.srcVOffset + idx];
     }
   }
+#endif
 }

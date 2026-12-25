@@ -613,8 +613,8 @@ import Foundation
             groupCountZ: tiledGroupsZ
           )
         } else if selectedKernel == .baselineQ80,
-          rows == 1,
-          outFeatures >= 128,
+          (1...4).contains(rows),
+          rows == 1 ? outFeatures >= 128 : outFeatures >= 4,
           outFeatures <= 512,
           inDim.isMultiple(of: 64),
           weight.byteOffset.isMultiple(of: 4),
@@ -622,18 +622,20 @@ import Foundation
           device.capabilities.subgroupSize == 32
         {
           // 小 outFeatures（例: [260x8192]・[512x2048]）では 2 列/WG・8 ワープ経路で入力 x を 2 倍再利用しつつ
-          // SM ワープ占有率を最適化する（[512x2048] は 256 WG × 8 ワープ = 2048 ワープで単一イテレーション化）。
+          // SM ワープ占有率を最適化する。rows == 2..4（MTP 検証バッチ）では重み 1 回読込の _r4 経路を使用する。
           let colPairs = (outFeatures + 1) / 2
           let tiledColStride = min(colPairs, 32768)
           let tiledGroupsX = UInt32(tiledColStride)
           let tiledGroupsY = UInt32((colPairs + tiledColStride - 1) / tiledColStride)
+          let pipeName =
+            rows == 1 ? "linear_q8_0_vec1_2col_vec4" : "linear_q8_0_vec1_2col_vec4_r4"
           let pipe = try pipelines.pipeline(
-            named: "linear_q8_0_vec1_2col_vec4",
+            named: pipeName,
             bindingCount: 3,
             pushConstantSize: MemoryLayout<LinearQuantPC>.size
           )
           let pc = LinearQuantPC(
-            rows: 1,
+            rows: UInt32(rows),
             outFeatures: UInt32(outFeatures),
             inFeatures: UInt32(inDim),
             xOffset: UInt32(input.byteOffset / 4),
@@ -650,7 +652,7 @@ import Foundation
             groupCountY: tiledGroupsY,
             groupCountZ: 1,
             timingLabel: device.isGPUTimingEnabled
-              ? "linear_q8_0_vec1_2col_vec4[\(outFeatures)x\(inDim)]" : nil
+              ? "\(pipeName)[\(outFeatures)x\(inDim)]" : nil
           )
         } else if selectedKernel == .baselineQ80, rows == 1, outFeatures <= 512 {
           let useVec4 = input.byteOffset.isMultiple(of: 16)
@@ -1292,10 +1294,10 @@ import Foundation
       }
       if seqLen == 0 || hiddenSize == 0 { return }
 
-      // Decode / MTP 検証（seqLen <= 4）の Q8_0 重みでは scaledSilu + up 射影 + sigmoid * normed 平均を
-      // 1 カーネルへ完全融合する。hcCount == 4 && inDim == 256 では 4 ストリーム並列（1 ワープ/ストリーム）で
-      // 直列ループによるメモリ待機を解消して GDDR7 帯域を飽和させる。
-      if seqLen <= 4,
+      // Decode（seqLen == 1）の Q8_0 重みでは scaledSilu + up 射影 + sigmoid * normed 平均を
+      // 1 カーネルへ完全融合する。seqLen >= 2（MTP 検証バッチ等）では 2,048 WG で飽和する
+      // linear_q8_0_vec4 経路へフォールバックする方が実測で高速。
+      if seqLen == 1,
         upWeight.quantFormat == .ggmlQ80,
         device.capabilities.subgroupSize == 32,
         inDim >= 64,
@@ -2218,6 +2220,142 @@ import Foundation
       )
     }
 
+    public func gatedDeltaNetRecurrenceWithSnapshots(
+      convOut: TensorView,
+      rawA: TensorView,
+      rawB: TensorView,
+      aLog: TensorView,
+      dtBias: TensorView,
+      numKHeads: Int,
+      numVHeads: Int,
+      headKDim: Int,
+      headVDim: Int,
+      tiledKeyHeads: Bool,
+      state: TensorView,
+      snapshotStates: [TensorView],
+      output: TensorView
+    ) throws {
+      try requireFloat32(convOut, operation: "gatedDeltaNetRecurrenceWithSnapshots.convOut")
+      try requireFloat32(state, operation: "gatedDeltaNetRecurrenceWithSnapshots.state")
+      try requireFloat32(output, operation: "gatedDeltaNetRecurrenceWithSnapshots.output")
+      let seqLen = convOut.shape.dimensions[0]
+      if seqLen == 0 || numVHeads == 0 { return }
+      // MTP 検証バッチ（seqLen = 2..4）では 1 ディスパッチで全ステップをレジスタ常駐実行し、
+      // 各トークン直後の再帰状態を snap0..2 へ直接書き出して kv_cache_append コピーを完全排除する。
+      guard (2...4).contains(seqLen), snapshotStates.count == seqLen - 1, headKDim <= 256 else {
+        let convDim = convOut.shape.dimensions[1]
+        let convRowShape = try TensorShape([1, convDim])
+        let abRowShape = try TensorShape([1, numVHeads])
+        let outRowShape = try TensorShape([numVHeads, headVDim])
+        for t in 0..<seqLen {
+          let stepConv = try TensorView(
+            buffer: convOut.buffer, shape: convRowShape, dtype: .float32,
+            byteOffset: convOut.byteOffset + t * convDim * 4)
+          let stepA = try TensorView(
+            buffer: rawA.buffer, shape: abRowShape, dtype: .float32,
+            byteOffset: rawA.byteOffset + t * numVHeads * 4)
+          let stepB = try TensorView(
+            buffer: rawB.buffer, shape: abRowShape, dtype: .float32,
+            byteOffset: rawB.byteOffset + t * numVHeads * 4)
+          let stepOut = try TensorView(
+            buffer: output.buffer, shape: outRowShape, dtype: .float32,
+            byteOffset: output.byteOffset + t * numVHeads * headVDim * 4)
+          try gatedDeltaNetRecurrence(
+            convOut: stepConv,
+            rawA: stepA,
+            rawB: stepB,
+            aLog: aLog,
+            dtBias: dtBias,
+            numKHeads: numKHeads,
+            numVHeads: numVHeads,
+            headKDim: headKDim,
+            headVDim: headVDim,
+            tiledKeyHeads: tiledKeyHeads,
+            state: state,
+            output: stepOut
+          )
+          if t < snapshotStates.count {
+            try copyTensorSlice(
+              srcK: state,
+              srcV: nil,
+              dstK: snapshotStates[t].buffer,
+              dstV: nil,
+              dstElementOffset: 0
+            )
+          }
+        }
+        return
+      }
+
+      let convAlloc = try device.lookupAllocation(for: convOut.buffer)
+      let aAlloc = try device.lookupAllocation(for: rawA.buffer)
+      let bAlloc = try device.lookupAllocation(for: rawB.buffer)
+      let aLogAlloc = try device.lookupAllocation(for: aLog.buffer)
+      let dtAlloc = try device.lookupAllocation(for: dtBias.buffer)
+      let stateAlloc = try device.lookupAllocation(for: state.buffer)
+      let outAlloc = try device.lookupAllocation(for: output.buffer)
+      let snap0Alloc = try device.lookupAllocation(for: snapshotStates[0].buffer)
+      let snap1Alloc =
+        snapshotStates.count > 1
+        ? try device.lookupAllocation(for: snapshotStates[1].buffer) : snap0Alloc
+      let snap2Alloc =
+        snapshotStates.count > 2
+        ? try device.lookupAllocation(for: snapshotStates[2].buffer) : snap0Alloc
+
+      struct DeltaNetPC {
+        let seqLen: UInt32
+        let numKHeads: UInt32
+        let numVHeads: UInt32
+        let headKDim: UInt32
+        let headVDim: UInt32
+        let qScale: Float
+        let tiledKeyHeads: UInt32
+        let rawAOffset: UInt32
+        let rawBOffset: UInt32
+        let convOffset: UInt32
+        let outOffset: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "gated_deltanet_step_snap",
+        bindingCount: 10,
+        pushConstantSize: MemoryLayout<DeltaNetPC>.size
+      )
+      let pc = DeltaNetPC(
+        seqLen: UInt32(seqLen),
+        numKHeads: UInt32(numKHeads),
+        numVHeads: UInt32(numVHeads),
+        headKDim: UInt32(headKDim),
+        headVDim: UInt32(headVDim),
+        qScale: 1.0 / sqrtf(Float(headKDim)),
+        tiledKeyHeads: tiledKeyHeads ? 1 : 0,
+        rawAOffset: UInt32(rawA.byteOffset / 4),
+        rawBOffset: UInt32(rawB.byteOffset / 4),
+        convOffset: UInt32(convOut.byteOffset / 4),
+        outOffset: UInt32(output.byteOffset / 4)
+      )
+      var writeMask: UInt32 = (1 << 5) | (1 << 6) | (1 << 7)
+      if snapshotStates.count > 1 { writeMask |= (1 << 8) }
+      if snapshotStates.count > 2 { writeMask |= (1 << 9) }
+      try pipe.dispatch(
+        buffers: [
+          convAlloc.buffer,
+          aAlloc.buffer,
+          bAlloc.buffer,
+          aLogAlloc.buffer,
+          dtAlloc.buffer,
+          stateAlloc.buffer,
+          outAlloc.buffer,
+          snap0Alloc.buffer,
+          snap1Alloc.buffer,
+          snap2Alloc.buffer,
+        ],
+        pushConstants: pc,
+        groupCountX: UInt32(numVHeads),
+        groupCountY: UInt32((headVDim + 31) / 32),
+        writeBindingMask: writeMask
+      )
+    }
+
     public func elementwiseScale(input: TensorView, scale: Float, output: TensorView) throws {
       try dispatchUnary(
         input: input,
@@ -2411,23 +2549,30 @@ import Foundation
         let srcVOffset: UInt32
         let mode: UInt32
       }
+      let useVec4Copy =
+        (mode == 0 || mode == 2)
+        && (dispatchCount & 3) == 0
+        && (pcDstOffset & 3) == 0
+        && (pcSrcKOffset & 3) == 0
+        && (!copyBoth || (pcSrcVOffset & 3) == 0)
+      let finalCount = useVec4Copy ? (dispatchCount >> 2) : dispatchCount
       let pipe = try pipelines.pipeline(
-        named: "kv_cache_append",
+        named: useVec4Copy ? "kv_cache_append_vec4" : "kv_cache_append",
         bindingCount: 4,
         pushConstantSize: MemoryLayout<CopyPC>.size
       )
       let pc = CopyPC(
-        count: UInt32(dispatchCount),
-        dstOffset: pcDstOffset,
+        count: UInt32(finalCount),
+        dstOffset: useVec4Copy ? (pcDstOffset >> 2) : pcDstOffset,
         copyBoth: copyBoth ? 1 : 0,
-        srcKOffset: pcSrcKOffset,
-        srcVOffset: pcSrcVOffset,
+        srcKOffset: useVec4Copy ? (pcSrcKOffset >> 2) : pcSrcKOffset,
+        srcVOffset: useVec4Copy ? (pcSrcVOffset >> 2) : pcSrcVOffset,
         mode: mode
       )
       try pipe.dispatch(
         buffers: [kSrcAlloc.buffer, vSrcBuf, kDstAlloc.buffer, vDstBuf],
         pushConstants: pc,
-        groupCountX: UInt32((dispatchCount + 255) / 256),
+        groupCountX: UInt32((finalCount + 255) / 256),
         writeBindingMask: copyBoth ? ((1 << 2) | (1 << 3)) : (1 << 2)
       )
     }
@@ -3123,6 +3268,70 @@ import Foundation
         try device.download(from: outBuf, offset: 0, into: dst)
       }
       return rawIds.map(Int.init)
+    }
+
+    public func splitLastDim(
+      input: TensorView,
+      firstCols: Int,
+      first: TensorView,
+      second: TensorView
+    ) throws {
+      try requireFloat32(input, operation: "splitLastDim.input")
+      try requireFloat32(first, operation: "splitLastDim.first")
+      try requireFloat32(second, operation: "splitLastDim.second")
+      guard input.shape.rank == 2 else {
+        throw BackendError.shapeMismatch(
+          operation: "splitLastDim",
+          expected: "rank 2",
+          actual: "\(input.shape)"
+        )
+      }
+      let rows = input.shape.dimensions[0]
+      let totalCols = input.shape.dimensions[1]
+      let secondCols = totalCols - firstCols
+      guard firstCols >= 0, secondCols >= 0,
+        first.shape.dimensions == [rows, firstCols],
+        second.shape.dimensions == [rows, secondCols]
+      else {
+        throw BackendError.shapeMismatch(
+          operation: "splitLastDim",
+          expected: "[\(rows), \(firstCols)] + [\(rows), \(secondCols)]",
+          actual: "\(first.shape) + \(second.shape)"
+        )
+      }
+      let total = rows * totalCols
+      if total == 0 { return }
+      let (srcBuf, dstABuf, dstBBuf) = try device.lookupBuffers(
+        input.buffer, first.buffer, second.buffer
+      )
+      struct SplitColsPC {
+        let rows: UInt32
+        let firstCols: UInt32
+        let secondCols: UInt32
+        let srcOffset: UInt32
+        let dstAOffset: UInt32
+        let dstBOffset: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "split_columns",
+        bindingCount: 3,
+        pushConstantSize: MemoryLayout<SplitColsPC>.size
+      )
+      try pipe.dispatch3(
+        srcBuf,
+        dstABuf,
+        dstBBuf,
+        pushConstants: SplitColsPC(
+          rows: UInt32(rows),
+          firstCols: UInt32(firstCols),
+          secondCols: UInt32(secondCols),
+          srcOffset: UInt32(input.byteOffset / 4),
+          dstAOffset: UInt32(first.byteOffset / 4),
+          dstBOffset: UInt32(second.byteOffset / 4)
+        ),
+        groupCountX: UInt32((total + 255) / 256),
+        writeBindingMask: (1 << 1) | (1 << 2)
+      )
     }
 
     // MARK: - 内部ヘルパ

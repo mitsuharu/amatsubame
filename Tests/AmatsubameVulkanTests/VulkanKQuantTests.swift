@@ -1405,5 +1405,155 @@ struct VulkanKQuantTests {
         )
       }
     }
+
+    @Test(
+      "Phase 11-4: MTP 検証バッチ (seq=2..4) forwardIndirectMoERoutedPrefill の dp4a_grouped_id tilesBuf 共有経路が CPU と一致する",
+      .enabled(if: isKQuantVulkanEnabled())
+    )
+    func phase11_4MTPVerifyIndirectMoESharedTilesParity() throws {
+      let cpu = CPUBackend()
+      let gpu = try VulkanBackend(enableValidation: true)
+      let numExperts = 8
+      let topK = 4
+      let inDim = 256
+      let interDim = 256
+      let outDim = 256
+
+      for seqLen in [2, 3, 4] {
+        let xData = (0..<(seqLen * inDim)).map { idx in
+          Float(sin(Double(idx) * 0.039)) * 0.45 + Float(cos(Double(idx) * 0.017)) * 0.2
+        }
+        var logitsData = [Float](repeating: -5.0, count: seqLen * numExperts)
+        for t in 0..<seqLen {
+          let chosen = [t % numExperts, (t + 1) % numExperts, 2, 5]
+          for (rank, eid) in chosen.enumerated() {
+            logitsData[t * numExperts + eid] = 4.0 - Float(rank) * 0.4
+          }
+        }
+        let initAccum = (0..<(seqLen * outDim)).map { Float(cos(Double($0) * 0.02)) * 0.1 }
+
+        let cpuX = try cpu.uploadFloat32(xData, shape: TensorShape([seqLen, inDim]))
+        let gpuX = try gpu.uploadFloat32(xData, shape: TensorShape([seqLen, inDim]))
+        let cpuLogits = try cpu.uploadFloat32(logitsData, shape: TensorShape([seqLen, numExperts]))
+        let gpuLogits = try gpu.uploadFloat32(logitsData, shape: TensorShape([seqLen, numExperts]))
+        let packed = try gpu.allocate(bytes: seqLen * 8 * topK, usage: .storage)
+        let cpuTmpG = try cpu.allocateTensor(shape: TensorShape([1, interDim]))
+        let cpuTmpU = try cpu.allocateTensor(shape: TensorShape([1, interDim]))
+        let cpuTmpA = try cpu.allocateTensor(shape: TensorShape([1, interDim]))
+        let cpuTmpD = try cpu.allocateTensor(shape: TensorShape([1, outDim]))
+        defer {
+          cpu.release(cpuX.buffer)
+          gpu.release(gpuX.buffer)
+          cpu.release(cpuLogits.buffer)
+          gpu.release(gpuLogits.buffer)
+          gpu.release(packed)
+          cpu.release(cpuTmpG.buffer)
+          cpu.release(cpuTmpU.buffer)
+          cpu.release(cpuTmpA.buffer)
+          cpu.release(cpuTmpD.buffer)
+        }
+
+        try gpu.moeRouterTopKDevice(
+          logits: gpuLogits, topK: topK, normalizeWeights: true, outPacked: packed)
+        let cpuTopK = try cpu.moeRouterTopK(logits: cpuLogits, topK: topK, normalizeWeights: true)
+
+        for format in [QuantFormat.ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlIQ4XS] {
+          let guSlice = try TensorShape([interDim, inDim]).byteCount(quantFormat: format)
+          let downSlice = try TensorShape([outDim, interDim]).byteCount(quantFormat: format)
+          var gBytes = [UInt8]()
+          var uBytes = [UInt8]()
+          var dBytes = [UInt8]()
+          gBytes.reserveCapacity(numExperts * guSlice)
+          uBytes.reserveCapacity(numExperts * guSlice)
+          dBytes.reserveCapacity(numExperts * downSlice)
+          for e in 0..<numExperts {
+            for idx in 0..<guSlice {
+              gBytes.append(UInt8((((idx &* 29 &+ (e + 1) &* 17) & 0x0F) | 0x30)))
+              uBytes.append(UInt8((((idx &* 43 &+ (e + 5) &* 13) & 0x0F) | 0x30)))
+            }
+            for idx in 0..<downSlice {
+              dBytes.append(UInt8((((idx &* 37 &+ (e + 3) &* 19) & 0x0F) | 0x30)))
+            }
+          }
+          let cpuGBuf = try cpu.allocate(bytes: gBytes.count, usage: .weights)
+          let cpuUBuf = try cpu.allocate(bytes: uBytes.count, usage: .weights)
+          let cpuDBuf = try cpu.allocate(bytes: dBytes.count, usage: .weights)
+          let gpuGBuf = try gpu.allocate(bytes: gBytes.count, usage: .weights)
+          let gpuUBuf = try gpu.allocate(bytes: uBytes.count, usage: .weights)
+          let gpuDBuf = try gpu.allocate(bytes: dBytes.count, usage: .weights)
+          let gpuAccum = try gpu.uploadFloat32(initAccum, shape: TensorShape([seqLen, outDim]))
+          defer {
+            cpu.release(cpuGBuf)
+            cpu.release(cpuUBuf)
+            cpu.release(cpuDBuf)
+            gpu.release(gpuGBuf)
+            gpu.release(gpuUBuf)
+            gpu.release(gpuDBuf)
+            gpu.release(gpuAccum.buffer)
+          }
+          try gBytes.withUnsafeBytes {
+            try cpu.upload($0, to: cpuGBuf, offset: 0)
+            try gpu.upload($0, to: gpuGBuf, offset: 0)
+          }
+          try uBytes.withUnsafeBytes {
+            try cpu.upload($0, to: cpuUBuf, offset: 0)
+            try gpu.upload($0, to: gpuUBuf, offset: 0)
+          }
+          try dBytes.withUnsafeBytes {
+            try cpu.upload($0, to: cpuDBuf, offset: 0)
+            try gpu.upload($0, to: gpuDBuf, offset: 0)
+          }
+          let gMat = try #require(
+            ExpertMatrix(
+              first: try MatrixWeightView(
+                buffer: gpuGBuf, outFeatures: interDim, inFeatures: inDim, quantFormat: format),
+              stride: guSlice, count: numExperts))
+          let uMat = try #require(
+            ExpertMatrix(
+              first: try MatrixWeightView(
+                buffer: gpuUBuf, outFeatures: interDim, inFeatures: inDim, quantFormat: format),
+              stride: guSlice, count: numExperts))
+          let dMat = try #require(
+            ExpertMatrix(
+              first: try MatrixWeightView(
+                buffer: gpuDBuf, outFeatures: outDim, inFeatures: interDim, quantFormat: format),
+              stride: downSlice, count: numExperts))
+
+          try gpu.forwardIndirectMoERoutedPrefill(
+            input: gpuX, gate: gMat, up: uMat, down: dMat,
+            topkPacked: packed, topK: topK, accum: gpuAccum)
+
+          let actualAccum = try gpu.downloadFloat32(gpuAccum)
+          var expectedAccum = initAccum
+          for t in 0..<seqLen {
+            let tokX = try TensorView(
+              buffer: cpuX.buffer, shape: TensorShape([1, inDim]), dtype: .float32,
+              byteOffset: t * inDim * 4)
+            for k in 0..<topK {
+              let eid = cpuTopK.indices[t * topK + k]
+              let weight = cpuTopK.weights[t * topK + k]
+              let cg = try MatrixWeightView(
+                buffer: cpuGBuf, outFeatures: interDim, inFeatures: inDim,
+                quantFormat: format, byteOffset: eid * guSlice)
+              let cu = try MatrixWeightView(
+                buffer: cpuUBuf, outFeatures: interDim, inFeatures: inDim,
+                quantFormat: format, byteOffset: eid * guSlice)
+              let cd = try MatrixWeightView(
+                buffer: cpuDBuf, outFeatures: outDim, inFeatures: interDim,
+                quantFormat: format, byteOffset: eid * downSlice)
+              try cpu.linear(input: tokX, weight: cg, output: cpuTmpG)
+              try cpu.linear(input: tokX, weight: cu, output: cpuTmpU)
+              try cpu.siluMul(gate: cpuTmpG, up: cpuTmpU, output: cpuTmpA)
+              try cpu.linear(input: cpuTmpA, weight: cd, output: cpuTmpD)
+              let outVals = try cpu.downloadFloat32(cpuTmpD)
+              for d in 0..<outDim { expectedAccum[t * outDim + d] += outVals[d] * weight }
+            }
+          }
+          let scale = max(Float(1.0), expectedAccum.map { abs($0) }.max() ?? 1.0)
+          let relErr = maxAbsDiff(actualAccum, expectedAccum) / scale
+          #expect(relErr < 1.5e-2, "\(format) seq=\(seqLen) relErr=\(relErr)")
+        }
+      }
+    }
   #endif
 }

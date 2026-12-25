@@ -78,18 +78,18 @@ public final class DeltaNetDeviceStateBox: @unchecked Sendable {
     state.recurrentState = try backend.downloadFloat32(existing.recurrentState)
   }
 
-  // 投機的デコード検証バッチ内の各位置 t の直後に、GPU->GPU コピーのみで
-  // Conv1D 履歴と再帰状態 S のスナップショットを保存する（PCIe 転送ゼロ）。
-  public func captureSnapshot(layerIndex: Int, slotIndex: Int) throws {
+  // 投機的デコード検証バッチ用のスナップショットバッファ（count 個）を事前確保して返す。
+  public func ensureSnapshotBuffers(layerIndex: Int, count: Int) throws -> [LayerDeviceState] {
+    if count <= 0 { return [] }
     lock.lock()
     guard let current = states[layerIndex] else {
       lock.unlock()
-      return
+      return []
     }
     var layerSnaps = snapshots[layerIndex] ?? []
     lock.unlock()
 
-    while layerSnaps.count <= slotIndex {
+    while layerSnaps.count < count {
       let histBuf = try backend.allocateTensor(shape: current.convHistory.shape, usage: .state)
       let stateBuf: TensorView
       do {
@@ -101,7 +101,43 @@ public final class DeltaNetDeviceStateBox: @unchecked Sendable {
       layerSnaps.append(LayerDeviceState(convHistory: histBuf, recurrentState: stateBuf))
     }
 
-    let target = layerSnaps[slotIndex]
+    lock.lock()
+    snapshots[layerIndex] = layerSnaps
+    lock.unlock()
+    return Array(layerSnaps.prefix(count))
+  }
+
+  // Conv1D 履歴のみ（96 KiB）をスナップショットスロットへコピーする。
+  // 再帰状態 S（2 MiB）は gatedDeltaNetRecurrenceWithSnapshots が直接書き出すためコピー不要。
+  public func captureConvHistorySnapshot(layerIndex: Int, slotIndex: Int) throws {
+    let snaps = try ensureSnapshotBuffers(layerIndex: layerIndex, count: slotIndex + 1)
+    lock.lock()
+    guard let current = states[layerIndex], slotIndex < snaps.count else {
+      lock.unlock()
+      return
+    }
+    lock.unlock()
+    try backend.copyTensorSlice(
+      srcK: current.convHistory,
+      srcV: nil,
+      dstK: snaps[slotIndex].convHistory.buffer,
+      dstV: nil,
+      dstElementOffset: 0
+    )
+  }
+
+  // 投機的デコード検証バッチ内の各位置 t の直後に、GPU->GPU コピーのみで
+  // Conv1D 履歴と再帰状態 S のスナップショットを保存する（PCIe 転送ゼロ）。
+  public func captureSnapshot(layerIndex: Int, slotIndex: Int) throws {
+    let snaps = try ensureSnapshotBuffers(layerIndex: layerIndex, count: slotIndex + 1)
+    lock.lock()
+    guard let current = states[layerIndex], slotIndex < snaps.count else {
+      lock.unlock()
+      return
+    }
+    lock.unlock()
+
+    let target = snaps[slotIndex]
     try backend.copyTensorSlice(
       srcK: current.convHistory,
       srcV: nil,
@@ -116,43 +152,30 @@ public final class DeltaNetDeviceStateBox: @unchecked Sendable {
       dstV: nil,
       dstElementOffset: 0
     )
-
-    lock.lock()
-    snapshots[layerIndex] = layerSnaps
-    lock.unlock()
   }
 
-  // 棄却発生時に GPU スナップショットスロット slotIndex から全 GDN 層の状態を GPU->GPU コピーで即座に復元する。
+  // 棄却発生時に GPU スナップショットスロット slotIndex と現在状態を O(1) バッファポインタ交換で
+  // 即座に復元する（30 層 × 2 MiB の GPU コピーを完全ゼロ化）。
   public func restoreAllFromSnapshot(slotIndex: Int) throws -> Bool {
     lock.lock()
-    let pairs: [(LayerDeviceState, LayerDeviceState)] = states.compactMap { (layerIdx, current) in
-      guard let layerSnaps = snapshots[layerIdx], slotIndex >= 0, slotIndex < layerSnaps.count
-      else {
-        return nil
-      }
-      return (layerSnaps[slotIndex], current)
-    }
+    defer { lock.unlock() }
     let expectedCount = states.count
-    lock.unlock()
-
-    guard expectedCount > 0, pairs.count == expectedCount else {
+    guard expectedCount > 0, slotIndex >= 0 else {
       return false
     }
-    for (src, dst) in pairs {
-      try backend.copyTensorSlice(
-        srcK: src.convHistory,
-        srcV: nil,
-        dstK: dst.convHistory.buffer,
-        dstV: nil,
-        dstElementOffset: 0
-      )
-      try backend.copyTensorSlice(
-        srcK: src.recurrentState,
-        srcV: nil,
-        dstK: dst.recurrentState.buffer,
-        dstV: nil,
-        dstElementOffset: 0
-      )
+    for layerIdx in states.keys {
+      guard let layerSnaps = snapshots[layerIdx], slotIndex < layerSnaps.count else {
+        return false
+      }
+    }
+    for layerIdx in states.keys {
+      guard let current = states[layerIdx], var layerSnaps = snapshots[layerIdx] else {
+        continue
+      }
+      let restored = layerSnaps[slotIndex]
+      layerSnaps[slotIndex] = current
+      states[layerIdx] = restored
+      snapshots[layerIdx] = layerSnaps
     }
     return true
   }
