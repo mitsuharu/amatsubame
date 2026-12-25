@@ -509,6 +509,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       cache: &cache,
       checkpointAtAbsoluteTokenCounts: checkpointTargets,
       greedyArgmaxOnly: isGreedy,
+      samplingParameters: isGreedy ? nil : params,
       embeddingInjections: visionInjections
     )
     let ttftMs = max(0, (ProcessInfo.processInfo.systemUptime - prefillStart) * 1000.0)
@@ -528,6 +529,12 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     var nextToken: Int
     if isGreedy, let greedyToken = prefillOut.greedyTokenId {
       nextToken = greedyToken
+    } else if let topK = prefillOut.lastTokenTopK {
+      nextToken = try TokenSampler.sample(
+        topKResult: topK,
+        parameters: params,
+        generator: &rng
+      )
     } else {
       nextToken = try TokenSampler.sample(
         logits: prefillOut.lastTokenLogits,
@@ -602,9 +609,9 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
         if isGreedy {
           nextToken = try model.forwardLastTokenGreedy(inputIds: [fedToken], cache: &cache)
         } else {
-          let stepLogits = try model.forwardLastTokenLogits(inputIds: [fedToken], cache: &cache)
-          nextToken = try TokenSampler.sample(
-            logits: stepLogits,
+          nextToken = try model.forwardLastTokenSampled(
+            inputIds: [fedToken],
+            cache: &cache,
             parameters: params,
             generator: &rng
           )

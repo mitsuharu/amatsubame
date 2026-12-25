@@ -30,6 +30,20 @@ public struct BackendProfileCounters: Sendable, Equatable {
 }
 
 // CPUBackend・VulkanBackend・将来の MetalBackend が共通で実装する演算抽象化プロトコル。
+public struct TopKRowResult: Sendable, Equatable {
+  public let tokenIds: [Int]
+  public let logits: [Float]
+  public let maxScaled: Float
+  public let sumExp: Float
+
+  public init(tokenIds: [Int], logits: [Float], maxScaled: Float, sumExp: Float) {
+    self.tokenIds = tokenIds
+    self.logits = logits
+    self.maxScaled = maxScaled
+    self.sumExp = sumExp
+  }
+}
+
 public protocol ComputeBackend: Sendable {
   func readProfileCounters() -> BackendProfileCounters
   func consumeGPUTimingSummary() -> [(name: String, calls: UInt64, ms: Double)]
@@ -310,6 +324,8 @@ public protocol ComputeBackend: Sendable {
   ) throws
 
   func argmaxRows(logits: TensorView) throws -> [Int]
+
+  func topKRows(logits: TensorView, k: Int, temperature: Float) throws -> [TopKRowResult]
 
   func splitLastDim(
     input: TensorView,
@@ -1083,6 +1099,82 @@ extension ComputeBackend {
     try attnOut.withUnsafeBytes { raw in
       try upload(raw, to: output.buffer, offset: output.byteOffset)
     }
+  }
+
+  public func topKRows(
+    logits: TensorView,
+    k: Int,
+    temperature: Float
+  ) throws -> [TopKRowResult] {
+    guard logits.shape.rank == 2 else {
+      throw BackendError.shapeMismatch(
+        operation: "topKRows",
+        expected: "rank 2",
+        actual: "\(logits.shape)"
+      )
+    }
+    let rows = logits.shape.dimensions[0]
+    let cols = logits.shape.dimensions[1]
+    if rows == 0 || cols == 0 || k <= 0 { return [] }
+    let effectiveK = min(k, cols)
+    let invTemp: Float = temperature > 0 ? (1.0 / temperature) : 1.0
+    let values = try downloadFloat32(logits)
+    var results: [TopKRowResult] = []
+    results.reserveCapacity(rows)
+
+    for r in 0..<rows {
+      let base = r * cols
+      var maxScaled = -Float.infinity
+      var sumExp: Float = 0
+      var topIds: [Int] = []
+      var topVals: [Float] = []
+      topIds.reserveCapacity(effectiveK)
+      topVals.reserveCapacity(effectiveK)
+
+      for c in 0..<cols {
+        let v = values[base + c]
+        if v.isNaN { continue }
+        let s = v * invTemp
+        if s > maxScaled {
+          sumExp = maxScaled.isInfinite ? 1.0 : (sumExp * expf(maxScaled - s) + 1.0)
+          maxScaled = s
+        } else {
+          sumExp += expf(s - maxScaled)
+        }
+        if topVals.count < effectiveK {
+          topVals.append(v)
+          topIds.append(c)
+          var p = topVals.count - 1
+          while p > 0
+            && (topVals[p] > topVals[p - 1]
+              || (topVals[p] == topVals[p - 1] && topIds[p] < topIds[p - 1]))
+          {
+            topVals.swapAt(p, p - 1)
+            topIds.swapAt(p, p - 1)
+            p -= 1
+          }
+        } else {
+          let lastIdx = effectiveK - 1
+          if v > topVals[lastIdx] || (v == topVals[lastIdx] && c < topIds[lastIdx]) {
+            topVals[lastIdx] = v
+            topIds[lastIdx] = c
+            var p = lastIdx
+            while p > 0
+              && (topVals[p] > topVals[p - 1]
+                || (topVals[p] == topVals[p - 1] && topIds[p] < topIds[p - 1]))
+            {
+              topVals.swapAt(p, p - 1)
+              topIds.swapAt(p, p - 1)
+              p -= 1
+            }
+          }
+        }
+      }
+      results.append(
+        TopKRowResult(
+          tokenIds: topIds, logits: topVals, maxScaled: maxScaled, sumExp: sumExp))
+    }
+    return results
   }
 
   public func splitLastDim(

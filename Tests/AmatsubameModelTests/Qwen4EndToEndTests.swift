@@ -288,4 +288,127 @@ struct Qwen4EndToEndTests {
     #expect(reportedCount >= config.numHiddenLayers + 1)
     #expect(reachedAllLayers)
   }
+
+  @Test("Phase 12-1: TopKRowResult 経路・部分選択・疎分布・forwardLastTokenSampled が全語彙経路と一致する")
+  func topKRowSamplingAndSparseDistributionMatchFullVocabPath() throws {
+    let backend = CPUBackend()
+
+    // 1. 同値・負値・NaN を含む 2 行に対して ComputeBackend.topKRows の既定 CPU 実装を検証
+    let row0: [Float] = [-3.0, 2.5, Float.nan, 2.5, 1.0, -0.0, 0.0, 4.0]
+    let row1: [Float] = [-10.0, -5.0, -5.0, -1.0, -8.0, -2.0, -9.0, -3.0]
+    let logitsTensor = try backend.uploadFloat32(row0 + row1, shape: TensorShape([2, 8]))
+    defer { backend.release(logitsTensor.buffer) }
+    let topKResults = try backend.topKRows(logits: logitsTensor, k: 4, temperature: 0.8)
+    #expect(topKResults.count == 2)
+    // row0: 4.0(7), 2.5(1), 2.5(3), 1.0(4) — 同値は tokenId 昇順、NaN は除外
+    #expect(topKResults[0].tokenIds == [7, 1, 3, 4])
+    #expect(topKResults[0].logits == [4.0, 2.5, 2.5, 1.0])
+    // row1: -1.0(3), -2.0(5), -3.0(7), -5.0(1)
+    #expect(topKResults[1].tokenIds == [3, 5, 7, 1])
+
+    // cols < k の境界ケース
+    let smallTensor = try backend.uploadFloat32([0.2, 1.5, -0.4], shape: TensorShape([1, 3]))
+    defer { backend.release(smallTensor.buffer) }
+    let smallTopK = try backend.topKRows(logits: smallTensor, k: 8, temperature: 1.0)
+    #expect(smallTopK[0].tokenIds == [1, 0, 2])
+
+    // 2. TokenSampler.sample(topKResult:) と sample(logits:)、および filteredSparseDistribution の一致検証
+    let cleanRow: [Float] = [-3.0, 2.5, -1.2, 2.4, 1.0, 0.2, 0.0, 4.0, -0.5, 1.8]
+    let cleanTensor = try backend.uploadFloat32(cleanRow, shape: TensorShape([1, cleanRow.count]))
+    defer { backend.release(cleanTensor.buffer) }
+    let paramCases: [SamplingParameters] = [
+      SamplingParameters(temperature: 0.6, topK: 4, topP: 0.95, minP: 0.0, seed: 42),
+      SamplingParameters(temperature: 1.0, topK: 5, topP: 0.8, minP: 0.05, seed: 101),
+      SamplingParameters(temperature: 0.7, topK: 0, topP: 0.9, minP: 0.05, seed: 777),
+    ]
+    for params in paramCases {
+      let extractK = params.topK > 0 ? params.topK : 8
+      let res = try backend.topKRows(
+        logits: cleanTensor, k: extractK, temperature: params.temperature)[0]
+      if params.topK == 0 {
+        #expect(TokenSampler.coversFilterBounds(res, parameters: params))
+      }
+      var rngA = SeededGenerator(seed: params.seed)
+      var rngB = SeededGenerator(seed: params.seed)
+      for _ in 0..<24 {
+        let tokFull = try TokenSampler.sample(
+          logits: cleanRow, parameters: params, generator: &rngA)
+        let tokTopK = try TokenSampler.sample(
+          topKResult: res, parameters: params, generator: &rngB)
+        #expect(tokTopK == tokFull)
+      }
+
+      let dense = try TokenSampler.filteredDistribution(logits: cleanRow, parameters: params)
+      let sparse = try TokenSampler.filteredSparseDistribution(topKResult: res, parameters: params)
+      var reconstructed = [Float](repeating: 0, count: cleanRow.count)
+      for item in sparse {
+        reconstructed[item.id] = item.prob
+      }
+      let maxDiff = zip(dense, reconstructed).map { abs($0 - $1) }.max() ?? 0
+      #expect(maxDiff < 1e-5, "Sparse vs dense distribution diff: \(maxDiff)")
+    }
+
+    // 3. coversFilterBounds が未到達（フラット分布）では false を返すことを検証
+    let flatLogits = [Float](repeating: 1.0, count: 16)
+    let flatTensor = try backend.uploadFloat32(flatLogits, shape: TensorShape([1, 16]))
+    defer { backend.release(flatTensor.buffer) }
+    let flatTop4 = try backend.topKRows(logits: flatTensor, k: 4, temperature: 1.0)[0]
+    #expect(
+      !TokenSampler.coversFilterBounds(
+        flatTop4,
+        parameters: SamplingParameters(temperature: 1.0, topK: 0, topP: 0.95, minP: 0.5)
+      )
+    )
+
+    // 4. Tiny Qwen4 での forwardLastTokenSampled が forwardLastTokenLogits + TokenSampler と完全一致する
+    let fixtureDir = try tinyFixtureDirectory()
+    let config = try Qwen4Config.decode(
+      from: try Data(contentsOf: fixtureDir.appendingPathComponent("config.json"))
+    )
+    let store = try SafetensorsWeightStore(
+      url: fixtureDir.appendingPathComponent("model.safetensors")
+    )
+    let model = try Qwen4Model(config: config, from: store, backend: backend)
+    let prompt = [1, 3, 5, 7]
+
+    for params in [
+      SamplingParameters(temperature: 0.7, topK: 4, topP: 0.9, minP: 0.05, seed: 2026),
+      SamplingParameters(temperature: 0.9, topK: 0, topP: 0.85, minP: 0.05, seed: 2027),
+    ] {
+      var refCache: Qwen4Cache? = model.makeCache()
+      var fastCache: Qwen4Cache? = model.makeCache()
+      var rngRef = SeededGenerator(seed: params.seed)
+      var rngFast = SeededGenerator(seed: params.seed)
+
+      var refTokens: [Int] = []
+      var fastTokens: [Int] = []
+
+      let prefillLogits = try model.forwardLastTokenLogits(inputIds: prompt, cache: &refCache)
+      var tokRef = try TokenSampler.sample(
+        logits: prefillLogits, parameters: params, generator: &rngRef)
+      var tokFast = try model.forwardLastTokenSampled(
+        inputIds: prompt,
+        cache: &fastCache,
+        parameters: params,
+        generator: &rngFast
+      )
+      refTokens.append(tokRef)
+      fastTokens.append(tokFast)
+
+      for _ in 0..<5 {
+        let decLogits = try model.forwardLastTokenLogits(inputIds: [tokRef], cache: &refCache)
+        tokRef = try TokenSampler.sample(
+          logits: decLogits, parameters: params, generator: &rngRef)
+        tokFast = try model.forwardLastTokenSampled(
+          inputIds: [tokFast],
+          cache: &fastCache,
+          parameters: params,
+          generator: &rngFast
+        )
+        refTokens.append(tokRef)
+        fastTokens.append(tokFast)
+      }
+      #expect(fastTokens == refTokens)
+    }
+  }
 }
