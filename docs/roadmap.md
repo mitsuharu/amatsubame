@@ -248,9 +248,9 @@ Studio 実機検証で判明した「`amatsubame bench` は `83.8 / 130.9 tok/s`
 
 ---
 
-## Phase 13: 推論コア徹底強化・機能拡充・基盤整理（進行中・PR #124〜）
+## Phase 13: 推論コア徹底強化・機能拡充・基盤整理（完了・PR #124〜#132）
 
-コードベース全体監査およびマルチベンダー実機計測（Intel Arc B580 等）で洗い出した優先度の高い 6 領域を、1 項目 = 1 PR で順次実装するフェーズです。
+コードベース全体監査およびマルチベンダー実機計測（Intel Arc B580 等）で洗い出した優先度の高い 6 領域を、1 項目 = 1 PR（13-6 は責務単位で 3 PR 分割）で完了したフェーズです。
 
 | 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
@@ -258,8 +258,13 @@ Studio 実機検証で判明した「`amatsubame bench` は `83.8 / 130.9 tok/s`
 | **13-2** | 完了（PR #125） | **GPU `--kv-precision q8` バグ修正＆本格 GPU `Q8_0` KV キャッシュ実装** | `Qwen4Model.makeCache` / `Qwen4MTP` の `q8`→FP32 確保バグを修正し、16B アライン単一バッファ `Q8KVBlockLayout`（272 B/head）・`kv_cache_append_q8`・GQA/Split-K/Sparse 全 8 カーネル Q8_0 オンザフライ展開・`PromptCacheDiskStore` 永続化を実装。2× GPU `pp4096` で **KV VRAM `105.79 → 68.01 MiB`（全体 -35.7%・KV 本体 -46.9%・旧バグ比 -63.5%）**・長文 Decode **`73.37 → 75.84 tok/s`（+3.4%・32 tok 一致）**・短文 `tg64` **`82.10 tok/s`（`f16` 同等）**・`MTP draft=3` **`128.42 tok/s`**、1× GPU `d2048` Decode **`44.18 → 45.10 tok/s`（+2.1%）** を達成 | `71-gpu-q8-kv-cache.md` | **Neon** |
 | **13-3** | 完了（PR #126） | **反復ペナルティ（`presence_penalty` / `frequency_penalty` / `repetition_penalty`）GPU 実装＆API/Studio 連携** | $O(U)$ 疎ペア GPU ロジット補正カーネル `apply_logit_penalties.comp`（MTP 検証バッチ行別加算 1 ディスパッチ厳密整合）・`Sampler`/`Qwen4Model`/`Qwen4MTP`/`Qwen4SpeculativeSession`・OpenAI Chat/Responses API・`AppSettings` 後方互換・Studio UI 3 項目＋非思考プリセット `presence_penalty=1.5` を実装。2× GPU `serve` MTP `d=2` で **`presence=1.5`: `95.10 tok/s`・3 種全有効: `88.48 tok/s`**（`OFF`: `90.86 tok/s` と無劣化維持）を達成 | `72-gpu-repetition-penalties.md` | **Neon** |
 | **13-4** | 完了（PR #128） | **Vision Encoder（27 層 ViT）の 100% GPU 完結化** | `layernorm_bias` / `bias_gelu_add` / `vision_rope_2d` / `vision_bidirectional_attn` ＋ Tensor Core 版 `vision_bidirectional_attn_coopmat`（FlashAttention-2）・`linear_f16_coopmat` 4-warp `64×64×32` 刷新・3 ブロック毎 `kickPendingWork()`（WDDM TDR 対策）を実装し、PCIe 往復を 111 回 → 1 回へ削減。実機 `mmproj-F16.gguf` で **`512px` `99.0 ms` / `768px` `336.8 ms` / `1024px` `772.9 ms` / `1536px` `3,343 ms`**（`cosSim = 0.999997`）、Release `serve` マルチモーダル E2E TTFT **`297 ms`（512px）/ `468 ms`（768px）** を達成 | `73-gpu-vision-encoder.md` | **Neon** |
-| **13-5** | 完了（PR #129） | **`VkPipelineCache` 永続化 ＋ `VkShaderModule` 即時破棄 ＋ 分割 GGUF 自動シャード解決 ＋ `bench` CoopMat 診断表示** | `~/.amatsubame/pipeline-cache/v1-<vendor>-<device>-<driver>-<uuid>.bin` への `VkPipelineCache` ディスク永続化（破損フォールバック付き）・`vkCreateComputePipelines` 直後の `vkDestroyShaderModule` 即時破棄・`GGUFWeightStore.resolveSplitShardURLs` による `*-00001-of-0000N.gguf` 単一指定自動解決（CLI・Studio `ModelManager` 統合）・`BenchmarkReport` への `subgroup` / `coopmat16 [tiles]` / `dp4a` 診断表示を実装 | — | 標準/軽量 |
-| **13-6** | 未着手 | **モノリスファイル分割・GLSL `#include` 共通化・`~Copyable` スコープ整理** | `WebUI.swift` / `VulkanBackend.swift` / `VulkanDevice.swift` / `HTTPProtocol.swift` 等の責務分割と保守性・安全性向上 | — | **Neon** / 標準 |
+| **13-5** | 完了（PR #129） | **`VkPipelineCache` 永続化 ＋ `VkShaderModule` 即時破棄 ＋ 分割 GGUF 自動シャード解決 ＋ `bench` CoopMat 診断表示** | `~/.amatsubame/pipeline-cache/v1-<vendor>-<device>-<driver>-<uuid>.bin` への `VkPipelineCache` ディスク永続化（破損フォールバック付き）・`vkCreateComputePipelines` 直後の `vkDestroyShaderModule` 即時破棄・`GGUFWeightStore.resolveSplitShardURLs` による `*-00001-of-0000N.gguf` 単一指定自動解決（CLI・Studio `ModelManager` 統合）・`BenchmarkReport` への `subgroup` / `coopmat16 [tiles]` / `dp4a` 診断表示を実装 | `74-pipeline-cache-and-architecture-hygiene.md` | 標準/軽量 |
+| **13-6** | 完了（PR #130〜#132） | **モノリスファイル分割・GLSL `#include` 共通化・`~Copyable` 所有型・2 層 `ComputeBackend` 分離** | **13-6a（PR #130）**: 6 モノリス（`WebUI` / `VulkanBackend` / `VulkanDevice` / `HTTPProtocol` / `Qwen4Model` / `Qwen4SparseMoE`）を 22 モジュールへ責務分割。**13-6b（PR #131）**: `Shaders/glsl/common/` 3 ヘッダ抽出・14 シェーダー `#include` 共通化・`compile.sh` マニフェスト拡張。**13-6c（PR #132）**: Swift 6 `~Copyable` `OwnedBuffer`/`OwnedTensor`＋`withScratchScope`（`Qwen4VisionEncoder` 採用）・`CoreComputeBackend`（14 最小プリミティブ）/`ComputeBackend` 2 層分離＋`ComputeBackend+Defaults.swift`・`LockedBox` によるサーバーストア `@unchecked Sendable` 削減 | `74-pipeline-cache-and-architecture-hygiene.md` | **Neon** / 標準 |
+
+> **マイルストーン 8 達成（Phase 13 全 6 項目完了 — 推論コア・マルチモーダル・基盤衛生の総仕上げ）**:
+> - **Prefill / Decode / KV / Penalty**: 2× RTX 5060 Ti で `pp4096` **`2,057 tok/s`（`llama.cpp` 比 99.4%）**・`Q8_0` KV キャッシュ（VRAM `-46.9%`・長文 Decode `+3.4%`）・GPU 反復ペナルティ無劣化（`95.1 tok/s`）・MTP `draft=3` **`129.2 tok/s`**。
+> - **Vision Encoder 100% GPU 完結化**: 27 層 ViT の PCIe 往復 111 回 → 1 回・Tensor Core FlashAttention-2 により `512px` `99.0 ms` / `768px` `336.8 ms`（E2E TTFT `297–468 ms`）。
+> - **保守性・拡張性**: `VkPipelineCache` 永続化・分割 GGUF 自動解決・6 モノリス → 22 モジュール分割・GLSL `#include` 共通化・`~Copyable` `OwnedTensor`/`ScratchScope`・`CoreComputeBackend` 2 層分離を完了し、将来の `MetalBackend` や第 2 モデル追加の土台を確立。
 
 ---
 
@@ -320,7 +325,7 @@ Studio 実機検証で判明した「`amatsubame bench` は `83.8 / 130.9 tok/s`
 
 | 項目 | 状態 | 対象・内容 | 推奨モデル |
 | --- | --- | --- | --- |
-| **肥大化したモノリスファイルの責務分割** | 未着手 | `WebUI.swift`（5,730 行・HTML/CSS/JS リソース分離）、`VulkanBackend.swift`（3,539 行）・`VulkanDevice.swift`（2,488 行・Linear/Attention/Qwen4Ops/Pool へ分割）、`HTTPProtocol.swift`（2,044 行・TCP/Chat/Responses/Admin ルート分離）、`Qwen4Model.swift`（2,035 行）・`Qwen4SparseMoE.swift`（1,902 行）を段階的に分割 | 標準/軽量（設計は **Neon**） |
-| **`DeviceBuffer` の手動 `defer release` を Swift 6 `~Copyable` / Scoped Arena 化** | 未着手 | モデル層全体で数百箇所ある手動 `defer { backend.release(...) }` と `keepHidden` フラグを `~Copyable` 所有型（`OwnedTensor`）または `withScratchScope` へ移行し、例外経路の VRAM リーク・二重解放をコンパイル時に防止 | **Neon** |
-| **GLSL シェーダー（133 本）の `#include` 共通化と Spec Constant 整理** | 未着手 | `Shaders/glsl/common/*.glsl` へ K-Quant ブロック展開・Subgroup 還元・IEEE-754 Radix ヘルパを集約し、重複コード削減と教材としての見通しを向上（Intel Xe2 `8×16×16` CoopMat 対応の土台にもなる） | **Neon** |
-| **`ComputeBackend` プロトコル（1,488 行）の 2 層分離と `@unchecked Sendable`（46 箇所）整理** | 未着手 | 最小基本演算プロトコルと Qwen4 固有融合演算プロトコル（`Qwen4AcceleratedBackend` 等）を分離して将来の `MetalBackend`・第 2 モデル立ち上げコストを低減。サーバー層の `NSLock` + `@unchecked Sendable` の一部を Swift 6 `Mutex` / `actor` へ移行 | **Neon** |
+| **肥大化したモノリスファイルの責務分割** | 完了（Phase 13-6a / PR #130） | `WebUI.swift`（6 分割・HTML バイト完全一致）、`VulkanBackend.swift`（4 分割）、`VulkanDevice.swift`（4 分割）、`HTTPProtocol.swift`（3 分割）、`Qwen4Model.swift`（3 分割）、`Qwen4SparseMoE.swift`（2 分割）の計 6 モノリスを 22 モジュールへ分割完了 | 標準/軽量（設計は **Neon**） |
+| **`DeviceBuffer` の手動 `defer release` を Swift 6 `~Copyable` / Scoped Arena 化** | 完了（Phase 13-6c / PR #132） | `OwnedBuffer: ~Copyable`・`OwnedTensor: ~Copyable`・`ScratchScope` / `withScratchScope` を `AmatsubameBackend` へ導入し、`Qwen4VisionEncoder` へ適用・単体テストで正常/throw 時の確定的解放と `take()` 所有権移譲を検証（残りのモデル層呼び出し箇所は随時段階移行） | **Neon** |
+| **GLSL シェーダー（133 本）の `#include` 共通化と Spec Constant 整理** | 完了（Phase 13-6b / PR #131） | `Shaders/glsl/common/{kv_cache_unpack,radix_float,kquant_unpack}.glsl` へ共通ヘルパを抽出し 14 シェーダーを `#include` 化、`Shaders/compile.sh` のマニフェストハッシュ対象へ組込完了（Intel Xe2 向け Spec Constant 拡張は X-2 で実施） | **Neon** |
+| **`ComputeBackend` プロトコル（1,488 行）の 2 層分離と `@unchecked Sendable`（46 箇所）整理** | 完了（Phase 13-6c / PR #132） | `CoreComputeBackend`（最小 14 プリミティブ）と `ComputeBackend`（Qwen4/Vision/Sampling 36 演算）＋`ComputeBackend+Defaults.swift` へ 2 層分離し、`LockedBox<Value>` により主要サーバーストア（`APIDebugLogStore` / `AppSettingsStore` / `ResponsesStore` / `MonitorHistoryRecorder`）を素の `Sendable` 化 | **Neon** |

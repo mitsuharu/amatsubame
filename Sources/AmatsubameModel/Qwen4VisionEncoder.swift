@@ -653,141 +653,128 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
       }
     }
 
-    var scratchBuffers: [DeviceBuffer] = []
-    defer {
-      for buf in scratchBuffers {
-        backend.release(buf)
+    return try backend.withScratchScope { scratch in
+      // 1. Patch Embedding + Bias + Position Embedding Add（1 回の融合カーネルで完了）
+      let patchInView = try scratch.uploadFloat32(
+        pre.patches, shape: TensorShape([nPos, config.patchFeatureDim])
+      )
+      let hiddenView = try scratch.uploadFloat32(posEmb, shape: TensorShape([nPos, embd]))
+      let cosView = try scratch.uploadFloat32(cosTable, shape: TensorShape([nPos, halfDim]))
+      let sinView = try scratch.uploadFloat32(sinTable, shape: TensorShape([nPos, halfDim]))
+
+      let normView = try scratch.allocateTensor(shape: TensorShape([nPos, embd]))
+      let projOutView = try scratch.allocateTensor(shape: TensorShape([nPos, embd]))
+      let qkvView = try scratch.allocateTensor(shape: TensorShape([nPos, embd * 3]))
+      let ffnMidView = try scratch.allocateTensor(shape: TensorShape([nPos, ffn]))
+      let projectedView = try scratch.allocateTensor(
+        shape: TensorShape([mergedTokens, config.projectionDim])
+      )
+
+      try backend.linear(input: patchInView, weight: patchWeightCombined, output: normView)
+      try backend.addBiasPostLinear(
+        data: normView, bias: patchBias, residual: hiddenView, applyGELU: false
+      )
+
+      let attnScale: Float = 1.0 / sqrtf(Float(headDim))
+
+      // 2. ViT Transformer Blocks（27 層すべてデバイス常駐、中間 PCIe 往復ゼロ）
+      for (blockIdx, block) in blocks.enumerated() {
+        try backend.layerNorm(
+          input: hiddenView,
+          weight: block.ln1Weight,
+          bias: block.ln1Bias,
+          eps: eps,
+          output: normView
+        )
+        try backend.linear(input: normView, weight: block.attnQKVWeight, output: qkvView)
+        try backend.addBiasPostLinear(
+          data: qkvView, bias: block.attnQKVBias, residual: nil, applyGELU: false
+        )
+        try backend.visionRoPE2D(
+          qkv: qkvView,
+          cosTable: cosView,
+          sinTable: sinView,
+          numHeads: heads,
+          headDim: headDim
+        )
+        try backend.visionBidirectionalAttention(
+          qkv: qkvView,
+          output: normView,
+          numHeads: heads,
+          headDim: headDim,
+          scale: attnScale
+        )
+        try backend.linear(input: normView, weight: block.attnOutWeight, output: projOutView)
+        try backend.addBiasPostLinear(
+          data: projOutView, bias: block.attnOutBias, residual: hiddenView, applyGELU: false
+        )
+
+        try backend.layerNorm(
+          input: hiddenView,
+          weight: block.ln2Weight,
+          bias: block.ln2Bias,
+          eps: eps,
+          output: normView
+        )
+        try backend.linear(input: normView, weight: block.ffnUpWeight, output: ffnMidView)
+        try backend.addBiasPostLinear(
+          data: ffnMidView, bias: block.ffnUpBias, residual: nil, applyGELU: true
+        )
+        try backend.linear(input: ffnMidView, weight: block.ffnDownWeight, output: projOutView)
+        try backend.addBiasPostLinear(
+          data: projOutView, bias: block.ffnDownBias, residual: hiddenView, applyGELU: false
+        )
+
+        // 高解像度画像（1024px / 1536px 等）で 27 層を一括 submit すると Windows WDDM の 2 秒 TDR に
+        // 抵触する恐れがあるため、数ブロックごとにフェンス待ちなしの非同期フラッシュを挟む。
+        if (blockIdx + 1) % 3 == 0 && (blockIdx + 1) < blocks.count {
+          try backend.kickPendingWork()
+        }
       }
-    }
 
-    func allocScratch(_ dims: [Int]) throws -> TensorView {
-      let view = try backend.allocateTensor(shape: TensorShape(dims))
-      scratchBuffers.append(view.buffer)
-      return view
-    }
-
-    func uploadScratch(_ data: [Float], dims: [Int]) throws -> TensorView {
-      let view = try backend.uploadFloat32(data, shape: TensorShape(dims))
-      scratchBuffers.append(view.buffer)
-      return view
-    }
-
-    // 1. Patch Embedding + Bias + Position Embedding Add（1 回の融合カーネルで完了）
-    let patchInView = try uploadScratch(pre.patches, dims: [nPos, config.patchFeatureDim])
-    let hiddenView = try uploadScratch(posEmb, dims: [nPos, embd])
-    let cosView = try uploadScratch(cosTable, dims: [nPos, halfDim])
-    let sinView = try uploadScratch(sinTable, dims: [nPos, halfDim])
-
-    let normView = try allocScratch([nPos, embd])
-    let projOutView = try allocScratch([nPos, embd])
-    let qkvView = try allocScratch([nPos, embd * 3])
-    let ffnMidView = try allocScratch([nPos, ffn])
-    let projectedView = try allocScratch([mergedTokens, config.projectionDim])
-
-    try backend.linear(input: patchInView, weight: patchWeightCombined, output: normView)
-    try backend.addBiasPostLinear(
-      data: normView, bias: patchBias, residual: hiddenView, applyGELU: false
-    )
-
-    let attnScale: Float = 1.0 / sqrtf(Float(headDim))
-
-    // 2. ViT Transformer Blocks（27 層すべてデバイス常駐、中間 PCIe 往復ゼロ）
-    for (blockIdx, block) in blocks.enumerated() {
+      // 3. Post-LN + Spatial 2x2 Merger（ゼロコピーリシェイプ: [nPos, embd] -> [nPos/4, 4*embd]）
       try backend.layerNorm(
         input: hiddenView,
-        weight: block.ln1Weight,
-        bias: block.ln1Bias,
+        weight: postLNWeight,
+        bias: postLNBias,
         eps: eps,
         output: normView
       )
-      try backend.linear(input: normView, weight: block.attnQKVWeight, output: qkvView)
+      let mergedInView = try TensorView(
+        buffer: normView.buffer,
+        shape: TensorShape([mergedTokens, mergedDim]),
+        dtype: .float32,
+        byteOffset: normView.byteOffset
+      )
+      // hiddenView は postLN 読込完了済みかつ要素数が mergedTokens * mergedDim と完全一致するため再利用する。
+      let mmHiddenView = try TensorView(
+        buffer: hiddenView.buffer,
+        shape: TensorShape([mergedTokens, mergedDim]),
+        dtype: .float32,
+        byteOffset: hiddenView.byteOffset
+      )
+      try backend.linear(input: mergedInView, weight: mm0Weight, output: mmHiddenView)
       try backend.addBiasPostLinear(
-        data: qkvView, bias: block.attnQKVBias, residual: nil, applyGELU: false
+        data: mmHiddenView, bias: mm0Bias, residual: nil, applyGELU: true
       )
-      try backend.visionRoPE2D(
-        qkv: qkvView,
-        cosTable: cosView,
-        sinTable: sinView,
-        numHeads: heads,
-        headDim: headDim
-      )
-      try backend.visionBidirectionalAttention(
-        qkv: qkvView,
-        output: normView,
-        numHeads: heads,
-        headDim: headDim,
-        scale: attnScale
-      )
-      try backend.linear(input: normView, weight: block.attnOutWeight, output: projOutView)
+      try backend.linear(input: mmHiddenView, weight: mm2Weight, output: projectedView)
       try backend.addBiasPostLinear(
-        data: projOutView, bias: block.attnOutBias, residual: hiddenView, applyGELU: false
+        data: projectedView, bias: mm2Bias, residual: nil, applyGELU: false
       )
 
-      try backend.layerNorm(
-        input: hiddenView,
-        weight: block.ln2Weight,
-        bias: block.ln2Bias,
-        eps: eps,
-        output: normView
-      )
-      try backend.linear(input: normView, weight: block.ffnUpWeight, output: ffnMidView)
-      try backend.addBiasPostLinear(
-        data: ffnMidView, bias: block.ffnUpBias, residual: nil, applyGELU: true
-      )
-      try backend.linear(input: ffnMidView, weight: block.ffnDownWeight, output: projOutView)
-      try backend.addBiasPostLinear(
-        data: projOutView, bias: block.ffnDownBias, residual: hiddenView, applyGELU: false
-      )
+      // 唯一のダウンロード（最終画像トークン埋め込み [mergedTokens, projectionDim]）。
+      let projected = try backend.downloadFloat32(projectedView)
 
-      // 高解像度画像（1024px / 1536px 等）で 27 層を一括 submit すると Windows WDDM の 2 秒 TDR に
-      // 抵触する恐れがあるため、数ブロックごとにフェンス待ちなしの非同期フラッシュを挟む。
-      if (blockIdx + 1) % 3 == 0 && (blockIdx + 1) < blocks.count {
-        try backend.kickPendingWork()
-      }
+      return EncodedVisionImage(
+        gridWidth: pre.gridWidth,
+        gridHeight: pre.gridHeight,
+        mergedWidth: pre.gridWidth / merge,
+        mergedHeight: pre.gridHeight / merge,
+        tokenCount: mergedTokens,
+        hiddenSize: config.projectionDim,
+        embeddings: projected
+      )
     }
-
-    // 3. Post-LN + Spatial 2x2 Merger（ゼロコピーリシェイプ: [nPos, embd] -> [nPos/4, 4*embd]）
-    try backend.layerNorm(
-      input: hiddenView,
-      weight: postLNWeight,
-      bias: postLNBias,
-      eps: eps,
-      output: normView
-    )
-    let mergedInView = try TensorView(
-      buffer: normView.buffer,
-      shape: TensorShape([mergedTokens, mergedDim]),
-      dtype: .float32,
-      byteOffset: normView.byteOffset
-    )
-    // hiddenView は postLN 読込完了済みかつ要素数が mergedTokens * mergedDim と完全一致するため再利用する。
-    let mmHiddenView = try TensorView(
-      buffer: hiddenView.buffer,
-      shape: TensorShape([mergedTokens, mergedDim]),
-      dtype: .float32,
-      byteOffset: hiddenView.byteOffset
-    )
-    try backend.linear(input: mergedInView, weight: mm0Weight, output: mmHiddenView)
-    try backend.addBiasPostLinear(
-      data: mmHiddenView, bias: mm0Bias, residual: nil, applyGELU: true
-    )
-    try backend.linear(input: mmHiddenView, weight: mm2Weight, output: projectedView)
-    try backend.addBiasPostLinear(
-      data: projectedView, bias: mm2Bias, residual: nil, applyGELU: false
-    )
-
-    // 唯一のダウンロード（最終画像トークン埋め込み [mergedTokens, projectionDim]）。
-    let projected = try backend.downloadFloat32(projectedView)
-
-    return EncodedVisionImage(
-      gridWidth: pre.gridWidth,
-      gridHeight: pre.gridHeight,
-      mergedWidth: pre.gridWidth / merge,
-      mergedHeight: pre.gridHeight / merge,
-      tokenCount: mergedTokens,
-      hiddenSize: config.projectionDim,
-      embeddings: projected
-    )
   }
 
   // MARK: - Internal Helpers
