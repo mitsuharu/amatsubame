@@ -764,7 +764,7 @@ extension WebUI {
         #messages {
           flex: 1;
           overflow-y: auto;
-          padding: 18px 22px;
+          padding: 18px 22px 32px;
           display: flex;
           flex-direction: column;
           gap: 14px;
@@ -1583,8 +1583,8 @@ extension WebUI {
         }
         .toast {
           position: fixed;
-          right: 18px;
-          bottom: 18px;
+          right: 20px;
+          bottom: 84px;
           background: var(--surface-2);
           border: 1px solid var(--accent);
           color: var(--text);

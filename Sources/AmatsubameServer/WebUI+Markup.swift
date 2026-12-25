@@ -129,7 +129,7 @@ extension WebUI {
                 <div class="field-row">
                   <div class="field" data-param-tip="top_p">
                     <label for="topP">Top-P</label>
-                    <input id="topP" type="number" value="0.95" min="0" max="1" step="0.01" />
+                    <input id="topP" type="number" value="0.95" min="0.01" max="1" step="0.01" />
                   </div>
                   <div class="field" data-param-tip="top_k">
                     <label for="topK">Top-K</label>

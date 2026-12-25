@@ -20,6 +20,12 @@ public struct APIDebugLogEntry: Sendable, Codable, Equatable {
   public let completionTokens: Int
   public let durationMs: Double
   public let finishReason: String
+  public let temperature: Float?
+  public let topP: Float?
+  public let topK: Int?
+  public let presencePenalty: Float?
+  public let frequencyPenalty: Float?
+  public let repetitionPenalty: Float?
   public let requestPreview: String
   public let responsePreview: String
   public let errorMessage: String?
@@ -41,6 +47,12 @@ public struct APIDebugLogEntry: Sendable, Codable, Equatable {
     case completionTokens = "completion_tokens"
     case durationMs = "duration_ms"
     case finishReason = "finish_reason"
+    case temperature
+    case topP = "top_p"
+    case topK = "top_k"
+    case presencePenalty = "presence_penalty"
+    case frequencyPenalty = "frequency_penalty"
+    case repetitionPenalty = "repetition_penalty"
     case requestPreview = "request_preview"
     case responsePreview = "response_preview"
     case errorMessage = "error_message"
@@ -64,6 +76,12 @@ public struct APIDebugLogEntry: Sendable, Codable, Equatable {
     completionTokens: Int = 0,
     durationMs: Double = 0,
     finishReason: String = "",
+    temperature: Float? = nil,
+    topP: Float? = nil,
+    topK: Int? = nil,
+    presencePenalty: Float? = nil,
+    frequencyPenalty: Float? = nil,
+    repetitionPenalty: Float? = nil,
     requestPreview: String = "",
     responsePreview: String = "",
     errorMessage: String? = nil
@@ -84,6 +102,12 @@ public struct APIDebugLogEntry: Sendable, Codable, Equatable {
     self.completionTokens = completionTokens
     self.durationMs = durationMs
     self.finishReason = finishReason
+    self.temperature = temperature
+    self.topP = topP
+    self.topK = topK
+    self.presencePenalty = presencePenalty
+    self.frequencyPenalty = frequencyPenalty
+    self.repetitionPenalty = repetitionPenalty
     self.requestPreview = Self.truncate(requestPreview, limit: 600)
     self.responsePreview = Self.truncate(responsePreview, limit: 600)
     self.errorMessage = errorMessage.map { Self.truncate($0, limit: 400) }

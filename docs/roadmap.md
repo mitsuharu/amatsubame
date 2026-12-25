@@ -268,17 +268,22 @@ Studio 実機検証で判明した「`amatsubame bench` は `83.8 / 130.9 tok/s`
 
 ---
 
-## Phase 14: 全体監査・実機検証で見つかった不具合修正・クロスプラットフォーム仕上げ（進行中・PR #133〜）
+## Phase 14: 全体監査・実機検証で見つかった不具合修正・クロスプラットフォーム仕上げ（完了・PR #133〜#137）
 
-Phase 13 完了後の全体コード監査および 2× RTX 5060 Ti 実機（CLI / `bench` / `serve` / Studio ブラウザ）検証で特定した正確性・性能・クロスプラットフォーム・UI 課題を 5 本の PR で一掃するフェーズです。
+Phase 13 完了後の全体コード監査および 2× RTX 5060 Ti 実機（CLI / `bench` / `serve` / Studio ブラウザ）検証で特定した正確性・性能・クロスプラットフォーム・UI 課題を 5 本の PR で一掃したフェーズです。
 
 | 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
-| **14-1** | 完了（PR #133） | **推論コア正確性・境界・型安全性修正** | `LayerKVSnapshot.sliced(to:)` の `Q8_0`（`.int8`）バイト長バグ修正＋`restoreFromFullSnapshot` フォールバック時の stale GPU KV クリア、`WeightLoader.loadTensorAsFloat32` による BF16/FP16 `q_norm`/`k_norm` 融合対応＋`fusedAttnQKVSplitNormRoPE` 境界チェック、`Qwen4Model.generateSpeculative` 反復ペナルティ配線、`Q8KVBlockLayout` `NaN`/`Inf` 安全クランプ、`repetitionPenalty` `[0.01, 100.0]` 上下限検証、`LockedBox<Value: Sendable>` / `OwnedTensor: Sendable` 制約強化、`ComputeBackend+Defaults.swift` コメント文字化け修正 | — | **Neon** |
-| **14-2** | 完了（PR #134） | **モデルローダ・CLI・単 GPU Vision VRAM 予算統合** | `GGUFWeightStore.discoverModelGGUFURLs` による `mmproj` 自動除外・大文字小文字非依存化・分割 GGUF 欠損シャード即時エラー化（`ModelManager` 不完全検出連動）、CLI `bench`/`run` の既定マルチ GPU 活用、`GPUPlacement.extraHeadBytes` による単 GPU（12/16 GB）ハイブリッド環境での GPU Vision 有効化、CLI `run` のペナルティ引数追加・`--image` 時の GPU `forwardLastTokenSampled` 化 | — | **Neon** |
-| **14-3** | 完了（PR #135） | **Vulkan `VkPipelineCache` マルチ GPU マージ保存 ＋ `Q8_0` Split-K `vec4` 最適化 ＋ Wave32 Subgroup 制御** | `vkMergePipelineCaches` による同一 2× GPU 間キャッシュ統合・初回ターン後自動永続化・古い `.tmp` 掃除、`loadKQ8Vec4`/`loadVQ8Vec4` による `Q8_0` Split-K 2 反復一括ロード（2× GPU `d2048 tg64`: **`80.59 tok/s`** [`f16` `80.06` 超過]・`d4096 tg64`: **`78.07 tok/s`**）、Vulkan 1.3 `subgroupSizeControl` による Wave32 前提シェーダーへの `requiredSubgroupSize = 32` 指定 | — | **Neon** |
-| **14-4** | 完了（PR #136） | **Windows ホストテレメトリ（CPU / RAM / RSS）実装 ＋ パス正規化・モデル重複解消・設定原子性修正** | Win32 API（`GetSystemTimes` / `GlobalMemoryStatusEx` / `K32GetProcessMemoryInfo`）による Windows ホスト CPU・RAM・RSS 取得、`AppSettings.normalizePathKey` / `normalizeModelProfiles` による `\`/`/` 正規化＆自動マージ、シャード指定起動時の親ディレクトリ紐づけ・表示名整形によるモデルカード重複解消、`AppSettingsStore` ロック内ディスク書込＆原子的 `mutate` 化 | — | **Neon** / 標準 |
-| **14-5** | 未着手 | **Studio WebUI / SSE バグ修正・UX 仕上げ＆Phase 14 学習まとめ** | 応答完了直後にユーザー発言「編集して再送信」「削除」が `disabled` になるバグ修正、Markdown 空行入り番号付きリストの連番修正、完了時スクロール余白・トースト位置改善、`Top-P` `min="0.01"`・SSE 開始前バリデーション・タブ切替時ツールチップ消去・Developer Logs ペナルティ表示・モニター保存改善、実機ブラウザ検証＆学習教材作成 | `75-phase14-stability-and-cross-platform-polish.md` | **Neon** / 標準 |
+| **14-1** | 完了（PR #133） | **推論コア正確性・境界・型安全性修正** | `LayerKVSnapshot.sliced(to:)` の `Q8_0`（`.int8`）バイト長バグ修正＋`restoreFromFullSnapshot` フォールバック時の stale GPU KV クリア、`WeightLoader.loadTensorAsFloat32` による BF16/FP16 `q_norm`/`k_norm` 融合対応＋`fusedAttnQKVSplitNormRoPE` 境界チェック、`Qwen4Model.generateSpeculative` 反復ペナルティ配線、`Q8KVBlockLayout` `NaN`/`Inf` 安全クランプ、`repetitionPenalty` `[0.01, 100.0]` 上下限検証、`LockedBox<Value: Sendable>` / `OwnedTensor: Sendable` 制約強化、`ComputeBackend+Defaults.swift` コメント文字化け修正 | `75-phase14-stability-and-cross-platform-polish.md` | **Neon** |
+| **14-2** | 完了（PR #134） | **モデルローダ・CLI・単 GPU Vision VRAM 予算統合** | `GGUFWeightStore.discoverModelGGUFURLs` による `mmproj` 自動除外・大文字小文字非依存化・分割 GGUF 欠損シャード即時エラー化（`ModelManager` 不完全検出連動）、CLI `bench`/`run` の既定マルチ GPU 活用、`GPUPlacement.extraHeadBytes` による単 GPU（12/16 GB）ハイブリッド環境での GPU Vision 有効化、CLI `run` のペナルティ引数追加・`--image` 時の GPU `forwardLastTokenSampled` 化 | `75-phase14-stability-and-cross-platform-polish.md` | **Neon** |
+| **14-3** | 完了（PR #135） | **Vulkan `VkPipelineCache` マルチ GPU マージ保存 ＋ `Q8_0` Split-K `vec4` 最適化 ＋ Wave32 Subgroup 制御** | `vkMergePipelineCaches` による同一 2× GPU 間キャッシュ統合・初回ターン後自動永続化・古い `.tmp` 掃除、`loadKQ8Vec4`/`loadVQ8Vec4` による `Q8_0` Split-K 2 反復一括ロード（2× GPU `d2048 tg64`: **`80.59 tok/s`** [`f16` `80.06` 超過]・`d4096 tg64`: **`78.07 tok/s`**）、Vulkan 1.3 `subgroupSizeControl` による Wave32 前提シェーダーへの `requiredSubgroupSize = 32` 指定 | `75-phase14-stability-and-cross-platform-polish.md` | **Neon** |
+| **14-4** | 完了（PR #136） | **Windows ホストテレメトリ（CPU / RAM / RSS）実装 ＋ パス正規化・モデル重複解消・設定原子性修正** | Win32 API（`GetSystemTimes` / `GlobalMemoryStatusEx` / `K32GetProcessMemoryInfo`）による Windows ホスト CPU・RAM・RSS 取得、`AppSettings.normalizePathKey` / `normalizeModelProfiles` による `\`/`/` 正規化＆自動マージ、シャード指定起動時の親ディレクトリ紐づけ・表示名整形によるモデルカード重複解消、`AppSettingsStore` ロック内ディスク書込＆原子的 `mutate` 化 | `75-phase14-stability-and-cross-platform-polish.md` | **Neon** / 標準 |
+| **14-5** | 完了（PR #137） | **Studio WebUI / SSE バグ修正・UX 仕上げ＆Phase 14 学習まとめ** | 応答完了直後にユーザー発言「編集して再送信」「削除」が `disabled` になるバグ修正、Markdown 空行入り番号付きリストの連番・`ol.start` 修正、完了時スクロール余白・トースト位置改善、`Top-P` `min="0.01"`・SSE 開始前 HTTP 400 バリデーション・タブ切替時ツールチップ消去・Developer Logs ペナルティ記録/表示、実機ブラウザ検証＆学習教材作成 | `75-phase14-stability-and-cross-platform-polish.md` | **Neon** / 標準 |
+
+> **マイルストーン 9 達成（Phase 14 全 5 項目完了 — 実機監査指摘事項を全件解消）**:
+> - **推論コア & ローダ信頼性**: `Q8_0` Prompt Cache スライス整合、BF16/FP16 Norm 融合、`generateSpeculative` 反復ペナルティ、`mmproj` 誤読込・欠損シャード防止、単 GPU（12/16 GB）GPU Vision 予算統合を完了。
+> - **Vulkan 基盤 & 速度**: `vkMergePipelineCaches` 2× GPU 統合永続化・Wave32 明示固定・`Q8_0` Split-K `vec4` 化により、`q8` KV `d2048` Decode **`80.59 tok/s`**（`f16` 超過・KV `-35.7%`）を達成。
+> - **Windows & Studio UX**: Win32 ネイティブ CPU/RAM/RSS 表示、`config.json` パス自動統合・モデル重複解消、ユーザー発言編集/削除ボタン復帰・Markdown 連番リスト・SSE 事前 HTTP 400 検証を実機ブラウザで確認完了。
 
 ---
 
