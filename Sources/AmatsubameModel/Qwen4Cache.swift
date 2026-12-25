@@ -555,6 +555,201 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
     }
   }
 
+  // 単一層の GPU 常駐 KV・IndexerK を生バイト列（FP16 または FP32）のままダウンロードする。
+  // FP16<->FP32 変換を介さないため高速かつビット完全一致でスナップショット化できる。
+  public func captureLayerRaw(layerIndex: Int, maxTokens: Int? = nil) throws -> LayerKVSnapshot? {
+    lock.lock()
+    let entryOpt = layers[layerIndex]
+    lock.unlock()
+    guard let entry = entryOpt else { return nil }
+    let seqLen = min(entry.seqLen, maxTokens ?? entry.seqLen)
+    let elemBytes = (storageDType == .float16) ? 2 : 4
+    let kvBytes = seqLen * entry.kvRowDim * elemBytes
+    var kData = Data(count: kvBytes)
+    var vData = Data(count: kvBytes)
+    if kvBytes > 0 {
+      try kData.withUnsafeMutableBytes { dst in
+        try backend.download(from: entry.kBuffer, offset: 0, into: dst)
+      }
+      try vData.withUnsafeMutableBytes { dst in
+        try backend.download(from: entry.vBuffer, offset: 0, into: dst)
+      }
+    }
+
+    var idxSeqLen = 0
+    var idxData = Data()
+    if let idxBuf = entry.indexerKBuffer, entry.indexerSeqLen > 0, entry.indexerRowDim > 0 {
+      idxSeqLen = min(entry.indexerSeqLen, maxTokens ?? entry.indexerSeqLen)
+      let idxBytes = idxSeqLen * entry.indexerRowDim * 4
+      idxData = Data(count: idxBytes)
+      if idxBytes > 0 {
+        try idxData.withUnsafeMutableBytes { dst in
+          try backend.download(from: idxBuf, offset: 0, into: dst)
+        }
+      }
+    }
+
+    return LayerKVSnapshot(
+      seqLen: seqLen,
+      numKVHeads: entry.numKVHeads,
+      headDim: entry.headDim,
+      storageDType: storageDType,
+      kRawBytes: kData,
+      vRawBytes: vData,
+      indexerSeqLen: idxSeqLen,
+      indexerRowDim: entry.indexerRowDim,
+      indexerCompressRatio: entry.indexerCompressRatio,
+      indexerRawBytes: idxData
+    )
+  }
+
+  // スナップショットの生バイト列から単一層の GPU 常駐 KV・IndexerK・圧縮グループキーを一括復元する。
+  // 既存バッファ容量が足りる場合は再利用し、セッション切替時の VRAM 再確保をゼロに抑える。
+  public func restoreLayerRaw(layerIndex: Int, snapshot: LayerKVSnapshot) throws -> Bool {
+    guard snapshot.storageDType == storageDType else { return false }
+    let elemBytes = (storageDType == .float16) ? 2 : 4
+    let kvRowDim = snapshot.numKVHeads * snapshot.headDim
+    let expectedKVBytes = snapshot.seqLen * kvRowDim * elemBytes
+    guard snapshot.kRawBytes.count == expectedKVBytes,
+      snapshot.vRawBytes.count == expectedKVBytes
+    else {
+      return false
+    }
+
+    if snapshot.seqLen == 0 {
+      truncateAll(to: 0)
+      return true
+    }
+
+    lock.lock()
+    var entryOpt = layers[layerIndex]
+    lock.unlock()
+
+    if var existing = entryOpt,
+      existing.numKVHeads == snapshot.numKVHeads,
+      existing.headDim == snapshot.headDim
+    {
+      if snapshot.seqLen > existing.capacity {
+        let newCap = max(existing.capacity * 2, snapshot.seqLen)
+        let newBytes = newCap * kvRowDim * elemBytes
+        let newK = try backend.allocate(bytes: newBytes, usage: .state)
+        let newV: DeviceBuffer
+        do {
+          newV = try backend.allocate(bytes: newBytes, usage: .state)
+        } catch {
+          backend.release(newK)
+          throw error
+        }
+        backend.release(existing.kBuffer)
+        backend.release(existing.vBuffer)
+        existing.kBuffer = newK
+        existing.vBuffer = newV
+        existing.capacity = newCap
+      }
+      entryOpt = existing
+    } else {
+      if let old = entryOpt {
+        backend.release(old.kBuffer)
+        backend.release(old.vBuffer)
+        if let idx = old.indexerKBuffer { backend.release(idx) }
+        if let grp = old.indexerGroupKBuffer { backend.release(grp) }
+      }
+      let cap = max(512, snapshot.seqLen)
+      let bytes = cap * kvRowDim * elemBytes
+      let kBuf = try backend.allocate(bytes: bytes, usage: .state)
+      let vBuf: DeviceBuffer
+      do {
+        vBuf = try backend.allocate(bytes: bytes, usage: .state)
+      } catch {
+        backend.release(kBuf)
+        throw error
+      }
+      entryOpt = LayerDeviceKV(
+        kBuffer: kBuf,
+        vBuffer: vBuf,
+        capacity: cap,
+        seqLen: 0,
+        numKVHeads: snapshot.numKVHeads,
+        headDim: snapshot.headDim,
+        indexerKBuffer: nil,
+        indexerCapacity: 0,
+        indexerSeqLen: 0,
+        indexerRowDim: 0,
+        indexerGroupKBuffer: nil,
+        indexerGroupCapacity: 0,
+        indexerCompleteGroups: 0,
+        indexerCompressRatio: 0
+      )
+    }
+
+    var current = entryOpt!
+    try snapshot.kRawBytes.withUnsafeBytes { raw in
+      try backend.upload(raw, to: current.kBuffer, offset: 0)
+    }
+    try snapshot.vRawBytes.withUnsafeBytes { raw in
+      try backend.upload(raw, to: current.vBuffer, offset: 0)
+    }
+    current.seqLen = snapshot.seqLen
+
+    if snapshot.indexerSeqLen > 0, snapshot.indexerRowDim > 0,
+      snapshot.indexerRawBytes.count == snapshot.indexerSeqLen * snapshot.indexerRowDim * 4
+    {
+      if current.indexerKBuffer == nil
+        || snapshot.indexerSeqLen > current.indexerCapacity
+        || current.indexerRowDim != snapshot.indexerRowDim
+      {
+        if let oldIdx = current.indexerKBuffer { backend.release(oldIdx) }
+        let newCap = max(512, snapshot.indexerSeqLen)
+        current.indexerKBuffer = try backend.allocate(
+          bytes: newCap * snapshot.indexerRowDim * 4, usage: .state)
+        current.indexerCapacity = newCap
+        current.indexerRowDim = snapshot.indexerRowDim
+      }
+      if let dstIdx = current.indexerKBuffer {
+        try snapshot.indexerRawBytes.withUnsafeBytes { raw in
+          try backend.upload(raw, to: dstIdx, offset: 0)
+        }
+        current.indexerSeqLen = snapshot.indexerSeqLen
+        current.indexerCompressRatio = snapshot.indexerCompressRatio
+        current.indexerCompleteGroups = 0
+
+        if snapshot.indexerCompressRatio > 0,
+          let sparseBackend = backend as? any DeviceSparseAttentionBackend
+        {
+          let newComplete = snapshot.indexerSeqLen / snapshot.indexerCompressRatio
+          if newComplete > 0 {
+            if current.indexerGroupKBuffer == nil || newComplete > current.indexerGroupCapacity {
+              if let oldGrp = current.indexerGroupKBuffer { backend.release(oldGrp) }
+              let newGrpCap = max(256, newComplete)
+              current.indexerGroupKBuffer = try backend.allocate(
+                bytes: newGrpCap * snapshot.indexerRowDim * 4, usage: .state)
+              current.indexerGroupCapacity = newGrpCap
+            }
+            if let grpBuf = current.indexerGroupKBuffer {
+              try sparseBackend.poolIndexerKeyGroups(
+                rawKeys: dstIdx,
+                groupKeys: grpBuf,
+                startGroup: 0,
+                groupCount: newComplete,
+                compressRatio: snapshot.indexerCompressRatio,
+                rowDim: snapshot.indexerRowDim
+              )
+              current.indexerCompleteGroups = newComplete
+            }
+          }
+        }
+      }
+    } else {
+      current.indexerSeqLen = 0
+      current.indexerCompleteGroups = 0
+    }
+
+    lock.lock()
+    layers[layerIndex] = current
+    lock.unlock()
+    return true
+  }
+
   public func clear() {
     lock.lock()
     let all = Array(layers.values)
@@ -597,6 +792,116 @@ public struct Qwen4StepStateSnapshot: Sendable {
         + st.convHistory.count * MemoryLayout<Float>.stride
     }
     return gdnBytes + pleBytes
+  }
+}
+
+// 1 つの full_attention 層の KV キャッシュと Lightning Indexer Key の生バイトスナップショット。
+// Radix Tree の異セッション復元およびディスク永続化で共通利用する。
+public struct LayerKVSnapshot: Sendable, Equatable {
+  public let seqLen: Int
+  public let numKVHeads: Int
+  public let headDim: Int
+  public let storageDType: DType
+  public let kRawBytes: Data
+  public let vRawBytes: Data
+  public let indexerSeqLen: Int
+  public let indexerRowDim: Int
+  public let indexerCompressRatio: Int
+  public let indexerRawBytes: Data
+
+  public init(
+    seqLen: Int,
+    numKVHeads: Int,
+    headDim: Int,
+    storageDType: DType,
+    kRawBytes: Data,
+    vRawBytes: Data,
+    indexerSeqLen: Int = 0,
+    indexerRowDim: Int = 0,
+    indexerCompressRatio: Int = 0,
+    indexerRawBytes: Data = Data()
+  ) {
+    self.seqLen = seqLen
+    self.numKVHeads = numKVHeads
+    self.headDim = headDim
+    self.storageDType = storageDType
+    self.kRawBytes = kRawBytes
+    self.vRawBytes = vRawBytes
+    self.indexerSeqLen = indexerSeqLen
+    self.indexerRowDim = indexerRowDim
+    self.indexerCompressRatio = indexerCompressRatio
+    self.indexerRawBytes = indexerRawBytes
+  }
+
+  public var estimatedBytes: Int {
+    kRawBytes.count + vRawBytes.count + indexerRawBytes.count
+  }
+
+  public func sliced(to newSeqLen: Int) -> LayerKVSnapshot {
+    let clamped = max(0, min(seqLen, newSeqLen))
+    let elemBytes = (storageDType == .float16) ? 2 : 4
+    let keepBytes = clamped * numKVHeads * headDim * elemBytes
+    let clampedIdx = max(0, min(indexerSeqLen, newSeqLen))
+    let keepIdxBytes = clampedIdx * indexerRowDim * 4
+    return LayerKVSnapshot(
+      seqLen: clamped,
+      numKVHeads: numKVHeads,
+      headDim: headDim,
+      storageDType: storageDType,
+      kRawBytes: keepBytes == kRawBytes.count ? kRawBytes : Data(kRawBytes.prefix(keepBytes)),
+      vRawBytes: keepBytes == vRawBytes.count ? vRawBytes : Data(vRawBytes.prefix(keepBytes)),
+      indexerSeqLen: clampedIdx,
+      indexerRowDim: indexerRowDim,
+      indexerCompressRatio: indexerCompressRatio,
+      indexerRawBytes: keepIdxBytes == indexerRawBytes.count
+        ? indexerRawBytes : Data(indexerRawBytes.prefix(keepIdxBytes))
+    )
+  }
+}
+
+// 全 10 Full Attention 層の KV/Indexer + 全 30 GatedDeltaNet SSM + Layer 1 PLE を
+// 完全に自己完結で保持するスナップショット。
+// 異なるセッション・ブランチ間での切替やサーバー再起動後のディスク復元をビット一致で実現する。
+public struct Qwen4FullPrefixSnapshot: Sendable {
+  public let tokenCount: Int
+  public let kvPrecision: KVStoragePrecision
+  public let kvLayers: [Int: LayerKVSnapshot]
+  public let stepState: Qwen4StepStateSnapshot
+
+  public init(
+    tokenCount: Int,
+    kvPrecision: KVStoragePrecision,
+    kvLayers: [Int: LayerKVSnapshot],
+    stepState: Qwen4StepStateSnapshot
+  ) {
+    self.tokenCount = tokenCount
+    self.kvPrecision = kvPrecision
+    self.kvLayers = kvLayers
+    self.stepState = stepState
+  }
+
+  public var estimatedBytes: Int {
+    let kvBytes = kvLayers.values.reduce(0) { $0 + $1.estimatedBytes }
+    return kvBytes + stepState.estimatedBytes
+  }
+
+  // 因果的 KV の先頭 C トークンを O(1) スライスし、事前採取済みの中間 stepState と結合して
+  // 追加 GPU ダウンロードゼロで中間チェックポイントの完全スナップショットを構築する。
+  public func sliced(to prefixTokens: Int, stepState: Qwen4StepStateSnapshot)
+    -> Qwen4FullPrefixSnapshot
+  {
+    let clamped = max(0, min(tokenCount, prefixTokens))
+    var slicedKV: [Int: LayerKVSnapshot] = [:]
+    slicedKV.reserveCapacity(kvLayers.count)
+    for (layerIdx, snap) in kvLayers {
+      slicedKV[layerIdx] = snap.sliced(to: clamped)
+    }
+    return Qwen4FullPrefixSnapshot(
+      tokenCount: clamped,
+      kvPrecision: kvPrecision,
+      kvLayers: slicedKV,
+      stepState: stepState
+    )
   }
 }
 
@@ -821,6 +1126,147 @@ public struct Qwen4Cache: Sendable {
   public mutating func captureHostSnapshot() throws -> Qwen4StepStateSnapshot {
     try syncDeviceStatesToHost()
     return Qwen4StepStateSnapshot(deltaNetStates: deltaNetStates, pleStates: pleStates)
+  }
+
+  // 全 KV / Indexer / GatedDeltaNet / PLE 状態を自己完結フルスナップショットとして採取する。
+  public mutating func captureFullSnapshot(kvPrecision: KVStoragePrecision) throws
+    -> Qwen4FullPrefixSnapshot
+  {
+    let stepState = try captureHostSnapshot()
+    var kvLayers: [Int: LayerKVSnapshot] = [:]
+    kvLayers.reserveCapacity(kvCaches.count)
+
+    for layerIdx in kvCaches.keys.sorted() {
+      if let devBox = attentionDeviceKVByLayer[layerIdx],
+        let rawSnap = try devBox.captureLayerRaw(layerIndex: layerIdx, maxTokens: processedTokens)
+      {
+        kvLayers[layerIdx] = rawSnap
+        continue
+      }
+      if let hostKV = kvCaches[layerIdx] {
+        let clamped = min(hostKV.seqLen, processedTokens)
+        let kVals = hostKV.keys
+        let vVals = hostKV.values
+        let elemCount = clamped * hostKV.numKVHeads * hostKV.headDim
+        let kData: Data
+        let vData: Data
+        let dtype: DType
+        if kvPrecision == .float16 {
+          dtype = .float16
+          var kBits = [UInt16](repeating: 0, count: elemCount)
+          var vBits = [UInt16](repeating: 0, count: elemCount)
+          for i in 0..<elemCount {
+            kBits[i] = Float16Bits(kVals[i]).bitPattern
+            vBits[i] = Float16Bits(vVals[i]).bitPattern
+          }
+          kData = kBits.withUnsafeBytes { Data($0) }
+          vData = vBits.withUnsafeBytes { Data($0) }
+        } else {
+          dtype = .float32
+          kData = kVals.prefix(elemCount).withUnsafeBytes { Data($0) }
+          vData = vVals.prefix(elemCount).withUnsafeBytes { Data($0) }
+        }
+        var idxSeqLen = 0
+        var idxRowDim = 0
+        var idxRatio = 0
+        var idxData = Data()
+        if let idxCache = hostKV.indexerKeyCache, idxCache.seqLen > 0 {
+          idxSeqLen = min(idxCache.seqLen, processedTokens)
+          idxRowDim = idxCache.tokenStride
+          idxRatio = idxCache.compressRatio
+          let keepElems = idxSeqLen * idxRowDim
+          idxData = idxCache.rawKeyValues.prefix(keepElems).withUnsafeBytes { Data($0) }
+        }
+        kvLayers[layerIdx] = LayerKVSnapshot(
+          seqLen: clamped,
+          numKVHeads: hostKV.numKVHeads,
+          headDim: hostKV.headDim,
+          storageDType: dtype,
+          kRawBytes: kData,
+          vRawBytes: vData,
+          indexerSeqLen: idxSeqLen,
+          indexerRowDim: idxRowDim,
+          indexerCompressRatio: idxRatio,
+          indexerRawBytes: idxData
+        )
+      }
+    }
+
+    return Qwen4FullPrefixSnapshot(
+      tokenCount: processedTokens,
+      kvPrecision: kvPrecision,
+      kvLayers: kvLayers,
+      stepState: stepState
+    )
+  }
+
+  // 自己完結フルスナップショットから KV・Indexer・GDN・PLE の全状態を復元する。
+  // 既存 GPU バッファを再利用し、異なるセッション間切替や再起動後の復元を高速かつビット一致で行う。
+  public mutating func restoreFromFullSnapshot(_ full: Qwen4FullPrefixSnapshot) throws {
+    for layerIdx in kvCaches.keys.sorted() {
+      guard let snap = full.kvLayers[layerIdx] else {
+        kvCaches[layerIdx]?.reset()
+        continue
+      }
+      if let devBox = attentionDeviceKVByLayer[layerIdx],
+        try devBox.restoreLayerRaw(layerIndex: layerIdx, snapshot: snap)
+      {
+        kvCaches[layerIdx]?.reset()
+        continue
+      }
+      // CPU ホスト KV キャッシュ（または storageDType 不一致時）へ復元
+      kvCaches[layerIdx]?.reset()
+      if snap.seqLen > 0 {
+        let elemCount = snap.seqLen * snap.numKVHeads * snap.headDim
+        let kFloats: [Float]
+        let vFloats: [Float]
+        if snap.storageDType == .float16 {
+          kFloats = snap.kRawBytes.withUnsafeBytes { raw -> [Float] in
+            let ptr = raw.bindMemory(to: UInt16.self)
+            var out = [Float](repeating: 0, count: elemCount)
+            for i in 0..<elemCount { out[i] = Float16Bits(bitPattern: ptr[i]).floatValue }
+            return out
+          }
+          vFloats = snap.vRawBytes.withUnsafeBytes { raw -> [Float] in
+            let ptr = raw.bindMemory(to: UInt16.self)
+            var out = [Float](repeating: 0, count: elemCount)
+            for i in 0..<elemCount { out[i] = Float16Bits(bitPattern: ptr[i]).floatValue }
+            return out
+          }
+        } else {
+          kFloats = snap.kRawBytes.withUnsafeBytes {
+            Array($0.bindMemory(to: Float.self).prefix(elemCount))
+          }
+          vFloats = snap.vRawBytes.withUnsafeBytes {
+            Array($0.bindMemory(to: Float.self).prefix(elemCount))
+          }
+        }
+        try kvCaches[layerIdx]?.append(keys: kFloats, values: vFloats, tokenCount: snap.seqLen)
+      }
+      if snap.indexerSeqLen > 0, snap.indexerRowDim > 0,
+        snap.indexerRawBytes.count == snap.indexerSeqLen * snap.indexerRowDim * 4
+      {
+        let idxFloats = snap.indexerRawBytes.withUnsafeBytes {
+          Array($0.bindMemory(to: Float.self))
+        }
+        try kvCaches[layerIdx]?.indexerKeyCache?.append(
+          keys: idxFloats, tokenCount: snap.indexerSeqLen)
+      }
+    }
+
+    self.deltaNetStates = full.stepState.deltaNetStates
+    for box in uniqueDeltaNetBoxes {
+      if !(try box.restoreAllFromHost(full.stepState.deltaNetStates)) {
+        box.clear()
+      }
+    }
+    self.pleStates = full.stepState.pleStates
+    for box in uniquePLEBoxes {
+      if !(try box.restoreAllFromHost(full.stepState.pleStates)) {
+        box.clear()
+      }
+    }
+    self.processedTokens = full.tokenCount
   }
 
   public var totalKVCacheBytes: Int {

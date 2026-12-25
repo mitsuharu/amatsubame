@@ -122,6 +122,19 @@
 | **Turn 3a（`reasoning_effort` 変更・512 ストライド）** | 2,217 | **1,536 (`69.3%`)** | **`1,297 ms`** | **2.33× 高速** | system 末尾変更でも途中境界から部分再利用 |
 | **Turn 3b（`<think>` 省略・`preGenBoundary` Rollback）** | 2,249 | **2,216 (`98.5%`)** | **`296 ms`** | **10.2–11.3× 高速** | ホスト RAM `315.5 MiB`（5 点）・追加 VRAM **0 B** |
 
+#### マルチセッション Radix Tree & 再起動後ディスク永続 Prompt Caching 実測（PR #115・2× RTX 5060 Ti・`f16` KV・2,300〜2,880 tok）
+
+全く異なるシステムプロンプトを持つ Agent A / Agent B を交互に切り替え、さらに `amatsubame serve` プロセスを再起動した後のクリーン Release 実測結果です（[docs/learn/66-radix-tree-and-disk-prompt-cache.md](learn/66-radix-tree-and-disk-prompt-cache.md)）。
+
+| シナリオ | 総入力 tok | 再利用 tok（割合） | TTFT | コールド比 | 備考 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Agent A Turn 1（コールド） | 2,331 | 0 (`0.0%`) | `2,031 ms` | 1.00× | 基準（Radix + Disk 非同期保存） |
+| Agent B Turn 1（別 system・コールド） | 2,810 | 0 (`0.0%`) | `2,594 ms` | 1.00× | 基準（VRAM 切替後も A を Radix 保持） |
+| **Agent A Turn 2（B→A 切替・`radix_ram_hit`）** | 2,366 | **2,346 (`99.2%`)** | **`172 ms`** | **11.8× 高速!!** | 従来 0% ミス → RAM Radix から全 KV/GDN/PLE 復元 |
+| **Agent B Turn 2（A→B 切替・`radix_ram_hit`）** | 2,846 | **2,825 (`99.3%`)** | **`172 ms`** | **15.1× 高速!!** | 2 セッション交互運用で双方 `172 ms` |
+| **Agent A Turn 3（サーバー再起動後・`disk_hit`）** | 2,403 | **2,364 (`98.4%`)** | **`516 ms`** | **3.78× 高速!!** | 再起動コールド（`1,953 ms`）と **出力 100% 完全一致** |
+| **Agent B Turn 3（サーバー再起動後・`disk_hit`）** | 2,883 | **2,861 (`99.2%`)** | **`859 ms`** | **3.02× 高速!!** | ディスク 10 エントリ計 `1,262 MiB`（`AMPC0001` + FNV-1a） |
+
 ---
 
 ### 1.2 Ubuntu Linux + RTX 4070 12 GB 単機ハイブリッド（Vulkan 同士の実機比較：`amatsubame` PR #105 vs Unsloth `llama.cpp` Vulkan b13656）

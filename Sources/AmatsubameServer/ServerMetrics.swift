@@ -57,24 +57,36 @@ public struct ServerPromptCacheMetrics: Sendable, Codable, Equatable {
   public let misses: UInt64
   public let liveHits: UInt64
   public let checkpointHits: UInt64
+  public let radixRAMHits: UInt64
+  public let diskHits: UInt64
   public let totalReusedTokens: UInt64
   public let hitRate: Double
   public let tokenReuseRate: Double
   public let cachedTokens: Int
   public let checkpointCount: Int
   public let checkpointBytes: UInt64
+  public let radixNodeCount: Int
+  public let radixRAMBytes: UInt64
+  public let diskEntryCount: Int
+  public let diskBytes: UInt64
 
   enum CodingKeys: String, CodingKey {
     case hits
     case misses
     case liveHits = "live_hits"
     case checkpointHits = "checkpoint_hits"
+    case radixRAMHits = "radix_ram_hits"
+    case diskHits = "disk_hits"
     case totalReusedTokens = "total_reused_tokens"
     case hitRate = "hit_rate"
     case tokenReuseRate = "token_reuse_rate"
     case cachedTokens = "cached_tokens"
     case checkpointCount = "checkpoint_count"
     case checkpointBytes = "checkpoint_bytes"
+    case radixNodeCount = "radix_node_count"
+    case radixRAMBytes = "radix_ram_bytes"
+    case diskEntryCount = "disk_entry_count"
+    case diskBytes = "disk_bytes"
   }
 
   public init(from stats: PromptCacheStats) {
@@ -82,12 +94,18 @@ public struct ServerPromptCacheMetrics: Sendable, Codable, Equatable {
     self.misses = stats.misses
     self.liveHits = stats.liveHits
     self.checkpointHits = stats.checkpointHits
+    self.radixRAMHits = stats.radixRAMHits
+    self.diskHits = stats.diskHits
     self.totalReusedTokens = stats.totalReusedTokens
     self.hitRate = stats.hitRate
     self.tokenReuseRate = stats.tokenReuseRate
     self.cachedTokens = stats.cachedTokenCount
     self.checkpointCount = stats.checkpointCount
     self.checkpointBytes = stats.checkpointBytes
+    self.radixNodeCount = stats.radixNodeCount
+    self.radixRAMBytes = stats.radixRAMBytes
+    self.diskEntryCount = stats.diskEntryCount
+    self.diskBytes = stats.diskBytes
   }
 }
 

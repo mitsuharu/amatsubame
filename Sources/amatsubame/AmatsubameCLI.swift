@@ -786,6 +786,21 @@ struct AmatsubameCLI {
       )
       reportProgress(0.99, "Finalizing inference engine...")
       let resolvedId = req.modelName ?? dirURL.lastPathComponent
+      let disableDiskCache =
+        ProcessInfo.processInfo.environment["AMATSUBAME_DISABLE_DISK_PROMPT_CACHE"] == "1"
+      let diskCacheDir: URL?
+      if disableDiskCache {
+        diskCacheDir = nil
+      } else if let custom = ProcessInfo.processInfo.environment["AMATSUBAME_PROMPT_CACHE_DIR"],
+        !custom.isEmpty
+      {
+        diskCacheDir = URL(fileURLWithPath: custom, isDirectory: true)
+      } else {
+        diskCacheDir = PromptCacheDiskStore.defaultCacheDirectory()
+      }
+      let promptCacheConfig = Qwen4PromptCacheConfig(
+        diskCacheDirectory: diskCacheDir
+      )
       return Qwen4ChatEngine(
         modelId: resolvedId,
         model: loaded.model,
@@ -794,7 +809,8 @@ struct AmatsubameCLI {
         tokenizer: tokenizer,
         offloadManager: loaded.offloadManager,
         kvPrecision: resolvedKV,
-        kvPageSize: eng.kvPageSize
+        kvPageSize: eng.kvPageSize,
+        promptCacheConfig: promptCacheConfig
       )
     }
 

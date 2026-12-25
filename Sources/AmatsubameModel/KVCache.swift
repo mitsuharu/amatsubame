@@ -89,6 +89,11 @@ public struct IndexerKeyCache: Sendable {
     return seqLen / compressRatio
   }
 
+  // スナップショット永続化用の生トークンキー参照（[seqLen * numKVHeads * headDim]）。
+  public var rawKeyValues: [Float] {
+    rawKeys
+  }
+
   public init(numKVHeads: Int, headDim: Int, compressRatio: Int) {
     self.numKVHeads = numKVHeads
     self.headDim = headDim

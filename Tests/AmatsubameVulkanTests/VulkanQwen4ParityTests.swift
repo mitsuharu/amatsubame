@@ -1158,6 +1158,67 @@ struct VulkanQwen4ParityTests {
       var cpuRef4: Qwen4Cache? = cpuModel.makeCache(kvPrecision: kvPrecision, kvPageSize: 4)
       let cpuLogits4 = try cpuModel.forwardLastTokenLogits(inputIds: turn3System, cache: &cpuRef4)
       #expect(maxAbsError(out4.lastTokenLogits, cpuLogits4) < tol)
+
+      // Turn 4 (Phase 11-3A): マルチセッション Radix Tree RAM 復元 & ディスク再起動復元（GPU f32/f16 KV 含む）
+      let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("amatsubame-vk-cache-\(UUID().uuidString)", isDirectory: true)
+      defer { try? FileManager.default.removeItem(at: tempDir) }
+      let fp = PromptCacheDiskStore.makeModelFingerprint(
+        modelId: "tiny-vk", config: config, kvPrecision: kvPrecision, kvPageSize: 4)
+      let diskCfg = Qwen4PromptCacheConfig(
+        enabled: true,
+        maxCheckpoints: 4,
+        checkpointStride: 0,
+        minCheckpointTokens: 2,
+        maxRadixRAMBytes: 32 * 1024 * 1024,
+        diskCacheDirectory: tempDir,
+        diskCacheMaxBytes: 32 * 1024 * 1024,
+        modelFingerprint: fp
+      )
+      let multiCache = Qwen4PromptCache(config: diskCfg)
+      let sessA = [3, 7, 11, 17, 23, 29]
+      let sessB = [31, 37, 41, 43, 47, 53]
+
+      let (va1, _, _) = try multiCache.prepare(
+        promptTokens: sessA, model: splitModel, kvPrecision: kvPrecision, kvPageSize: 4)
+      var vcA1: Qwen4Cache? = va1
+      _ = try splitModel.forwardPrefillSuffix(suffixTokens: sessA, cache: &vcA1)
+      multiCache.commit(
+        cache: try #require(vcA1), processedTokens: sessA, checkpoints: [],
+        kvPrecision: kvPrecision, kvPageSize: 4)
+
+      let (vb1, _, _) = try multiCache.prepare(
+        promptTokens: sessB, model: splitModel, kvPrecision: kvPrecision, kvPageSize: 4)
+      var vcB1: Qwen4Cache? = vb1
+      _ = try splitModel.forwardPrefillSuffix(suffixTokens: sessB, cache: &vcB1)
+      multiCache.commit(
+        cache: try #require(vcB1), processedTokens: sessB, checkpoints: [],
+        kvPrecision: kvPrecision, kvPageSize: 4)
+
+      // Agent A へ切替復帰 -> Radix RAM ヒット（GPU VRAM KV/GDN/PLE フル復元）
+      let sessA2 = sessA + [59, 61]
+      let (va2, lookVA2, _) = try multiCache.prepare(
+        promptTokens: sessA2, model: splitModel, kvPrecision: kvPrecision, kvPageSize: 4)
+      #expect(lookVA2.mode == .radixRAMHit)
+      #expect(lookVA2.reusedTokens == sessA.count)
+      var vcA2: Qwen4Cache? = va2
+      let outVA2 = try splitModel.forwardPrefillSuffix(
+        suffixTokens: Array(sessA2[lookVA2.reusedTokens...]), cache: &vcA2)
+      var cpuRefA2: Qwen4Cache? = cpuModel.makeCache(kvPrecision: kvPrecision, kvPageSize: 4)
+      let cpuLogitsA2 = try cpuModel.forwardLastTokenLogits(inputIds: sessA2, cache: &cpuRefA2)
+      #expect(maxAbsError(outVA2.lastTokenLogits, cpuLogitsA2) < tol)
+
+      // 再起動相当の新インスタンス -> Disk ヒット（GPU VRAM へ復元して CPU と一致）
+      multiCache.flushDiskWrites()
+      let restartedVK = Qwen4PromptCache(config: diskCfg)
+      let (vaDisk, lookVADisk, _) = try restartedVK.prepare(
+        promptTokens: sessA2, model: splitModel, kvPrecision: kvPrecision, kvPageSize: 4)
+      #expect(lookVADisk.mode == .diskHit)
+      #expect(lookVADisk.reusedTokens == sessA.count)
+      var vcADisk: Qwen4Cache? = vaDisk
+      let outVADisk = try splitModel.forwardPrefillSuffix(
+        suffixTokens: Array(sessA2[lookVADisk.reusedTokens...]), cache: &vcADisk)
+      #expect(maxAbsError(outVADisk.lastTokenLogits, cpuLogitsA2) < tol)
     }
   }
 }
