@@ -2,6 +2,10 @@ import AmatsubameBackend
 import AmatsubameCore
 import Foundation
 
+#if os(Windows)
+  import WinSDK
+#endif
+
 // amatsubame bench で計測する推論ベンチマーク設定。
 public struct BenchmarkConfig: Sendable, Equatable {
   public let promptTokens: [Int]
@@ -271,7 +275,7 @@ public enum ModelBenchmark {
     )
   }
 
-  // Linux の /proc/self/status から現在プロセスの VmRSS（バイト）を取得する。
+  // 現在プロセスの常駐メモリ（Linux: /proc/self/status VmRSS、Windows: K32GetProcessMemoryInfo WorkingSetSize）を取得する。
   public static func readHostRSSBytes() -> UInt64? {
     #if os(Linux)
       guard let status = try? String(contentsOfFile: "/proc/self/status", encoding: .utf8) else {
@@ -284,6 +288,19 @@ public enum ModelBenchmark {
         }
       }
       return nil
+    #elseif os(Windows)
+      var counters = PROCESS_MEMORY_COUNTERS()
+      counters.cb = DWORD(MemoryLayout<PROCESS_MEMORY_COUNTERS>.size)
+      guard
+        K32GetProcessMemoryInfo(
+          GetCurrentProcess(),
+          &counters,
+          counters.cb
+        )
+      else {
+        return nil
+      }
+      return UInt64(counters.WorkingSetSize)
     #else
       return nil
     #endif

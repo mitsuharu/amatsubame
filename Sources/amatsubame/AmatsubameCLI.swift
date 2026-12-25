@@ -825,7 +825,7 @@ struct AmatsubameCLI {
         loaded: loaded
       )
       reportProgress(0.99, "Finalizing inference engine...")
-      let resolvedId = req.modelName ?? dirURL.lastPathComponent
+      let resolvedId = req.modelName ?? ModelSessionManager.displayModelName(for: req.path)
       let disableDiskCache =
         ProcessInfo.processInfo.environment["AMATSUBAME_DISABLE_DISK_PROMPT_CACHE"] == "1"
       let diskCacheDir: URL?
