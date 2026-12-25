@@ -1201,5 +1201,209 @@ struct VulkanKQuantTests {
         )
       }
     }
+
+    @Test(
+      "Phase 11-2: forwardStreamedMoEMiniBatch（疎な部分ルーティング・TILE_M=16/32・w=0 スキップ・非整列フォールバック）が CPU と一致する",
+      .enabled(if: isKQuantVulkanEnabled())
+    )
+    func forwardStreamedMoEMiniBatchParityAndSparseSlots() throws {
+      let cpu = CPUBackend()
+      let gpu = try VulkanBackend(enableValidation: true)
+      let seqLen = 48
+      let inDim = 256
+      let interDim = 256
+      let outDim = 256
+      let localExperts = 4
+
+      let xData: [Float] = (0..<(seqLen * inDim)).map { idx in
+        Float(sin(Double(idx) * 0.041)) * 0.35 + Float(cos(Double(idx) * 0.017)) * 0.15
+      }
+      let initAccum = (0..<(seqLen * outDim)).map { Float(cos(Double($0) * 0.023)) * 0.12 }
+
+      // 不均一かつ疎なミニバッチ割当:
+      // - localE 0: 35 トークン（TILE_M=32 で 2 タイル分割）
+      // - localE 1: 0 トークン（空 Expert スキップ）
+      // - localE 2: 18 トークン（一部トークンは localE 0 と重複 -> maxK=2、他トークンは 0 または 1 個）
+      // - localE 3: 1 トークン（単独端数タイル）
+      var assignments: [[(token: Int, weight: Float)]] = [[], [], [], []]
+      for t in 0..<35 {
+        assignments[0].append((token: t, weight: 0.25 + Float(t % 5) * 0.05))
+      }
+      for t in 10..<28 {
+        assignments[2].append((token: t, weight: 0.30 + Float(t % 3) * 0.04))
+      }
+      assignments[3].append((token: 40, weight: 0.45))
+
+      let cpuX = try cpu.uploadFloat32(xData, shape: TensorShape([seqLen, inDim]))
+      let gpuX = try gpu.uploadFloat32(xData, shape: TensorShape([seqLen, inDim]))
+      let cpuTmpG = try cpu.allocateTensor(shape: TensorShape([1, interDim]))
+      let cpuTmpU = try cpu.allocateTensor(shape: TensorShape([1, interDim]))
+      let cpuTmpA = try cpu.allocateTensor(shape: TensorShape([1, interDim]))
+      let cpuTmpD = try cpu.allocateTensor(shape: TensorShape([1, outDim]))
+      defer {
+        cpu.release(cpuX.buffer)
+        gpu.release(gpuX.buffer)
+        cpu.release(cpuTmpG.buffer)
+        cpu.release(cpuTmpU.buffer)
+        cpu.release(cpuTmpA.buffer)
+        cpu.release(cpuTmpD.buffer)
+      }
+
+      let cases: [(QuantFormat, Int, Bool)] = [
+        (.ggmlQ4K, 16, gpu.supportsFastMoEStreaming),
+        (.ggmlQ5K, 16, gpu.supportsFastMoEStreaming),
+        (.ggmlIQ4XS, 16, gpu.supportsFastMoEStreaming),
+        (.ggmlQ4K, 4, false),  // 非16B整列は false を返して安全に CPU へフォールバックすること
+      ]
+      for (format, prefixPad, expectHandled) in cases {
+        let guSlice = try TensorShape([interDim, inDim]).byteCount(quantFormat: format)
+        let downSlice = try TensorShape([outDim, interDim]).byteCount(quantFormat: format)
+        let blockBytes: Int
+        switch format {
+        case .ggmlQ4K: blockBytes = 144
+        case .ggmlQ5K: blockBytes = 176
+        case .ggmlIQ4XS: blockBytes = 136
+        default: blockBytes = 144
+        }
+        let dBits = Float16Bits(0.0035).bitPattern
+        let dminBits = Float16Bits(0.0015).bitPattern
+
+        var gSlices: [[UInt8]] = []
+        var uSlices: [[UInt8]] = []
+        var dSlices: [[UInt8]] = []
+        for e in 0..<localExperts {
+          var g = [UInt8](repeating: 0, count: guSlice)
+          var u = [UInt8](repeating: 0, count: guSlice)
+          var d = [UInt8](repeating: 0, count: downSlice)
+          for idx in 0..<guSlice {
+            g[idx] = UInt8((((idx &* 29 &+ (e + 1) &* 13) & 0x0F) | 0x30))
+            u[idx] = UInt8((((idx &* 17 &+ (e + 3) &* 19) & 0x0F) | 0x30))
+          }
+          for idx in 0..<downSlice {
+            d[idx] = UInt8((((idx &* 23 &+ (e + 2) &* 11) & 0x0F) | 0x30))
+          }
+          for blk in stride(from: 0, to: guSlice, by: blockBytes) {
+            g[blk] = UInt8(dBits & 0xFF)
+            g[blk + 1] = UInt8(dBits >> 8)
+            u[blk] = UInt8(dBits & 0xFF)
+            u[blk + 1] = UInt8(dBits >> 8)
+            if format != .ggmlIQ4XS {
+              g[blk + 2] = UInt8(dminBits & 0xFF)
+              g[blk + 3] = UInt8(dminBits >> 8)
+              u[blk + 2] = UInt8(dminBits & 0xFF)
+              u[blk + 3] = UInt8(dminBits >> 8)
+            }
+          }
+          for blk in stride(from: 0, to: downSlice, by: blockBytes) {
+            d[blk] = UInt8(dBits & 0xFF)
+            d[blk + 1] = UInt8(dBits >> 8)
+            if format != .ggmlIQ4XS {
+              d[blk + 2] = UInt8(dminBits & 0xFF)
+              d[blk + 3] = UInt8(dminBits >> 8)
+            }
+          }
+          gSlices.append(g)
+          uSlices.append(u)
+          dSlices.append(d)
+        }
+
+        let totalBytes = prefixPad + localExperts * (guSlice * 2 + downSlice)
+        let gpuBuf = try gpu.allocate(bytes: totalBytes, usage: .storage)
+        let cpuBuf = try cpu.allocate(bytes: totalBytes, usage: .weights)
+        let gpuAccum = try gpu.uploadFloat32(initAccum, shape: TensorShape([seqLen, outDim]))
+        defer {
+          gpu.release(gpuBuf)
+          cpu.release(cpuBuf)
+          gpu.release(gpuAccum.buffer)
+        }
+
+        var packedAll = [UInt8](repeating: 0xAA, count: prefixPad)
+        for s in gSlices { packedAll += s }
+        for s in uSlices { packedAll += s }
+        for s in dSlices { packedAll += s }
+        try packedAll.withUnsafeBytes { raw in
+          try cpu.upload(raw, to: cpuBuf, offset: 0)
+          // 連続セグメント一括アップロード経路を同時に検証する。
+          let segs: [UnsafeRawBufferPointer] = [
+            UnsafeRawBufferPointer(rebasing: raw[0..<prefixPad]),
+            UnsafeRawBufferPointer(rebasing: raw[prefixPad..<(prefixPad + localExperts * guSlice)]),
+            UnsafeRawBufferPointer(
+              rebasing: raw[
+                (prefixPad + localExperts * guSlice)..<(prefixPad + localExperts * guSlice * 2)]),
+            UnsafeRawBufferPointer(
+              rebasing: raw[(prefixPad + localExperts * guSlice * 2)..<totalBytes]),
+          ]
+          try gpu.uploadContiguousSegments(segs, to: gpuBuf, offset: 0)
+        }
+
+        let upBase = prefixPad + localExperts * guSlice
+        let downBase = upBase + localExperts * guSlice
+        let gMat = try #require(
+          ExpertMatrix(
+            first: try MatrixWeightView(
+              buffer: gpuBuf, outFeatures: interDim, inFeatures: inDim, quantFormat: format,
+              byteOffset: prefixPad),
+            stride: guSlice,
+            count: localExperts))
+        let uMat = try #require(
+          ExpertMatrix(
+            first: try MatrixWeightView(
+              buffer: gpuBuf, outFeatures: interDim, inFeatures: inDim, quantFormat: format,
+              byteOffset: upBase),
+            stride: guSlice,
+            count: localExperts))
+        let dMat = try #require(
+          ExpertMatrix(
+            first: try MatrixWeightView(
+              buffer: gpuBuf, outFeatures: outDim, inFeatures: interDim, quantFormat: format,
+              byteOffset: downBase),
+            stride: downSlice,
+            count: localExperts))
+
+        let handled = try gpu.forwardStreamedMoEMiniBatch(
+          input: gpuX,
+          gate: gMat,
+          up: uMat,
+          down: dMat,
+          assignmentsByLocalExpert: assignments,
+          accum: gpuAccum
+        )
+        #expect(handled == expectHandled, "\(format) pad=\(prefixPad) handled=\(handled)")
+        guard handled else { continue }
+
+        let actualAccum = try gpu.downloadFloat32(gpuAccum)
+        var expectedAccum = initAccum
+        for (e, list) in assignments.enumerated() {
+          let cg = try MatrixWeightView(
+            buffer: cpuBuf, outFeatures: interDim, inFeatures: inDim, quantFormat: format,
+            byteOffset: prefixPad + e * guSlice)
+          let cu = try MatrixWeightView(
+            buffer: cpuBuf, outFeatures: interDim, inFeatures: inDim, quantFormat: format,
+            byteOffset: upBase + e * guSlice)
+          let cd = try MatrixWeightView(
+            buffer: cpuBuf, outFeatures: outDim, inFeatures: interDim, quantFormat: format,
+            byteOffset: downBase + e * downSlice)
+          for a in list {
+            let tokX = try TensorView(
+              buffer: cpuX.buffer, shape: TensorShape([1, inDim]), dtype: .float32,
+              byteOffset: a.token * inDim * 4)
+            try cpu.linear(input: tokX, weight: cg, output: cpuTmpG)
+            try cpu.linear(input: tokX, weight: cu, output: cpuTmpU)
+            try cpu.siluMul(gate: cpuTmpG, up: cpuTmpU, output: cpuTmpA)
+            try cpu.linear(input: cpuTmpA, weight: cd, output: cpuTmpD)
+            let outVals = try cpu.downloadFloat32(cpuTmpD)
+            for d in 0..<outDim {
+              expectedAccum[a.token * outDim + d] += outVals[d] * a.weight
+            }
+          }
+        }
+        let scale = max(Float(1.0), expectedAccum.map { abs($0) }.max() ?? 1.0)
+        let relErr = maxAbsDiff(actualAccum, expectedAccum) / scale
+        #expect(
+          relErr < 1.5e-2,
+          "\(format) pad=\(prefixPad) forwardStreamedMoEMiniBatch relErr=\(relErr)"
+        )
+      }
+    }
   #endif
 }

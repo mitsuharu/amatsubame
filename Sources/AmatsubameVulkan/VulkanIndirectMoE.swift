@@ -691,6 +691,183 @@ import AmatsubameCore
         accum: accum, expertOutputs: out, topkPacked: topkPacked, topK: topK)
     }
 
+    public var supportsFastMoEStreaming: Bool {
+      device.cooperativeMatrixF16F32Tile16Enabled && device.capabilities.subgroupSize == 32
+    }
+
+    public func uploadContiguousSegments(
+      _ segments: [UnsafeRawBufferPointer],
+      to buffer: DeviceBuffer,
+      offset: Int
+    ) throws {
+      try device.uploadContiguousSegments(segments, to: buffer, offset: offset)
+    }
+
+    public func forwardStreamedMoEMiniBatch(
+      input: TensorView,
+      gate: ExpertMatrix,
+      up: ExpertMatrix,
+      down: ExpertMatrix,
+      assignmentsByLocalExpert: [[(token: Int, weight: Float)]],
+      accum: TensorView
+    ) throws -> Bool {
+      let localExperts = assignmentsByLocalExpert.count
+      guard localExperts > 0, localExperts <= 256,
+        gate.count == localExperts, up.count == localExperts, down.count == localExperts,
+        input.dtype == .float32, accum.dtype == .float32,
+        input.shape.rank == 2, accum.shape.rank == 2
+      else {
+        return false
+      }
+      let seqLen = input.shape.dimensions[0]
+      let gw = gate.first
+      let uw = up.first
+      let dw = down.first
+      guard seqLen >= 16,
+        input.shape.dimensions[1] == gw.inFeatures,
+        gw.inFeatures == uw.inFeatures,
+        gw.outFeatures == uw.outFeatures,
+        dw.inFeatures == gw.outFeatures,
+        accum.shape.dimensions[0] == seqLen,
+        accum.shape.dimensions[1] == dw.outFeatures,
+        gw.quantFormat == uw.quantFormat,
+        let gateCoopBase = coopMatMoEKQuantBaseName(
+          for: gw.quantFormat, inFeatures: gw.inFeatures,
+          byteOffset: gw.byteOffset, expertStride: gate.stride),
+        coopMatMoEKQuantBaseName(
+          for: uw.quantFormat, inFeatures: uw.inFeatures,
+          byteOffset: uw.byteOffset, expertStride: up.stride) != nil,
+        let downCoopBase = coopMatMoEKQuantBaseName(
+          for: dw.quantFormat, inFeatures: dw.inFeatures,
+          byteOffset: dw.byteOffset, expertStride: down.stride)
+      else {
+        return false
+      }
+
+      // ミニバッチ内で 1 トークンが参照する最大 Expert 数 maxK を算出し、
+      // 最小限の [seqLen * maxK, ...] 出力バッファ幅に詰める（未使用スロットは重み 0 でスキップ）。
+      var perTokenCount = [Int](repeating: 0, count: seqLen)
+      var maxExpertCount = 0
+      for assignments in assignmentsByLocalExpert {
+        if assignments.count > maxExpertCount {
+          maxExpertCount = assignments.count
+        }
+        for a in assignments {
+          guard a.token >= 0, a.token < seqLen else { return false }
+          perTokenCount[a.token] += 1
+        }
+      }
+      let maxK = perTokenCount.max() ?? 0
+      if maxK == 0 { return true }
+      let totalSlots = seqLen * maxK
+      guard maxK <= 16, totalSlots <= 8192 else {
+        return false
+      }
+
+      let useTile32 = maxExpertCount > 16
+      let tileM = useTile32 ? 32 : 16
+      let tileDescStride = useTile32 ? 36 : 20
+
+      var totalTiles = 0
+      for assignments in assignmentsByLocalExpert where !assignments.isEmpty {
+        totalTiles += (assignments.count + tileM - 1) / tileM
+      }
+      if totalTiles == 0 { return true }
+
+      var tileWords = [UInt32](repeating: 0, count: (totalTiles + 1) * tileDescStride)
+      tileWords[0] = UInt32(totalTiles)
+      // packedRouting の重み領域は 0.0 で初期化しておき、未使用スロットを moe_reduce_weighted_id でスキップする。
+      var packedRouting = [UInt32](repeating: 0, count: seqLen * maxK * 2)
+      var tokenCursor = [Int](repeating: 0, count: seqLen)
+
+      var tileIdx = 0
+      for (localE, assignments) in assignmentsByLocalExpert.enumerated() where !assignments.isEmpty
+      {
+        var cursor = 0
+        while cursor < assignments.count {
+          let rCount = min(tileM, assignments.count - cursor)
+          let off = (tileIdx + 1) * tileDescStride
+          tileWords[off + 0] = UInt32(localE)
+          tileWords[off + 1] = UInt32(rCount)
+          for r in 0..<rCount {
+            let a = assignments[cursor + r]
+            let tok = a.token
+            let kSlot = tokenCursor[tok]
+            tokenCursor[tok] = kSlot + 1
+            let flatSlot = tok * maxK + kSlot
+            tileWords[off + 2 + r] = UInt32(flatSlot)
+            let rBase = tok * (2 * maxK)
+            packedRouting[rBase + kSlot] = UInt32(localE)
+            packedRouting[rBase + maxK + kSlot] = a.weight.bitPattern
+          }
+          cursor += rCount
+          tileIdx += 1
+        }
+      }
+
+      let tilesBuf = try device.allocateBuffer(bytes: tileWords.count * 4, usage: .storage)
+      defer { device.releaseBuffer(tilesBuf) }
+      try tileWords.withUnsafeBytes { try device.upload($0, to: tilesBuf, offset: 0) }
+
+      let packedBuf = try device.allocateBuffer(bytes: packedRouting.count * 4, usage: .storage)
+      defer { device.releaseBuffer(packedBuf) }
+      try packedRouting.withUnsafeBytes { try device.upload($0, to: packedBuf, offset: 0) }
+
+      let act = try allocateTensor(shape: try TensorShape([totalSlots, gw.outFeatures]))
+      defer { release(act.buffer) }
+      let out = try allocateTensor(shape: try TensorShape([totalSlots, dw.outFeatures]))
+      defer { release(out.buffer) }
+
+      struct CoopFusedPC {
+        let outFeatures, inFeatures, xOffset, wByteOffset: UInt32
+        let yOffset, expertStride, inputFlags: UInt32
+        let upByteOffset, upExpertStride: UInt32
+      }
+      let fusedPC = CoopFusedPC(
+        outFeatures: UInt32(gw.outFeatures), inFeatures: UInt32(gw.inFeatures),
+        xOffset: UInt32(input.byteOffset / 4), wByteOffset: UInt32(gw.byteOffset),
+        yOffset: UInt32(act.byteOffset / 4), expertStride: UInt32(gate.stride),
+        inputFlags: UInt32(maxK),
+        upByteOffset: UInt32(uw.byteOffset), upExpertStride: UInt32(up.stride))
+      let fusedPipe = try pipelines.pipeline(
+        named: gateCoopBase + (useTile32 ? "_gate_up_coopmat32" : "_gate_up_coopmat"),
+        bindingCount: 5,
+        pushConstantSize: MemoryLayout<CoopFusedPC>.size)
+      let (inVk, gwVk, actVk, tilesVk, uwVk) = try device.lookupBuffers(
+        input.buffer, gw.buffer, act.buffer, tilesBuf, uw.buffer)
+      try fusedPipe.dispatch5(
+        inVk, gwVk, actVk, tilesVk, uwVk, pushConstants: fusedPC,
+        groupCountX: UInt32((gw.outFeatures + 63) / 64),
+        groupCountY: 1,
+        groupCountZ: UInt32(totalTiles),
+        writeBindingMask: 4)
+
+      struct CoopPC {
+        let outFeatures, inFeatures, xOffset, wByteOffset: UInt32
+        let yOffset, expertStride, inputFlags: UInt32
+      }
+      let downPC = CoopPC(
+        outFeatures: UInt32(dw.outFeatures), inFeatures: UInt32(dw.inFeatures),
+        xOffset: UInt32(act.byteOffset / 4), wByteOffset: UInt32(dw.byteOffset),
+        yOffset: UInt32(out.byteOffset / 4), expertStride: UInt32(down.stride),
+        inputFlags: UInt32(maxK) | 0x8000_0000)
+      let downPipe = try pipelines.pipeline(
+        named: downCoopBase + (useTile32 ? "_coopmat32" : "_coopmat"),
+        bindingCount: 4,
+        pushConstantSize: MemoryLayout<CoopPC>.size)
+      let (dwVk, outVk) = try device.lookupBuffers(dw.buffer, out.buffer)
+      try downPipe.dispatch4(
+        actVk, dwVk, outVk, tilesVk, pushConstants: downPC,
+        groupCountX: UInt32((dw.outFeatures + 63) / 64),
+        groupCountY: 1,
+        groupCountZ: UInt32(totalTiles),
+        writeBindingMask: 4)
+
+      try moeReduceWeightedDevice(
+        accum: accum, expertOutputs: out, topkPacked: packedBuf, topK: maxK)
+      return true
+    }
+
     private func moeDecodeQ81FormatPrefix(
       for format: QuantFormat,
       inFeatures: Int,

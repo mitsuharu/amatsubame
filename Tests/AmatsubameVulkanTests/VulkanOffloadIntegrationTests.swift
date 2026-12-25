@@ -343,4 +343,42 @@ struct VulkanOffloadIntegrationTests {
     #expect(stats.cacheMisses > 0)
     #expect(stats.currentPinnedSlabs == 0)
   }
+
+  @Test(
+    "Phase 11-2: uploadContiguousSegments packs disjoint host segments in a single copy with bit-exact integrity",
+    .enabled(if: isVulkanOffloadTestEnabled())
+  )
+  func testUploadContiguousSegmentsBitExactIntegrity() throws {
+    let gpu = try VulkanBackend(enableValidation: true)
+    let segSizes = [4096, 12288, 8192, 16384, 2048]
+    var hostBuffers: [[UInt8]] = []
+    var expected: [UInt8] = []
+    for (idx, len) in segSizes.enumerated() {
+      let bytes = (0..<len).map { UInt8((($0 &* 31) &+ (idx &* 53) &+ 7) & 0xFF) }
+      hostBuffers.append(bytes)
+      expected += bytes
+    }
+
+    let prefixPad = 64
+    let dstBuf = try gpu.allocate(bytes: prefixPad + expected.count, usage: .storage)
+    defer { gpu.release(dstBuf) }
+
+    try hostBuffers[0].withUnsafeBytes { b0 in
+      try hostBuffers[1].withUnsafeBytes { b1 in
+        try hostBuffers[2].withUnsafeBytes { b2 in
+          try hostBuffers[3].withUnsafeBytes { b3 in
+            try hostBuffers[4].withUnsafeBytes { b4 in
+              try gpu.uploadContiguousSegments([b0, b1, b2, b3, b4], to: dstBuf, offset: prefixPad)
+            }
+          }
+        }
+      }
+    }
+
+    var readBack = [UInt8](repeating: 0, count: expected.count)
+    try readBack.withUnsafeMutableBytes { dest in
+      try gpu.download(from: dstBuf, offset: prefixPad, into: dest)
+    }
+    #expect(readBack == expected)
+  }
 }

@@ -37,6 +37,21 @@ public struct ExpertMatrix: Sendable {
     stride = base.byteLength
     count = views.count
   }
+
+  public init?(first: MatrixWeightView, stride: Int, count: Int) {
+    guard count > 0, first.byteLength > 0, stride >= first.byteLength,
+      first.byteOffset >= 0, first.byteOffset <= Int(UInt32.max),
+      count <= (Int(UInt32.max) - first.byteOffset) / stride
+    else { return nil }
+    switch first.quantFormat {
+    case .none(.float32): guard first.byteOffset.isMultiple(of: 4) else { return nil }
+    case .ggmlQ80, .ggmlIQ4NL, .ggmlIQ4XS, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K: break
+    default: return nil
+    }
+    self.first = first
+    self.stride = stride
+    self.count = count
+  }
 }
 
 // ルーティング結果は同じデバイス、同じ Expert 数で生成したものを渡す。
@@ -63,6 +78,28 @@ public protocol IndirectMoEBackend: ComputeBackend {
     topK: Int,
     accum: TensorView
   ) throws
+  // オフロード層の長文 Prefill で、コールド Expert を一時 VRAM バッファへ動的ストリーミングして
+  // CoopMat Tensor Core 実行するだけのハードウェア性能を備えるか。
+  var supportsFastMoEStreaming: Bool { get }
+  // 複数のホスト側メモリ領域を 1 本の連続デバイス領域（offset ..< offset + sum）へ
+  // 1 回の vkCmdCopyBuffer（スライス間バリアなし）で一括転送する。
+  func uploadContiguousSegments(
+    _ segments: [UnsafeRawBufferPointer],
+    to buffer: DeviceBuffer,
+    offset: Int
+  ) throws
+  // 事前グループ化済みのローカル Expert ミニバッチ（0 ..< gate.count）を一時 GPU 重みバッファ上で
+  // Gate+Up+SiLU (CoopMat) -> Down (CoopMat) -> moe_reduce_weighted_id として実行し accum へ加算する。
+  // タイル記述子を CPU で直接構築するため moe_group_tiles ディスパッチ・gatherRows・LRU 追い出しが不要。
+  // 非対応フォーマット・アライメント・サイズ超過時は false を返し呼び出し元が CPU へフォールバックする。
+  func forwardStreamedMoEMiniBatch(
+    input: TensorView,
+    gate: ExpertMatrix,
+    up: ExpertMatrix,
+    down: ExpertMatrix,
+    assignmentsByLocalExpert: [[(token: Int, weight: Float)]],
+    accum: TensorView
+  ) throws -> Bool
   // Decode（seqLen == 1）向け 5 ウェーブ並列 MoE 実行（Shared Expert と Routed Expert をオーバーラップし、
   // gate_up 直接 Q8_1 出力＋既存高並列 dp4a_id down 射影でバリア数を 8 → 4 へ半減する）。非対応時は nil。
   func forwardIndirectMoEDecode(
@@ -103,6 +140,33 @@ extension IndirectMoEBackend {
     )
     try moeReduceWeightedDevice(
       accum: accum, expertOutputs: out, topkPacked: topkPacked, topK: topK)
+  }
+
+  public var supportsFastMoEStreaming: Bool { false }
+
+  public func uploadContiguousSegments(
+    _ segments: [UnsafeRawBufferPointer],
+    to buffer: DeviceBuffer,
+    offset: Int
+  ) throws {
+    var cursor = offset
+    for seg in segments {
+      if !seg.isEmpty {
+        try upload(seg, to: buffer, offset: cursor)
+        cursor += seg.count
+      }
+    }
+  }
+
+  public func forwardStreamedMoEMiniBatch(
+    input: TensorView,
+    gate: ExpertMatrix,
+    up: ExpertMatrix,
+    down: ExpertMatrix,
+    assignmentsByLocalExpert: [[(token: Int, weight: Float)]],
+    accum: TensorView
+  ) throws -> Bool {
+    false
   }
 
   public func forwardIndirectMoEDecode(

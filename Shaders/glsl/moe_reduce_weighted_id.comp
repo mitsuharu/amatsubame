@@ -14,7 +14,10 @@ void main() {
   uint rBase = t * (2u * pc.k) + pc.k;
   uint slotBase = t * pc.k;
   for (uint i = 0; i < pc.k; ++i) {
-    sum += outputs[(slotBase + i) * pc.width + d] * uintBitsToFloat(routing[rBase + i]);
+    float w = uintBitsToFloat(routing[rBase + i]);
+    if (w != 0.0) {
+      sum += outputs[(slotBase + i) * pc.width + d] * w;
+    }
   }
   accum[outIdx] = sum;
 }
