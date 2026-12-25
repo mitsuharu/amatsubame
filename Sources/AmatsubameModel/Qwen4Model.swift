@@ -607,5 +607,16 @@ public struct Qwen4Model: Sendable {
     )
   }
 
-  // 全トークン位置のロジット [inputIds.count * vocabSize] を返す。
+  // 全バックエンド（主 GPU・各層副 GPU・出力 GPU）のパイプラインキャッシュをディスクへマージ保存する。
+  public func flushPipelineCachesToDisk() {
+    var seen: Set<ObjectIdentifier> = []
+    let candidates: [any ComputeBackend] =
+      [backend, outputBackend] + layers.map(\.backend)
+    for b in candidates {
+      let id = ObjectIdentifier(b as AnyObject)
+      if seen.insert(id).inserted {
+        b.flushPipelineCacheToDisk()
+      }
+    }
+  }
 }

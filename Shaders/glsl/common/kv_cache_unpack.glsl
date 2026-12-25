@@ -56,3 +56,32 @@ float loadVQ8Elem(uint rowBaseU32, uint d, uint qWords) {
   float sc = ((blk & 1u) == 0u) ? sp.x : sp.y;
   return float(qi) * sc;
 }
+
+// 1 回の 32-bit ロードで 4 要素（int8×4）と対応ブロックの FP16 スケールをまとめて展開する。
+vec4 loadKQ8Vec4(uint rowBaseU32, uint qWordIdx, uint qWords) {
+  uint w = kU32[rowBaseU32 + qWordIdx];
+  vec4 qv = vec4(
+    float(bitfieldExtract(int(w), 0, 8)),
+    float(bitfieldExtract(int(w), 8, 8)),
+    float(bitfieldExtract(int(w), 16, 8)),
+    float(bitfieldExtract(int(w), 24, 8))
+  );
+  uint blk = qWordIdx >> 3u;
+  vec2 sp = unpackHalf2x16(kU32[rowBaseU32 + qWords + (blk >> 1u)]);
+  float sc = ((blk & 1u) == 0u) ? sp.x : sp.y;
+  return qv * sc;
+}
+
+vec4 loadVQ8Vec4(uint rowBaseU32, uint qWordIdx, uint qWords) {
+  uint w = vU32[rowBaseU32 + qWordIdx];
+  vec4 qv = vec4(
+    float(bitfieldExtract(int(w), 0, 8)),
+    float(bitfieldExtract(int(w), 8, 8)),
+    float(bitfieldExtract(int(w), 16, 8)),
+    float(bitfieldExtract(int(w), 24, 8))
+  );
+  uint blk = qWordIdx >> 3u;
+  vec2 sp = unpackHalf2x16(vU32[rowBaseU32 + qWords + (blk >> 1u)]);
+  float sc = ((blk & 1u) == 0u) ? sp.x : sp.y;
+  return qv * sc;
+}

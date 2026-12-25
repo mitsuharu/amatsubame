@@ -91,14 +91,31 @@ void main() {
     uint qWords = pc.headDim >> 2u;
     uint scaleWords = ((pc.headDim >> 5u) + 1u) >> 1u;
     uint rowU32 = qWords + scaleWords;
+    vec4 q4[2];
+    vec4 o4[2];
+    for (uint i = 0u; i < 2u; ++i) {
+      uint qw = tid + i * 32u;
+      if (qw < qWords) {
+        uint d = qw << 2u;
+        q4[i] = vec4(
+          qData[qBase + d + 0u],
+          qData[qBase + d + 1u],
+          qData[qBase + d + 2u],
+          qData[qBase + d + 3u]
+        );
+      } else {
+        q4[i] = vec4(0.0);
+      }
+      o4[i] = vec4(0.0);
+    }
     for (uint kIdx = kStart; kIdx < kEnd; ++kIdx) {
       uint headRowU32 = (kIdx * pc.numKVHeads + kvHead) * rowU32;
       uint kBaseU32 = pc.kOffset + headRowU32;
       float partial = 0.0;
-      for (uint i = 0u; i < 4u; ++i) {
-        uint p = tid + i * 32u;
-        if (p < numPairs) {
-          partial += dot(qReg[i], loadKQ8Pair(kBaseU32, p << 1u, qWords));
+      for (uint i = 0u; i < 2u; ++i) {
+        uint qw = tid + i * 32u;
+        if (qw < qWords) {
+          partial += dot(q4[i], loadKQ8Vec4(kBaseU32, qw, qWords));
         }
       }
       float score = subgroupAdd(partial) * pc.scale;
@@ -109,13 +126,29 @@ void main() {
       runningMax = newMax;
 
       uint vBaseU32 = pc.vOffset + headRowU32;
-      for (uint i = 0u; i < 4u; ++i) {
-        uint p = tid + i * 32u;
-        if (p < numPairs) {
-          oReg[i] = oReg[i] * alpha + beta * loadVQ8Pair(vBaseU32, p << 1u, qWords);
+      for (uint i = 0u; i < 2u; ++i) {
+        uint qw = tid + i * 32u;
+        if (qw < qWords) {
+          o4[i] = o4[i] * alpha + beta * loadVQ8Vec4(vBaseU32, qw, qWords);
         }
       }
     }
+    float invSum = (runningSum > 0.0) ? (1.0 / runningSum) : 0.0;
+    for (uint i = 0u; i < 2u; ++i) {
+      uint qw = tid + i * 32u;
+      if (qw < qWords) {
+        uint d = qw << 2u;
+        partialOut[partialOutBase + d + 0u] = o4[i].x * invSum;
+        partialOut[partialOutBase + d + 1u] = o4[i].y * invSum;
+        partialOut[partialOutBase + d + 2u] = o4[i].z * invSum;
+        partialOut[partialOutBase + d + 3u] = o4[i].w * invSum;
+      }
+    }
+    if (tid == 0u) {
+      partialLSE[splitSlot * 2u + 0u] = runningMax;
+      partialLSE[splitSlot * 2u + 1u] = runningSum;
+    }
+    return;
   } else if (pc.kvIsF16 == 1u) {
     uint kPairOffset = pc.kOffset >> 1u;
     uint vPairOffset = pc.vOffset >> 1u;

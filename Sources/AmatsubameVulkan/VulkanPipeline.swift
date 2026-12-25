@@ -29,7 +29,8 @@ import Foundation
       spirvBytes: Data,
       bindingCount: Int,
       pushConstantSize: Int,
-      pipelineCache: VkPipelineCache? = nil
+      pipelineCache: VkPipelineCache? = nil,
+      requiredSubgroupSize: UInt32? = nil
     ) throws {
       guard !spirvBytes.isEmpty, spirvBytes.count % 4 == 0 else {
         throw VulkanError.invalidShaderModule(
@@ -132,19 +133,30 @@ import Foundation
       //    Vulkan 仕様上 VkShaderModule は vkCreateComputePipelines 完了直後に即時破棄できるため、
       //    defer で確実に解放してドライバ内 SPIR-V メモリ常駐を防ぐ。
       let entryName = Array("main".utf8CString)
+      let applyReqSubgroup32 =
+        (requiredSubgroupSize == 32) && device.supportsRequiredSubgroupSize32
+      var reqSubgroupInfo = VkPipelineShaderStageRequiredSubgroupSizeCreateInfo()
+      reqSubgroupInfo.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO
+      reqSubgroupInfo.requiredSubgroupSize = 32
       var rawPipeline: VkPipeline?
       let pipeRes: VkResult = entryName.withUnsafeBufferPointer { namePtr in
-        var stage = VkPipelineShaderStageCreateInfo()
-        stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
-        stage.stage = VK_SHADER_STAGE_COMPUTE_BIT
-        stage.module = module
-        stage.pName = namePtr.baseAddress
+        withUnsafeMutablePointer(to: &reqSubgroupInfo) { reqPtr in
+          var stage = VkPipelineShaderStageCreateInfo()
+          stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
+          stage.stage = VK_SHADER_STAGE_COMPUTE_BIT
+          stage.module = module
+          stage.pName = namePtr.baseAddress
+          if applyReqSubgroup32 {
+            stage.pNext = UnsafeRawPointer(reqPtr)
+          }
 
-        var info = VkComputePipelineCreateInfo()
-        info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
-        info.stage = stage
-        info.layout = pipeLayout
-        return vkCreateComputePipelines(vkDev, pipelineCache, 1, &info, nil, &rawPipeline)
+          var info = VkComputePipelineCreateInfo()
+          info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
+          info.stage = stage
+          info.layout = pipeLayout
+          return vkCreateComputePipelines(vkDev, pipelineCache, 1, &info, nil, &rawPipeline)
+        }
       }
       vkDestroyShaderModule(vkDev, module, nil)
       guard pipeRes == VK_SUCCESS, let computePipe = rawPipeline else {
@@ -651,6 +663,7 @@ import Foundation
   // GPU / ドライバごとの VkPipelineCache を ~/.amatsubame/pipeline-cache/ へディスク永続化し、
   // 2 回目以降の起動・設定切替時のシェーダー JIT コンパイル遅延を大幅に削減する。
   internal final class VulkanPipelineCache: @unchecked Sendable {
+    private static let diskWriteLock = NSLock()
     private let device: VulkanDevice
     private let lock = NSLock()
     private var cache: [String: VulkanComputePipeline] = [:]
@@ -658,6 +671,18 @@ import Foundation
     private let cacheFileURL: URL?
     private var dirty: Bool = false
     internal let loadedInitialBytes: Int
+
+    // Wave32（gl_SubgroupSize == 32）を前提とするシェーダーへ Vulkan 1.3 requiredSubgroupSize=32 を指定し、
+    // Intel Arc 等の可変 Subgroup ドライバで SIMD16 が選択される誤計算を防ぐ。
+    internal static func requiresSubgroupSize32(named name: String) -> Bool {
+      name.hasPrefix("gqa_attention_gqa8")
+        || name.hasPrefix("gqa_attention_splitk")
+        || name.hasPrefix("gqa_attention_sparse_gqa8")
+        || name.hasPrefix("gqa_attention_sparse_splitk")
+        || name.hasPrefix("rmsnorm_warp")
+        || name.hasPrefix("linear_q8_0_vec4")
+        || name.hasPrefix("linear_q8_0_2col")
+    }
 
     init(device: VulkanDevice, cacheDirectory: URL? = nil) {
       self.device = device
@@ -754,6 +779,30 @@ import Foundation
       lock.unlock()
       guard shouldWrite else { return 0 }
 
+      Self.diskWriteLock.lock()
+      defer { Self.diskWriteLock.unlock() }
+
+      // 同一モデル・同一ドライバのマルチ GPU 環境（例: 2× RTX 5060 Ti）では
+      // GPU 0（Embed/PLE/Vision）と GPU 1（LMHead/TopK/MTP）が異なるシェーダーをコンパイルするため、
+      // 上書き前にディスク上の既存キャッシュを vkMergePipelineCaches で統合する。
+      if let existing = try? Data(contentsOf: url), !existing.isEmpty {
+        var rawDiskCache: VkPipelineCache?
+        let createRes: VkResult = existing.withUnsafeBytes { raw in
+          var info = VkPipelineCacheCreateInfo()
+          info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO
+          info.initialDataSize = raw.count
+          info.pInitialData = raw.baseAddress
+          return vkCreatePipelineCache(device.device, &info, nil, &rawDiskCache)
+        }
+        if createRes == VK_SUCCESS, let diskCache = rawDiskCache {
+          var srcOpt: VkPipelineCache? = diskCache
+          _ = withUnsafePointer(to: &srcOpt) { ptr in
+            vkMergePipelineCaches(device.device, vkCache, 1, ptr)
+          }
+          vkDestroyPipelineCache(device.device, diskCache, nil)
+        }
+      }
+
       var dataSize: Int = 0
       guard vkGetPipelineCacheData(device.device, vkCache, &dataSize, nil) == VK_SUCCESS,
         dataSize > 0
@@ -776,9 +825,33 @@ import Foundation
       do {
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         try blob.write(to: url, options: .atomic)
+        Self.cleanupStaleTempFiles(in: dir)
         return blob.count
       } catch {
         return 0
+      }
+    }
+
+    // 強制終了等で残った古い一時ファイル（.v1-*.tmp）を掃除する。
+    private static func cleanupStaleTempFiles(in dir: URL) {
+      let fm = FileManager.default
+      guard
+        let entries = try? fm.contentsOfDirectory(
+          at: dir,
+          includingPropertiesForKeys: [.contentModificationDateKey],
+          options: []
+        )
+      else { return }
+      let cutoff = Date().addingTimeInterval(-3600)
+      for item in entries {
+        let name = item.lastPathComponent
+        guard name.hasPrefix(".v1-") && name.hasSuffix(".tmp") else { continue }
+        let modDate =
+          (try? item.resourceValues(forKeys: [.contentModificationDateKey])
+            .contentModificationDate) ?? .distantPast
+        if modDate < cutoff {
+          try? fm.removeItem(at: item)
+        }
       }
     }
 
@@ -817,13 +890,15 @@ import Foundation
         )
       }
 
+      let reqSubgroup: UInt32? = Self.requiresSubgroupSize32(named: name) ? 32 : nil
       let created = try VulkanComputePipeline(
         device: device,
         name: name,
         spirvBytes: data,
         bindingCount: bindingCount,
         pushConstantSize: pushConstantSize,
-        pipelineCache: vkPipelineCache
+        pipelineCache: vkPipelineCache,
+        requiredSubgroupSize: reqSubgroup
       )
 
       lock.lock()

@@ -77,6 +77,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     public let validationEnabled: Bool
     public let cooperativeMatrixF16F32Tile16Enabled: Bool
     public let integerDotProduct4x8Enabled: Bool
+    public let supportsRequiredSubgroupSize32: Bool
     public let pushDescriptorEnabled: Bool
     internal let cmdPushDescriptorSetKHR: PFN_vkCmdPushDescriptorSetKHR?
     internal let timestampPeriodNs: Double
@@ -296,6 +297,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         physicalDevice: selected.physicalDevice,
         info: selected.info
       )
+      let supportsReqSubgroup32 = Self.supportsRequiredSubgroupSize32(
+        physicalDevice: selected.physicalDevice,
+        info: selected.info
+      )
       let supportsPushDescriptor = selected.info.supportedExtensions.contains(
         "VK_KHR_push_descriptor"
       )
@@ -308,7 +313,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
           transferQueueFamilyIndex: hasDedicatedTransfer ? effectiveTransferFamily : nil,
           enableCooperativeMatrix: supportsCoopMatTile16,
           enableIntegerDotProduct: supportsIntDot4x8,
-          enablePushDescriptor: supportsPushDescriptor
+          enablePushDescriptor: supportsPushDescriptor,
+          enableSubgroupSizeControl: supportsReqSubgroup32
         )
       } catch {
         vkDestroyInstance(createdInstance, nil)
@@ -467,6 +473,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       self.validationEnabled = shouldEnableValidation
       self.cooperativeMatrixF16F32Tile16Enabled = supportsCoopMatTile16
       self.integerDotProduct4x8Enabled = supportsIntDot4x8
+      self.supportsRequiredSubgroupSize32 = supportsReqSubgroup32
       self.pushDescriptorEnabled = resolvedPushDescFn != nil
       self.cmdPushDescriptorSetKHR = resolvedPushDescFn
       self.timestampPeriodNs = Double(physProps.limits.timestampPeriod)
@@ -556,6 +563,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     public let validationEnabled: Bool
     public let cooperativeMatrixF16F32Tile16Enabled = false
     public let integerDotProduct4x8Enabled = false
+    public let supportsRequiredSubgroupSize32 = false
     public let pushDescriptorEnabled = false
 
     public init(
