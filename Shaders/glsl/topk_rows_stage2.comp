@@ -1,0 +1,306 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// 2 段階並列 Top-K + オンライン Safe-Softmax 第 2 段:
+// 第 1 段が出力した numBlocks × K 件の候補と (blockMax, blockSumExp) を 1 Workgroup で集約し、
+// グローバル厳密上位 K 件（K <= 128）を (logit 降順, tokenId 昇順) に整列して出力する。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer PartialValBuf {
+  float partialVals[];
+};
+layout(set = 0, binding = 1) readonly buffer PartialIdxBuf {
+  uint partialIdxs[];
+};
+layout(set = 0, binding = 2) readonly buffer PartialMaxBuf {
+  float partialMax[];
+};
+layout(set = 0, binding = 3) readonly buffer PartialSumExpBuf {
+  float partialSumExp[];
+};
+layout(set = 0, binding = 4) writeonly buffer OutPackedBuf {
+  uint outPacked[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint numBlocks;
+  uint k;
+} pc;
+
+shared float sMax[256];
+shared float sSum[256];
+shared uint sCnt[256];
+shared uint sHist[256];
+shared uint sWarpTotals[8];
+shared float sPickedVal[128];
+shared uint sPickedIdx[128];
+shared uint sPickedOrd[128];
+shared uint sOutCount;
+shared uint sThresholdBucket;
+shared uint sGreaterCount;
+
+uint floatToOrderedUint(float v) {
+  float norm = (v == 0.0) ? 0.0 : v;
+  uint bits = floatBitsToUint(norm);
+  return ((bits & 0x80000000u) != 0u) ? ~bits : (bits | 0x80000000u);
+}
+
+bool comesBefore(uint ordA, uint idA, uint ordB, uint idB) {
+  if (idA == 0xFFFFFFFFu) { return false; }
+  if (idB == 0xFFFFFFFFu) { return true; }
+  if (ordA != ordB) { return ordA > ordB; }
+  return idA < idB;
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= pc.rows) {
+    return;
+  }
+  uint tid = gl_LocalInvocationID.x;
+  uint statBase = row * pc.numBlocks;
+  uint totalCandidates = pc.numBlocks * pc.k;
+  uint candBase = row * totalCandidates;
+  uint rowPackedStride = 2u + pc.k * 2u;
+  uint packedBase = row * rowPackedStride;
+  float negInf = uintBitsToFloat(0xFF800000u);
+
+  // 1. グローバル (maxScaled, sumExp) 集約
+  float tMax = negInf;
+  float tSum = 0.0;
+  for (uint b = tid; b < pc.numBlocks; b += 256u) {
+    float mB = partialMax[statBase + b];
+    float sB = partialSumExp[statBase + b];
+    if (mB > tMax) {
+      tSum = (tMax == negInf) ? sB : (tSum * exp(tMax - mB) + sB);
+      tMax = mB;
+    } else if (tMax > negInf && mB > negInf) {
+      tSum += sB * exp(mB - tMax);
+    }
+  }
+  sMax[tid] = tMax;
+  sSum[tid] = tSum;
+
+  uint tValid = 0u;
+  for (uint i = tid; i < totalCandidates; i += 256u) {
+    if (partialIdxs[candBase + i] != 0xFFFFFFFFu) {
+      tValid += 1u;
+    }
+  }
+  sCnt[tid] = tValid;
+  barrier();
+
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) {
+      sCnt[tid] += sCnt[tid + s];
+      float mA = sMax[tid];
+      float mB = sMax[tid + s];
+      float sumA = sSum[tid];
+      float sumB = sSum[tid + s];
+      if (mB > mA) {
+        sSum[tid] = (mA == negInf) ? sumB : (sumA * exp(mA - mB) + sumB);
+        sMax[tid] = mB;
+      } else if (mA > negInf && mB > negInf) {
+        sSum[tid] = sumA + sumB * exp(mB - mA);
+      }
+    }
+    barrier();
+  }
+
+  uint validTotal = sCnt[0];
+  if (tid == 0u) {
+    outPacked[packedBase + 0u] = floatBitsToUint(sMax[0]);
+    outPacked[packedBase + 1u] = floatBitsToUint(sSum[0]);
+    sOutCount = 0u;
+  }
+  barrier();
+
+  uint pickCount = min(pc.k, validTotal);
+  if (pickCount == 0u) {
+    for (uint i = tid; i < pc.k; i += 256u) {
+      outPacked[packedBase + 2u + i * 2u + 0u] = 0xFFFFFFFFu;
+      outPacked[packedBase + 2u + i * 2u + 1u] = floatBitsToUint(negInf);
+    }
+    return;
+  }
+
+  // 2. 全候補から 4 パス Radix 選択でグローバル上位 pickCount 件を抽出
+  uint prefixMask = 0u;
+  uint prefixVal = 0u;
+  uint remainingK = pickCount;
+
+  for (uint pass = 0u; pass < 4u; ++pass) {
+    uint shift = 24u - pass * 8u;
+    sHist[tid] = 0u;
+    barrier();
+
+    for (uint i = tid; i < totalCandidates; i += 256u) {
+      uint idx = partialIdxs[candBase + i];
+      if (idx != 0xFFFFFFFFu) {
+        uint bits = floatToOrderedUint(partialVals[candBase + i]);
+        if ((bits & prefixMask) == prefixVal) {
+          atomicAdd(sHist[(bits >> shift) & 0xFFu], 1u);
+        }
+      }
+    }
+    barrier();
+
+    if (gl_SubgroupSize == 32u) {
+      uint bucket = 255u - tid;
+      uint c = sHist[bucket];
+      uint wIncl = subgroupInclusiveAdd(c);
+      uint lane = tid & 31u;
+      uint warpId = tid >> 5u;
+      if (lane == 31u) {
+        sWarpTotals[warpId] = wIncl;
+      }
+      barrier();
+
+      uint warpOff = 0u;
+      for (uint w = 0u; w < warpId; ++w) {
+        warpOff += sWarpTotals[w];
+      }
+      uint cumAfter = warpOff + wIncl;
+      uint cumBefore = cumAfter - c;
+      if (cumBefore < remainingK && cumAfter >= remainingK) {
+        sThresholdBucket = bucket;
+        sGreaterCount = cumBefore;
+      }
+      barrier();
+    } else {
+      if (tid == 0u) {
+        uint acc = 0u;
+        uint chosen = 0u;
+        for (int b = 255; b >= 0; --b) {
+          uint c = sHist[uint(b)];
+          if (acc + c >= remainingK) {
+            chosen = uint(b);
+            break;
+          }
+          acc += c;
+        }
+        sThresholdBucket = chosen;
+        sGreaterCount = acc;
+      }
+      barrier();
+    }
+
+    uint tb = sThresholdBucket;
+    uint gt = sGreaterCount;
+    if (gt > 0u) {
+      for (uint i = tid; i < totalCandidates; i += 256u) {
+        uint idx = partialIdxs[candBase + i];
+        if (idx != 0xFFFFFFFFu) {
+          float v = partialVals[candBase + i];
+          uint bits = floatToOrderedUint(v);
+          if ((bits & prefixMask) == prefixVal && ((bits >> shift) & 0xFFu) > tb) {
+            uint slot = atomicAdd(sOutCount, 1u);
+            sPickedVal[slot] = v;
+            sPickedIdx[slot] = idx;
+            sPickedOrd[slot] = bits;
+          }
+        }
+      }
+      barrier();
+    }
+
+    remainingK -= gt;
+    prefixVal |= (tb << shift);
+    prefixMask |= (0xFFu << shift);
+    if (remainingK == 0u) {
+      break;
+    }
+  }
+
+  // 3. 境界同値要素はトークン ID が最小の remainingK 件を厳密採用（ブロック順非依存）
+  if (remainingK > 0u) {
+    if (tid == 0u) {
+      uint tieStart = sOutCount;
+      uint tieCount = 0u;
+      for (uint i = 0u; i < totalCandidates; ++i) {
+        uint idx = partialIdxs[candBase + i];
+        if (idx == 0xFFFFFFFFu) {
+          continue;
+        }
+        float v = partialVals[candBase + i];
+        if (floatToOrderedUint(v) != prefixVal) {
+          continue;
+        }
+        if (tieCount < remainingK) {
+          uint pos = tieStart + tieCount;
+          sPickedVal[pos] = v;
+          sPickedIdx[pos] = idx;
+          sPickedOrd[pos] = prefixVal;
+          tieCount += 1u;
+          // 挿入ソートで tieStart ..< tieStart+tieCount を tokenId 昇順に保つ
+          uint p = pos;
+          while (p > tieStart && sPickedIdx[p] < sPickedIdx[p - 1u]) {
+            uint tmpId = sPickedIdx[p];
+            float tmpV = sPickedVal[p];
+            sPickedIdx[p] = sPickedIdx[p - 1u];
+            sPickedVal[p] = sPickedVal[p - 1u];
+            sPickedIdx[p - 1u] = tmpId;
+            sPickedVal[p - 1u] = tmpV;
+            p -= 1u;
+          }
+        } else if (idx < sPickedIdx[tieStart + remainingK - 1u]) {
+          uint p = tieStart + remainingK - 1u;
+          sPickedIdx[p] = idx;
+          sPickedVal[p] = v;
+          while (p > tieStart && sPickedIdx[p] < sPickedIdx[p - 1u]) {
+            uint tmpId = sPickedIdx[p];
+            float tmpV = sPickedVal[p];
+            sPickedIdx[p] = sPickedIdx[p - 1u];
+            sPickedVal[p] = sPickedVal[p - 1u];
+            sPickedIdx[p - 1u] = tmpId;
+            sPickedVal[p - 1u] = tmpV;
+            p -= 1u;
+          }
+        }
+      }
+      sOutCount = tieStart + tieCount;
+    }
+    barrier();
+  }
+
+  // 4. 上位 pickCount（<= 128）件を (orderedBits 降順, tokenId 昇順) に並列 Bitonic Sort
+  if (tid < 128u && tid >= pickCount) {
+    sPickedVal[tid] = negInf;
+    sPickedIdx[tid] = 0xFFFFFFFFu;
+    sPickedOrd[tid] = 0u;
+  }
+  barrier();
+
+  for (uint size = 2u; size <= 128u; size <<= 1u) {
+    for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+      if (tid < 128u) {
+        uint ixj = tid ^ stride;
+        if (ixj > tid) {
+          bool ascending = ((tid & size) == 0u);
+          bool aBeforeB = comesBefore(
+            sPickedOrd[tid], sPickedIdx[tid],
+            sPickedOrd[ixj], sPickedIdx[ixj]);
+          bool shouldSwap = ascending ? !aBeforeB : aBeforeB;
+          if (shouldSwap) {
+            float tv = sPickedVal[tid];
+            uint ti = sPickedIdx[tid];
+            uint to = sPickedOrd[tid];
+            sPickedVal[tid] = sPickedVal[ixj];
+            sPickedIdx[tid] = sPickedIdx[ixj];
+            sPickedOrd[tid] = sPickedOrd[ixj];
+            sPickedVal[ixj] = tv;
+            sPickedIdx[ixj] = ti;
+            sPickedOrd[ixj] = to;
+          }
+        }
+      }
+      barrier();
+    }
+  }
+
+  if (tid < pc.k) {
+    outPacked[packedBase + 2u + tid * 2u + 0u] = sPickedIdx[tid];
+    outPacked[packedBase + 2u + tid * 2u + 1u] = floatBitsToUint(sPickedVal[tid]);
+  }
+}

@@ -1503,6 +1503,93 @@ struct VulkanQwen4ParityTests {
     #expect(maxAbsError(replayedTail, expectedTail) < 1e-5)
   }
 
+  @Test(
+    "Phase 12-1: GPU 2 段階並列 Top-K + Safe-Softmax が 248,320 語彙・同値・負値・NaN で CPU と一致する",
+    .enabled(if: isVulkanModelParityEnabled())
+  )
+  func testPhase12_1GPUTopKRowsAndSamplingExactParity() throws {
+    let cpu = CPUBackend()
+    let gpu = try VulkanBackend(enableValidation: true)
+
+    // 1. 実モデル規模（248,320 語彙 × 2 行）で topK=20 / 64・temperature=0.6 の厳密一致を確認
+    let vocab = 248_320
+    let rows = 2
+    var bigLogits = [Float](repeating: -8.0, count: rows * vocab)
+    for r in 0..<rows {
+      let base = r * vocab
+      for i in 0..<vocab {
+        bigLogits[base + i] = Float(sin(Double(i + r * 31) * 0.017)) * 3.5 - 4.0
+      }
+      // 複数ブロックに跨る上位スパイク＋境界同値を配置して決定論的タイブレークを検証
+      let spikes: [(Int, Float)] = [
+        (17, 11.5), (4096 + 5, 11.5), (120_000, 12.25),
+        (240_000, 10.75), (65_536, 9.8), (200_123, 9.8), (33_333, 9.8),
+      ]
+      for (idx, val) in spikes {
+        bigLogits[base + idx] = val + Float(r) * 0.25
+      }
+      // NaN が混入しても無視されることを確認
+      bigLogits[base + 1234] = .nan
+    }
+
+    let cLogits = try cpu.uploadFloat32(bigLogits, shape: TensorShape([rows, vocab]))
+    let gLogits = try gpu.uploadFloat32(bigLogits, shape: TensorShape([rows, vocab]))
+    defer {
+      cpu.release(cLogits.buffer)
+      gpu.release(gLogits.buffer)
+    }
+
+    for (k, temp) in [(20, Float(0.6)), (64, Float(1.0))] {
+      let cTop = try cpu.topKRows(logits: cLogits, k: k, temperature: temp)
+      let gTop = try gpu.topKRows(logits: gLogits, k: k, temperature: temp)
+      #expect(gTop.count == rows)
+      for r in 0..<rows {
+        #expect(gTop[r].tokenIds == cTop[r].tokenIds, "row=\(r) k=\(k) tokenIds mismatch")
+        #expect(maxAbsError(gTop[r].logits, cTop[r].logits) < 1e-5)
+        #expect(abs(gTop[r].maxScaled - cTop[r].maxScaled) < 1e-4)
+        let relSum = abs(gTop[r].sumExp - cTop[r].sumExp) / max(cTop[r].sumExp, 1e-6)
+        // 248,320 語彙の直列 FP32 加算（CPU）と並列ツリー還元（GPU）の丸め差（~6e-4）を許容する。
+        #expect(relSum < 1e-3, "row=\(r) k=\(k) sumExp relErr=\(relSum)")
+
+        let params = SamplingParameters(
+          temperature: temp, topK: k, topP: 0.95, minP: 0.02, seed: 42 + UInt64(r))
+        var rngCPU = SeededGenerator(seed: params.seed)
+        var rngGPU = SeededGenerator(seed: params.seed)
+        let rowSlice = Array(bigLogits[(r * vocab)..<((r + 1) * vocab)])
+        let tCPU = try TokenSampler.sample(
+          logits: rowSlice, parameters: params, generator: &rngCPU)
+        let tGPU = try TokenSampler.sample(
+          topKResult: gTop[r], parameters: params, generator: &rngGPU)
+        #expect(tGPU == tCPU, "row=\(r) k=\(k) sampled token mismatch")
+      }
+    }
+
+    // 2. 全同値・負値・-0.0/+0.0・cols < k の境界ケース
+    let tieLogits: [Float] = [-0.0, 0.0, -5.0, -5.0, 0.0]
+    let cTie = try cpu.uploadFloat32(tieLogits, shape: TensorShape([1, 5]))
+    let gTie = try gpu.uploadFloat32(tieLogits, shape: TensorShape([1, 5]))
+    defer {
+      cpu.release(cTie.buffer)
+      gpu.release(gTie.buffer)
+    }
+    let cTieRes = try cpu.topKRows(logits: cTie, k: 16, temperature: 0.8)
+    let gTieRes = try gpu.topKRows(logits: gTie, k: 16, temperature: 0.8)
+    #expect(gTieRes[0].tokenIds == [0, 1, 4, 2, 3])
+    #expect(gTieRes[0].tokenIds == cTieRes[0].tokenIds)
+
+    // 3. topK == 0（topP のみ）での coversFilterBounds 判定
+    let g128 = try gpu.topKRows(logits: gLogits, k: 128, temperature: 0.6)
+    let topPOnly = SamplingParameters(temperature: 0.6, topK: 0, topP: 0.9, minP: 0.0, seed: 7)
+    #expect(TokenSampler.coversFilterBounds(g128[0], parameters: topPOnly))
+    var rA = SeededGenerator(seed: 7)
+    var rB = SeededGenerator(seed: 7)
+    let sFull = try TokenSampler.sample(
+      logits: Array(bigLogits[0..<vocab]), parameters: topPOnly, generator: &rA)
+    let sTopK = try TokenSampler.sample(
+      topKResult: g128[0], parameters: topPOnly, generator: &rB)
+    #expect(sTopK == sFull)
+  }
+
   private func quantizeQ80BlockBytes(_ values: [Float]) -> [UInt8] {
     var out = [UInt8]()
     out.reserveCapacity((values.count / 32) * 34)

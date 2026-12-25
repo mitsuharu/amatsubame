@@ -603,9 +603,26 @@ public struct Qwen4Model: Sendable {
   internal struct ForwardDetailedDeviceOutput: Sendable {
     let logits: [Float]
     let greedyTokenIds: [Int]
+    let topKResults: [TopKRowResult]
     let finalHyperHidden: [Float]?
     let finalHyperHiddenView: TensorView?
     let stepSnapshots: [Qwen4StepStateSnapshot]
+
+    init(
+      logits: [Float],
+      greedyTokenIds: [Int],
+      topKResults: [TopKRowResult] = [],
+      finalHyperHidden: [Float]?,
+      finalHyperHiddenView: TensorView?,
+      stepSnapshots: [Qwen4StepStateSnapshot]
+    ) {
+      self.logits = logits
+      self.greedyTokenIds = greedyTokenIds
+      self.topKResults = topKResults
+      self.finalHyperHidden = finalHyperHidden
+      self.finalHyperHiddenView = finalHyperHiddenView
+      self.stepSnapshots = stepSnapshots
+    }
   }
 
   // 投機的デコード向けに、最終 4 ストリーム隠れ状態と各トークン位置の再帰状態スナップショットを任意採取する forward。
@@ -653,6 +670,7 @@ public struct Qwen4Model: Sendable {
     captureStepSnapshots: Bool,
     lastTokenOnly: Bool = false,
     greedyArgmaxOnly: Bool = false,
+    topKRequest: SamplingParameters? = nil,
     skipOutputHead: Bool = false,
     embeddingInjections: [VisionEmbeddingInjection] = []
   ) throws -> ForwardDetailedDeviceOutput {
@@ -1087,12 +1105,37 @@ public struct Qwen4Model: Sendable {
 
     let logits: [Float]
     let greedyTokenIds: [Int]
+    let topKResults: [TopKRowResult]
     if greedyArgmaxOnly {
       logits = []
       greedyTokenIds = try backend.argmaxRows(logits: logitsView)
+      topKResults = []
+    } else if let req = topKRequest, req.temperature > 0,
+      let gpuK: Int = {
+        if req.topK > 0 && req.topK <= 128 { return req.topK }
+        if req.topK == 0 && (req.topP < 1.0 || req.minP > 0) {
+          return min(128, config.vocabSize)
+        }
+        return nil
+      }()
+    {
+      let rows = try backend.topKRows(
+        logits: logitsView, k: gpuK, temperature: req.temperature)
+      let needsFullFallback =
+        req.topK == 0
+        && rows.contains(where: { !TokenSampler.coversFilterBounds($0, parameters: req) })
+      if needsFullFallback {
+        logits = try backend.downloadFloat32(logitsView)
+        topKResults = []
+      } else {
+        logits = []
+        topKResults = rows
+      }
+      greedyTokenIds = []
     } else {
       logits = try backend.downloadFloat32(logitsView)
       greedyTokenIds = []
+      topKResults = []
     }
     let capturedHyper: [Float]?
     let capturedHyperView: TensorView?
@@ -1146,6 +1189,7 @@ public struct Qwen4Model: Sendable {
     return ForwardDetailedDeviceOutput(
       logits: logits,
       greedyTokenIds: greedyTokenIds,
+      topKResults: topKResults,
       finalHyperHidden: capturedHyper,
       finalHyperHiddenView: capturedHyperView,
       stepSnapshots: snapshots
@@ -1155,15 +1199,18 @@ public struct Qwen4Model: Sendable {
   public struct PrefillSuffixOutput: Sendable {
     public let lastTokenLogits: [Float]
     public let greedyTokenId: Int?
+    public let lastTokenTopK: TopKRowResult?
     public let capturedCheckpoints: [(tokenCount: Int, snapshot: Qwen4StepStateSnapshot)]
 
     public init(
       lastTokenLogits: [Float],
       greedyTokenId: Int?,
+      lastTokenTopK: TopKRowResult? = nil,
       capturedCheckpoints: [(tokenCount: Int, snapshot: Qwen4StepStateSnapshot)]
     ) {
       self.lastTokenLogits = lastTokenLogits
       self.greedyTokenId = greedyTokenId
+      self.lastTokenTopK = lastTokenTopK
       self.capturedCheckpoints = capturedCheckpoints
     }
   }
@@ -1176,6 +1223,7 @@ public struct Qwen4Model: Sendable {
     cache: inout Qwen4Cache?,
     checkpointAtAbsoluteTokenCounts: [Int] = [],
     greedyArgmaxOnly: Bool = false,
+    samplingParameters: SamplingParameters? = nil,
     prefillChunkSize: Int? = nil,
     embeddingInjections: [VisionEmbeddingInjection] = []
   ) throws -> PrefillSuffixOutput {
@@ -1203,6 +1251,7 @@ public struct Qwen4Model: Sendable {
     var captured: [(tokenCount: Int, snapshot: Qwen4StepStateSnapshot)] = []
     var lastLogits: [Float] = []
     var lastGreedy: Int? = nil
+    var lastTopK: TopKRowResult? = nil
 
     while offset < suffixTokens.count {
       var end = min(offset + chunkLimit, suffixTokens.count)
@@ -1233,6 +1282,7 @@ public struct Qwen4Model: Sendable {
         captureStepSnapshots: false,
         lastTokenOnly: true,
         greedyArgmaxOnly: isLast && greedyArgmaxOnly,
+        topKRequest: isLast ? samplingParameters : nil,
         skipOutputHead: !isLast,
         embeddingInjections: chunkInjections
       )
@@ -1243,6 +1293,7 @@ public struct Qwen4Model: Sendable {
       if isLast {
         lastLogits = detailed.logits
         lastGreedy = detailed.greedyTokenIds.first
+        lastTopK = detailed.topKResults.first
       }
       offset = end
     }
@@ -1250,6 +1301,7 @@ public struct Qwen4Model: Sendable {
     return PrefillSuffixOutput(
       lastTokenLogits: lastLogits,
       greedyTokenId: lastGreedy,
+      lastTokenTopK: lastTopK,
       capturedCheckpoints: captured
     )
   }
@@ -1339,6 +1391,66 @@ public struct Qwen4Model: Sendable {
     return tokenId
   }
 
+  // 確率的サンプリング（temperature > 0）向けに GPU 2 段階 Top-K + Safe-Softmax を実行し、
+  // 248,320 語彙（970 KB）の全ロジット転送と CPU 全ソート（~32 ms/tok）を完全排除する。
+  public func forwardLastTokenSampled(
+    inputIds: [Int],
+    cache: inout Qwen4Cache?,
+    parameters: SamplingParameters,
+    generator: inout SeededGenerator,
+    prefillChunkSize: Int? = nil
+  ) throws -> Int {
+    try parameters.validate()
+    if parameters.temperature == 0 || parameters.topK == 1 {
+      return try forwardLastTokenGreedy(
+        inputIds: inputIds, cache: &cache, prefillChunkSize: prefillChunkSize)
+    }
+    let resolvedChunk = prefillChunkSize ?? recommendedPrefillChunkSize
+    if cache != nil, resolvedChunk > 0, inputIds.count > resolvedChunk {
+      var offset = 0
+      while offset < inputIds.count {
+        let end = min(offset + resolvedChunk, inputIds.count)
+        let isLast = end == inputIds.count
+        let detailed = try forwardDetailedInternal(
+          inputIds: Array(inputIds[offset..<end]),
+          cache: &cache,
+          captureFinalHyperHidden: false,
+          keepHiddenOnDevice: false,
+          captureStepSnapshots: false,
+          lastTokenOnly: true,
+          greedyArgmaxOnly: false,
+          topKRequest: isLast ? parameters : nil,
+          skipOutputHead: !isLast
+        )
+        if isLast {
+          if let topK = detailed.topKResults.first {
+            return try TokenSampler.sample(
+              topKResult: topK, parameters: parameters, generator: &generator)
+          }
+          return try TokenSampler.sample(
+            logits: detailed.logits, parameters: parameters, generator: &generator)
+        }
+        offset = end
+      }
+    }
+    let detailed = try forwardDetailedInternal(
+      inputIds: inputIds,
+      cache: &cache,
+      captureFinalHyperHidden: false,
+      keepHiddenOnDevice: false,
+      captureStepSnapshots: false,
+      lastTokenOnly: true,
+      greedyArgmaxOnly: false,
+      topKRequest: parameters
+    )
+    if let topK = detailed.topKResults.first {
+      return try TokenSampler.sample(
+        topKResult: topK, parameters: parameters, generator: &generator)
+    }
+    return try TokenSampler.sample(
+      logits: detailed.logits, parameters: parameters, generator: &generator)
+  }
+
   // Prefill -> Decode の自己回帰生成ループ。生成した新規トークン ID 列を返す。
   public func generate(
     promptTokens: [Int],
@@ -1374,25 +1486,25 @@ public struct Qwen4Model: Sendable {
     }
 
     var generator = SeededGenerator(seed: parameters.seed)
-
-    // Prefill フェーズ
-    var logits = try forwardLastTokenLogits(
-      inputIds: promptTokens, cache: &cache, prefillChunkSize: prefillChunkSize)
-
-    // Decode フェーズ
+    var nextToken = try forwardLastTokenSampled(
+      inputIds: promptTokens,
+      cache: &cache,
+      parameters: parameters,
+      generator: &generator,
+      prefillChunkSize: prefillChunkSize
+    )
     for step in 0..<maxNewTokens {
-      let nextToken = try TokenSampler.sample(
-        logits: logits,
-        parameters: parameters,
-        generator: &generator
-      )
       generated.append(nextToken)
       onToken?(nextToken)
-
       if stopTokenIds.contains(nextToken) || step + 1 == maxNewTokens {
         break
       }
-      logits = try forwardLastTokenLogits(inputIds: [nextToken], cache: &cache)
+      nextToken = try forwardLastTokenSampled(
+        inputIds: [nextToken],
+        cache: &cache,
+        parameters: parameters,
+        generator: &generator
+      )
     }
 
     return generated

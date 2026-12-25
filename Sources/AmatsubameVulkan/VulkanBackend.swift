@@ -3270,6 +3270,162 @@ import Foundation
       return rawIds.map(Int.init)
     }
 
+    public func topKRows(
+      logits: TensorView,
+      k: Int,
+      temperature: Float
+    ) throws -> [TopKRowResult] {
+      try requireFloat32(logits, operation: "topKRows.logits")
+      guard logits.shape.rank == 2, logits.byteOffset.isMultiple(of: 4) else {
+        throw VulkanError.invalidDispatch(reason: "topKRows の形状またはオフセットが不正です")
+      }
+      let rows = logits.shape.dimensions[0]
+      let cols = logits.shape.dimensions[1]
+      if rows == 0 || cols == 0 || k <= 0 { return [] }
+      let effectiveK = min(k, cols)
+      let invTemp: Float = temperature > 0 ? (1.0 / temperature) : 1.0
+
+      // GPU 2 段階 Top-K カーネルは共有メモリ上限（K <= 128）に対応。超過時は CPU フォールバック。
+      guard effectiveK <= 128 else {
+        let values = try downloadFloat32(logits)
+        var results: [TopKRowResult] = []
+        results.reserveCapacity(rows)
+        for r in 0..<rows {
+          let base = r * cols
+          var maxScaled = -Float.infinity
+          var sumExp: Float = 0
+          var pairs: [(id: Int, val: Float)] = []
+          pairs.reserveCapacity(cols)
+          for c in 0..<cols {
+            let v = values[base + c]
+            if v.isNaN { continue }
+            let s = v * invTemp
+            if s > maxScaled {
+              sumExp = maxScaled.isInfinite ? 1.0 : (sumExp * expf(maxScaled - s) + 1.0)
+              maxScaled = s
+            } else {
+              sumExp += expf(s - maxScaled)
+            }
+            pairs.append((id: c, val: v))
+          }
+          pairs.sort { lhs, rhs in
+            if lhs.val != rhs.val { return lhs.val > rhs.val }
+            return lhs.id < rhs.id
+          }
+          let top = pairs.prefix(effectiveK)
+          results.append(
+            TopKRowResult(
+              tokenIds: top.map(\.id),
+              logits: top.map(\.val),
+              maxScaled: maxScaled,
+              sumExp: sumExp
+            ))
+        }
+        return results
+      }
+
+      let numBlocks = min(64, max(1, (cols + 255) / 256))
+      let partialCount = rows * numBlocks * effectiveK
+      let statCount = rows * numBlocks
+      let rowPackedWords = 2 + effectiveK * 2
+      let packedBytes = rows * rowPackedWords * 4
+
+      let partialValBuf = try device.allocateBuffer(bytes: partialCount * 4, usage: .storage)
+      defer { device.releaseBuffer(partialValBuf) }
+      let partialIdxBuf = try device.allocateBuffer(bytes: partialCount * 4, usage: .storage)
+      defer { device.releaseBuffer(partialIdxBuf) }
+      let partialMaxBuf = try device.allocateBuffer(bytes: statCount * 4, usage: .storage)
+      defer { device.releaseBuffer(partialMaxBuf) }
+      let partialSumBuf = try device.allocateBuffer(bytes: statCount * 4, usage: .storage)
+      defer { device.releaseBuffer(partialSumBuf) }
+      let outPackedBuf = try device.allocateBuffer(bytes: packedBytes, usage: .storage)
+      defer { device.releaseBuffer(outPackedBuf) }
+
+      let (lVk, pvVk, piVk, pmVk, psVk, outVk) = try device.lookupBuffers(
+        logits.buffer, partialValBuf, partialIdxBuf, partialMaxBuf, partialSumBuf, outPackedBuf
+      )
+
+      struct TopKStage1PC {
+        let rows: UInt32
+        let cols: UInt32
+        let logitsOffset: UInt32
+        let numBlocks: UInt32
+        let k: UInt32
+        let invTemp: Float
+      }
+      struct TopKStage2PC {
+        let rows: UInt32
+        let numBlocks: UInt32
+        let k: UInt32
+      }
+      let stage1Pipe = try pipelines.pipeline(
+        named: "topk_rows_stage1",
+        bindingCount: 5,
+        pushConstantSize: MemoryLayout<TopKStage1PC>.size
+      )
+      try stage1Pipe.dispatch5(
+        lVk, pvVk, piVk, pmVk, psVk,
+        pushConstants: TopKStage1PC(
+          rows: UInt32(rows),
+          cols: UInt32(cols),
+          logitsOffset: UInt32(logits.byteOffset / 4),
+          numBlocks: UInt32(numBlocks),
+          k: UInt32(effectiveK),
+          invTemp: invTemp
+        ),
+        groupCountX: UInt32(numBlocks),
+        groupCountY: UInt32(rows),
+        writeBindingMask: (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4)
+      )
+
+      let stage2Pipe = try pipelines.pipeline(
+        named: "topk_rows_stage2",
+        bindingCount: 5,
+        pushConstantSize: MemoryLayout<TopKStage2PC>.size
+      )
+      try stage2Pipe.dispatch5(
+        pvVk, piVk, pmVk, psVk, outVk,
+        pushConstants: TopKStage2PC(
+          rows: UInt32(rows),
+          numBlocks: UInt32(numBlocks),
+          k: UInt32(effectiveK)
+        ),
+        groupCountX: UInt32(rows),
+        writeBindingMask: (1 << 4)
+      )
+
+      var packed = [UInt32](repeating: 0, count: rows * rowPackedWords)
+      try packed.withUnsafeMutableBytes { dst in
+        try device.download(from: outPackedBuf, offset: 0, into: dst)
+      }
+
+      var results: [TopKRowResult] = []
+      results.reserveCapacity(rows)
+      for r in 0..<rows {
+        let base = r * rowPackedWords
+        let maxScaled = Float(bitPattern: packed[base])
+        let sumExp = Float(bitPattern: packed[base + 1])
+        var ids: [Int] = []
+        var vals: [Float] = []
+        ids.reserveCapacity(effectiveK)
+        vals.reserveCapacity(effectiveK)
+        for i in 0..<effectiveK {
+          let rawId = packed[base + 2 + i * 2]
+          if rawId == 0xFFFF_FFFF { break }
+          ids.append(Int(rawId))
+          vals.append(Float(bitPattern: packed[base + 2 + i * 2 + 1]))
+        }
+        results.append(
+          TopKRowResult(
+            tokenIds: ids,
+            logits: vals,
+            maxScaled: maxScaled,
+            sumExp: sumExp
+          ))
+      }
+      return results
+    }
+
     public func splitLastDim(
       input: TensorView,
       firstCols: Int,

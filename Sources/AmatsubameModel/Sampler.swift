@@ -1,3 +1,4 @@
+import AmatsubameBackend
 import Foundation
 
 #if canImport(Darwin)
@@ -93,16 +94,57 @@ public enum TokenSampler {
     }
 
     let candidates = filteredCandidates(logits: logits, parameters: parameters)
-    let totalProb = candidates.reduce(Float(0)) { $0 + $1.prob }
-    let draw = generator.nextUnitFloat() * totalProb
-    var running: Float = 0
-    for item in candidates {
-      running += item.prob
-      if draw < running {
-        return item.id
+    return drawFromCandidates(candidates, generator: &generator)
+  }
+
+  // GPU 2 段階 Top-K + Safe-Softmax 結果から直接サンプリングする（全語彙転送・CPU ソートを完全回避）。
+  public static func sample(
+    topKResult: TopKRowResult,
+    parameters: SamplingParameters,
+    generator: inout SeededGenerator
+  ) throws -> Int {
+    guard !topKResult.tokenIds.isEmpty else {
+      throw ModelError.invalidSamplingParameter("topKResult must not be empty.")
+    }
+    try parameters.validate()
+    if parameters.temperature == 0 || parameters.topK == 1 {
+      return topKResult.tokenIds[0]
+    }
+    let candidates = filteredCandidates(topKResult: topKResult, parameters: parameters)
+    return drawFromCandidates(candidates, generator: &generator)
+  }
+
+  // topK == 0（topP / minP のみ有効）時に、GPU Top-K 抽出結果（例: K=128）だけで
+  // フィルタ境界を完全に満たしているかを判定する。満たせば全語彙ダウンロードを省略できる。
+  public static func coversFilterBounds(
+    _ topKResult: TopKRowResult,
+    parameters: SamplingParameters
+  ) -> Bool {
+    guard !topKResult.logits.isEmpty, topKResult.sumExp > 0 else { return false }
+    if parameters.topK > 0 && parameters.topK <= topKResult.logits.count {
+      return true
+    }
+    let invTemp: Float = 1.0 / parameters.temperature
+    let invSum: Float = 1.0 / topKResult.sumExp
+    let topProb = expf(topKResult.logits[0] * invTemp - topKResult.maxScaled) * invSum
+    if parameters.minP > 0 {
+      let lastProb =
+        expf(topKResult.logits[topKResult.logits.count - 1] * invTemp - topKResult.maxScaled)
+        * invSum
+      if lastProb < topProb * parameters.minP {
+        return true
       }
     }
-    return candidates[candidates.count - 1].id
+    if parameters.topP < 1.0 {
+      var cum: Float = 0
+      for v in topKResult.logits {
+        cum += expf(v * invTemp - topKResult.maxScaled) * invSum
+        if cum >= parameters.topP {
+          return true
+        }
+      }
+    }
+    return false
   }
 
   public static func argmax(_ logits: [Float]) -> Int {
@@ -145,40 +187,66 @@ public enum TokenSampler {
     return dist
   }
 
+  // GPU Top-K 結果から正規化疎分布（id, prob）を返す（PR 12-2 の MTP 棄却サンプリング向け）。
+  public static func filteredSparseDistribution(
+    topKResult: TopKRowResult,
+    parameters: SamplingParameters
+  ) throws -> [(id: Int, prob: Float)] {
+    guard !topKResult.tokenIds.isEmpty else {
+      throw ModelError.invalidSamplingParameter("topKResult must not be empty.")
+    }
+    try parameters.validate()
+    if parameters.temperature == 0 || parameters.topK == 1 {
+      return [(id: topKResult.tokenIds[0], prob: 1.0)]
+    }
+    let candidates = filteredCandidates(topKResult: topKResult, parameters: parameters)
+    let totalProb = candidates.reduce(Float(0)) { $0 + $1.prob }
+    guard totalProb > 0 else {
+      return [(id: topKResult.tokenIds[0], prob: 1.0)]
+    }
+    let invTotal = 1.0 / totalProb
+    return candidates.map { (id: $0.id, prob: $0.prob * invTotal) }
+  }
+
+  private static func drawFromCandidates(
+    _ candidates: [(id: Int, prob: Float)],
+    generator: inout SeededGenerator
+  ) -> Int {
+    let totalProb = candidates.reduce(Float(0)) { $0 + $1.prob }
+    let draw = generator.nextUnitFloat() * totalProb
+    var running: Float = 0
+    for item in candidates {
+      running += item.prob
+      if draw < running {
+        return item.id
+      }
+    }
+    return candidates[candidates.count - 1].id
+  }
+
   private static func filteredCandidates(
-    logits: [Float],
+    topKResult: TopKRowResult,
     parameters: SamplingParameters
   ) -> [(id: Int, prob: Float)] {
     let invTemp: Float = 1.0 / parameters.temperature
-    var maxScaled = -Float.infinity
-    for v in logits {
-      let s = v * invTemp
-      if s > maxScaled { maxScaled = s }
+    let invSum: Float = topKResult.sumExp > 0 ? (1.0 / topKResult.sumExp) : 1.0
+    let limit =
+      (parameters.topK > 0 && parameters.topK < topKResult.tokenIds.count)
+      ? parameters.topK : topKResult.tokenIds.count
+    var candidates: [(id: Int, prob: Float)] = []
+    candidates.reserveCapacity(limit)
+    for i in 0..<limit {
+      let p = expf(topKResult.logits[i] * invTemp - topKResult.maxScaled) * invSum
+      candidates.append((id: topKResult.tokenIds[i], prob: p))
     }
+    return applyMinPAndTopP(candidates, parameters: parameters)
+  }
 
-    var probs = [Float](repeating: 0, count: logits.count)
-    var sumExp: Float = 0
-    for i in 0..<logits.count {
-      let e = expf(logits[i] * invTemp - maxScaled)
-      probs[i] = e
-      sumExp += e
-    }
-    let invSum = 1.0 / sumExp
-    for i in 0..<probs.count {
-      probs[i] *= invSum
-    }
-
-    // 確率降順（同率時はインデックス昇順）に並べてフィルタを適用する。
-    var candidates = probs.indices.map { (id: $0, prob: probs[$0]) }
-    candidates.sort { lhs, rhs in
-      if lhs.prob != rhs.prob { return lhs.prob > rhs.prob }
-      return lhs.id < rhs.id
-    }
-
-    if parameters.topK > 0 && parameters.topK < candidates.count {
-      candidates = Array(candidates.prefix(parameters.topK))
-    }
-
+  private static func applyMinPAndTopP(
+    _ initial: [(id: Int, prob: Float)],
+    parameters: SamplingParameters
+  ) -> [(id: Int, prob: Float)] {
+    var candidates = initial
     if parameters.minP > 0, let topProb = candidates.first?.prob {
       let threshold = topProb * parameters.minP
       let filtered = candidates.filter { $0.prob >= threshold }
@@ -203,5 +271,112 @@ public enum TokenSampler {
     }
 
     return candidates
+  }
+
+  private static func filteredCandidates(
+    logits: [Float],
+    parameters: SamplingParameters
+  ) -> [(id: Int, prob: Float)] {
+    let invTemp: Float = 1.0 / parameters.temperature
+    let count = logits.count
+
+    // Top-K が語彙数より小さい場合、全語彙 248,320 件の完全ソート O(V log V) を避け、
+    // 1 パス走査＋サイズ K の部分選択 O(V * K / V log K) のみで上位 K 件を抽出する。
+    if parameters.topK > 0 && parameters.topK < count {
+      let k = parameters.topK
+      var maxScaled = -Float.infinity
+      var sumExp: Float = 0
+      let needFullSumExp = (parameters.topP < 1.0)
+      var topVals = [Float]()
+      var topIds = [Int]()
+      topVals.reserveCapacity(k)
+      topIds.reserveCapacity(k)
+
+      for i in 0..<count {
+        let v = logits[i]
+        if v.isNaN { continue }
+        let s = v * invTemp
+        if needFullSumExp {
+          if s > maxScaled {
+            sumExp = maxScaled.isInfinite ? 1.0 : (sumExp * expf(maxScaled - s) + 1.0)
+            maxScaled = s
+          } else {
+            sumExp += expf(s - maxScaled)
+          }
+        } else if s > maxScaled {
+          maxScaled = s
+        }
+
+        if topVals.count < k {
+          topVals.append(v)
+          topIds.append(i)
+          var p = topVals.count - 1
+          while p > 0
+            && (topVals[p] > topVals[p - 1]
+              || (topVals[p] == topVals[p - 1] && topIds[p] < topIds[p - 1]))
+          {
+            topVals.swapAt(p, p - 1)
+            topIds.swapAt(p, p - 1)
+            p -= 1
+          }
+        } else {
+          let last = k - 1
+          if v > topVals[last] || (v == topVals[last] && i < topIds[last]) {
+            topVals[last] = v
+            topIds[last] = i
+            var p = last
+            while p > 0
+              && (topVals[p] > topVals[p - 1]
+                || (topVals[p] == topVals[p - 1] && topIds[p] < topIds[p - 1]))
+            {
+              topVals.swapAt(p, p - 1)
+              topIds.swapAt(p, p - 1)
+              p -= 1
+            }
+          }
+        }
+      }
+      if !needFullSumExp {
+        sumExp = 1.0
+      }
+      let result = TopKRowResult(
+        tokenIds: topIds, logits: topVals, maxScaled: maxScaled, sumExp: sumExp)
+      return filteredCandidates(topKResult: result, parameters: parameters)
+    }
+
+    var maxLogit = -Float.infinity
+    for v in logits where !v.isNaN && v > maxLogit {
+      maxLogit = v
+    }
+    let maxScaled = maxLogit * invTemp
+
+    // minP > 0 時は閾値未満の語彙をソート前に除外し、248,320 件の完全ソートを回避する。
+    let minLogitCut: Float =
+      parameters.minP > 0
+      ? (maxLogit + parameters.temperature * logf(parameters.minP) - 1e-4)
+      : -Float.infinity
+
+    var sumExp: Float = 0
+    var survivors: [(id: Int, expVal: Float)] = []
+    survivors.reserveCapacity(parameters.minP > 0 ? 256 : count)
+    for i in 0..<count {
+      let v = logits[i]
+      if v.isNaN { continue }
+      let e = expf(v * invTemp - maxScaled)
+      sumExp += e
+      if v >= minLogitCut {
+        survivors.append((id: i, expVal: e))
+      }
+    }
+    if survivors.isEmpty {
+      return [(id: argmax(logits), prob: 1.0)]
+    }
+    let invSum = 1.0 / sumExp
+    var candidates = survivors.map { (id: $0.id, prob: $0.expVal * invSum) }
+    candidates.sort { lhs, rhs in
+      if lhs.prob != rhs.prob { return lhs.prob > rhs.prob }
+      return lhs.id < rhs.id
+    }
+    return applyMinPAndTopP(candidates, parameters: parameters)
   }
 }

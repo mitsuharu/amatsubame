@@ -233,9 +233,20 @@ Decode が 2× GPU・1× 16 GB・1× 12 GB のすべてで Vulkan 理論帯域�
 
 ---
 
+## Phase 12: サービング／実用チャット高速化（進行中・PR #118〜#119）
+
+Studio 実機検証で判明した「`amatsubame bench` は `83.8 / 130.9 tok/s` なのに、実用チャット（`amatsubame serve`・`temperature > 0`）は `22.44 tok/s` に留まり、かつ UI の MTP 投機的デコード設定がサーバー推論へ未接続」という 2 大実用ギャップを解消するフェーズです。
+
+| 順序 | 状態 | 最適化・機能項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
+| **12-1** | 完了（PR #118） | **2 段階並列 GPU Top-K + Online Safe-Softmax サンプリング & CPU 部分選択化** | `topk_rows_stage1`/`stage2`（IEEE-754 順序保存 4 パス Radix Top-K・単一パック `168 B` 転送）・`top_k == 0` `coversFilterBounds` 自動高速経路・CPU $O(V)$ 部分選択化・`Qwen4Model.forwardLastTokenSampled`・`InferenceEngine` 統合。2× RTX 5060 Ti の実用チャット（`temp=0.6, top_k=20, top_p=0.95`）を **`22.44 → 77.44–78.93 tok/s`（3.52×、Greedy `77.44 tok/s` 完全同等）** へ高速化 | `68-gpu-topk-sampling.md` | **Neon** |
+| **12-2** | 予定（PR #119） | **Studio / OpenAI API サーバーへの MTP 投機的デコード・ストリーミング接続（Greedy & 確率的サンプリング両対応）** | `EngineSettings.speculative` / `draftTokens` および `amatsubame serve --speculative --draft-tokens K` を `InferenceEngine` へ接続。GPU `topKRows` + `filteredSparseDistribution` による疎 Leviathan 棄却サンプリングで `temperature > 0` でも全語彙転送ゼロの MTP ストリーミングを実現し、SSE・`reasoning_content`・ツール呼び出し・Prompt Cache と完全統合（目標 `100–130+ tok/s`） | `69-server-mtp-speculative-streaming.md` | **Neon** |
+
+---
+
 ## Phase X: 次期・将来開発プラン（バックログ）
 
-完了済み Phase 0〜11 と明確に分離し、中長期の拡張候補を領域別に管理するバックログです。
+完了済み Phase 0〜11・進行中 Phase 12 と明確に分離し、中長期の拡張候補を領域別に管理するバックログです。
 
 ### X-1. アプリ体験・運用基盤の拡張
 
