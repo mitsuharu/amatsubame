@@ -208,8 +208,29 @@ public struct Qwen4Model: Sendable {
   public let finalMixer: HyperConnection
   public let lmHead: MatrixWeightView
   public let mtp: Qwen4MTPModule?
+  public var hasMTP: Bool { mtp != nil }
   private let kickAfterLayer: [Bool]
   private let mmapPrefetchHandle: MmapPrefetchHandle?
+
+  internal func withInferenceScope<T>(_ body: () throws -> T) rethrows -> T {
+    mmapPrefetchHandle?.beginInference()
+    defer { mmapPrefetchHandle?.endInference() }
+    return try body()
+  }
+
+  internal static func gpuTopKExtractCount(
+    for parameters: SamplingParameters,
+    vocabSize: Int
+  ) -> Int? {
+    guard parameters.temperature > 0 else { return nil }
+    if parameters.topK > 0 && parameters.topK <= 128 {
+      return min(parameters.topK, vocabSize)
+    }
+    if parameters.topK == 0 && (parameters.topP < 1.0 || parameters.minP > 0) {
+      return min(128, vocabSize)
+    }
+    return nil
+  }
 
   public init(
     config: Qwen4Config,
@@ -1110,14 +1131,8 @@ public struct Qwen4Model: Sendable {
       logits = []
       greedyTokenIds = try backend.argmaxRows(logits: logitsView)
       topKResults = []
-    } else if let req = topKRequest, req.temperature > 0,
-      let gpuK: Int = {
-        if req.topK > 0 && req.topK <= 128 { return req.topK }
-        if req.topK == 0 && (req.topP < 1.0 || req.minP > 0) {
-          return min(128, config.vocabSize)
-        }
-        return nil
-      }()
+    } else if let req = topKRequest,
+      let gpuK = Self.gpuTopKExtractCount(for: req, vocabSize: config.vocabSize)
     {
       let rows = try backend.topKRows(
         logits: logitsView, k: gpuK, temperature: req.temperature)
@@ -1567,7 +1582,11 @@ public struct Qwen4Model: Sendable {
     // 公式 Qwen4MTP かつカスタムドラフター未指定時は、hiddenStates を outputBackend（GPU 1）に
     // 常駐させたまま MTP ウォームアップ・ドラフト・検証（Greedy 時は GPU argmax で 4B/行転送）を完結させる。
     if customDrafter == nil, let mtp {
-      var mtpDrafter = Qwen4MTPDrafter(mtp: mtp, backend: outputBackend)
+      var mtpDrafter = Qwen4MTPDrafter(
+        mtp: mtp,
+        backend: outputBackend,
+        kvPrecision: kvPrecision
+      )
       mtpDrafter.reset()
 
       var currentHyperHolder: TensorView? = nil
@@ -1594,6 +1613,7 @@ public struct Qwen4Model: Sendable {
           captureStepSnapshots: false,
           lastTokenOnly: true,
           greedyArgmaxOnly: isLast && isGreedy,
+          topKRequest: (isLast && !isGreedy) ? parameters : nil,
           skipOutputHead: !isLast
         )
         guard let chunkHiddenView = chunkOut.finalHyperHiddenView else {
@@ -1659,6 +1679,12 @@ public struct Qwen4Model: Sendable {
       var currentToken: Int
       if isGreedy {
         currentToken = prefillOut.greedyTokenIds[0]
+      } else if let topK = prefillOut.topKResults.first {
+        currentToken = try TokenSampler.sample(
+          topKResult: topK,
+          parameters: parameters,
+          generator: &generator
+        )
       } else {
         currentToken = try TokenSampler.sample(
           logits: prefillOut.logits,
@@ -1722,7 +1748,8 @@ public struct Qwen4Model: Sendable {
           keepHiddenOnDevice: true,
           captureStepSnapshots: k > 0,
           lastTokenOnly: false,
-          greedyArgmaxOnly: isGreedy
+          greedyArgmaxOnly: isGreedy,
+          topKRequest: isGreedy ? nil : parameters
         )
         guard let batchHyperView = verifyOut.finalHyperHiddenView else {
           throw ModelError.invalidCacheState("Missing finalHyperHiddenView from verification.")
@@ -1737,6 +1764,15 @@ public struct Qwen4Model: Sendable {
           verdict = SpeculativeVerifier.verifyGreedyTokenIds(
             draftSteps: draftSteps,
             targetTokenIds: verifyOut.greedyTokenIds
+          )
+        } else if verifyOut.topKResults.count == k + 1,
+          draftSteps.allSatisfy({ $0.sparseDraftProbabilities != nil })
+        {
+          verdict = try SpeculativeVerifier.verifySparse(
+            draftSteps: draftSteps,
+            targetTopK: verifyOut.topKResults,
+            parameters: parameters,
+            generator: &generator
           )
         } else {
           verdict = try SpeculativeVerifier.verify(

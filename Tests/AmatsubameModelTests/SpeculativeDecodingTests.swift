@@ -576,4 +576,187 @@ struct SpeculativeDecodingTests {
     #expect(specResult.tokens == baseline)
     #expect(specResult.metrics.drafterName == "Qwen4MTP")
   }
+
+  @Test("Phase 12-2: 疎 Leviathan 棄却サンプリングと Qwen4SpeculativeSession のマルチターン・途中停止整合を検証する")
+  func sparseLeviathanAndStreamingSessionParity() throws {
+    let backend = CPUBackend()
+    let vocab = 12
+    let params = SamplingParameters(temperature: 0.7, topK: 4, topP: 0.9, minP: 0.05, seed: 2026)
+
+    // 1. SpeculativeVerifier.verifySparse が密分布版 SpeculativeVerifier.verify と 100% ビット一致すること
+    let targetRows: [[Float]] = [
+      [-1.0, 2.5, 0.2, 3.1, -0.5, 1.8, -2.0, 2.4, 0.0, -3.0, 1.2, 0.7],
+      [0.5, -1.0, 3.2, 2.8, 1.5, -0.3, 2.9, -2.0, 0.1, 0.4, -1.5, 2.1],
+      [2.2, 2.1, -0.5, 0.0, 3.0, 1.7, -1.2, 0.8, 2.5, -0.8, 0.3, -2.5],
+      [0.1, 0.9, 1.5, -0.2, 2.7, 2.6, 0.4, -1.1, 1.9, 0.0, -0.6, 2.4],
+    ]
+    let draftRows: [[Float]] = [
+      [-1.0, 2.4, 0.3, 3.0, -0.4, 1.9, -2.0, 2.5, 0.0, -3.0, 1.1, 0.7],
+      [2.8, -1.0, 0.1, 0.2, 1.5, -0.3, 2.9, -2.0, 0.1, 0.4, -1.5, 2.1],
+      [2.2, 2.1, -0.5, 0.0, 3.0, 1.7, -1.2, 0.8, 2.5, -0.8, 0.3, -2.5],
+    ]
+    let targetFlat = targetRows.flatMap { $0 }
+    let targetTensor = try backend.uploadFloat32(
+      targetFlat, shape: try TensorShape([4, vocab]))
+    defer { backend.release(targetTensor.buffer) }
+    let targetTopK = try backend.topKRows(
+      logits: targetTensor, k: params.topK, temperature: params.temperature)
+
+    let draftFlat = draftRows.flatMap { $0 }
+    let draftTensor = try backend.uploadFloat32(
+      draftFlat, shape: try TensorShape([3, vocab]))
+    defer { backend.release(draftTensor.buffer) }
+    let draftTopK = try backend.topKRows(
+      logits: draftTensor, k: params.topK, temperature: params.temperature)
+
+    let proposedIds = [3, 0, 4]
+    var denseSteps: [DraftStep] = []
+    var sparseSteps: [DraftStep] = []
+    for i in 0..<3 {
+      let dDense = try TokenSampler.filteredDistribution(logits: draftRows[i], parameters: params)
+      let dSparse = try TokenSampler.filteredSparseDistribution(
+        topKResult: draftTopK[i], parameters: params)
+      denseSteps.append(DraftStep(tokenId: proposedIds[i], draftProbabilities: dDense))
+      sparseSteps.append(DraftStep(tokenId: proposedIds[i], sparseDraftProbabilities: dSparse))
+    }
+
+    for trialSeed in UInt64(1)...UInt64(24) {
+      var rngDense = SeededGenerator(seed: trialSeed)
+      var rngSparse = SeededGenerator(seed: trialSeed)
+      let vDense = try SpeculativeVerifier.verify(
+        draftSteps: denseSteps,
+        targetLogits: targetFlat,
+        vocabSize: vocab,
+        parameters: params,
+        generator: &rngDense
+      )
+      let vSparse = try SpeculativeVerifier.verifySparse(
+        draftSteps: sparseSteps,
+        targetTopK: targetTopK,
+        parameters: params,
+        generator: &rngSparse
+      )
+      #expect(vSparse == vDense)
+    }
+
+    // 2. Tiny Qwen4 + MTP で Qwen4SpeculativeSession（マルチターン live 再利用・途中停止・確率的）を検証
+    let (model, _) = try loadTinyModel(withMTP: true, useFusedEHProj: true)
+    #expect(model.hasMTP)
+    let session = try #require(Qwen4SpeculativeSession(model: model, kvPrecision: .float16))
+
+    // 2a. Turn 1（コールド）Greedy が通常 model.generate とビット完全一致
+    let turn1Prompt = [1, 5, 12, 34, 7]
+    let refTurn1 = try model.generate(
+      promptTokens: turn1Prompt, maxNewTokens: 8, parameters: .greedy)
+    var cache: Qwen4Cache? = model.makeCache(kvPrecision: .float16, kvPageSize: 8)
+    var rng = SeededGenerator(seed: 42)
+    var draftRng = SeededGenerator(seed: 42 ^ 0xA5A5_5A5A_1234_5678)
+
+    let pre1 = try session.beginRequest(
+      promptTokens: turn1Prompt,
+      reusedTokens: 0,
+      cache: &cache,
+      parameters: .greedy,
+      generator: &rng
+    )
+    var specTurn1: [Int] = [pre1.firstToken]
+    var history = turn1Prompt
+    while specTurn1.count < 8 {
+      let rem = 8 - specTurn1.count
+      let m = try session.step(
+        cache: &cache,
+        draftTokens: 3,
+        maxAdditionalTokens: rem,
+        parameters: .greedy,
+        generator: &rng,
+        draftGenerator: &draftRng,
+        onEmittedToken: { tok in
+          specTurn1.append(tok)
+          return specTurn1.count < 8
+        }
+      )
+      history.append(contentsOf: m.processedTokensAdded)
+      if m.stoppedEarly { break }
+    }
+    #expect(specTurn1 == refTurn1)
+    #expect(cache?.processedTokens == history.count)
+
+    // 2b. Turn 2（ライブキャッシュ + MTP KV 引き継ぎ）+ 途中早期停止（5 トークン目）の完全一致検証
+    let turn2Suffix = [specTurn1[specTurn1.count - 1], 9, 13]
+    let turn2Prompt = history + turn2Suffix
+    let refTurn2 = try model.generate(
+      promptTokens: turn2Prompt, maxNewTokens: 5, parameters: .greedy)
+    let pre2 = try session.beginRequest(
+      promptTokens: turn2Prompt,
+      reusedTokens: history.count,
+      cache: &cache,
+      parameters: .greedy,
+      generator: &rng
+    )
+    var specTurn2: [Int] = [pre2.firstToken]
+    history = turn2Prompt
+    while specTurn2.count < 5 {
+      let rem = 5 - specTurn2.count
+      let m = try session.step(
+        cache: &cache,
+        draftTokens: 3,
+        maxAdditionalTokens: rem,
+        parameters: .greedy,
+        generator: &rng,
+        draftGenerator: &draftRng,
+        onEmittedToken: { tok in
+          specTurn2.append(tok)
+          return specTurn2.count < 5
+        }
+      )
+      history.append(contentsOf: m.processedTokensAdded)
+      if m.stoppedEarly { break }
+    }
+    #expect(specTurn2 == refTurn2)
+    #expect(cache?.processedTokens == history.count)
+
+    // 2c. 確率的サンプリング（temperature = 0.7, topK = 4）での generateSpeculative とセッション動作
+    let stochParams = SamplingParameters(
+      temperature: 0.7, topK: 4, topP: 0.9, minP: 0.05, seed: 99)
+    let stochRes = try model.generateSpeculative(
+      promptTokens: turn1Prompt,
+      maxNewTokens: 6,
+      parameters: stochParams,
+      speculativeConfig: SpeculativeConfig(draftTokens: 2)
+    )
+    #expect(stochRes.tokens.count == 6)
+    #expect(stochRes.metrics.drafterName == "Qwen4MTP")
+
+    var stochCache: Qwen4Cache? = model.makeCache(kvPrecision: .float16, kvPageSize: 8)
+    var sRng = SeededGenerator(seed: stochParams.seed)
+    var sDraftRng = SeededGenerator(seed: stochParams.seed ^ 0xA5A5_5A5A_1234_5678)
+    session.invalidate()
+    let sPre = try session.beginRequest(
+      promptTokens: turn1Prompt,
+      reusedTokens: 0,
+      cache: &stochCache,
+      parameters: stochParams,
+      generator: &sRng
+    )
+    var sTokens: [Int] = [sPre.firstToken]
+    var sHist = turn1Prompt
+    while sTokens.count < 6 {
+      let m = try session.step(
+        cache: &stochCache,
+        draftTokens: 2,
+        maxAdditionalTokens: 6 - sTokens.count,
+        parameters: stochParams,
+        generator: &sRng,
+        draftGenerator: &sDraftRng,
+        onEmittedToken: { tok in
+          sTokens.append(tok)
+          return sTokens.count < 6
+        }
+      )
+      sHist.append(contentsOf: m.processedTokensAdded)
+      if m.stoppedEarly { break }
+    }
+    #expect(sTokens == stochRes.tokens)
+    #expect(stochCache?.processedTokens == sHist.count)
+  }
 }

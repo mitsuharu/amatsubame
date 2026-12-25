@@ -246,6 +246,7 @@ public struct Qwen4MTPModule: Sendable {
   internal struct DeviceForwardOutput: Sendable {
     let logits: [Float]
     let greedyTokenIds: [Int]
+    let topKResults: [TopKRowResult]
     let finalHyperView: TensorView?
   }
 
@@ -304,7 +305,8 @@ public struct Qwen4MTPModule: Sendable {
   }
 
   // GPU 常駐 TensorView（byteOffset スライス対応）を直接受け取り、
-  // greedyArgmax 時は GPU argmax で 4 バイト/行のみ返却して PCIe 往復と同期回数を最小化する。
+  // greedyArgmax 時は GPU argmax（4 バイト/行）、topKRequest 指定時は 2 段階 GPU Top-K（168 バイト/行）
+  // のみ返却して PCIe 往復と同期回数を最小化する。
   // captureFinalHyperHidden == true の場合、戻り値 finalHyperView の解放責務は呼び出し側にある。
   internal func forwardDevice(
     hyperHiddenView: TensorView,
@@ -316,6 +318,7 @@ public struct Qwen4MTPModule: Sendable {
     embedBackend: (any ComputeBackend)? = nil,
     skipLogits: Bool = false,
     greedyArgmax: Bool = false,
+    topKRequest: SamplingParameters? = nil,
     captureFinalHyperHidden: Bool = true
   ) throws -> DeviceForwardOutput {
     let seqLen = nextTokenIds.count
@@ -492,9 +495,11 @@ public struct Qwen4MTPModule: Sendable {
     if skipLogits {
       if captureFinalHyperHidden {
         keepHiddenStates = true
-        return DeviceForwardOutput(logits: [], greedyTokenIds: [], finalHyperView: hiddenStates)
+        return DeviceForwardOutput(
+          logits: [], greedyTokenIds: [], topKResults: [], finalHyperView: hiddenStates)
       }
-      return DeviceForwardOutput(logits: [], greedyTokenIds: [], finalHyperView: nil)
+      return DeviceForwardOutput(
+        logits: [], greedyTokenIds: [], topKResults: [], finalHyperView: nil)
     }
 
     let finalMix = try finalMixer.mix(hyperInput: hiddenStates, backend: backend)
@@ -511,16 +516,37 @@ public struct Qwen4MTPModule: Sendable {
       if captureFinalHyperHidden {
         keepHiddenStates = true
         return DeviceForwardOutput(
-          logits: [], greedyTokenIds: tokenIds, finalHyperView: hiddenStates)
+          logits: [], greedyTokenIds: tokenIds, topKResults: [], finalHyperView: hiddenStates)
       }
-      return DeviceForwardOutput(logits: [], greedyTokenIds: tokenIds, finalHyperView: nil)
+      return DeviceForwardOutput(
+        logits: [], greedyTokenIds: tokenIds, topKResults: [], finalHyperView: nil)
+    }
+
+    if let req = topKRequest, req.temperature > 0,
+      let gpuK = Qwen4Model.gpuTopKExtractCount(for: req, vocabSize: config.vocabSize)
+    {
+      let rows = try backend.topKRows(logits: logitsView, k: gpuK, temperature: req.temperature)
+      let needsFullFallback =
+        req.topK == 0
+        && rows.contains(where: { !TokenSampler.coversFilterBounds($0, parameters: req) })
+      if !needsFullFallback {
+        if captureFinalHyperHidden {
+          keepHiddenStates = true
+          return DeviceForwardOutput(
+            logits: [], greedyTokenIds: [], topKResults: rows, finalHyperView: hiddenStates)
+        }
+        return DeviceForwardOutput(
+          logits: [], greedyTokenIds: [], topKResults: rows, finalHyperView: nil)
+      }
     }
 
     let logits = try backend.downloadFloat32(logitsView)
     if captureFinalHyperHidden {
       keepHiddenStates = true
-      return DeviceForwardOutput(logits: logits, greedyTokenIds: [], finalHyperView: hiddenStates)
+      return DeviceForwardOutput(
+        logits: logits, greedyTokenIds: [], topKResults: [], finalHyperView: hiddenStates)
     }
-    return DeviceForwardOutput(logits: logits, greedyTokenIds: [], finalHyperView: nil)
+    return DeviceForwardOutput(
+      logits: logits, greedyTokenIds: [], topKResults: [], finalHyperView: nil)
   }
 }
