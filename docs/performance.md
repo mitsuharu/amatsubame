@@ -173,6 +173,41 @@
 
 ---
 
+### 1.3 Windows + Intel Arc B580 12 GB 単機ハイブリッド（Vulkan 同士の実機比較：`amatsubame` v0.1.4 vs Unsloth `llama.cpp` Vulkan b13656）
+
+NVIDIA 以外の GPU（Intel Xe2 / Battlemage）での初の実機検証として、12 GB VRAM の Intel Arc B580 上で 32.76 GiB モデルを動かした **同一 Windows 実機・同日・同一モデル・同一 Vulkan バックエンド** の比較結果です（2026-12-25、`v0.1.4` リリース時点）。
+
+- **ハードウェア**: Intel(R) Arc(TM) B580 Graphics 12 GB（`12,118 MiB`、ReBAR 有効、ドライバ `32.0.101.8991` / Vulkan `1.4.356`、`VK_KHR_cooperative_matrix`・`dp4a`・`VK_KHR_push_descriptor` 対応、`subgroupSize=32 [16..32]`、SMEM `48 KiB`）+ 12th Gen Intel(R) Core(TM) i7-12700（12 コア / 20 スレッド、AVX2）+ 64 GB RAM（Windows 11 Pro `26300` / WDDM）
+- **対象モデル**: `unsloth/Qwen4-35B-A3B-GGUF`（`UD-Q4_K_M`、2 分割 GGUF、32.76 GiB）
+- **`amatsubame` 条件**: `v0.1.4`（`9d9b114`、Windows x86_64 プリビルド Release）、診断用環境変数すべて解除、自動配置 `0..<8` 層常駐 + `8..<40` 層オフロード（`f16` KV 時 `1,824 slabs / 9.83 GiB`、`f32` KV 時 `0..<7` 層常駐 + `1,795 slabs / 9.33 GiB`、全計測 `evictions = 0`）、ページキャッシュおよびシェーダーキャッシュ温まり後の 2〜3 回連続計測（同一条件で `generated_tokens` 100% ビット一致および実プロンプト生成正常性を確認）
+- **`llama.cpp` Vulkan 条件**: Unsloth Desktop 同梱 `llama.cpp 1.2.0-dev`（build `13656`、`4ceeb58a8`、`ggml-vulkan.dll`、`matrix cores: KHR_coopmat`、`codegen: on (shaderc)`、`ggml-cpu-alderlake.dll`）、`-dev Vulkan0 -fitt 1024 -fa 1 -ctk f16 -ctv f16 -r 3`（Windows WDDM 下では 1 プロセス内で複数テストを連続実行すると VRAM 解放遅延により `-fitt 1024` が過剰に CPU へ逃がす現象が発生したため、全項目を **1 項目 1 プロセス** で独立実行し `Vulkan0 model buffer = 9,561–10,025 MiB` を確保した公平条件で計測）
+
+| 指標（`f16` KV・Vulkan 同士） | **`amatsubame` v0.1.4 (Vulkan)** *(定常)* | **Unsloth `llama.cpp b13656` (Vulkan)** (`-fitt 1024`) | **`amatsubame` / `llama.cpp` Vulkan 比** |
+| --- | ---: | ---: | ---: |
+| **モデルロード時間（ウォーム）** | **`2.33–2.39 s`** *(前方 8 層常駐込み、`f32`: `2.20 s`)* | `8.86–16.04 s` *(`llama_perf_context_print`)* | **3.7–6.8× 高速!!** |
+| **Prefill `pp64`** | **`164.16–168.18 tok/s`** *(`f32`: `154.65–162.43`)* | `147.77 ± 17.71 tok/s` | **111.1–113.8%（超過!!）** |
+| **Prefill `pp256`** | `192.89–198.40 tok/s` (`1.29–1.33 s`) | **`274.34 ± 31.12 tok/s`** | **70.3–72.3%** |
+| **Prefill `pp2048`** | `205.54–206.50 tok/s` (`9.92–9.96 s`) | **`319.92 ± 7.06 tok/s`** | **64.2–64.5%** |
+| **Decode `tg16 @ d=64`** | **`29.16–29.21 tok/s`** *(`f32`: `29.13–29.45`)* | `27.26 ± 1.09 tok/s` | **107.0–107.2%（超過!!）** |
+| **Decode `tg64 @ d=64`** | **`30.73–31.32 tok/s`** (`31.9–32.6 ms/tok`) *(`f32`: `30.23–30.36`)* | `27.15 ± 0.32 tok/s` *(`d=0`: `26.59 ± 2.10`)* | **113.2–115.4%（超過!!）** |
+| **Decode `tg128 @ d=64`** | **`29.35–31.30 tok/s`** (`32.0–34.1 ms/tok`) | `27.13 ± 0.36 tok/s` | **108.2–115.4%（超過!!）** |
+| **長文 Decode `tg16 @ d=2048`** | **`30.03–30.32 tok/s`** (`33.0–33.3 ms/tok`, KV `52.88 MiB`) | `22.88 ± 3.44 tok/s` | **131.3–132.5%（大幅超過＋安定!!）** |
+| **Decode `tg64 @ d=64` (MTP `draft=3`)** | **`56.30–56.50 tok/s`** (`17.7–17.8 ms/tok`, 受諾 `90.2%`, `3.56 tok/step`) | — *(MTP 未有効 `27.15`)* | **2.07–2.08×（MTP 込み!!）** |
+
+#### Intel Arc B580 12 GB 単機（Vulkan 同士比較）から見えたポイント
+- **NVIDIA 以外のベンダー（Intel Xe2）でも修正なし・完全動作を確認**:
+  - `amatsubame v0.1.4` プリビルドは Intel Arc B580 の `tier: cooperative_matrix`・`dp4a`・`VK_KHR_push_descriptor` を自動選択してエラーなく動作し、同一条件の複数回計測および MTP `draft=3` で非投機 `64/64` と **100% ビット一致**（`evictions = 0`）を達成しました。
+- **Decode 全項目・短文 Prefill・長文 Decode・モデルロードで Unsloth `llama.cpp b13656` Vulkan を全面超過**:
+  - 単機 12 GB ハイブリッド環境で **`pp64` 111.1–113.8%、`tg16 @ d=64` 107.0–107.2%、`tg64 @ d=64` 113.2–115.4%、`tg128 @ d=64` 108.2–115.4%、長文 `tg16 @ d=2048` 131.3–132.5%** とすべての Decode 項目および短文 Prefill で上回り、さらに **MTP `draft=3` で `56.30–56.50 tok/s`（`llama.cpp` Vulkan 比 2.08×）** を記録しました。モデルロードも `2.33–2.39 s` で `llama-bench`（`8.86–16.04 s`）比 3.7–6.8× 高速です。
+- **中・長文 Prefill（`pp256` / `pp2048`）の差と今後の Intel Arc 最適化余地**:
+  - `pp256`（`192.9–198.4` vs `274.3 tok/s`、70.3–72.3%）および `pp2048`（`205.5–206.5` vs `319.9 tok/s`、64.2–64.5%）では、実行時 `shaderc` 生成と Intel Xe2 向け `KHR_coopmat` を組み合わせる `llama.cpp` Vulkan に一定の差が残っています。
+  - NVIDIA 向け 32-lane 固定前提の CoopMat タイル形状・共有メモリ設定（Intel Xe2 は `minSubgroupSize=16 / maxSubgroupSize=32`）や、P+E ハイブリッド CPU（i7-12700）での AVX2 バッチ GEMM スレッド配置が主な改善候補です。
+- **コールド初回実行と `llama-bench` 連続実行の注記**:
+  - OS ページキャッシュおよび Vulkan パイプラインキャッシュが冷えた完全初回起動時は `load 5.96 s`・`pp64 74.65 tok/s`・`tg16 11.31 tok/s` となりますが、2 回目以降は表の定常値で安定します（MTP `draft=2` は `batch=3` 検証時の微小丸め差で系列が分岐し受諾率 `74.0%`・定常 `36.55 tok/s`）。
+  - Unsloth `llama-bench` で `-p 64,256,2048 -n 64` を 1 プロセス連続実行した場合、Windows WDDM 下での VRAM 解放遅延により後半の `pp2048`（`53.54 tok/s`）・`tg64`（`9.93 tok/s`）で GPU 割り当てが崩れる現象を確認したため、上表には独立プロセス実行によるクリーンな正常値を採用しています。
+
+---
+
 ## 2. PR 別パフォーマンス改善履歴
 
 ### 2.1 Series B: 2× RTX 5060 Ti 16 GB マルチ GPU 最適化（PR #46〜#77）
