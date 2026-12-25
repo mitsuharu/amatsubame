@@ -12,7 +12,6 @@ import Foundation
     let pushConstantSize: Int
 
     private let device: VulkanDevice
-    private let shaderModule: VkShaderModule
     private let descriptorSetLayout: VkDescriptorSetLayout
     private let pipelineLayout: VkPipelineLayout
     private let pipeline: VkPipeline
@@ -29,7 +28,8 @@ import Foundation
       name: String,
       spirvBytes: Data,
       bindingCount: Int,
-      pushConstantSize: Int
+      pushConstantSize: Int,
+      pipelineCache: VkPipelineCache? = nil
     ) throws {
       guard !spirvBytes.isEmpty, spirvBytes.count % 4 == 0 else {
         throw VulkanError.invalidShaderModule(
@@ -129,6 +129,8 @@ import Foundation
       }
 
       // 4. VkPipeline（Compute）
+      //    Vulkan 仕様上 VkShaderModule は vkCreateComputePipelines 完了直後に即時破棄できるため、
+      //    defer で確実に解放してドライバ内 SPIR-V メモリ常駐を防ぐ。
       let entryName = Array("main".utf8CString)
       var rawPipeline: VkPipeline?
       let pipeRes: VkResult = entryName.withUnsafeBufferPointer { namePtr in
@@ -142,12 +144,12 @@ import Foundation
         info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
         info.stage = stage
         info.layout = pipeLayout
-        return vkCreateComputePipelines(vkDev, nil, 1, &info, nil, &rawPipeline)
+        return vkCreateComputePipelines(vkDev, pipelineCache, 1, &info, nil, &rawPipeline)
       }
+      vkDestroyShaderModule(vkDev, module, nil)
       guard pipeRes == VK_SUCCESS, let computePipe = rawPipeline else {
         vkDestroyPipelineLayout(vkDev, pipeLayout, nil)
         vkDestroyDescriptorSetLayout(vkDev, setLayout, nil)
-        vkDestroyShaderModule(vkDev, module, nil)
         throw VulkanError.vkCallFailed(
           function: "vkCreateComputePipelines(\(name))",
           code: pipeRes.rawValue
@@ -179,7 +181,6 @@ import Foundation
           vkDestroyPipeline(vkDev, computePipe, nil)
           vkDestroyPipelineLayout(vkDev, pipeLayout, nil)
           vkDestroyDescriptorSetLayout(vkDev, setLayout, nil)
-          vkDestroyShaderModule(vkDev, module, nil)
           throw VulkanError.vkCallFailed(function: "vkCreateDescriptorPool", code: poolRes.rawValue)
         }
 
@@ -201,7 +202,6 @@ import Foundation
           vkDestroyPipeline(vkDev, computePipe, nil)
           vkDestroyPipelineLayout(vkDev, pipeLayout, nil)
           vkDestroyDescriptorSetLayout(vkDev, setLayout, nil)
-          vkDestroyShaderModule(vkDev, module, nil)
           throw VulkanError.vkCallFailed(
             function: "vkAllocateDescriptorSets",
             code: setAllocRes.rawValue
@@ -211,7 +211,6 @@ import Foundation
         allocatedSets = sets
       }
 
-      self.shaderModule = module
       self.descriptorSetLayout = setLayout
       self.pipelineLayout = pipeLayout
       self.pipeline = computePipe
@@ -230,7 +229,6 @@ import Foundation
       vkDestroyPipeline(vkDev, pipeline, nil)
       vkDestroyPipelineLayout(vkDev, pipelineLayout, nil)
       vkDestroyDescriptorSetLayout(vkDev, descriptorSetLayout, nil)
-      vkDestroyShaderModule(vkDev, shaderModule, nil)
     }
 
     func dispatch<PC>(
@@ -650,13 +648,138 @@ import Foundation
   }
 
   // SPIR-V バイナリ（Bundle.module/Shaders/*.spv）からパイプラインを遅延生成・キャッシュする。
+  // GPU / ドライバごとの VkPipelineCache を ~/.amatsubame/pipeline-cache/ へディスク永続化し、
+  // 2 回目以降の起動・設定切替時のシェーダー JIT コンパイル遅延を大幅に削減する。
   internal final class VulkanPipelineCache: @unchecked Sendable {
     private let device: VulkanDevice
     private let lock = NSLock()
     private var cache: [String: VulkanComputePipeline] = [:]
+    private let vkPipelineCache: VkPipelineCache?
+    private let cacheFileURL: URL?
+    private var dirty: Bool = false
+    internal let loadedInitialBytes: Int
 
-    init(device: VulkanDevice) {
+    init(device: VulkanDevice, cacheDirectory: URL? = nil) {
       self.device = device
+
+      let env = ProcessInfo.processInfo.environment
+      let persistenceEnabled = (cacheDirectory != nil) || (env["AMATSUBAME_PIPELINE_CACHE"] != "0")
+      let resolvedURL: URL? =
+        persistenceEnabled
+        ? Self.resolveCacheFileURL(
+          deviceInfo: device.deviceInfo,
+          overrideDirectory: cacheDirectory,
+          environment: env
+        )
+        : nil
+      self.cacheFileURL = resolvedURL
+
+      let initialData: Data
+      if let url = resolvedURL, let loaded = try? Data(contentsOf: url), !loaded.isEmpty {
+        initialData = loaded
+      } else {
+        initialData = Data()
+      }
+
+      var rawCache: VkPipelineCache?
+      var createdRes: VkResult = VK_ERROR_INITIALIZATION_FAILED
+      if !initialData.isEmpty {
+        createdRes = initialData.withUnsafeBytes { raw in
+          var info = VkPipelineCacheCreateInfo()
+          info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO
+          info.initialDataSize = raw.count
+          info.pInitialData = raw.baseAddress
+          return vkCreatePipelineCache(device.device, &info, nil, &rawCache)
+        }
+      }
+      if createdRes != VK_SUCCESS || rawCache == nil {
+        // 破損・非互換キャッシュの場合は空の VkPipelineCache で安全にフォールバックする。
+        var info = VkPipelineCacheCreateInfo()
+        info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO
+        let emptyRes = vkCreatePipelineCache(device.device, &info, nil, &rawCache)
+        self.vkPipelineCache = (emptyRes == VK_SUCCESS) ? rawCache : nil
+        self.loadedInitialBytes = 0
+      } else {
+        self.vkPipelineCache = rawCache
+        self.loadedInitialBytes = initialData.count
+      }
+    }
+
+    deinit {
+      saveToDisk()
+      lock.lock()
+      cache.removeAll()
+      lock.unlock()
+      if let vkCache = vkPipelineCache {
+        vkDestroyPipelineCache(device.device, vkCache, nil)
+      }
+    }
+
+    internal static func resolveCacheFileURL(
+      deviceInfo: VulkanPhysicalDeviceInfo,
+      overrideDirectory: URL? = nil,
+      environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL? {
+      let baseDir: URL
+      if let overrideDirectory {
+        baseDir = overrideDirectory
+      } else if let customDir = environment["AMATSUBAME_PIPELINE_CACHE_DIR"], !customDir.isEmpty {
+        baseDir = URL(fileURLWithPath: customDir, isDirectory: true)
+      } else {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        baseDir =
+          home
+          .appendingPathComponent(".amatsubame", isDirectory: true)
+          .appendingPathComponent("pipeline-cache", isDirectory: true)
+      }
+      let vHex = String(format: "%04x", deviceInfo.vendorID)
+      let dHex = String(format: "%04x", deviceInfo.deviceID)
+      let drvHex = String(format: "%08x", deviceInfo.driverVersion)
+      let uuidPart =
+        deviceInfo.pipelineCacheUUID.isEmpty ? "default" : deviceInfo.pipelineCacheUUID
+      let fileName = "v1-\(vHex)-\(dHex)-\(drvHex)-\(uuidPart).bin"
+      return baseDir.appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    @discardableResult
+    internal func saveToDisk() -> Int {
+      guard let vkCache = vkPipelineCache, let url = cacheFileURL else {
+        return 0
+      }
+      lock.lock()
+      let shouldWrite = dirty || !FileManager.default.fileExists(atPath: url.path)
+      if shouldWrite {
+        dirty = false
+      }
+      lock.unlock()
+      guard shouldWrite else { return 0 }
+
+      var dataSize: Int = 0
+      guard vkGetPipelineCacheData(device.device, vkCache, &dataSize, nil) == VK_SUCCESS,
+        dataSize > 0
+      else {
+        return 0
+      }
+      var blob = Data(count: dataSize)
+      let getRes: VkResult = blob.withUnsafeMutableBytes { dst in
+        vkGetPipelineCacheData(device.device, vkCache, &dataSize, dst.baseAddress)
+      }
+      guard getRes == VK_SUCCESS, dataSize > 0 else {
+        return 0
+      }
+      if dataSize < blob.count {
+        blob.removeSubrange(dataSize..<blob.count)
+      }
+
+      let fm = FileManager.default
+      let dir = url.deletingLastPathComponent()
+      do {
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try blob.write(to: url, options: .atomic)
+        return blob.count
+      } catch {
+        return 0
+      }
     }
 
     func pipeline(
@@ -699,7 +822,8 @@ import Foundation
         name: name,
         spirvBytes: data,
         bindingCount: bindingCount,
-        pushConstantSize: pushConstantSize
+        pushConstantSize: pushConstantSize,
+        pipelineCache: vkPipelineCache
       )
 
       lock.lock()
@@ -708,6 +832,7 @@ import Foundation
         return existing
       }
       cache[name] = created
+      dirty = true
       lock.unlock()
       return created
     }

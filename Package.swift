@@ -68,7 +68,13 @@ var targets: [Target] = [
   ),
   .target(
     name: "AmatsubameServer",
-    dependencies: ["AmatsubameCore", "AmatsubameBackend", "AmatsubameModel", "AmatsubameTokenizer"]
+    dependencies: [
+      "AmatsubameCore",
+      "AmatsubameWeights",
+      "AmatsubameBackend",
+      "AmatsubameModel",
+      "AmatsubameTokenizer",
+    ]
   ),
   .executableTarget(
     name: "amatsubame",

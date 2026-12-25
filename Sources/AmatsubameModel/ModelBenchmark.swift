@@ -73,6 +73,10 @@ public struct BenchmarkReport: Sendable, Codable, Equatable {
   public let deviceName: String
   public let maxKernelTier: String
   public let vramBytes: UInt64
+  public let subgroupSize: UInt32
+  public let cooperativeMatrix16Enabled: Bool
+  public let cooperativeMatrixTiles: [String]
+  public let supportsIntDotProduct: Bool
   public let promptTokenCount: Int
   public let decodeTokenCount: Int
   public let loadDurationMs: Double
@@ -91,8 +95,14 @@ public struct BenchmarkReport: Sendable, Codable, Equatable {
   public func formatHumanReadable() -> String {
     var lines: [String] = []
     lines.append("Amatsubame Benchmark Report:")
+    let coopState = cooperativeMatrix16Enabled ? "on" : "off"
+    let tilesDesc =
+      cooperativeMatrixTiles.isEmpty
+      ? "" : " [\(cooperativeMatrixTiles.joined(separator: ","))]"
+    let dp4aState = supportsIntDotProduct ? "on" : "off"
     lines.append(
-      "  device: \(deviceName) (tier: \(maxKernelTier), vram: \(formatMiB(vramBytes)) MiB)"
+      "  device: \(deviceName) (tier: \(maxKernelTier), vram: \(formatMiB(vramBytes)) MiB, "
+        + "subgroup: \(subgroupSize), coopmat16: \(coopState)\(tilesDesc), dp4a: \(dp4aState))"
     )
     lines.append("  prompt_tokens: \(promptTokenCount), decode_tokens: \(decodeTokenCount)")
     lines.append("  load_ms: \(formatFixed2(loadDurationMs))")
@@ -240,6 +250,10 @@ public enum ModelBenchmark {
       deviceName: caps.deviceName,
       maxKernelTier: tierString,
       vramBytes: caps.vramBytes,
+      subgroupSize: caps.subgroupSize,
+      cooperativeMatrix16Enabled: caps.cooperativeMatrixTile16Enabled,
+      cooperativeMatrixTiles: caps.cooperativeMatrixTiles,
+      supportsIntDotProduct: caps.supportsIntDotProduct,
       promptTokenCount: config.promptTokens.count,
       decodeTokenCount: config.decodeTokens,
       loadDurationMs: loadDurationMs,

@@ -1,4 +1,5 @@
 import AmatsubameModel
+import AmatsubameWeights
 import Foundation
 
 #if canImport(Darwin)
@@ -553,25 +554,34 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
         )
         return
       } else if !ggufFiles.isEmpty && depth == 0 {
-        // ルートモデルディレクトリ直下に置かれた単体 GGUF ファイル（mmproj 専用ファイルは除外）
+        // ルートモデルディレクトリ直下に置かれた GGUF ファイル（分割シャードは 1 エントリへ統合、mmproj は除外）
+        var visitedSplitFiles: Set<String> = []
         for file in ggufFiles.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
           if file.lastPathComponent.lowercased().contains("mmproj") { continue }
           let canonical = file.standardizedFileURL.path
-          let name = file.deletingPathExtension().lastPathComponent
-          let arch = Self.peekGGUFArchitecture(at: file)
-          let mmprojURL = Qwen4VisionEncoder.discoverMMProjURL(near: file)
+          if visitedSplitFiles.contains(canonical) { continue }
+          let shards = GGUFWeightStore.resolveSplitShardURLs(for: file)
+          for shard in shards {
+            visitedSplitFiles.insert(shard.standardizedFileURL.path)
+          }
+          let primary = shards.first ?? file
+          let primaryCanonical = primary.standardizedFileURL.path
+          let name = primary.deletingPathExtension().lastPathComponent
+          let total = shards.reduce(UInt64(0)) { acc, s in acc + Self.fileSize(at: s) }
+          let arch = Self.peekGGUFArchitecture(at: primary)
+          let mmprojURL = Qwen4VisionEncoder.discoverMMProjURL(near: primary)
           addEntry(
             LocalModelEntry(
-              id: canonical,
+              id: primaryCanonical,
               name: name,
-              path: canonical,
+              path: primaryCanonical,
               format: "gguf",
-              fileCount: 1,
-              totalBytes: Self.fileSize(at: file),
+              fileCount: shards.count,
+              totalBytes: total,
               quantHint: Self.extractQuantHint(from: name),
               architecture: arch,
               isSupported: Self.isSupportedArchitecture(arch),
-              isLoaded: canonical == currentLoadedPath,
+              isLoaded: primaryCanonical == currentLoadedPath,
               hasVision: mmprojURL != nil,
               mmprojPath: mmprojURL?.path
             )

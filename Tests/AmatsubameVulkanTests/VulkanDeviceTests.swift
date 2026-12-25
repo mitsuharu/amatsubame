@@ -197,4 +197,65 @@ struct VulkanDeviceTests {
       }
     }
   }
+
+  @Test(
+    "VkPipelineCache がディスク永続化・再読込・破損キャッシュからの安全フォールバックに対応する",
+    .enabled(if: isVulkanTestEnabled())
+  )
+  func pipelineCacheDiskPersistenceAndCorruptFallback() throws {
+    let cacheDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("amatsubame-pcache-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: cacheDir) }
+
+    // 1. 初回生成: パイプラインをコンパイルしてディスクへ永続化
+    let savedBytes: Int
+    do {
+      let gpu1 = try VulkanBackend(enableValidation: true, pipelineCacheDirectory: cacheDir)
+      #expect(gpu1.pipelineCacheInitialBytes == 0)
+      let x = try gpu1.uploadFloat32([1, 2, 3, 4], shape: TensorShape([4]))
+      let y = try gpu1.allocateTensor(shape: TensorShape([4]))
+      defer {
+        gpu1.release(x.buffer)
+        gpu1.release(y.buffer)
+      }
+      try gpu1.elementwiseScale(input: x, scale: 3.0, output: y)
+      #expect(try gpu1.downloadFloat32(y) == [3, 6, 9, 12])
+      savedBytes = gpu1.flushPipelineCacheToDisk()
+      #expect(savedBytes > 0)
+    }
+
+    let entries = try FileManager.default.contentsOfDirectory(
+      at: cacheDir, includingPropertiesForKeys: nil
+    )
+    #expect(entries.count == 1)
+    let cacheFile = try #require(entries.first)
+
+    // 2. 2 回目起動: 永続化キャッシュを読み込んで同一演算が正常動作すること
+    do {
+      let gpu2 = try VulkanBackend(enableValidation: true, pipelineCacheDirectory: cacheDir)
+      #expect(gpu2.pipelineCacheInitialBytes == savedBytes)
+      let x = try gpu2.uploadFloat32([2, 4, 6, 8], shape: TensorShape([4]))
+      let y = try gpu2.allocateTensor(shape: TensorShape([4]))
+      defer {
+        gpu2.release(x.buffer)
+        gpu2.release(y.buffer)
+      }
+      try gpu2.elementwiseScale(input: x, scale: 2.5, output: y)
+      #expect(try gpu2.downloadFloat32(y) == [5, 10, 15, 20])
+    }
+
+    // 3. 破損キャッシュファイルからのフォールバック（クラッシュせず演算成功すること）
+    try Data([0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01]).write(to: cacheFile)
+    do {
+      let gpu3 = try VulkanBackend(enableValidation: true, pipelineCacheDirectory: cacheDir)
+      let x = try gpu3.uploadFloat32([5, 6, 7, 8], shape: TensorShape([4]))
+      let y = try gpu3.allocateTensor(shape: TensorShape([4]))
+      defer {
+        gpu3.release(x.buffer)
+        gpu3.release(y.buffer)
+      }
+      try gpu3.elementwiseScale(input: x, scale: 2.0, output: y)
+      #expect(try gpu3.downloadFloat32(y) == [10, 12, 14, 16])
+    }
+  }
 }

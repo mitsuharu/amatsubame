@@ -16,6 +16,9 @@ import Foundation
     public func consumeGPUTimingSummary() -> [(name: String, calls: UInt64, ms: Double)] {
       device.consumeGPUTimingSummary()
     }
+    public var pipelineCacheInitialBytes: Int { pipelines.loadedInitialBytes }
+    @discardableResult
+    public func flushPipelineCacheToDisk() -> Int { pipelines.saveToDisk() }
   }
 
   extension VulkanBackend: DeviceSparseAttentionBackend {}
@@ -166,10 +169,14 @@ import Foundation
     public init(
       device: VulkanDevice,
       stagingSlotCount: Int = 4,
-      stagingSlotBytes: Int = 4 * 1024 * 1024
+      stagingSlotBytes: Int = 4 * 1024 * 1024,
+      pipelineCacheDirectory: URL? = nil
     ) {
       self.device = device
-      self.pipelines = VulkanPipelineCache(device: device)
+      self.pipelines = VulkanPipelineCache(
+        device: device,
+        cacheDirectory: pipelineCacheDirectory
+      )
       self.dispatcher = VulkanKernelDispatcher(
         capabilities: device.capabilities,
         cooperativeMatrixTile16Enabled: device.cooperativeMatrixF16F32Tile16Enabled
@@ -186,7 +193,8 @@ import Foundation
       enableValidation: Bool? = nil,
       enableProfiling: Bool? = nil,
       stagingSlotCount: Int = 4,
-      stagingSlotBytes: Int = 4 * 1024 * 1024
+      stagingSlotBytes: Int = 4 * 1024 * 1024,
+      pipelineCacheDirectory: URL? = nil
     ) throws {
       let dev = try VulkanDevice(
         preference: preference,
@@ -196,7 +204,8 @@ import Foundation
       self.init(
         device: dev,
         stagingSlotCount: stagingSlotCount,
-        stagingSlotBytes: stagingSlotBytes
+        stagingSlotBytes: stagingSlotBytes,
+        pipelineCacheDirectory: pipelineCacheDirectory
       )
     }
 
@@ -4283,7 +4292,8 @@ import Foundation
     public init(
       device: VulkanDevice,
       stagingSlotCount: Int = 4,
-      stagingSlotBytes: Int = 4 * 1024 * 1024
+      stagingSlotBytes: Int = 4 * 1024 * 1024,
+      pipelineCacheDirectory: URL? = nil
     ) {
       self.device = device
       self.dispatcher = VulkanKernelDispatcher(
@@ -4297,7 +4307,8 @@ import Foundation
       enableValidation: Bool? = nil,
       enableProfiling: Bool? = nil,
       stagingSlotCount: Int = 4,
-      stagingSlotBytes: Int = 4 * 1024 * 1024
+      stagingSlotBytes: Int = 4 * 1024 * 1024,
+      pipelineCacheDirectory: URL? = nil
     ) throws {
       let dev = try VulkanDevice(
         preference: preference,
@@ -4307,7 +4318,8 @@ import Foundation
       self.init(
         device: dev,
         stagingSlotCount: stagingSlotCount,
-        stagingSlotBytes: stagingSlotBytes
+        stagingSlotBytes: stagingSlotBytes,
+        pipelineCacheDirectory: pipelineCacheDirectory
       )
     }
 
@@ -4379,6 +4391,10 @@ import Foundation
     public func embeddingLookup(table: TensorView, tokenIds: [Int], output: TensorView) throws {
       throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
     }
+
+    public var pipelineCacheInitialBytes: Int { 0 }
+    @discardableResult
+    public func flushPipelineCacheToDisk() -> Int { 0 }
 
     public func applyPartialRoPE(
       tensor: TensorView,

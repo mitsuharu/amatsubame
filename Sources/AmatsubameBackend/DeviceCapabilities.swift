@@ -30,6 +30,9 @@ public struct DeviceCapabilities: Sendable, Hashable {
   public let supportsFloat16: Bool
   public let supportsBFloat16: Bool
   public let supportsCooperativeMatrix: Bool
+  public let cooperativeMatrixTile16Enabled: Bool
+  public let cooperativeMatrixTiles: [String]
+  public let supportsIntDotProduct: Bool
   public let supportsFloat8: Bool
   public let supportsFloat4: Bool
 
@@ -41,6 +44,9 @@ public struct DeviceCapabilities: Sendable, Hashable {
     supportsFloat16: Bool = true,
     supportsBFloat16: Bool = true,
     supportsCooperativeMatrix: Bool = false,
+    cooperativeMatrixTile16Enabled: Bool = false,
+    cooperativeMatrixTiles: [String] = [],
+    supportsIntDotProduct: Bool = false,
     supportsFloat8: Bool = false,
     supportsFloat4: Bool = false
   ) {
@@ -51,6 +57,9 @@ public struct DeviceCapabilities: Sendable, Hashable {
     self.supportsFloat16 = supportsFloat16
     self.supportsBFloat16 = supportsBFloat16
     self.supportsCooperativeMatrix = supportsCooperativeMatrix
+    self.cooperativeMatrixTile16Enabled = cooperativeMatrixTile16Enabled
+    self.cooperativeMatrixTiles = cooperativeMatrixTiles
+    self.supportsIntDotProduct = supportsIntDotProduct
     self.supportsFloat8 = supportsFloat8
     self.supportsFloat4 = supportsFloat4
   }

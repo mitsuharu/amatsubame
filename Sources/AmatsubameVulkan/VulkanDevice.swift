@@ -26,6 +26,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
   public let apiVersion: String
   public let vendorID: UInt32
   public let deviceID: UInt32
+  public let driverVersion: UInt32
+  public let pipelineCacheUUID: String
   public let capabilities: DeviceCapabilities
   public let supportedExtensions: Set<String>
   public let computeQueueFamilyIndex: UInt32
@@ -39,6 +41,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     apiVersion: String,
     vendorID: UInt32,
     deviceID: UInt32,
+    driverVersion: UInt32 = 0,
+    pipelineCacheUUID: String = "",
     capabilities: DeviceCapabilities,
     supportedExtensions: Set<String>,
     computeQueueFamilyIndex: UInt32,
@@ -51,6 +55,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     self.apiVersion = apiVersion
     self.vendorID = vendorID
     self.deviceID = deviceID
+    self.driverVersion = driverVersion
+    self.pipelineCacheUUID = pipelineCacheUUID
     self.capabilities = capabilities
     self.supportedExtensions = supportedExtensions
     self.computeQueueFamilyIndex = computeQueueFamilyIndex
@@ -280,11 +286,12 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       let hasDedicatedTransfer =
         dedicatedTransfer != nil && effectiveTransferFamily != computeFamily
 
-      let supportsCoopMatTile16 = Self.supportsCooperativeMatrix16x16x16F16F32(
+      let coopQuery = Self.queryCooperativeMatrixF16F32Tiles(
         instance: createdInstance,
         physicalDevice: selected.physicalDevice,
         info: selected.info
       )
+      let supportsCoopMatTile16 = coopQuery.tile16Enabled
       let supportsIntDot4x8 = Self.supportsIntegerDotProduct4x8(
         physicalDevice: selected.physicalDevice,
         info: selected.info
@@ -442,7 +449,21 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       self.submitFences = [fence0, fence1]
       self.batchCommandBuffers = [batchCmd0, batchCmd1]
       self.deviceInfo = selected.info
-      self.capabilities = selected.info.capabilities
+      let baseCaps = selected.info.capabilities
+      self.capabilities = DeviceCapabilities(
+        deviceName: baseCaps.deviceName,
+        vramBytes: baseCaps.vramBytes,
+        maxKernelTier: baseCaps.maxKernelTier,
+        subgroupSize: baseCaps.subgroupSize,
+        supportsFloat16: baseCaps.supportsFloat16,
+        supportsBFloat16: baseCaps.supportsBFloat16,
+        supportsCooperativeMatrix: baseCaps.supportsCooperativeMatrix,
+        cooperativeMatrixTile16Enabled: supportsCoopMatTile16,
+        cooperativeMatrixTiles: coopQuery.tiles,
+        supportsIntDotProduct: supportsIntDot4x8,
+        supportsFloat8: baseCaps.supportsFloat8,
+        supportsFloat4: baseCaps.supportsFloat4
+      )
       self.validationEnabled = shouldEnableValidation
       self.cooperativeMatrixF16F32Tile16Enabled = supportsCoopMatTile16
       self.integerDotProduct4x8Enabled = supportsIntDot4x8
@@ -2383,6 +2404,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         apiVersion: apiString,
         vendorID: baseProps.vendorID,
         deviceID: baseProps.deviceID,
+        driverVersion: baseProps.driverVersion,
+        pipelineCacheUUID: UUID(uuid: baseProps.pipelineCacheUUID).uuidString.lowercased(),
         capabilities: caps,
         supportedExtensions: extensions,
         computeQueueFamilyIndex: computeIdx,
@@ -2414,25 +2437,24 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       }
     }
 
-    private static func supportsCooperativeMatrix16x16x16F16F32(
+    private static func queryCooperativeMatrixF16F32Tiles(
       instance: VkInstance,
       physicalDevice: VkPhysicalDevice,
       info: VulkanPhysicalDeviceInfo
-    ) -> Bool {
+    ) -> (tile16Enabled: Bool, tiles: [String]) {
       guard info.capabilities.supportsCooperativeMatrix,
-        info.capabilities.supportsFloat16,
-        info.capabilities.subgroupSize == 32
+        info.capabilities.supportsFloat16
       else {
-        return false
+        return (false, [])
       }
       let apiParts = info.apiVersion.split(separator: ".").compactMap { Int($0) }
       guard apiParts.count >= 2, apiParts[0] > 1 || (apiParts[0] == 1 && apiParts[1] >= 3) else {
-        return false
+        return (false, [])
       }
 
       let procName = "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"
       guard let rawFn = procName.withCString({ vkGetInstanceProcAddr(instance, $0) }) else {
-        return false
+        return (false, [])
       }
       let queryFn = unsafeBitCast(
         rawFn,
@@ -2440,27 +2462,32 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       )
       var count: UInt32 = 0
       guard queryFn(physicalDevice, &count, nil) == VK_SUCCESS, count > 0 else {
-        return false
+        return (false, [])
       }
       var props = Array(repeating: VkCooperativeMatrixPropertiesKHR(), count: Int(count))
       for i in 0..<props.count {
         props[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR
       }
       guard queryFn(physicalDevice, &count, &props) == VK_SUCCESS else {
-        return false
+        return (false, [])
       }
+      var uniqueTiles: Set<String> = []
+      var has16 = false
       for p in props {
-        if p.MSize == 16 && p.NSize == 16 && p.KSize == 16
-          && p.AType == VK_COMPONENT_TYPE_FLOAT16_KHR
+        if p.AType == VK_COMPONENT_TYPE_FLOAT16_KHR
           && p.BType == VK_COMPONENT_TYPE_FLOAT16_KHR
           && p.CType == VK_COMPONENT_TYPE_FLOAT32_KHR
           && p.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR
           && p.scope == VK_SCOPE_SUBGROUP_KHR
         {
-          return true
+          uniqueTiles.insert("\(p.MSize)x\(p.NSize)x\(p.KSize)")
+          if p.MSize == 16 && p.NSize == 16 && p.KSize == 16 {
+            has16 = true
+          }
         }
       }
-      return false
+      let tile16Enabled = has16 && info.capabilities.subgroupSize == 32
+      return (tile16Enabled, uniqueTiles.sorted())
     }
 
     private static func supportsIntegerDotProduct4x8(
