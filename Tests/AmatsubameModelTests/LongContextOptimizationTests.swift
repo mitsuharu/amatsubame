@@ -301,4 +301,59 @@ struct LongContextOptimizationTests {
     #expect((cF16?.totalKVCacheBytes ?? 0) == (cF32?.totalKVCacheBytes ?? 0) / 2)
     #expect((cQ8?.totalKVCacheBytes ?? 0) < (cF16?.totalKVCacheBytes ?? 0))
   }
+
+  @Test("Q8KVBlockLayout と AttentionDeviceKVBox(.int8) の量子化・復元・ディスク永続化が整合する")
+  func q8DeviceKVBoxAndDiskStoreRoundTrip() throws {
+    #expect(Q8KVBlockLayout.headRowBytes(headDim: 256) == 272)
+    #expect(Q8KVBlockLayout.headRowBytes(headDim: 64) == 68)
+    #expect(Q8KVBlockLayout.headRowBytes(headDim: 32) == 36)
+    #expect(KVStoragePrecision.int8Block32.deviceStorageDType(headDim: 256) == .int8)
+    #expect(KVStoragePrecision.int8Block32.deviceStorageDType(headDim: 16) == .float16)
+
+    let cpu = CPUBackend()
+    let box = AttentionDeviceKVBox(backend: cpu, storageDType: .int8)
+    let numKVHeads = 2
+    let headDim = 64
+    let seqLen = 6
+    let kVals: [Float] = (0..<(seqLen * numKVHeads * headDim)).map {
+      sinf(Float($0) * 0.05) * 2.0
+    }
+    let vVals: [Float] = (0..<(seqLen * numKVHeads * headDim)).map {
+      cosf(Float($0) * 0.07) * 1.5
+    }
+    let stepShape = try TensorShape([seqLen, numKVHeads, headDim])
+    let kStep = try cpu.uploadFloat32(kVals, shape: stepShape)
+    let vStep = try cpu.uploadFloat32(vVals, shape: stepShape)
+    defer {
+      cpu.release(kStep.buffer)
+      cpu.release(vStep.buffer)
+    }
+
+    let appended = try box.appendKV(
+      layerIndex: 3, kStep: kStep, vStep: vStep, numKVHeads: numKVHeads, headDim: headDim)
+    #expect(appended.totalLen == seqLen)
+    #expect(appended.kView.dtype == .int8)
+    #expect(box.activeBytes == seqLen * numKVHeads * 68 * 2)
+
+    let snap = try #require(try box.captureLayerRaw(layerIndex: 3))
+    #expect(snap.storageDType == .int8)
+    let fullSnap = Qwen4FullPrefixSnapshot(
+      tokenCount: seqLen,
+      kvPrecision: .int8Block32,
+      kvLayers: [3: snap],
+      stepState: Qwen4StepStateSnapshot(deltaNetStates: [:], pleStates: [:])
+    )
+    let encoded = PromptCacheDiskStore.encodeSnapshot(fullSnap)
+    let decoded = try #require(PromptCacheDiskStore.decodeSnapshot(from: encoded))
+    let decodedLayer = try #require(decoded.kvLayers[3])
+    #expect(decodedLayer.storageDType == .int8)
+    #expect(decodedLayer.kRawBytes == snap.kRawBytes)
+
+    // ホスト移行（migrateLayerToHost）でも Q8_0 デクォンタイズ精度が保たれること
+    var hostKV = LayerKVCache(numKVHeads: numKVHeads, headDim: headDim, precision: .float32)
+    try box.migrateLayerToHost(layerIndex: 3, into: &hostKV)
+    #expect(hostKV.seqLen == seqLen)
+    #expect(GoldenParity.compare(hostKV.keys, kVals).cosineSimilarity > 0.9998)
+    #expect(GoldenParity.compare(hostKV.values, vVals).cosineSimilarity > 0.9998)
+  }
 }

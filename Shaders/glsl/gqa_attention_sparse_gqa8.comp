@@ -40,8 +40,13 @@ layout(push_constant) uniform PushConstants {
   uint groupBudget;
 } pc;
 
+#ifdef KV_Q8
+shared uvec4 sK[16][17];
+shared uvec4 sV[16][17];
+#else
 shared uvec4 sK[16][32];
 shared uvec4 sV[16][32];
+#endif
 
 uint resolveSparseKeyIdx(uint sIdx, uint groupTokens, uint tailStart, uint selBase) {
   if (sIdx < groupTokens) {
@@ -52,6 +57,41 @@ uint resolveSparseKeyIdx(uint sIdx, uint groupTokens, uint tailStart, uint selBa
   return tailStart + (sIdx - groupTokens);
 }
 
+#ifdef KV_Q8
+#define UNPACK_I8_VEC2(WORD, SHIFT) \
+  vec2(float(bitfieldExtract(int(WORD), (SHIFT), 8)), float(bitfieldExtract(int(WORD), (SHIFT) + 8, 8)))
+
+#define COMPUTE_SCORE(J, DST) \
+  { \
+    uvec4 qv = sK[(J)][lane >> 1u]; \
+    uint w0 = ((lane & 1u) == 0u) ? qv.x : qv.z; \
+    uint w1 = ((lane & 1u) == 0u) ? qv.y : qv.w; \
+    uint blk = lane >> 2u; \
+    vec2 sp = unpackHalf2x16(sK[(J)][16][blk >> 1u]); \
+    float sc = ((blk & 1u) == 0u) ? sp.x : sp.y; \
+    float part = sc * (dot(q0, UNPACK_I8_VEC2(w0, 0)) \
+                     + dot(q1, UNPACK_I8_VEC2(w0, 16)) \
+                     + dot(q2, UNPACK_I8_VEC2(w1, 0)) \
+                     + dot(q3, UNPACK_I8_VEC2(w1, 16))); \
+    DST = subgroupAdd(part) * pc.scale; \
+  }
+
+#define ACCUM_VALUE(J, SC) \
+  { \
+    float beta = exp((SC) - tileMax); \
+    runningSum += beta; \
+    uvec4 qv = sV[(J)][lane >> 1u]; \
+    uint w0 = ((lane & 1u) == 0u) ? qv.x : qv.z; \
+    uint w1 = ((lane & 1u) == 0u) ? qv.y : qv.w; \
+    uint blk = lane >> 2u; \
+    vec2 sp = unpackHalf2x16(sV[(J)][16][blk >> 1u]); \
+    float bs = beta * (((blk & 1u) == 0u) ? sp.x : sp.y); \
+    o0 += bs * UNPACK_I8_VEC2(w0, 0); \
+    o1 += bs * UNPACK_I8_VEC2(w0, 16); \
+    o2 += bs * UNPACK_I8_VEC2(w1, 0); \
+    o3 += bs * UNPACK_I8_VEC2(w1, 16); \
+  }
+#else
 #define COMPUTE_SCORE(J, DST) \
   { \
     uvec4 kp = sK[(J)][lane]; \
@@ -72,6 +112,7 @@ uint resolveSparseKeyIdx(uint sIdx, uint groupTokens, uint tailStart, uint selBa
     o2 += beta * unpackHalf2x16(vp.z); \
     o3 += beta * unpackHalf2x16(vp.w); \
   }
+#endif
 
 void main() {
   uint kvHead = gl_WorkGroupID.x;
@@ -93,8 +134,13 @@ void main() {
   uint selBase = qIdx * pc.groupBudget;
   uint qVecBase = (pc.qOffset >> 2u) + (qIdx * pc.numQHeads + qHead) * 64u;
   uint outVecBase = (pc.outOffset >> 2u) + (qIdx * pc.numQHeads + qHead) * 64u;
+#ifdef KV_Q8
+  uint kVecOffset = pc.kOffset >> 2u;
+  uint vVecOffset = pc.vOffset >> 2u;
+#else
   uint kVecOffset = pc.kOffset >> 3u;
   uint vVecOffset = pc.vOffset >> 3u;
+#endif
 
   vec4 qa = qData4[qVecBase + (lane << 1u)];
   vec4 qb = qData4[qVecBase + (lane << 1u) + 1u];
@@ -114,6 +160,21 @@ void main() {
   for (uint sTile = 0u; sTile < totalSelected; sTile += 16u) {
     uint tileLen = min(16u, totalSelected - sTile);
 
+#ifdef KV_Q8
+    if (warpId < tileLen && lane < 17u) {
+      uint kIdx0 = resolveSparseKeyIdx(sTile + warpId, groupTokens, tailStart, selBase);
+      uint kvRow0 = (kIdx0 * pc.numKVHeads + kvHead) * 17u;
+      sK[warpId][lane] = kU4[kVecOffset + kvRow0 + lane];
+      sV[warpId][lane] = vU4[vVecOffset + kvRow0 + lane];
+    }
+    uint slot1 = warpId + 8u;
+    if (slot1 < tileLen && lane < 17u) {
+      uint kIdx1 = resolveSparseKeyIdx(sTile + slot1, groupTokens, tailStart, selBase);
+      uint kvRow1 = (kIdx1 * pc.numKVHeads + kvHead) * 17u;
+      sK[slot1][lane] = kU4[kVecOffset + kvRow1 + lane];
+      sV[slot1][lane] = vU4[vVecOffset + kvRow1 + lane];
+    }
+#else
     if (warpId < tileLen) {
       uint kIdx0 = resolveSparseKeyIdx(sTile + warpId, groupTokens, tailStart, selBase);
       uint kvRow0 = (kIdx0 * pc.numKVHeads + kvHead) * 32u;
@@ -127,6 +188,7 @@ void main() {
       sK[slot1][lane] = kU4[kVecOffset + kvRow1 + lane];
       sV[slot1][lane] = vU4[vVecOffset + kvRow1 + lane];
     }
+#endif
     barrier();
 
     if (tileLen == 16u) {
@@ -202,11 +264,24 @@ void main() {
         runningSum = runningSum * alpha + beta;
         runningMax = newMax;
 
+#ifdef KV_Q8
+        uvec4 qv = sV[j][lane >> 1u];
+        uint w0 = ((lane & 1u) == 0u) ? qv.x : qv.z;
+        uint w1 = ((lane & 1u) == 0u) ? qv.y : qv.w;
+        uint blk = lane >> 2u;
+        vec2 sp = unpackHalf2x16(sV[j][16][blk >> 1u]);
+        float bs = beta * (((blk & 1u) == 0u) ? sp.x : sp.y);
+        o0 = o0 * alpha + bs * UNPACK_I8_VEC2(w0, 0);
+        o1 = o1 * alpha + bs * UNPACK_I8_VEC2(w0, 16);
+        o2 = o2 * alpha + bs * UNPACK_I8_VEC2(w1, 0);
+        o3 = o3 * alpha + bs * UNPACK_I8_VEC2(w1, 16);
+#else
         uvec4 vp = sV[j][lane];
         o0 = o0 * alpha + beta * unpackHalf2x16(vp.x);
         o1 = o1 * alpha + beta * unpackHalf2x16(vp.y);
         o2 = o2 * alpha + beta * unpackHalf2x16(vp.z);
         o3 = o3 * alpha + beta * unpackHalf2x16(vp.w);
+#endif
       }
     }
     barrier();

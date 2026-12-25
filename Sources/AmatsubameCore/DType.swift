@@ -239,3 +239,100 @@ public struct FP8E4M3Bits: Sendable, Hashable {
     return scale * (1.0 + Float(mantBits) * 0.125)
   }
 }
+
+// GPU 常駐 Q8_0 KV キャッシュ（32 要素対称 Int8 ブロック）の統一バイナリレイアウト。
+// 1 ヘッド行（headDim % 32 == 0）= [ int8[headDim] | float16[ceil(numBlocks/2)*2] ]。
+// headDim == 256（Qwen4）では 256 + 16 = 272 B = 17 uvec4（16B 完全アライン、FP16 512 B 比 -46.875%）。
+public enum Q8KVBlockLayout {
+  public static func headRowU32Count(headDim: Int) -> Int {
+    precondition(headDim > 0 && headDim.isMultiple(of: 32), "Q8_0 KV requires headDim % 32 == 0")
+    let numBlocks = headDim >> 5
+    let scaleWords = (numBlocks + 1) >> 1
+    return (headDim >> 2) + scaleWords
+  }
+
+  public static func headRowBytes(headDim: Int) -> Int {
+    headRowU32Count(headDim: headDim) * 4
+  }
+
+  public static func quantizeHeadRows(_ floats: [Float], headDim: Int) -> [UInt32] {
+    precondition(headDim > 0 && headDim.isMultiple(of: 32))
+    let headRows = floats.count / headDim
+    let qWords = headDim >> 2
+    let numBlocks = headDim >> 5
+    let scaleWords = (numBlocks + 1) >> 1
+    let rowU32 = qWords + scaleWords
+    var out = [UInt32](repeating: 0, count: headRows * rowU32)
+
+    for r in 0..<headRows {
+      let srcBase = r * headDim
+      let dstBase = r * rowU32
+      var scales = [UInt16](repeating: 0, count: scaleWords * 2)
+      for b in 0..<numBlocks {
+        let blkBase = srcBase + b * 32
+        var maxAbs: Float = 0
+        for i in 0..<32 {
+          let a = abs(floats[blkBase + i])
+          if a > maxAbs { maxAbs = a }
+        }
+        let rawScale = min(max(maxAbs / 127.0, 0.0), 65504.0)
+        let f16Bits = Float16Bits(rawScale)
+        scales[b] = f16Bits.bitPattern
+        let qScale = f16Bits.floatValue
+        let invScale: Float = qScale > 0 ? (1.0 / qScale) : 0
+        let dstQWordBase = dstBase + (b << 3)
+        for w in 0..<8 {
+          var packed: UInt32 = 0
+          for lane in 0..<4 {
+            let x = floats[blkBase + (w << 2) + lane]
+            let rounded = Int((x * invScale).rounded(.toNearestOrEven))
+            let clamped = max(-127, min(127, rounded))
+            let byte = UInt32(UInt8(bitPattern: Int8(clamped)))
+            packed |= byte << UInt32(lane * 8)
+          }
+          out[dstQWordBase + w] = packed
+        }
+      }
+      for p in 0..<scaleWords {
+        let lo = UInt32(scales[p * 2])
+        let hi = UInt32(scales[p * 2 + 1])
+        out[dstBase + qWords + p] = lo | (hi << 16)
+      }
+    }
+    return out
+  }
+
+  public static func dequantizeHeadRows(
+    _ raw: UnsafeRawBufferPointer,
+    headRows: Int,
+    headDim: Int
+  ) -> [Float] {
+    precondition(headDim > 0 && headDim.isMultiple(of: 32))
+    let qWords = headDim >> 2
+    let numBlocks = headDim >> 5
+    let scaleWords = (numBlocks + 1) >> 1
+    let rowU32 = qWords + scaleWords
+    let u32Ptr = raw.bindMemory(to: UInt32.self)
+    var out = [Float](repeating: 0, count: headRows * headDim)
+    for r in 0..<headRows {
+      let srcBase = r * rowU32
+      let dstBase = r * headDim
+      for b in 0..<numBlocks {
+        let sw = u32Ptr[srcBase + qWords + (b >> 1)]
+        let sBits = UInt16(((b & 1) == 0) ? (sw & 0xFFFF) : (sw >> 16))
+        let scale = Float16Bits(bitPattern: sBits).floatValue
+        let blkSrc = srcBase + (b << 3)
+        let blkDst = dstBase + (b << 5)
+        for w in 0..<8 {
+          let word = u32Ptr[blkSrc + w]
+          for lane in 0..<4 {
+            let byte = UInt8((word >> UInt32(lane * 8)) & 0xFF)
+            let qi = Int8(bitPattern: byte)
+            out[blkDst + (w << 2) + lane] = Float(qi) * scale
+          }
+        }
+      }
+    }
+    return out
+  }
+}

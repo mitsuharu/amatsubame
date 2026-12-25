@@ -1726,6 +1726,229 @@ struct VulkanQwen4ParityTests {
     }
   }
 
+  @Test("GPU Q8_0 KV キャッシュの追記・容量拡張・スナップショット・Dense/Split-K/Sparse Attention が CPU と数値一致する")
+  func testQ8KVCacheAppendAndAttentionParity() throws {
+    guard ProcessInfo.processInfo.environment["AMATSUBAME_RUN_VULKAN_TESTS"] == "1" else { return }
+    let gpu = try VulkanBackend(preference: .automatic)
+    let cpu = CPUBackend()
+
+    // リグレッション: q8 指定時に FP32 ではなく .int8 が選ばれ、非 32 倍数 headDim は安全に .float16 へフォールバックすること。
+    #expect(KVStoragePrecision.int8Block32.deviceStorageDType(headDim: 256) == .int8)
+    #expect(KVStoragePrecision.int8Block32.deviceStorageDType(headDim: 32) == .int8)
+    #expect(KVStoragePrecision.int8Block32.deviceStorageDType(headDim: 16) == .float16)
+
+    // 1. Qwen4 実形状（16 Q / 2 KV, headDim = 256）で AttentionDeviceKVBox(.int8) の追記・容量拡張(>512)・VRAM 削減・スナップショット往復を検証
+    let numQHeads = 16
+    let numKVHeads = 2
+    let headDim = 256
+    let scale = 1.0 / sqrtf(Float(headDim))
+
+    let gpuBox = AttentionDeviceKVBox(backend: gpu, storageDType: .int8)
+    let cpuBox = AttentionDeviceKVBox(backend: cpu, storageDType: .int8)
+
+    // 初回 320 トークン + 追記 240 トークン = 560 トークン（初期容量 512 を超えて Q8->Q8 拡張コピーを発動）
+    var allK: [Float] = []
+    var allV: [Float] = []
+    var kvViewGPU: (kView: TensorView, vView: TensorView, totalLen: Int)?
+    var kvViewCPU: (kView: TensorView, vView: TensorView, totalLen: Int)?
+
+    for (chunkIdx, chunkLen) in [320, 240].enumerated() {
+      let elemCount = chunkLen * numKVHeads * headDim
+      let kChunk: [Float] = (0..<elemCount).map { i in
+        sinf(Float(chunkIdx * 997 + i) * 0.031) * 1.7 + cosf(Float(i) * 0.013) * 0.4
+      }
+      let vChunk: [Float] = (0..<elemCount).map { i in
+        cosf(Float(chunkIdx * 733 + i) * 0.027) * 1.3 - sinf(Float(i) * 0.019) * 0.5
+      }
+      allK.append(contentsOf: kChunk)
+      allV.append(contentsOf: vChunk)
+
+      let stepShape = try TensorShape([chunkLen, numKVHeads, headDim])
+      let gKStep = try gpu.uploadFloat32(kChunk, shape: stepShape)
+      let gVStep = try gpu.uploadFloat32(vChunk, shape: stepShape)
+      defer {
+        gpu.release(gKStep.buffer)
+        gpu.release(gVStep.buffer)
+      }
+      let cKStep = try cpu.uploadFloat32(kChunk, shape: stepShape)
+      let cVStep = try cpu.uploadFloat32(vChunk, shape: stepShape)
+      defer {
+        cpu.release(cKStep.buffer)
+        cpu.release(cVStep.buffer)
+      }
+
+      kvViewGPU = try gpuBox.appendKV(
+        layerIndex: 3, kStep: gKStep, vStep: gVStep, numKVHeads: numKVHeads, headDim: headDim)
+      kvViewCPU = try cpuBox.appendKV(
+        layerIndex: 3, kStep: cKStep, vStep: cVStep, numKVHeads: numKVHeads, headDim: headDim)
+    }
+
+    let totalLen = 560
+    #expect(kvViewGPU?.totalLen == totalLen)
+    #expect(kvViewGPU?.kView.dtype == .int8)
+    // Q8_0 (272 B/head) は FP16 (512 B/head) 比で厳密に 53.125%（-46.875%）のバイト数になること。
+    let expectedQ8Bytes = totalLen * numKVHeads * 272 * 2
+    let f16Bytes = totalLen * numKVHeads * 512 * 2
+    #expect(gpuBox.activeBytes == expectedQ8Bytes)
+    #expect(gpuBox.activeBytes * 2 < f16Bytes + f16Bytes / 10)
+
+    // スナップショット採取 → ディスク形式エンコード/デコード → 別 Box への生復元（ビット完全一致）
+    let snap = try #require(try gpuBox.captureLayerRaw(layerIndex: 3))
+    #expect(snap.storageDType == .int8)
+    #expect(snap.kRawBytes.count == totalLen * numKVHeads * 272)
+    let fullSnap = Qwen4FullPrefixSnapshot(
+      tokenCount: totalLen,
+      kvPrecision: .int8Block32,
+      kvLayers: [3: snap],
+      stepState: Qwen4StepStateSnapshot(deltaNetStates: [:], pleStates: [:])
+    )
+    let encoded = PromptCacheDiskStore.encodeSnapshot(fullSnap)
+    let decoded = try #require(PromptCacheDiskStore.decodeSnapshot(from: encoded))
+    let decodedLayer = try #require(decoded.kvLayers[3])
+    #expect(decodedLayer.storageDType == .int8)
+    #expect(decodedLayer.kRawBytes == snap.kRawBytes)
+    #expect(decodedLayer.vRawBytes == snap.vRawBytes)
+    let restoredBox = AttentionDeviceKVBox(backend: gpu, storageDType: .int8)
+    let restoredOK = try restoredBox.restoreLayerRaw(layerIndex: 3, snapshot: decodedLayer)
+    #expect(restoredOK)
+    #expect(restoredBox.activeBytes == expectedQ8Bytes)
+
+    // 2. Dense GQA Attention: seqLen = 1 (Split-K gqa8_q8, validKeyCount = 560 >= 512) & seqLen = 8 (Prefill gqa8_q8)
+    for (seqLen, pastLen) in [(1, totalLen - 1), (8, totalLen - 8), (1, 63)] {
+      let qShape = try TensorShape([seqLen, numQHeads, headDim])
+      let qVals: [Float] = (0..<(seqLen * numQHeads * headDim)).map { i in
+        sinf(Float(seqLen * 313 + i) * 0.041) * 0.9
+      }
+      let gQ = try gpu.uploadFloat32(qVals, shape: qShape)
+      let gOut = try gpu.allocateTensor(shape: qShape)
+      defer {
+        gpu.release(gQ.buffer)
+        gpu.release(gOut.buffer)
+      }
+      let cQ = try cpu.uploadFloat32(qVals, shape: qShape)
+      let cOut = try cpu.allocateTensor(shape: qShape)
+      defer {
+        cpu.release(cQ.buffer)
+        cpu.release(cOut.buffer)
+      }
+
+      try gpu.causalGQAAttention(
+        q: gQ, k: kvViewGPU!.kView, v: kvViewGPU!.vView, pastLen: pastLen, scale: scale,
+        output: gOut)
+      try cpu.causalGQAAttention(
+        q: cQ, k: kvViewCPU!.kView, v: kvViewCPU!.vView, pastLen: pastLen, scale: scale,
+        output: cOut)
+
+      let err = maxAbsError(try gpu.downloadFloat32(gOut), try cpu.downloadFloat32(cOut))
+      #expect(err < 2e-3, "Q8 Dense GQA parity failed (seq=\(seqLen), past=\(pastLen), err=\(err))")
+    }
+
+    // 3. Sparse GQA Attention（Prefill seq=4 sparse_gqa8_q8 & Decode seq=1 sparse_splitk_gqa8_stage1_q8）
+    let compressRatio = 16
+    let budget = 512
+    let idxHeads = 2
+    let idxKVHeads = 1
+    let idxHeadDim = 64
+    let completeGroups = totalLen / compressRatio
+    let idxGroupK: [Float] = (0..<(completeGroups * idxKVHeads * idxHeadDim)).map { i in
+      sinf(Float(i) * 0.053)
+    }
+    let gIdxGroupK = try gpu.uploadFloat32(
+      idxGroupK, shape: try TensorShape([completeGroups, idxKVHeads, idxHeadDim]))
+    defer { gpu.release(gIdxGroupK.buffer) }
+
+    for (seqLen, pastLen) in [(4, totalLen - 4), (1, totalLen - 1)] {
+      let qShape = try TensorShape([seqLen, numQHeads, headDim])
+      let qVals: [Float] = (0..<(seqLen * numQHeads * headDim)).map { i in
+        cosf(Float(seqLen * 509 + i) * 0.037) * 0.8
+      }
+      let idxQVals: [Float] = (0..<(seqLen * idxHeads * idxHeadDim)).map { i in
+        sinf(Float(seqLen * 197 + i) * 0.071)
+      }
+      let gQ = try gpu.uploadFloat32(qVals, shape: qShape)
+      let gIdxQ = try gpu.uploadFloat32(
+        idxQVals, shape: try TensorShape([seqLen, idxHeads, idxHeadDim]))
+      let gOutQ8 = try gpu.allocateTensor(shape: qShape)
+      // 比較対象: 同一 Q8_0 をデクォンタイズした FP32 KV で Sparse Attention を走らせて直接比較
+      let kDeq = snap.kRawBytes.withUnsafeBytes {
+        Q8KVBlockLayout.dequantizeHeadRows($0, headRows: totalLen * numKVHeads, headDim: headDim)
+      }
+      let vDeq = snap.vRawBytes.withUnsafeBytes {
+        Q8KVBlockLayout.dequantizeHeadRows($0, headRows: totalLen * numKVHeads, headDim: headDim)
+      }
+      let kvShape = try TensorShape([totalLen, numKVHeads, headDim])
+      let gKF32 = try gpu.uploadFloat32(kDeq, shape: kvShape)
+      let gVF32 = try gpu.uploadFloat32(vDeq, shape: kvShape)
+      let gOutF32 = try gpu.allocateTensor(shape: qShape)
+      defer {
+        gpu.release(gQ.buffer)
+        gpu.release(gIdxQ.buffer)
+        gpu.release(gOutQ8.buffer)
+        gpu.release(gKF32.buffer)
+        gpu.release(gVF32.buffer)
+        gpu.release(gOutF32.buffer)
+      }
+
+      let gpuAsCompute: any ComputeBackend = gpu
+      let sparseGPU = try #require(gpuAsCompute as? any DeviceSparseAttentionBackend)
+      try sparseGPU.sparseCausalGQAAttention(
+        q: gQ, k: kvViewGPU!.kView, v: kvViewGPU!.vView,
+        indexerQ: gIdxQ, indexerGroupK: gIdxGroupK,
+        pastLen: pastLen, scale: scale,
+        budget: budget, compressRatio: compressRatio,
+        output: gOutQ8
+      )
+      try sparseGPU.sparseCausalGQAAttention(
+        q: gQ, k: gKF32, v: gVF32,
+        indexerQ: gIdxQ, indexerGroupK: gIdxGroupK,
+        pastLen: pastLen, scale: scale,
+        budget: budget, compressRatio: compressRatio,
+        output: gOutF32
+      )
+
+      let err = maxAbsError(try gpu.downloadFloat32(gOutQ8), try gpu.downloadFloat32(gOutF32))
+      #expect(err < 2e-3, "Q8 Sparse GQA parity failed (seq=\(seqLen), err=\(err))")
+    }
+
+    // 4. 非 GQA8 汎用経路（headDim = 32, 4 Q / 2 KV, seqLen = 4）のパリティ検証
+    let smallShapeQ = try TensorShape([4, 4, 32])
+    let smallShapeKV = try TensorShape([12, 2, 32])
+    let sqVals: [Float] = (0..<(4 * 4 * 32)).map { sinf(Float($0) * 0.09) }
+    let skVals: [Float] = (0..<(12 * 2 * 32)).map { cosf(Float($0) * 0.07) }
+    let svVals: [Float] = (0..<(12 * 2 * 32)).map { sinf(Float($0) * 0.05) }
+
+    let smallGPUBox = AttentionDeviceKVBox(backend: gpu, storageDType: .int8)
+    let smallCPUBox = AttentionDeviceKVBox(backend: cpu, storageDType: .int8)
+    let gSK = try gpu.uploadFloat32(skVals, shape: smallShapeKV)
+    let gSV = try gpu.uploadFloat32(svVals, shape: smallShapeKV)
+    let cSK = try cpu.uploadFloat32(skVals, shape: smallShapeKV)
+    let cSV = try cpu.uploadFloat32(svVals, shape: smallShapeKV)
+    let gSQ = try gpu.uploadFloat32(sqVals, shape: smallShapeQ)
+    let cSQ = try cpu.uploadFloat32(sqVals, shape: smallShapeQ)
+    let gSOut = try gpu.allocateTensor(shape: smallShapeQ)
+    let cSOut = try cpu.allocateTensor(shape: smallShapeQ)
+    defer {
+      gpu.release(gSK.buffer)
+      gpu.release(gSV.buffer)
+      gpu.release(gSQ.buffer)
+      gpu.release(gSOut.buffer)
+      cpu.release(cSK.buffer)
+      cpu.release(cSV.buffer)
+      cpu.release(cSQ.buffer)
+      cpu.release(cSOut.buffer)
+    }
+    let gSKV = try smallGPUBox.appendKV(
+      layerIndex: 0, kStep: gSK, vStep: gSV, numKVHeads: 2, headDim: 32)
+    let cSKV = try smallCPUBox.appendKV(
+      layerIndex: 0, kStep: cSK, vStep: cSV, numKVHeads: 2, headDim: 32)
+    try gpu.causalGQAAttention(
+      q: gSQ, k: gSKV.kView, v: gSKV.vView, pastLen: 8, scale: 1.0 / sqrtf(32.0), output: gSOut)
+    try cpu.causalGQAAttention(
+      q: cSQ, k: cSKV.kView, v: cSKV.vView, pastLen: 8, scale: 1.0 / sqrtf(32.0), output: cSOut)
+    let smallErr = maxAbsError(try gpu.downloadFloat32(gSOut), try cpu.downloadFloat32(cSOut))
+    #expect(smallErr < 2e-3, "Q8 baseline GQA (headDim=32) parity failed: \(smallErr)")
+  }
+
   private func quantizeQ80BlockBytes(_ values: [Float]) -> [UInt8] {
     var out = [UInt8]()
     out.reserveCapacity((values.count / 32) * 34)

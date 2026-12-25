@@ -255,7 +255,7 @@ Studio 実機検証で判明した「`amatsubame bench` は `83.8 / 130.9 tok/s`
 | 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
 | **13-1** | 完了（PR #124） | **GatedDeltaNet / SparseAttention 結合射影拡大 ＋ 融合 QKV+Norm+RoPE ＋ `split_columns_vec4`** | `WeightLoader.tryLoadConcatenatedMatrices`（追加 VRAM 0 B 結合）、`SparseAttention` `[9216×2048]` 結合＋`attn_qkv_split_norm_rope`（`subgroupAdd`＋`shared` キャッシュ 1 ディスパッチ統合、-55 ディスパッチ・-22 `positions` DMA）、`GDN` `inProjBAFused` 全 `seqLen`＋`inProjQKVZFused` `seqLen <= 16` 融合、128-bit `split_columns_vec4`。2× RTX 5060 Ti で **`pp4096` `2,046–2,057 tok/s`（1,990.8 ms・2 秒切り・`llama.cpp` 比 99.4%!!）・`pp2048` `1,948–1,952 tok/s`・`pp256` `1,247.9 tok/s`・`MTP draft=3` `127.3–129.2 tok/s`（GPU `seq=4` `-6.1%`）**、1× 16 GB で **`pp256` `555.1 tok/s`（3.31×）** を達成 | `70-fused-gdn-attn-projections-and-rope.md` | **Neon** |
-| **13-2** | 未着手 | **GPU `--kv-precision q8` バグ修正＆本格 GPU `Q8_0` KV キャッシュ実装** | `Qwen4Model.makeCache` / `Qwen4MTP` で `q8` 指定時に FP32 確保される不具合を修正し、`kv_cache_append_q8_0`＋GQA/Split-K/Sparse オンザフライ展開を実装して長文 KV VRAM を `f16` 比約 47% 削減 | `71-gpu-q8-kv-cache.md` | **Neon** |
+| **13-2** | 完了（PR #125） | **GPU `--kv-precision q8` バグ修正＆本格 GPU `Q8_0` KV キャッシュ実装** | `Qwen4Model.makeCache` / `Qwen4MTP` の `q8`→FP32 確保バグを修正し、16B アライン単一バッファ `Q8KVBlockLayout`（272 B/head）・`kv_cache_append_q8`・GQA/Split-K/Sparse 全 8 カーネル Q8_0 オンザフライ展開・`PromptCacheDiskStore` 永続化を実装。2× GPU `pp4096` で **KV VRAM `105.79 → 68.01 MiB`（全体 -35.7%・KV 本体 -46.9%・旧バグ比 -63.5%）**・長文 Decode **`73.37 → 75.84 tok/s`（+3.4%・32 tok 一致）**・短文 `tg64` **`82.10 tok/s`（`f16` 同等）**・`MTP draft=3` **`128.42 tok/s`**、1× GPU `d2048` Decode **`44.18 → 45.10 tok/s`（+2.1%）** を達成 | `71-gpu-q8-kv-cache.md` | **Neon** |
 | **13-3** | 未着手 | **反復ペナルティ（`presence_penalty` / `frequency_penalty` / `repetition_penalty`）GPU 実装＆API/Studio 連携** | GPU Top-K 直前の軽量ロジット補正カーネルで高速経路を犠牲にせず Qwen4 公式推奨（`presence_penalty = 1.5` 等）と OpenAI API 互換を実現 | `72-gpu-repetition-penalties.md` | **Neon** |
 | **13-4** | 未着手 | **Vision Encoder（27 層 ViT）の 100% GPU 完結化** | LayerNorm+Bias / Bias+GELU / 2D Vision RoPE / 非因果 FlashAttention の 4 シェーダーを導入し、PCIe 往復を 111 回 → 1 回へ削減 | `73-gpu-vision-encoder.md` | **Neon** |
 | **13-5** | 未着手 | **`VkPipelineCache` 永続化 ＋ `VkShaderModule` 即時破棄 ＋ 分割 GGUF 自動シャード解決 ＋ `bench` CoopMat 診断表示** | 初回・設定切替時のシェーダーコンパイル遅延を解消し、`*-00001-of-0000N.gguf` 単一指定や CoopMat 実有効状態の明示に対応 | — | 標準/軽量 |
@@ -282,8 +282,8 @@ Studio 実機検証で判明した「`amatsubame bench` は `83.8 / 130.9 tok/s`
 
 ### X-2. さらなる推論高速化・メモリ最適化（将来検討）
 
-- **【バグ修正兼メモリ半減】GPU `--kv-precision q8`（`int8Block32`）の本格 GPU 実装（推奨: Neon）**:
-  - 現状 `Qwen4Model.makeCache`（および `Qwen4MTP`）で `kvDType = (kvPrecision == .float16) ? .float16 : .float32` となっており、CLI / Studio UI で `q8` を指定すると GPU 常駐 KV が逆に FP32（`f16` の 2 倍 VRAM）で確保されている。`kv_cache_append_q8_0` と GQA / Split-K / Sparse Attention シェーダー内でのオンザフライ展開を実装し、32K〜128K 長文時の KV VRAM を `f16` 比約 47% 削減する。
+- **【バグ修正兼メモリ半減】GPU `--kv-precision q8`（`int8Block32`）の本格 GPU 実装（Phase 13-2 / PR #125 へ移行・完了）**:
+  - 16B アライン単一バッファ `Q8_0` KV キャッシュ＋全 8 Attention カーネル展開＋永続化を実装完了（KV 本体 `-46.9%`・長文 Decode `f16` 比 `+2.1〜+3.4%` 高速化）。
 - **GatedDeltaNet（30 層）・SparseAttention（10 層）の結合射影を `seqLen >= 2` へ拡大（Phase 13-1 / PR #124 へ移行・完了）**:
   - `attn_qkv_split_norm_rope`＋`split_columns_vec4`＋`GDN` 結合射影拡大を実装完了（2× GPU `pp4096` `2,057 tok/s` [`llama.cpp` 比 99.4%]・`MTP` GPU `seq=4` `-6.1%`）。
 - **Vision Encoder（27 層 ViT）の 100% GPU 完結化（推奨: Neon）**:

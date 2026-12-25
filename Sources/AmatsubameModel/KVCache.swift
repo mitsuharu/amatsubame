@@ -17,8 +17,24 @@ public enum KVStoragePrecision: String, Sendable, Hashable, Codable, CaseIterabl
     case .float16:
       return elementsPerTensor * 2 * 2
     case .int8Block32:
+      if headDim > 0 && headDim.isMultiple(of: 32) {
+        return numKVHeads * Q8KVBlockLayout.headRowBytes(headDim: headDim) * 2
+      }
       let blocks = (elementsPerTensor + 31) / 32
       return blocks * 34 * 2
+    }
+  }
+
+  // GPU 常駐 KV キャッシュ（AttentionDeviceKVBox）で使用する格納 DType を決定する。
+  // headDim が 32 の倍数であれば Q8_0（.int8）を有効化し、極小テスト等で非 32 倍数の場合のみ FP16 へ安全フォールバックする。
+  public func deviceStorageDType(headDim: Int) -> DType {
+    switch self {
+    case .float32:
+      return .float32
+    case .float16:
+      return .float16
+    case .int8Block32:
+      return (headDim > 0 && headDim.isMultiple(of: 32)) ? .int8 : .float16
     }
   }
 
