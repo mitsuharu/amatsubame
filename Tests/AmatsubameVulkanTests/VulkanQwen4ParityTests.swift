@@ -1949,6 +1949,88 @@ struct VulkanQwen4ParityTests {
     #expect(smallErr < 2e-3, "Q8 baseline GQA (headDim=32) parity failed: \(smallErr)")
   }
 
+  @Test("GPU apply_logit_penalties（単一トークンおよび MTP 4 行バッチ）+ topKRows/argmaxRows が CPU と厳密一致する")
+  func testApplyLogitPenaltiesAndTopKParity() throws {
+    guard ProcessInfo.processInfo.environment["AMATSUBAME_RUN_VULKAN_TESTS"] == "1" else { return }
+    let gpu = try VulkanBackend(preference: .automatic)
+    let cpu = CPUBackend()
+
+    let vocabSize = 248_320
+    let penaltyCfg = LogitPenaltyConfig(
+      presencePenalty: 1.5,
+      frequencyPenalty: 0.35,
+      repetitionPenalty: 1.2
+    )
+    // 出現済みトークン（既存複数カウント＋MTP 追加ドラフトのみの新規トークン混在）
+    let baseCounts: [Int: Int] = [
+      7: 1,
+      42: 3,
+      1024: 2,
+      123_456: 5,
+      248_319: 1,
+    ]
+    let draftAdded = [42, 9999, 9999]  // 行 1 で 42(+1), 行 2 で 9999(+1), 行 3 で 9999(+2)
+    let pairs = TokenSampler.buildPenaltyPairs(
+      baseCounts: baseCounts,
+      rowAddedTokens: draftAdded,
+      vocabSize: vocabSize
+    )
+
+    for (numRows, rowAdded) in [(1, [UInt32]()), (4, pairs.rowAdded)] {
+      let shape = try TensorShape([numRows, vocabSize])
+      var rawLogits = [Float](repeating: -3.0, count: numRows * vocabSize)
+      for r in 0..<numRows {
+        let base = r * vocabSize
+        rawLogits[base + 7] = 5.5
+        rawLogits[base + 42] = 6.0
+        rawLogits[base + 1024] = -1.5
+        rawLogits[base + 9999] = 5.8
+        rawLogits[base + 123_456] = 6.2
+        rawLogits[base + 200_000] = 4.9
+        rawLogits[base + 248_319] = 5.1
+      }
+
+      let gLogits = try gpu.uploadFloat32(rawLogits, shape: shape)
+      let cLogits = try cpu.uploadFloat32(rawLogits, shape: shape)
+      defer {
+        gpu.release(gLogits.buffer)
+        cpu.release(cLogits.buffer)
+      }
+
+      try gpu.applyLogitPenalties(
+        logits: gLogits,
+        tokenIds: pairs.tokenIds,
+        tokenCounts: pairs.tokenCounts,
+        rowAddedTokens: rowAdded,
+        config: penaltyCfg
+      )
+      try cpu.applyLogitPenalties(
+        logits: cLogits,
+        tokenIds: pairs.tokenIds,
+        tokenCounts: pairs.tokenCounts,
+        rowAddedTokens: rowAdded,
+        config: penaltyCfg
+      )
+
+      let gAfter = try gpu.downloadFloat32(gLogits)
+      let cAfter = try cpu.downloadFloat32(cLogits)
+      let err = maxAbsError(gAfter, cAfter)
+      #expect(err < 1e-5, "applyLogitPenalties maxAbsError=\(err) (rows=\(numRows))")
+
+      // 補正後の argmaxRows / topKRows も CPU と完全一致すること
+      let gArgmax = try gpu.argmaxRows(logits: gLogits)
+      let cArgmax = try cpu.argmaxRows(logits: cLogits)
+      #expect(gArgmax == cArgmax)
+
+      let gTopK = try gpu.topKRows(logits: gLogits, k: 8, temperature: 0.7)
+      let cTopK = try cpu.topKRows(logits: cLogits, k: 8, temperature: 0.7)
+      for r in 0..<numRows {
+        #expect(gTopK[r].tokenIds == cTopK[r].tokenIds)
+        #expect(maxAbsError(gTopK[r].logits, cTopK[r].logits) < 1e-5)
+      }
+    }
+  }
+
   private func quantizeQ80BlockBytes(_ values: [Float]) -> [UInt8] {
     var out = [UInt8]()
     out.reserveCapacity((values.count / 32) * 34)

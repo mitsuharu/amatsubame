@@ -692,6 +692,9 @@ public struct Qwen4Model: Sendable {
     lastTokenOnly: Bool = false,
     greedyArgmaxOnly: Bool = false,
     topKRequest: SamplingParameters? = nil,
+    penaltyConfig: LogitPenaltyConfig? = nil,
+    penaltyTokenCounts: [Int: Int] = [:],
+    penaltyRowAddedTokens: [Int] = [],
     skipOutputHead: Bool = false,
     embeddingInjections: [VisionEmbeddingInjection] = []
   ) throws -> ForwardDetailedDeviceOutput {
@@ -1124,6 +1127,23 @@ public struct Qwen4Model: Sendable {
     defer { backend.release(logitsView.buffer) }
     try backend.linear(input: finalMix.mixedInput, weight: lmHead, output: logitsView)
 
+    if let pCfg = penaltyConfig, pCfg.isActive {
+      let pairs = TokenSampler.buildPenaltyPairs(
+        baseCounts: penaltyTokenCounts,
+        rowAddedTokens: penaltyRowAddedTokens,
+        vocabSize: config.vocabSize
+      )
+      if !pairs.tokenIds.isEmpty {
+        try backend.applyLogitPenalties(
+          logits: logitsView,
+          tokenIds: pairs.tokenIds,
+          tokenCounts: pairs.tokenCounts,
+          rowAddedTokens: pairs.rowAdded,
+          config: pCfg
+        )
+      }
+    }
+
     let logits: [Float]
     let greedyTokenIds: [Int]
     let topKResults: [TopKRowResult]
@@ -1406,17 +1426,20 @@ public struct Qwen4Model: Sendable {
     return tokenId
   }
 
-  // 確率的サンプリング（temperature > 0）向けに GPU 2 段階 Top-K + Safe-Softmax を実行し、
-  // 248,320 語彙（970 KB）の全ロジット転送と CPU 全ソート（~32 ms/tok）を完全排除する。
+  // 確率的サンプリング（temperature > 0）および反復ペナルティ付きサンプリング向けに
+  // GPU ロジット補正 + 2 段階 Top-K / argmax を実行し、全語彙転送と CPU ソートを排除する。
   public func forwardLastTokenSampled(
     inputIds: [Int],
     cache: inout Qwen4Cache?,
     parameters: SamplingParameters,
     generator: inout SeededGenerator,
+    penaltyTokenCounts: [Int: Int] = [:],
     prefillChunkSize: Int? = nil
   ) throws -> Int {
     try parameters.validate()
-    if parameters.temperature == 0 || parameters.topK == 1 {
+    let isGreedy = parameters.temperature == 0 || parameters.topK == 1
+    let penaltyCfg = parameters.logitPenaltyConfig
+    if isGreedy && (!penaltyCfg.isActive || penaltyTokenCounts.isEmpty) {
       return try forwardLastTokenGreedy(
         inputIds: inputIds, cache: &cache, prefillChunkSize: prefillChunkSize)
     }
@@ -1433,11 +1456,16 @@ public struct Qwen4Model: Sendable {
           keepHiddenOnDevice: false,
           captureStepSnapshots: false,
           lastTokenOnly: true,
-          greedyArgmaxOnly: false,
-          topKRequest: isLast ? parameters : nil,
+          greedyArgmaxOnly: isLast && isGreedy,
+          topKRequest: (isLast && !isGreedy) ? parameters : nil,
+          penaltyConfig: isLast ? penaltyCfg : nil,
+          penaltyTokenCounts: isLast ? penaltyTokenCounts : [:],
           skipOutputHead: !isLast
         )
         if isLast {
+          if isGreedy, let tokenId = detailed.greedyTokenIds.first {
+            return tokenId
+          }
           if let topK = detailed.topKResults.first {
             return try TokenSampler.sample(
               topKResult: topK, parameters: parameters, generator: &generator)
@@ -1455,9 +1483,14 @@ public struct Qwen4Model: Sendable {
       keepHiddenOnDevice: false,
       captureStepSnapshots: false,
       lastTokenOnly: true,
-      greedyArgmaxOnly: false,
-      topKRequest: parameters
+      greedyArgmaxOnly: isGreedy,
+      topKRequest: isGreedy ? nil : parameters,
+      penaltyConfig: penaltyCfg,
+      penaltyTokenCounts: penaltyTokenCounts
     )
+    if isGreedy, let tokenId = detailed.greedyTokenIds.first {
+      return tokenId
+    }
     if let topK = detailed.topKResults.first {
       return try TokenSampler.sample(
         topKResult: topK, parameters: parameters, generator: &generator)
@@ -1486,7 +1519,9 @@ public struct Qwen4Model: Sendable {
     var generated: [Int] = []
     generated.reserveCapacity(maxNewTokens)
 
-    if parameters.temperature == 0 || parameters.topK == 1 {
+    let isGreedy = parameters.temperature == 0 || parameters.topK == 1
+    let hasPenalties = parameters.logitPenaltyConfig.isActive
+    if isGreedy && !hasPenalties {
       var nextToken = try forwardLastTokenGreedy(
         inputIds: promptTokens, cache: &cache, prefillChunkSize: prefillChunkSize)
       for step in 0..<maxNewTokens {
@@ -1501,15 +1536,20 @@ public struct Qwen4Model: Sendable {
     }
 
     var generator = SeededGenerator(seed: parameters.seed)
+    var generatedCounts: [Int: Int] = [:]
     var nextToken = try forwardLastTokenSampled(
       inputIds: promptTokens,
       cache: &cache,
       parameters: parameters,
       generator: &generator,
+      penaltyTokenCounts: generatedCounts,
       prefillChunkSize: prefillChunkSize
     )
     for step in 0..<maxNewTokens {
       generated.append(nextToken)
+      if hasPenalties {
+        generatedCounts[nextToken, default: 0] += 1
+      }
       onToken?(nextToken)
       if stopTokenIds.contains(nextToken) || step + 1 == maxNewTokens {
         break
@@ -1518,7 +1558,8 @@ public struct Qwen4Model: Sendable {
         inputIds: [nextToken],
         cache: &cache,
         parameters: parameters,
-        generator: &generator
+        generator: &generator,
+        penaltyTokenCounts: generatedCounts
       )
     }
 

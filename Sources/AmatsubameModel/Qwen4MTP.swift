@@ -319,6 +319,8 @@ public struct Qwen4MTPModule: Sendable {
     skipLogits: Bool = false,
     greedyArgmax: Bool = false,
     topKRequest: SamplingParameters? = nil,
+    penaltyConfig: LogitPenaltyConfig? = nil,
+    penaltyTokenCounts: [Int: Int] = [:],
     captureFinalHyperHidden: Bool = true
   ) throws -> DeviceForwardOutput {
     let seqLen = nextTokenIds.count
@@ -510,6 +512,22 @@ public struct Qwen4MTPModule: Sendable {
     )
     defer { backend.release(logitsView.buffer) }
     try backend.linear(input: finalMix.mixedInput, weight: lmHead, output: logitsView)
+
+    if let pCfg = penaltyConfig, pCfg.isActive {
+      let pairs = TokenSampler.buildPenaltyPairs(
+        baseCounts: penaltyTokenCounts,
+        vocabSize: config.vocabSize
+      )
+      if !pairs.tokenIds.isEmpty {
+        try backend.applyLogitPenalties(
+          logits: logitsView,
+          tokenIds: pairs.tokenIds,
+          tokenCounts: pairs.tokenCounts,
+          rowAddedTokens: [],
+          config: pCfg
+        )
+      }
+    }
 
     if greedyArgmax {
       let tokenIds = try backend.argmaxRows(logits: logitsView)

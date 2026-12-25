@@ -2900,4 +2900,70 @@ struct OpenAIServerTests {
     let afterReOn = try specEngine.streamChatCompletion(request: req1) { _ in true }
     #expect(afterReOn.fullContent == baseSum1.fullContent)
   }
+
+  @Test("OpenAI Chat/Responses API・AppSettings 後方互換・Studio UI で反復ペナルティ 3 項目が透過連携する")
+  func testRepetitionPenaltiesAPIAndSettingsWiring() throws {
+    // 1. ChatCompletionRequest JSON デコード
+    let chatJSON = Data(
+      """
+      {
+        "model": "qwen4",
+        "messages": [{"role": "user", "content": "hi"}],
+        "temperature": 0.7,
+        "presence_penalty": 1.5,
+        "frequency_penalty": 0.25,
+        "repetition_penalty": 1.1
+      }
+      """.utf8
+    )
+    let chatReq = try JSONDecoder().decode(ChatCompletionRequest.self, from: chatJSON)
+    #expect(chatReq.presencePenalty == 1.5)
+    #expect(chatReq.frequencyPenalty == 0.25)
+    #expect(chatReq.repetitionPenalty == 1.1)
+
+    // 2. ResponsesRequest -> ChatCompletionRequest 透過変換
+    let respJSON = Data(
+      """
+      {
+        "model": "qwen4",
+        "input": "hello",
+        "presence_penalty": 1.25,
+        "frequency_penalty": 0.5,
+        "repetition_penalty": 1.15
+      }
+      """.utf8
+    )
+    let respReq = try JSONDecoder().decode(ResponsesRequest.self, from: respJSON)
+    let converted = ResponsesRequestConverter.convert(request: respReq)
+    #expect(converted.presencePenalty == 1.25)
+    #expect(converted.frequencyPenalty == 0.5)
+    #expect(converted.repetitionPenalty == 1.15)
+
+    // 3. 既存 config.json（ペナルティ項目未保存の旧形式）からの後方互換デコード
+    let legacySamplingJSON = Data(
+      """
+      {
+        "temperature": 0.8,
+        "top_p": 0.9,
+        "top_k": 40,
+        "min_p": 0.05,
+        "max_tokens": 2048,
+        "reasoning_effort": "high",
+        "system_prompt": "test"
+      }
+      """.utf8
+    )
+    let decodedLegacy = try JSONDecoder().decode(
+      DefaultSamplingSettings.self, from: legacySamplingJSON)
+    #expect(decodedLegacy.temperature == 0.8)
+    #expect(decodedLegacy.presencePenalty == 0.0)
+    #expect(decodedLegacy.frequencyPenalty == 0.0)
+    #expect(decodedLegacy.repetitionPenalty == 1.0)
+
+    // 4. Studio WebUI に反復ペナルティ入力欄と Qwen4 非思考推奨 presence_penalty: 1.5 が含まれること
+    #expect(WebUI.indexHTML.contains("id=\"presencePenalty\""))
+    #expect(WebUI.indexHTML.contains("id=\"frequencyPenalty\""))
+    #expect(WebUI.indexHTML.contains("id=\"repetitionPenalty\""))
+    #expect(WebUI.indexHTML.contains("presence_penalty: 1.5"))
+  }
 }

@@ -1,0 +1,69 @@
+#version 450
+
+// 出現済みトークン集合（疎ペア (tokenId, baseCount)）に対して反復ペナルティ
+// （repetition_penalty / frequency_penalty / presence_penalty）をインプレース適用する軽量カーネル。
+// 語彙全体 V = 248,320 を走査・転送せず、出現済み一意トークン数 U（通常数十〜数千）のみを処理する。
+// MTP 検証バッチ（numRows = K + 1 <= 9）にも対応するため、各行 row に対して
+// 直前ドラフトトークン rowAddedTokens[0..<row] をその場で加算し、単発デコードと厳密一致させる。
+// Workgroup 配置: local_size_x = 256, groupCountX = ceil(uniqueCount / 256), groupCountY = numRows。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer PairsBuf {
+  uvec2 pairs[]; // .x = tokenId, .y = baseCount
+};
+layout(set = 0, binding = 1) buffer LogitsBuf {
+  float logits[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint numRows;
+  uint vocabSize;
+  uint uniqueCount;
+  uint logitsOffset;
+  float presencePenalty;
+  float frequencyPenalty;
+  float repetitionPenalty;
+  uint rowAddedCount; // 最大 8（numRows - 1）
+  uvec4 rowAdded0;    // rowAdded[0..3]
+  uvec4 rowAdded1;    // rowAdded[4..7]
+} pc;
+
+uint getRowAdded(uint r) {
+  if (r < 4u) {
+    return pc.rowAdded0[r];
+  }
+  return pc.rowAdded1[r - 4u];
+}
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint row = gl_WorkGroupID.y;
+  if (idx >= pc.uniqueCount || row >= pc.numRows) {
+    return;
+  }
+
+  uvec2 pair = pairs[idx];
+  uint tok = pair.x;
+  if (tok >= pc.vocabSize) {
+    return;
+  }
+
+  uint cnt = pair.y;
+  uint checkRows = min(row, pc.rowAddedCount);
+  for (uint r = 0u; r < checkRows; ++r) {
+    if (getRowAdded(r) == tok) {
+      cnt += 1u;
+    }
+  }
+  if (cnt == 0u) {
+    return;
+  }
+
+  uint pos = pc.logitsOffset + row * pc.vocabSize + tok;
+  float z = logits[pos];
+  if (pc.repetitionPenalty != 1.0) {
+    z = (z > 0.0) ? (z / pc.repetitionPenalty) : (z * pc.repetitionPenalty);
+  }
+  z -= pc.frequencyPenalty * float(cnt) + pc.presencePenalty;
+  logits[pos] = z;
+}

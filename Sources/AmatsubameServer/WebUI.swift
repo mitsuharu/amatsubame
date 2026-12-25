@@ -1668,9 +1668,25 @@ public enum WebUI {
                     <input id="topK" type="number" value="20" min="0" max="1000" />
                   </div>
                 </div>
-                <div class="field">
-                  <label for="minP">Min-P</label>
-                  <input id="minP" type="number" value="0.0" min="0" max="1" step="0.01" />
+                <div class="field-row">
+                  <div class="field">
+                    <label for="minP">Min-P</label>
+                    <input id="minP" type="number" value="0.0" min="0" max="1" step="0.01" />
+                  </div>
+                  <div class="field">
+                    <label for="presencePenalty" title="出現済みトークンへの固定減点（Qwen4 非思考公式推奨: 1.5）">Presence Penalty</label>
+                    <input id="presencePenalty" type="number" value="0.0" min="-2" max="2" step="0.05" />
+                  </div>
+                </div>
+                <div class="field-row">
+                  <div class="field">
+                    <label for="frequencyPenalty" title="出現回数に応じた減点（OpenAI 互換: -2.0〜2.0）">Frequency Penalty</label>
+                    <input id="frequencyPenalty" type="number" value="0.0" min="-2" max="2" step="0.05" />
+                  </div>
+                  <div class="field">
+                    <label for="repetitionPenalty" title="出現済みトークンのロジット乗除補正（1.0 = 無効）">Repetition Penalty</label>
+                    <input id="repetitionPenalty" type="number" value="1.0" min="0.5" max="2" step="0.05" />
+                  </div>
                 </div>
                 <div class="param-btn-grid">
                   <button id="savePresetBtn" type="button">プリセット保存</button>
@@ -3191,6 +3207,9 @@ public enum WebUI {
           top_p: 0.95,
           top_k: 20,
           min_p: 0.0,
+          presence_penalty: 0.0,
+          frequency_penalty: 0.0,
+          repetition_penalty: 1.0,
           system_prompt: "",
         };
 
@@ -3211,6 +3230,9 @@ public enum WebUI {
               top_p: 0.80,
               top_k: 20,
               min_p: 0.0,
+              presence_penalty: 1.5,
+              frequency_penalty: 0.0,
+              repetition_penalty: 1.0,
               system_prompt: "",
             },
             keepSystemPrompt: true,
@@ -3225,6 +3247,9 @@ public enum WebUI {
               top_p: 0.95,
               top_k: 20,
               min_p: 0.0,
+              presence_penalty: 0.0,
+              frequency_penalty: 0.0,
+              repetition_penalty: 1.0,
               system_prompt: "",
             },
             keepSystemPrompt: true,
@@ -3239,6 +3264,9 @@ public enum WebUI {
               top_p: 0.95,
               top_k: 20,
               min_p: 0.0,
+              presence_penalty: 0.0,
+              frequency_penalty: 0.0,
+              repetition_penalty: 1.0,
               system_prompt: "",
             },
             keepSystemPrompt: true,
@@ -3253,12 +3281,18 @@ public enum WebUI {
           const topPVal = parseFloat(el("topP").value);
           const topKVal = parseInt(el("topK").value, 10);
           const minPVal = parseFloat(el("minP").value);
+          const presVal = parseFloat(el("presencePenalty").value);
+          const freqVal = parseFloat(el("frequencyPenalty").value);
+          const repVal = parseFloat(el("repetitionPenalty").value);
           const maxTokVal = parseInt(el("maxTokens").value, 10);
           return {
             temperature: Number.isFinite(tempVal) ? tempVal : RECOMMENDED_SAMPLING.temperature,
             top_p: Number.isFinite(topPVal) ? topPVal : RECOMMENDED_SAMPLING.top_p,
             top_k: Number.isFinite(topKVal) ? topKVal : RECOMMENDED_SAMPLING.top_k,
             min_p: Number.isFinite(minPVal) ? minPVal : RECOMMENDED_SAMPLING.min_p,
+            presence_penalty: Number.isFinite(presVal) ? presVal : RECOMMENDED_SAMPLING.presence_penalty,
+            frequency_penalty: Number.isFinite(freqVal) ? freqVal : RECOMMENDED_SAMPLING.frequency_penalty,
+            repetition_penalty: Number.isFinite(repVal) && repVal > 0 ? repVal : RECOMMENDED_SAMPLING.repetition_penalty,
             max_tokens: Number.isFinite(maxTokVal) && maxTokVal > 0 ? maxTokVal : RECOMMENDED_SAMPLING.max_tokens,
             reasoning_effort: el("reasoningEffort").value || RECOMMENDED_SAMPLING.reasoning_effort,
             system_prompt: el("systemPrompt").value || "",
@@ -3276,6 +3310,9 @@ public enum WebUI {
           el("topP").value = String(sampling.top_p ?? RECOMMENDED_SAMPLING.top_p);
           el("topK").value = String(sampling.top_k ?? RECOMMENDED_SAMPLING.top_k);
           el("minP").value = String(sampling.min_p ?? RECOMMENDED_SAMPLING.min_p);
+          el("presencePenalty").value = String(sampling.presence_penalty ?? RECOMMENDED_SAMPLING.presence_penalty);
+          el("frequencyPenalty").value = String(sampling.frequency_penalty ?? RECOMMENDED_SAMPLING.frequency_penalty);
+          el("repetitionPenalty").value = String(sampling.repetition_penalty ?? RECOMMENDED_SAMPLING.repetition_penalty);
         }
 
         function samplingMatches(a, b, checkSystemPrompt) {
@@ -3286,7 +3323,10 @@ public enum WebUI {
             Math.abs(Number(a.temperature) - Number(b.temperature)) < 1e-4 &&
             Math.abs(Number(a.top_p) - Number(b.top_p)) < 1e-4 &&
             Number(a.top_k) === Number(b.top_k) &&
-            Math.abs(Number(a.min_p) - Number(b.min_p)) < 1e-4;
+            Math.abs(Number(a.min_p) - Number(b.min_p)) < 1e-4 &&
+            Math.abs(Number(a.presence_penalty ?? 0) - Number(b.presence_penalty ?? 0)) < 1e-4 &&
+            Math.abs(Number(a.frequency_penalty ?? 0) - Number(b.frequency_penalty ?? 0)) < 1e-4 &&
+            Math.abs(Number(a.repetition_penalty ?? 1) - Number(b.repetition_penalty ?? 1)) < 1e-4;
           if (!sameCore) return false;
           return !checkSystemPrompt || String(a.system_prompt || "") === String(b.system_prompt || "");
         }
@@ -3403,7 +3443,7 @@ public enum WebUI {
           }
         }
 
-        ["systemPrompt", "reasoningEffort", "maxTokens", "temperature", "topP", "topK", "minP"].forEach((id) => {
+        ["systemPrompt", "reasoningEffort", "maxTokens", "temperature", "topP", "topK", "minP", "presencePenalty", "frequencyPenalty", "repetitionPenalty"].forEach((id) => {
           const node = el(id);
           if (node) {
             node.addEventListener("change", () => renderSamplingPresets());
@@ -4588,6 +4628,9 @@ public enum WebUI {
                 top_p: sampling.top_p,
                 top_k: sampling.top_k,
                 min_p: sampling.min_p,
+                presence_penalty: sampling.presence_penalty,
+                frequency_penalty: sampling.frequency_penalty,
+                repetition_penalty: sampling.repetition_penalty,
                 reasoning_effort: sampling.reasoning_effort,
               }),
             });
