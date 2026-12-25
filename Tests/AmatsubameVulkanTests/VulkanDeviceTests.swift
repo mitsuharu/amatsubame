@@ -257,5 +257,33 @@ struct VulkanDeviceTests {
       try gpu3.elementwiseScale(input: x, scale: 2.0, output: y)
       #expect(try gpu3.downloadFloat32(y) == [10, 12, 14, 16])
     }
+
+    // 4. 2 インスタンスが異なるシェーダーをコンパイルして同一ファイルへ保存しても
+    //    vkMergePipelineCaches により統合され、Validation Layer 下で正常に復元できること。
+    let mergeDir = cacheDir.appendingPathComponent("merge-test", isDirectory: true)
+    try FileManager.default.createDirectory(at: mergeDir, withIntermediateDirectories: true)
+    var mergedBytes = 0
+    do {
+      let devA = try VulkanBackend(enableValidation: true, pipelineCacheDirectory: mergeDir)
+      let devB = try VulkanBackend(enableValidation: true, pipelineCacheDirectory: mergeDir)
+      try devA.withScratchScope { scratch in
+        let x = try scratch.uploadFloat32([1, 2, 3, 4], shape: TensorShape([4]))
+        let y = try scratch.allocateTensor(shape: TensorShape([4]))
+        try devA.elementwiseScale(input: x, scale: 2.0, output: y)
+      }
+      try devB.withScratchScope { scratch in
+        let x = try scratch.uploadFloat32([1, 2, 3, 4], shape: TensorShape([4]))
+        let y = try scratch.allocateTensor(shape: TensorShape([4]))
+        try devB.silu(input: x, output: y)
+      }
+      let bytesA = devA.flushPipelineCacheToDisk()
+      mergedBytes = devB.flushPipelineCacheToDisk()
+      #expect(bytesA > 0)
+      #expect(mergedBytes >= bytesA)
+    }
+    do {
+      let devC = try VulkanBackend(enableValidation: true, pipelineCacheDirectory: mergeDir)
+      #expect(devC.pipelineCacheInitialBytes == mergedBytes)
+    }
   }
 }

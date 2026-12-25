@@ -44,6 +44,10 @@ public protocol CoreComputeBackend: Sendable {
   // 未送信の GPU コマンドバッチをフェンス待ちせずに非同期送信する（CPU 側処理との並列実行用）。
   func kickPendingWork() throws
 
+  // コンパイル済みパイプラインキャッシュをディスクへ永続化する（非 Vulkan バックエンドでは 0 を返す no-op）。
+  @discardableResult
+  func flushPipelineCacheToDisk() -> Int
+
   // Qwen4MoeTextRMSNorm は (1.0 + weight) および group_size 指定を使うため両パラメータを持つ。
   func rmsNorm(
     input: TensorView,
@@ -91,6 +95,9 @@ extension CoreComputeBackend {
   public func kickPendingWork() throws {
     // 既定実装は同期バックエンド（CPUBackend 等）向けの no-op。
   }
+
+  @discardableResult
+  public func flushPipelineCacheToDisk() -> Int { 0 }
 
   public func allocateTensor(
     shape: TensorShape,

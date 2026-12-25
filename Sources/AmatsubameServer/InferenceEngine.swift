@@ -817,6 +817,11 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       finishReason = "tool_calls"
     }
 
+    // 初回ターン等でコンパイルされた新規パイプラインをディスクへマージ保存し、
+    // Ctrl+C 終了時でも 2 回目以降の起動ウォームアップを高速化する（変更なし時は O(1) no-op）。
+    model.flushPipelineCachesToDisk()
+    visionEncoder?.backend.flushPipelineCacheToDisk()
+
     return GenerationSummary(
       promptTokens: promptTokens.count,
       cachedPromptTokens: reusedTokens,

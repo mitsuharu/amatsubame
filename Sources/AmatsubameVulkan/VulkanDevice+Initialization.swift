@@ -359,13 +359,50 @@ import Foundation
       return dotProps.integerDotProduct4x8BitPackedSignedAccelerated == VkBool32(VK_TRUE)
     }
 
+    // Vulkan 1.3 Subgroup Size Control により Compute Shader へ明示的な Wave32
+    // (`requiredSubgroupSize = 32`) を指定可能かを判定する（Intel Arc 等の可変 Subgroup 対策）。
+    internal static func supportsRequiredSubgroupSize32(
+      physicalDevice: VkPhysicalDevice,
+      info: VulkanPhysicalDeviceInfo
+    ) -> Bool {
+      let apiParts = info.apiVersion.split(separator: ".").compactMap { Int($0) }
+      guard apiParts.count >= 2, apiParts[0] > 1 || (apiParts[0] == 1 && apiParts[1] >= 3) else {
+        return false
+      }
+      var sgFeats = VkPhysicalDeviceSubgroupSizeControlFeatures()
+      sgFeats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES
+      var feats2 = VkPhysicalDeviceFeatures2()
+      feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2
+      withUnsafeMutablePointer(to: &sgFeats) { ptr in
+        feats2.pNext = UnsafeMutableRawPointer(ptr)
+        vkGetPhysicalDeviceFeatures2(physicalDevice, &feats2)
+      }
+      guard sgFeats.subgroupSizeControl == VkBool32(VK_TRUE) else {
+        return false
+      }
+
+      var sgProps = VkPhysicalDeviceSubgroupSizeControlProperties()
+      sgProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES
+      var props2 = VkPhysicalDeviceProperties2()
+      props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
+      withUnsafeMutablePointer(to: &sgProps) { ptr in
+        props2.pNext = UnsafeMutableRawPointer(ptr)
+        vkGetPhysicalDeviceProperties2(physicalDevice, &props2)
+      }
+      let computeMask = UInt32(VK_SHADER_STAGE_COMPUTE_BIT.rawValue)
+      return sgProps.minSubgroupSize <= 32
+        && sgProps.maxSubgroupSize >= 32
+        && (sgProps.requiredSubgroupSizeStages & computeMask) != 0
+    }
+
     internal static func createLogicalDevice(
       physicalDevice: VkPhysicalDevice,
       computeQueueFamilyIndex: UInt32,
       transferQueueFamilyIndex: UInt32?,
       enableCooperativeMatrix: Bool,
       enableIntegerDotProduct: Bool,
-      enablePushDescriptor: Bool
+      enablePushDescriptor: Bool,
+      enableSubgroupSizeControl: Bool
     ) throws -> VkDevice {
       var queuePriority: Float = 1.0
       let coopExtName = Array("VK_KHR_cooperative_matrix".utf8CString)
@@ -399,6 +436,11 @@ import Foundation
               enabledExtensions.append(pushDescPtr.baseAddress)
             }
 
+            var sgControlFeatures = VkPhysicalDeviceSubgroupSizeControlFeatures()
+            sgControlFeatures.sType =
+              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES
+            sgControlFeatures.subgroupSizeControl = VkBool32(VK_TRUE)
+
             var dotFeatures = VkPhysicalDeviceShaderIntegerDotProductFeatures()
             dotFeatures.sType =
               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES
@@ -420,27 +462,36 @@ import Foundation
 
             return queueInfos.withUnsafeBufferPointer { qBuf in
               enabledExtensions.withUnsafeBufferPointer { extBuf in
-                withUnsafeMutablePointer(to: &dotFeatures) { dotPtr in
-                  if enableIntegerDotProduct {
-                    coopFeatures.pNext = UnsafeMutableRawPointer(dotPtr)
-                  }
-                  return withUnsafeMutablePointer(to: &coopFeatures) { coopPtr in
-                    vk12Features.pNext = UnsafeMutableRawPointer(coopPtr)
-                    return withUnsafeMutablePointer(to: &vk12Features) { vk12Ptr in
-                      vk11Features.pNext = UnsafeMutableRawPointer(vk12Ptr)
-                      return withUnsafeMutablePointer(to: &vk11Features) { vk11Ptr in
-                        var deviceCreateInfo = VkDeviceCreateInfo()
-                        deviceCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
-                        deviceCreateInfo.queueCreateInfoCount = UInt32(qBuf.count)
-                        deviceCreateInfo.pQueueCreateInfos = qBuf.baseAddress
-                        deviceCreateInfo.enabledExtensionCount = UInt32(extBuf.count)
-                        deviceCreateInfo.ppEnabledExtensionNames = extBuf.baseAddress
-                        if enableCooperativeMatrix {
-                          deviceCreateInfo.pNext = UnsafeRawPointer(vk11Ptr)
-                        } else if enableIntegerDotProduct {
-                          deviceCreateInfo.pNext = UnsafeRawPointer(dotPtr)
+                withUnsafeMutablePointer(to: &sgControlFeatures) { sgPtr in
+                  withUnsafeMutablePointer(to: &dotFeatures) { dotPtr in
+                    var tailNext: UnsafeMutableRawPointer? = nil
+                    if enableSubgroupSizeControl {
+                      sgPtr.pointee.pNext = tailNext
+                      tailNext = UnsafeMutableRawPointer(sgPtr)
+                    }
+                    if enableIntegerDotProduct {
+                      dotPtr.pointee.pNext = tailNext
+                      tailNext = UnsafeMutableRawPointer(dotPtr)
+                    }
+                    coopFeatures.pNext = tailNext
+                    return withUnsafeMutablePointer(to: &coopFeatures) { coopPtr in
+                      vk12Features.pNext = UnsafeMutableRawPointer(coopPtr)
+                      return withUnsafeMutablePointer(to: &vk12Features) { vk12Ptr in
+                        vk11Features.pNext = UnsafeMutableRawPointer(vk12Ptr)
+                        return withUnsafeMutablePointer(to: &vk11Features) { vk11Ptr in
+                          var deviceCreateInfo = VkDeviceCreateInfo()
+                          deviceCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
+                          deviceCreateInfo.queueCreateInfoCount = UInt32(qBuf.count)
+                          deviceCreateInfo.pQueueCreateInfos = qBuf.baseAddress
+                          deviceCreateInfo.enabledExtensionCount = UInt32(extBuf.count)
+                          deviceCreateInfo.ppEnabledExtensionNames = extBuf.baseAddress
+                          if enableCooperativeMatrix {
+                            deviceCreateInfo.pNext = UnsafeRawPointer(vk11Ptr)
+                          } else {
+                            deviceCreateInfo.pNext = UnsafeRawPointer(tailNext)
+                          }
+                          return vkCreateDevice(physicalDevice, &deviceCreateInfo, nil, &rawDevice)
                         }
-                        return vkCreateDevice(physicalDevice, &deviceCreateInfo, nil, &rawDevice)
                       }
                     }
                   }
