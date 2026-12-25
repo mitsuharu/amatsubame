@@ -3466,7 +3466,9 @@ import Foundation
       let (pairsVk, logitsVk) = try device.lookupBuffers(pairsBuf, logits.buffer)
 
       if rowAddedTokens.count <= 8 {
-        let added = rowAddedTokens + Array(repeating: UInt32.max, count: max(0, 8 - rowAddedTokens.count))
+        let added =
+          rowAddedTokens
+          + Array(repeating: UInt32.max, count: max(0, 8 - rowAddedTokens.count))
         try pipe.dispatch2(
           pairsVk,
           logitsVk,
