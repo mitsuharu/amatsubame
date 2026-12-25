@@ -12,6 +12,7 @@ public enum WeightsError: Error, Sendable, Equatable, CustomStringConvertible {
   case unsupportedFloatConversion(tensor: String, format: QuantFormat)
   case noWeightsFound(path: String)
   case invalidGGUFFile(path: String, reason: String)
+  case missingSplitShards(requested: String, missing: [String])
   case unsupportedGGMLType(tensor: String, rawType: UInt32)
   case invalidEngramRow(rowId: Int, totalRows: Int)
   case invalidEngramTableShape(tensor: String, expectedHeadDim: Int, actualShape: [Int])
@@ -40,6 +41,9 @@ public enum WeightsError: Error, Sendable, Equatable, CustomStringConvertible {
       return "No weights found at '\(path)'."
     case .invalidGGUFFile(let path, let reason):
       return "Invalid GGUF file '\(path)': \(reason)"
+    case .missingSplitShards(let requested, let missing):
+      let joined = missing.joined(separator: ", ")
+      return "Missing split GGUF shard(s) for '\(requested)': \(joined)."
     case .unsupportedGGMLType(let tensor, let rawType):
       return "Unsupported GGML tensor type \(rawType) for '\(tensor)'."
     case .invalidEngramRow(let rowId, let totalRows):

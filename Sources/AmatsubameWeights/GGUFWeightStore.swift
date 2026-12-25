@@ -121,21 +121,27 @@ public final class GGUFWeightStore: WeightStore {
 
   private let lookupTable: [String: (source: EntrySource, meta: TensorMetadata)]
 
-  // `*-00001-of-0000N.gguf`（任意シャード番号指定含む）の単一ファイルが渡されたとき、
-  // 同一ディレクトリ内の兄弟シャード（00001..0000N）を番号順に自動解決して返す（llama.cpp 互換 UX）。
-  public static func resolveSplitShardURLs(for url: URL) -> [URL] {
+  public struct SplitShardInspection: Sendable, Equatable {
+    public let resolved: [URL]
+    public let missing: [String]
+    public let expectedTotal: Int
+  }
+
+  // `*-00001-of-0000N.gguf`（任意シャード番号指定含む）の単一ファイルから
+  // 同一ディレクトリ内の兄弟シャード（00001..0000N）の存在と欠損を検査する。
+  public static func inspectSplitShards(for url: URL) -> SplitShardInspection {
     let ext = url.pathExtension
     guard ext.lowercased() == "gguf" || ext.lowercased() == "gguf_file" else {
-      return [url]
+      return SplitShardInspection(resolved: [url], missing: [], expectedTotal: 1)
     }
     let stem = url.deletingPathExtension().lastPathComponent
     guard let ofRange = stem.range(of: "-of-", options: .backwards) else {
-      return [url]
+      return SplitShardInspection(resolved: [url], missing: [], expectedTotal: 1)
     }
     let totalStr = String(stem[ofRange.upperBound...])
     let beforeOf = stem[..<ofRange.lowerBound]
     guard let idxDash = beforeOf.lastIndex(of: "-") else {
-      return [url]
+      return SplitShardInspection(resolved: [url], missing: [], expectedTotal: 1)
     }
     let idxStr = String(beforeOf[beforeOf.index(after: idxDash)...])
     guard idxStr.count >= 4, totalStr.count >= 4,
@@ -143,7 +149,7 @@ public final class GGUFWeightStore: WeightStore {
       let shardIndex = Int(idxStr), let totalShards = Int(totalStr),
       totalShards >= 2, shardIndex >= 1, shardIndex <= totalShards
     else {
-      return [url]
+      return SplitShardInspection(resolved: [url], missing: [], expectedTotal: 1)
     }
 
     let prefix = String(beforeOf[..<idxDash])
@@ -152,6 +158,7 @@ public final class GGUFWeightStore: WeightStore {
     let fm = FileManager.default
 
     var resolved: [URL] = []
+    var missing: [String] = []
     resolved.reserveCapacity(totalShards)
     for idx in 1...totalShards {
       let padded = String(format: "%0\(width)d", idx)
@@ -159,9 +166,83 @@ public final class GGUFWeightStore: WeightStore {
       let candidateURL = dir.appendingPathComponent(candidateName)
       if fm.fileExists(atPath: candidateURL.path) {
         resolved.append(candidateURL)
+      } else {
+        missing.append(candidateName)
       }
     }
-    return resolved.isEmpty ? [url] : resolved
+    return SplitShardInspection(
+      resolved: resolved.isEmpty ? [url] : resolved,
+      missing: missing,
+      expectedTotal: totalShards
+    )
+  }
+
+  // `*-00001-of-0000N.gguf`（任意シャード番号指定含む）の単一ファイルが渡されたとき、
+  // 同一ディレクトリ内の兄弟シャード（00001..0000N）を番号順に自動解決して返す（llama.cpp 互換 UX）。
+  public static func resolveSplitShardURLs(for url: URL) -> [URL] {
+    inspectSplitShards(for: url).resolved
+  }
+
+  // 欠損シャードが存在する場合は即座に `WeightsError.missingSplitShards` を投げる厳格版。
+  public static func resolveSplitShardURLsStrict(for url: URL) throws -> [URL] {
+    let inspection = inspectSplitShards(for: url)
+    if !inspection.missing.isEmpty {
+      throw WeightsError.missingSplitShards(
+        requested: url.lastPathComponent,
+        missing: inspection.missing
+      )
+    }
+    return inspection.resolved
+  }
+
+  // モデル本体用の GGUF ファイル一覧を探索する（大文字小文字非依存・ディレクトリ内の `mmproj*` を自動除外・
+  // 分割シャード欠損時はロード前に即時エラー化）。
+  public static func discoverModelGGUFURLs(
+    at url: URL,
+    isDirectory: Bool,
+    plePath: String? = nil
+  ) throws -> [URL] {
+    var urls: [URL] = []
+    if !isDirectory {
+      let ext = url.pathExtension.lowercased()
+      if ext == "gguf" || ext == "gguf_file" {
+        urls.append(contentsOf: try resolveSplitShardURLsStrict(for: url))
+      }
+    } else if let entries = try? FileManager.default.contentsOfDirectory(
+      at: url,
+      includingPropertiesForKeys: nil
+    ) {
+      let shards = entries.filter { entry in
+        let ext = entry.pathExtension.lowercased()
+        guard ext == "gguf" || ext == "gguf_file" else { return false }
+        return !entry.lastPathComponent.lowercased().contains("mmproj")
+      }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+      // ディレクトリ内の分割シャードに欠損がある場合は重み読み込み前に即座に検出する。
+      var checkedPrefixes: Set<String> = []
+      for shard in shards {
+        let inspection = inspectSplitShards(for: shard)
+        if inspection.expectedTotal > 1 {
+          let key = shard.deletingPathExtension().lastPathComponent
+          if !checkedPrefixes.contains(key) {
+            checkedPrefixes.insert(key)
+            if !inspection.missing.isEmpty {
+              throw WeightsError.missingSplitShards(
+                requested: shard.lastPathComponent,
+                missing: inspection.missing
+              )
+            }
+          }
+        }
+      }
+      urls.append(contentsOf: shards)
+    }
+    if let plePath {
+      let pleURL = URL(fileURLWithPath: plePath)
+      if !urls.contains(where: { $0.standardizedFileURL == pleURL.standardizedFileURL }) {
+        urls.append(pleURL)
+      }
+    }
+    return urls
   }
 
   public init(urls: [URL], mapQwen4Names: Bool = true) throws {

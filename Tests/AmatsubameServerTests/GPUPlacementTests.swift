@@ -409,5 +409,35 @@ struct GPUPlacementTests {
     #expect(placement12Cap.stages.count == 1)
     #expect(placement12Cap.stages[0].residentMoELayers == p12.residentLayerRange)
     #expect(placement12Cap.stages[0].recommendedOffloadSlabs == p12.offloadSlabCount)
+
+    // 7. Vision Encoder（mmproj + スクラッチ ~1.1 GiB）用の extraHeadBytes 控除
+    let visionReserve = 1_100 * mib
+    let placementWithVision = try #require(
+      GPUPlacement(
+        devices: single16,
+        selected: ["g0"],
+        layerCount: 40,
+        memoryProfile: profile,
+        kvPrecision: .float16,
+        vramBudgetBytes: 15 * gib,
+        extraHeadBytes: visionReserve
+      ))
+    let placementWithoutVision = try #require(
+      GPUPlacement(
+        devices: single16,
+        selected: ["g0"],
+        layerCount: 40,
+        memoryProfile: profile,
+        kvPrecision: .float16,
+        vramBudgetBytes: 15 * gib
+      ))
+    #expect(placementWithVision.stages.count == 1)
+    let withoutCap =
+      placementWithoutVision.stages[0].residentMoELayers.count * 256
+      + placementWithoutVision.stages[0].recommendedOffloadSlabs
+    let withCap =
+      placementWithVision.stages[0].residentMoELayers.count * 256
+      + placementWithVision.stages[0].recommendedOffloadSlabs
+    #expect(withCap < withoutCap)
   }
 }

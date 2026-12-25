@@ -534,6 +534,12 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
         let canonical = dirURL.standardizedFileURL.path
         let name = dirURL.lastPathComponent
         let arch = Self.peekGGUFArchitecture(at: mainGGUFs[0])
+        let splitCheck = GGUFWeightStore.inspectSplitShards(for: mainGGUFs[0])
+        let hasMissingShards = !splitCheck.missing.isEmpty
+        let effectiveArch =
+          hasMissingShards
+          ? "incomplete-shards (missing \(splitCheck.missing.count)/\(splitCheck.expectedTotal))"
+          : arch
         let mmprojURL = Qwen4VisionEncoder.discoverMMProjURL(near: dirURL)
         addEntry(
           LocalModelEntry(
@@ -545,8 +551,8 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
             totalBytes: total,
             quantHint: Self.extractQuantHint(from: name)
               ?? Self.extractQuantHint(from: mainGGUFs[0].lastPathComponent),
-            architecture: arch,
-            isSupported: Self.isSupportedArchitecture(arch),
+            architecture: effectiveArch,
+            isSupported: !hasMissingShards && Self.isSupportedArchitecture(arch),
             isLoaded: canonical == currentLoadedPath,
             hasVision: mmprojURL != nil,
             mmprojPath: mmprojURL?.path
@@ -560,7 +566,9 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
           if file.lastPathComponent.lowercased().contains("mmproj") { continue }
           let canonical = file.standardizedFileURL.path
           if visitedSplitFiles.contains(canonical) { continue }
-          let shards = GGUFWeightStore.resolveSplitShardURLs(for: file)
+          let inspection = GGUFWeightStore.inspectSplitShards(for: file)
+          let shards = inspection.resolved
+          let hasMissingShards = !inspection.missing.isEmpty
           for shard in shards {
             visitedSplitFiles.insert(shard.standardizedFileURL.path)
           }
@@ -569,6 +577,10 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
           let name = primary.deletingPathExtension().lastPathComponent
           let total = shards.reduce(UInt64(0)) { acc, s in acc + Self.fileSize(at: s) }
           let arch = Self.peekGGUFArchitecture(at: primary)
+          let effectiveArch =
+            hasMissingShards
+            ? "incomplete-shards (missing \(inspection.missing.count)/\(inspection.expectedTotal))"
+            : arch
           let mmprojURL = Qwen4VisionEncoder.discoverMMProjURL(near: primary)
           addEntry(
             LocalModelEntry(
@@ -579,8 +591,8 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
               fileCount: shards.count,
               totalBytes: total,
               quantHint: Self.extractQuantHint(from: name),
-              architecture: arch,
-              isSupported: Self.isSupportedArchitecture(arch),
+              architecture: effectiveArch,
+              isSupported: !hasMissingShards && Self.isSupportedArchitecture(arch),
               isLoaded: primaryCanonical == currentLoadedPath,
               hasVision: mmprojURL != nil,
               mmprojPath: mmprojURL?.path
