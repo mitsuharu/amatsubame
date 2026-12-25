@@ -248,6 +248,21 @@ Studio 実機検証で判明した「`amatsubame bench` は `83.8 / 130.9 tok/s`
 
 ---
 
+## Phase 13: 推論コア徹底強化・機能拡充・基盤整理（進行中・PR #124〜）
+
+コードベース全体監査およびマルチベンダー実機計測（Intel Arc B580 等）で洗い出した優先度の高い 6 領域を、1 項目 = 1 PR で順次実装するフェーズです。
+
+| 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
+| **13-1** | 完了（PR #124） | **GatedDeltaNet / SparseAttention 結合射影拡大 ＋ 融合 QKV+Norm+RoPE ＋ `split_columns_vec4`** | `WeightLoader.tryLoadConcatenatedMatrices`（追加 VRAM 0 B 結合）、`SparseAttention` `[9216×2048]` 結合＋`attn_qkv_split_norm_rope`（`subgroupAdd`＋`shared` キャッシュ 1 ディスパッチ統合、-55 ディスパッチ・-22 `positions` DMA）、`GDN` `inProjBAFused` 全 `seqLen`＋`inProjQKVZFused` `seqLen <= 16` 融合、128-bit `split_columns_vec4`。2× RTX 5060 Ti で **`pp4096` `2,046–2,057 tok/s`（1,990.8 ms・2 秒切り・`llama.cpp` 比 99.4%!!）・`pp2048` `1,948–1,952 tok/s`・`pp256` `1,247.9 tok/s`・`MTP draft=3` `127.3–129.2 tok/s`（GPU `seq=4` `-6.1%`）**、1× 16 GB で **`pp256` `555.1 tok/s`（3.31×）** を達成 | `70-fused-gdn-attn-projections-and-rope.md` | **Neon** |
+| **13-2** | 未着手 | **GPU `--kv-precision q8` バグ修正＆本格 GPU `Q8_0` KV キャッシュ実装** | `Qwen4Model.makeCache` / `Qwen4MTP` で `q8` 指定時に FP32 確保される不具合を修正し、`kv_cache_append_q8_0`＋GQA/Split-K/Sparse オンザフライ展開を実装して長文 KV VRAM を `f16` 比約 47% 削減 | `71-gpu-q8-kv-cache.md` | **Neon** |
+| **13-3** | 未着手 | **反復ペナルティ（`presence_penalty` / `frequency_penalty` / `repetition_penalty`）GPU 実装＆API/Studio 連携** | GPU Top-K 直前の軽量ロジット補正カーネルで高速経路を犠牲にせず Qwen4 公式推奨（`presence_penalty = 1.5` 等）と OpenAI API 互換を実現 | `72-gpu-repetition-penalties.md` | **Neon** |
+| **13-4** | 未着手 | **Vision Encoder（27 層 ViT）の 100% GPU 完結化** | LayerNorm+Bias / Bias+GELU / 2D Vision RoPE / 非因果 FlashAttention の 4 シェーダーを導入し、PCIe 往復を 111 回 → 1 回へ削減 | `73-gpu-vision-encoder.md` | **Neon** |
+| **13-5** | 未着手 | **`VkPipelineCache` 永続化 ＋ `VkShaderModule` 即時破棄 ＋ 分割 GGUF 自動シャード解決 ＋ `bench` CoopMat 診断表示** | 初回・設定切替時のシェーダーコンパイル遅延を解消し、`*-00001-of-0000N.gguf` 単一指定や CoopMat 実有効状態の明示に対応 | — | 標準/軽量 |
+| **13-6** | 未着手 | **モノリスファイル分割・GLSL `#include` 共通化・`~Copyable` スコープ整理** | `WebUI.swift` / `VulkanBackend.swift` / `VulkanDevice.swift` / `HTTPProtocol.swift` 等の責務分割と保守性・安全性向上 | — | **Neon** / 標準 |
+
+---
+
 ## Phase X: 次期・将来開発プラン（バックログ）
 
 完了済み Phase 0〜12 と明確に分離し、中長期の拡張候補を領域別に管理するバックログです。
@@ -269,8 +284,8 @@ Studio 実機検証で判明した「`amatsubame bench` は `83.8 / 130.9 tok/s`
 
 - **【バグ修正兼メモリ半減】GPU `--kv-precision q8`（`int8Block32`）の本格 GPU 実装（推奨: Neon）**:
   - 現状 `Qwen4Model.makeCache`（および `Qwen4MTP`）で `kvDType = (kvPrecision == .float16) ? .float16 : .float32` となっており、CLI / Studio UI で `q8` を指定すると GPU 常駐 KV が逆に FP32（`f16` の 2 倍 VRAM）で確保されている。`kv_cache_append_q8_0` と GQA / Split-K / Sparse Attention シェーダー内でのオンザフライ展開を実装し、32K〜128K 長文時の KV VRAM を `f16` 比約 47% 削減する。
-- **GatedDeltaNet（30 層）・SparseAttention（10 層）の結合射影を `seqLen >= 2` へ拡大（推奨: Neon）**:
-  - `Qwen4GatedDeltaNet.forward` の結合重み（`inProjQKVZFused [12288×2048]`・`inProjBAFused [64×2048]`）が `seqLen == 1` 限定のままとなっており、`Qwen4SparseAttention.forward` でも Q+Gate/K/V（`[9216×2048]`）の 3 分割ディスパッチ＋毎層 2 回の `positions` ホスト転送が残っている。PR #116 の `HyperConnection` 統合と同様に全 `seqLen` へ適用し、2× GPU の `pp64`〜`pp256` ギャップ縮小と MTP 検証（`seq=2..4`）のさらなる高速化を図る。
+- **GatedDeltaNet（30 層）・SparseAttention（10 層）の結合射影を `seqLen >= 2` へ拡大（Phase 13-1 / PR #124 へ移行・完了）**:
+  - `attn_qkv_split_norm_rope`＋`split_columns_vec4`＋`GDN` 結合射影拡大を実装完了（2× GPU `pp4096` `2,057 tok/s` [`llama.cpp` 比 99.4%]・`MTP` GPU `seq=4` `-6.1%`）。
 - **Vision Encoder（27 層 ViT）の 100% GPU 完結化（推奨: Neon）**:
   - 現状 `Qwen4VisionEncoder.encode` は `layerNorm`・2D Vision RoPE・非因果 `multiHeadAttention`（$O(N^2 D)$ 三重ループ）・`GELU`・バイアス加算が CPU シングルスレッド実行で、線形層 111 回ごとに PCIe 往復＋同期が発生している。専用 GPU シェーダー 4 本（LayerNorm+Bias / Bias+GELU / 2D Vision RoPE / 非因果 FlashAttention）を導入し、PCIe 往復を 111 回 → 1 回・画像エンコードを数秒 → 数十 ms へ短縮する。
 - **Intel Arc（Xe2 / XMX）向け Vulkan 最適化（[docs/performance.md](performance.md) §1.3 実機プロファイル由来・推奨: Neon）**:

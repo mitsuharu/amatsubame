@@ -1,0 +1,41 @@
+#version 450
+
+// 2D テンソル [rows, firstCols + secondCols] を最終次元で 2 つの連続テンソル
+// [rows, firstCols] と [rows, secondCols] へ 128-bit vec4 転送で分割コピーする高速カーネル。
+// firstCols / secondCols / 各オフセットが 4 要素（16 バイト）境界に揃う場合に使用し、
+// 2D グリッド (col4, row) によりスレッド毎の整数除算を排除する。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer SrcBuf {
+  vec4 srcData[];
+};
+layout(set = 0, binding = 1) writeonly buffer DstABuf {
+  vec4 dstAData[];
+};
+layout(set = 0, binding = 2) writeonly buffer DstBBuf {
+  vec4 dstBData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint firstCols4;
+  uint secondCols4;
+  uint srcOffset4;
+  uint dstAOffset4;
+  uint dstBOffset4;
+} pc;
+
+void main() {
+  uint col4 = gl_GlobalInvocationID.x;
+  uint row = gl_WorkGroupID.y;
+  uint totalCols4 = pc.firstCols4 + pc.secondCols4;
+  if (row >= pc.rows || col4 >= totalCols4) {
+    return;
+  }
+  vec4 v = srcData[pc.srcOffset4 + row * totalCols4 + col4];
+  if (col4 < pc.firstCols4) {
+    dstAData[pc.dstAOffset4 + row * pc.firstCols4 + col4] = v;
+  } else {
+    dstBData[pc.dstBOffset4 + row * pc.secondCols4 + (col4 - pc.firstCols4)] = v;
+  }
+}

@@ -77,6 +77,7 @@ public struct Qwen4SparseAttention: Sendable {
   public let qProj: MatrixWeightView
   public let kProj: MatrixWeightView
   public let vProj: MatrixWeightView
+  private let qkvFused: MatrixWeightView?
   public let oProj: MatrixWeightView
   public let qNorm: TensorView
   public let kNorm: TensorView
@@ -103,27 +104,44 @@ public struct Qwen4SparseAttention: Sendable {
     self.indexerCompressRatio = config.indexerCompressRatio
 
     let prefix = customPrefix ?? "model.language_model.layers.\(layerIndex).self_attn"
-    self.qProj = try WeightLoader.loadMatrix(
-      named: "\(prefix).q_proj.weight",
-      outFeatures: numHeads * headDim * 2,
+    if let packedQKV = try WeightLoader.tryLoadConcatenatedMatrices(
+      specs: [
+        ("\(prefix).q_proj.weight", numHeads * headDim * 2),
+        ("\(prefix).k_proj.weight", numKVHeads * headDim),
+        ("\(prefix).v_proj.weight", numKVHeads * headDim),
+      ],
       inFeatures: hiddenSize,
       from: store,
       onto: backend
-    )
-    self.kProj = try WeightLoader.loadMatrix(
-      named: "\(prefix).k_proj.weight",
-      outFeatures: numKVHeads * headDim,
-      inFeatures: hiddenSize,
-      from: store,
-      onto: backend
-    )
-    self.vProj = try WeightLoader.loadMatrix(
-      named: "\(prefix).v_proj.weight",
-      outFeatures: numKVHeads * headDim,
-      inFeatures: hiddenSize,
-      from: store,
-      onto: backend
-    )
+    ) {
+      self.qkvFused = packedQKV.fused
+      self.qProj = packedQKV.slices[0]
+      self.kProj = packedQKV.slices[1]
+      self.vProj = packedQKV.slices[2]
+    } else {
+      self.qkvFused = nil
+      self.qProj = try WeightLoader.loadMatrix(
+        named: "\(prefix).q_proj.weight",
+        outFeatures: numHeads * headDim * 2,
+        inFeatures: hiddenSize,
+        from: store,
+        onto: backend
+      )
+      self.kProj = try WeightLoader.loadMatrix(
+        named: "\(prefix).k_proj.weight",
+        outFeatures: numKVHeads * headDim,
+        inFeatures: hiddenSize,
+        from: store,
+        onto: backend
+      )
+      self.vProj = try WeightLoader.loadMatrix(
+        named: "\(prefix).v_proj.weight",
+        outFeatures: numKVHeads * headDim,
+        inFeatures: hiddenSize,
+        from: store,
+        onto: backend
+      )
+    }
     self.oProj = try WeightLoader.loadMatrix(
       named: "\(prefix).o_proj.weight",
       outFeatures: hiddenSize,
@@ -185,86 +203,168 @@ public struct Qwen4SparseAttention: Sendable {
       && (groupBudget <= 1024)
       && ((indexer?.numHeads ?? 0) * (indexer?.headDim ?? 0) <= 1024)
 
-    // 1. Q+Gate, K, V 線形射影
-    let qGateView = try backend.allocateTensor(
-      shape: try TensorShape([seqLen, numHeads * headDim * 2])
-    )
-    defer { backend.release(qGateView.buffer) }
-    try backend.linear(input: hiddenStates, weight: qProj, output: qGateView)
-
-    let kRawView = try backend.allocateTensor(
-      shape: try TensorShape([seqLen, numKVHeads * headDim])
-    )
-    defer { backend.release(kRawView.buffer) }
-    try backend.linear(input: hiddenStates, weight: kProj, output: kRawView)
-
-    let vRawView = try backend.allocateTensor(
-      shape: try TensorShape([seqLen, numKVHeads * headDim])
-    )
-    defer { backend.release(vRawView.buffer) }
-    try backend.linear(input: hiddenStates, weight: vProj, output: vRawView)
-
-    // 2. q_proj 出力 [seqLen, numHeads, 2 * headDim] を GPU 上で Q と Gate へ分割（ホスト往復ゼロ）
+    // 1〜4. Q+Gate / K / V 線形射影 + Q/Gate 分離 + QK RMSNorm + Partial RoPE
+    //       結合重み qkvFused がある場合は 1 回の線形射影 + 1 回の融合前処理カーネル（計 2 ディスパッチ）へ統合する。
     let qShape = try TensorShape([seqLen, numHeads, headDim])
     let kShape = try TensorShape([seqLen, numKVHeads, headDim])
     let flatShape = try TensorShape([seqLen, numHeads * headDim])
+    let vFlatShape = try TensorShape([seqLen, numKVHeads * headDim])
 
-    let qUnnormed = try backend.allocateTensor(shape: qShape)
-    defer { backend.release(qUnnormed.buffer) }
-    let gateRawView = try backend.allocateTensor(shape: flatShape)
-    defer { backend.release(gateRawView.buffer) }
-    try backend.splitQGate(
-      qGate: qGateView,
-      headDim: headDim,
-      qOut: qUnnormed,
-      gateOut: gateRawView
-    )
-    let kUnnormed = try TensorView(buffer: kRawView.buffer, shape: kShape, dtype: .float32)
+    let qRotated: TensorView
+    let kRotated: TensorView
+    let vRawView: TensorView
+    let gateRawView: TensorView
 
-    // 3. QK RMSNorm（1.0 + weight）
-    let qNormed = try backend.allocateTensor(shape: qShape)
-    defer { backend.release(qNormed.buffer) }
-    try backend.rmsNorm(
-      input: qUnnormed,
-      weight: qNorm,
-      eps: rmsNormEps,
-      weightOffset: normWeightOffset,
-      groupSize: nil,
-      output: qNormed
-    )
+    if let fusedQKV = qkvFused {
+      let qkvCombined = try backend.allocateTensor(
+        shape: try TensorShape([seqLen, fusedQKV.outFeatures])
+      )
+      defer { backend.release(qkvCombined.buffer) }
+      try backend.linear(input: hiddenStates, weight: fusedQKV, output: qkvCombined)
 
-    let kNormed = try backend.allocateTensor(shape: kShape)
-    defer { backend.release(kNormed.buffer) }
-    try backend.rmsNorm(
-      input: kUnnormed,
-      weight: kNorm,
-      eps: rmsNormEps,
-      weightOffset: normWeightOffset,
-      groupSize: nil,
-      output: kNormed
-    )
+      let qOut = try backend.allocateTensor(shape: qShape)
+      let kOut: TensorView
+      let vOut: TensorView
+      let gOut: TensorView
+      do {
+        kOut = try backend.allocateTensor(shape: kShape)
+        do {
+          vOut = try backend.allocateTensor(shape: vFlatShape)
+          do {
+            gOut = try backend.allocateTensor(shape: flatShape)
+            do {
+              try backend.fusedAttnQKVSplitNormRoPE(
+                qkvCombined: qkvCombined,
+                qNormWeight: qNorm,
+                kNormWeight: kNorm,
+                numHeads: numHeads,
+                numKVHeads: numKVHeads,
+                headDim: headDim,
+                rotaryDim: rotaryDim,
+                posBase: pastLen,
+                ropeTheta: ropeTheta,
+                eps: rmsNormEps,
+                weightOffset: normWeightOffset,
+                qOut: qOut,
+                kOut: kOut,
+                vOut: vOut,
+                gateOut: gOut
+              )
+            } catch {
+              backend.release(gOut.buffer)
+              throw error
+            }
+          } catch {
+            backend.release(vOut.buffer)
+            throw error
+          }
+        } catch {
+          backend.release(kOut.buffer)
+          throw error
+        }
+      } catch {
+        backend.release(qOut.buffer)
+        throw error
+      }
+      qRotated = qOut
+      kRotated = kOut
+      vRawView = vOut
+      gateRawView = gOut
+    } else {
+      let qGateView = try backend.allocateTensor(
+        shape: try TensorShape([seqLen, numHeads * headDim * 2])
+      )
+      defer { backend.release(qGateView.buffer) }
+      try backend.linear(input: hiddenStates, weight: qProj, output: qGateView)
 
-    // 4. Partial RoPE（先頭 rotaryDim 次元のみ回転）
-    let positions = Array(pastLen..<(pastLen + seqLen))
-    let qRotated = try backend.allocateTensor(shape: qShape)
-    defer { backend.release(qRotated.buffer) }
-    try backend.applyPartialRoPE(
-      tensor: qNormed,
-      positions: positions,
-      rotaryDim: rotaryDim,
-      ropeTheta: ropeTheta,
-      output: qRotated
-    )
+      let kRawView = try backend.allocateTensor(shape: vFlatShape)
+      defer { backend.release(kRawView.buffer) }
+      try backend.linear(input: hiddenStates, weight: kProj, output: kRawView)
 
-    let kRotated = try backend.allocateTensor(shape: kShape)
-    defer { backend.release(kRotated.buffer) }
-    try backend.applyPartialRoPE(
-      tensor: kNormed,
-      positions: positions,
-      rotaryDim: rotaryDim,
-      ropeTheta: ropeTheta,
-      output: kRotated
-    )
+      let vAlloc = try backend.allocateTensor(shape: vFlatShape)
+      do {
+        try backend.linear(input: hiddenStates, weight: vProj, output: vAlloc)
+
+        let qUnnormed = try backend.allocateTensor(shape: qShape)
+        defer { backend.release(qUnnormed.buffer) }
+        let gAlloc = try backend.allocateTensor(shape: flatShape)
+        do {
+          try backend.splitQGate(
+            qGate: qGateView,
+            headDim: headDim,
+            qOut: qUnnormed,
+            gateOut: gAlloc
+          )
+          let kUnnormed = try TensorView(buffer: kRawView.buffer, shape: kShape, dtype: .float32)
+
+          let qNormed = try backend.allocateTensor(shape: qShape)
+          defer { backend.release(qNormed.buffer) }
+          try backend.rmsNorm(
+            input: qUnnormed,
+            weight: qNorm,
+            eps: rmsNormEps,
+            weightOffset: normWeightOffset,
+            groupSize: nil,
+            output: qNormed
+          )
+
+          let kNormed = try backend.allocateTensor(shape: kShape)
+          defer { backend.release(kNormed.buffer) }
+          try backend.rmsNorm(
+            input: kUnnormed,
+            weight: kNorm,
+            eps: rmsNormEps,
+            weightOffset: normWeightOffset,
+            groupSize: nil,
+            output: kNormed
+          )
+
+          let positions = Array(pastLen..<(pastLen + seqLen))
+          let qAlloc = try backend.allocateTensor(shape: qShape)
+          do {
+            try backend.applyPartialRoPE(
+              tensor: qNormed,
+              positions: positions,
+              rotaryDim: rotaryDim,
+              ropeTheta: ropeTheta,
+              output: qAlloc
+            )
+            let kAlloc = try backend.allocateTensor(shape: kShape)
+            do {
+              try backend.applyPartialRoPE(
+                tensor: kNormed,
+                positions: positions,
+                rotaryDim: rotaryDim,
+                ropeTheta: ropeTheta,
+                output: kAlloc
+              )
+              qRotated = qAlloc
+              kRotated = kAlloc
+              vRawView = vAlloc
+              gateRawView = gAlloc
+            } catch {
+              backend.release(kAlloc.buffer)
+              throw error
+            }
+          } catch {
+            backend.release(qAlloc.buffer)
+            throw error
+          }
+        } catch {
+          backend.release(gAlloc.buffer)
+          throw error
+        }
+      } catch {
+        backend.release(vAlloc.buffer)
+        throw error
+      }
+    }
+    defer {
+      backend.release(qRotated.buffer)
+      backend.release(kRotated.buffer)
+      backend.release(vRawView.buffer)
+      backend.release(gateRawView.buffer)
+    }
 
     let scale: Float = 1.0 / sqrtf(Float(headDim))
     let attn3DView: TensorView

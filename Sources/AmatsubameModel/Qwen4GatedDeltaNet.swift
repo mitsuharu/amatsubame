@@ -91,6 +91,18 @@ public struct Qwen4GatedDeltaNet: Sendable {
         quantFormat: fused.quantFormat,
         byteOffset: fused.byteOffset + convDim * rowBytes
       )
+    } else if let packed = try WeightLoader.tryLoadConcatenatedMatrices(
+      specs: [
+        ("\(prefix).in_proj_qkv.weight", convDim),
+        ("\(prefix).in_proj_z.weight", valueDim),
+      ],
+      inFeatures: hiddenSize,
+      from: store,
+      onto: backend
+    ) {
+      self.inProjQKVZFused = packed.fused
+      self.inProjQKV = packed.slices[0]
+      self.inProjZ = packed.slices[1]
     } else {
       self.inProjQKVZFused = nil
       self.inProjQKV = try WeightLoader.loadMatrix(
@@ -134,6 +146,18 @@ public struct Qwen4GatedDeltaNet: Sendable {
         quantFormat: fused.quantFormat,
         byteOffset: fused.byteOffset + numVHeads * rowBytes
       )
+    } else if let packedBA = try WeightLoader.tryLoadConcatenatedMatrices(
+      specs: [
+        ("\(prefix).in_proj_b.weight", numVHeads),
+        ("\(prefix).in_proj_a.weight", numVHeads),
+      ],
+      inFeatures: hiddenSize,
+      from: store,
+      onto: backend
+    ) {
+      self.inProjBAFused = packedBA.fused
+      self.inProjB = packedBA.slices[0]
+      self.inProjA = packedBA.slices[1]
     } else {
       self.inProjBAFused = nil
       self.inProjA = try WeightLoader.loadMatrix(
@@ -263,26 +287,50 @@ public struct Qwen4GatedDeltaNet: Sendable {
     let seqLen = hiddenStates.shape.dimensions[0]
 
     // 1. 入力線形射影（QKV, Z, a, b）
-    //    Decode (seqLen == 1) かつ GGUF 結合重みがある場合は 2 回の融合 linear（qkvz / ba）で一括計算する。
+    //    結合重み（qkvz [12288x2048] / ba [64x2048]）がある場合は融合 linear を使用する。
+    //    ただし qkvz の大規模 Prefill（seqLen > 16）は [seqLen, 12288] の splitLastDim コピー（12.58 MiB/層）が
+    //    CoopMat 統合利得を上回るため、seqLen <= 16（Decode / MTP 検証）に限定して融合し、
+    //    Prefill はゼロコピーの分離 CoopMat（[8192x2048] + [4096x2048]）で直接書き出す。
     let qkvView: TensorView
     let zView: TensorView
     let fusedQKVZOut: TensorView?
-    if seqLen == 1, let fusedQKVZ = inProjQKVZFused {
-      let combined = try backend.allocateTensor(shape: try TensorShape([1, convDim + valueDim]))
+    if let fusedQKVZ = inProjQKVZFused, seqLen <= 16 {
+      let combined = try backend.allocateTensor(
+        shape: try TensorShape([seqLen, convDim + valueDim]))
       try backend.linear(input: hiddenStates, weight: fusedQKVZ, output: combined)
-      fusedQKVZOut = combined
-      qkvView = try TensorView(
-        buffer: combined.buffer,
-        shape: try TensorShape([1, convDim]),
-        dtype: .float32,
-        byteOffset: combined.byteOffset
-      )
-      zView = try TensorView(
-        buffer: combined.buffer,
-        shape: try TensorShape([1, valueDim]),
-        dtype: .float32,
-        byteOffset: combined.byteOffset + convDim * 4
-      )
+      if seqLen == 1 {
+        fusedQKVZOut = combined
+        qkvView = try TensorView(
+          buffer: combined.buffer,
+          shape: try TensorShape([1, convDim]),
+          dtype: .float32,
+          byteOffset: combined.byteOffset
+        )
+        zView = try TensorView(
+          buffer: combined.buffer,
+          shape: try TensorShape([1, valueDim]),
+          dtype: .float32,
+          byteOffset: combined.byteOffset + convDim * 4
+        )
+      } else {
+        defer { backend.release(combined.buffer) }
+        fusedQKVZOut = nil
+        let qv = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
+        do {
+          let zv = try backend.allocateTensor(shape: try TensorShape([seqLen, valueDim]))
+          do {
+            try backend.splitLastDim(input: combined, firstCols: convDim, first: qv, second: zv)
+            qkvView = qv
+            zView = zv
+          } catch {
+            backend.release(zv.buffer)
+            throw error
+          }
+        } catch {
+          backend.release(qv.buffer)
+          throw error
+        }
+      }
     } else {
       fusedQKVZOut = nil
       qkvView = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
@@ -302,22 +350,42 @@ public struct Qwen4GatedDeltaNet: Sendable {
     let aView: TensorView
     let bView: TensorView
     let fusedBAOut: TensorView?
-    if seqLen == 1, let fusedBA = inProjBAFused {
-      let combined = try backend.allocateTensor(shape: try TensorShape([1, numVHeads * 2]))
+    if let fusedBA = inProjBAFused {
+      let combined = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads * 2]))
       try backend.linear(input: hiddenStates, weight: fusedBA, output: combined)
-      fusedBAOut = combined
-      bView = try TensorView(
-        buffer: combined.buffer,
-        shape: try TensorShape([1, numVHeads]),
-        dtype: .float32,
-        byteOffset: combined.byteOffset
-      )
-      aView = try TensorView(
-        buffer: combined.buffer,
-        shape: try TensorShape([1, numVHeads]),
-        dtype: .float32,
-        byteOffset: combined.byteOffset + numVHeads * 4
-      )
+      if seqLen == 1 {
+        fusedBAOut = combined
+        bView = try TensorView(
+          buffer: combined.buffer,
+          shape: try TensorShape([1, numVHeads]),
+          dtype: .float32,
+          byteOffset: combined.byteOffset
+        )
+        aView = try TensorView(
+          buffer: combined.buffer,
+          shape: try TensorShape([1, numVHeads]),
+          dtype: .float32,
+          byteOffset: combined.byteOffset + numVHeads * 4
+        )
+      } else {
+        defer { backend.release(combined.buffer) }
+        fusedBAOut = nil
+        let bv = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads]))
+        do {
+          let av = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads]))
+          do {
+            try backend.splitLastDim(input: combined, firstCols: numVHeads, first: bv, second: av)
+            bView = bv
+            aView = av
+          } catch {
+            backend.release(av.buffer)
+            throw error
+          }
+        } catch {
+          backend.release(bv.buffer)
+          throw error
+        }
+      }
     } else {
       fusedBAOut = nil
       aView = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads]))

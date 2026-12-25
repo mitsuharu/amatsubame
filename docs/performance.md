@@ -20,17 +20,17 @@
 
 #### (A1) 2× RTX 5060 Ti 16 GB — 両 GPU フルブースト統一比較（2026-12-25、`2,835–2,857 MHz` / `14,001 MHz` GDDR7）
 
-| 指標（`f16` KV） | `amatsubame` Vulkan (**PR #116 / Phase 11 完了**) | `amatsubame` Vulkan (PR #99) | `llama.cpp b13559` Vulkan (`NV_coopmat2v`) | **PR #116 / `llama.cpp` Vulkan 比** | *(参考)* `llama.cpp b13171` CUDA |
+| 指標（`f16` KV） | `amatsubame` Vulkan (**PR #124 / Phase 13-1**) | `amatsubame` Vulkan (PR #116 / `v0.1.4`) | `llama.cpp b13559` Vulkan (`NV_coopmat2v`) | **PR #124 / `llama.cpp` Vulkan 比** | *(参考)* `llama.cpp b13171` CUDA |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **Decode `tg64 @ d=64`** | **`83.84 tok/s`** (`11.93 ms/tok`) | `83.70–83.78 tok/s` | **`84.65 ± 1.05 tok/s`** *(`tg64 @ d=0`: `89.93 ± 0.57`)* | **99.0%（理論帯域上限圏・1σ 圏内）** | 94.39 *(f32)* |
-| **Decode MTP `draft=3 / 2` (`pp64`)** | **`130.94 / 119.58 tok/s`** (`26.73 / 22.91 ms/verify`, +12.2% / +8.4%) | *(PR #115)* `116.69 / 110.30 tok/s` | — *(MTP 未有効)* | **単発 `tg64` 比 1.56×（130 tok/s 突破!!）** | — |
+| **Decode `tg64 @ d=64`** | **`82.06 tok/s`** (`12.19 ms/tok`) *(実チャット `temp=0.6`: `77.4–78.9`)* | `83.84 tok/s` (`11.93 ms/tok`) | **`84.65 ± 1.05 tok/s`** *(`tg64 @ d=0`: `89.93 ± 0.57`)* | **96.9–99.0%（理論帯域上限圏）** | 94.39 *(f32)* |
+| **Decode MTP `draft=3` (`pp64`)** | **`127.34–129.16 tok/s`** (`7.74–7.85 ms/tok`, `seq=4` GPU `25.10 ms`) | `130.94 tok/s` (`26.73 ms/verify`) | — *(MTP 未有効)* | **単発 `tg64` 比 1.57×（実コード `97–103 tok/s`）** | — |
 | **長文 Decode `tg16 @ d=2048`** | **`65.9–71.8 tok/s`** *(安定・低ばらつき)* | `65.9–71.8 tok/s` | `65.25 ± 23.04 tok/s` | **101.1–110.0%（超過＋安定）** | — |
-| **長文 Decode `tg32 @ d=4096`** | **`78.09 tok/s`** (`12.80 ms/tok`) | `76.10–77.94 tok/s` | `80.40 ± 2.90 tok/s` | **97.1%（実質同等・1σ 圏内）** | — |
-| **Prefill `pp4096`** | **`1,982.9–1,990.2 tok/s`** (`2,058.1 ms`, **+12.1%**) | `1,730.8–1,775.0 tok/s` | `2,070.53 ± 369.04 tok/s` | **96.1%（実質同等・1σ 圏内!!）** | — |
-| **Prefill `pp2048`** | **`1,935.6 tok/s`** (`1,058.1 ms`, PR #99 比 **+13.3%** / PR #113 比 **+2.9%**) | `1,707.7 tok/s` | `2,313.48 ± 10.26 tok/s` | **83.7%** *(旧 73.8%)* | — |
-| **Prefill `pp256`** | **`1,232.3 tok/s`** (`207.7 ms`, +2.0%) | `1,206.8 tok/s` | `1,895.95 ± 0.99 tok/s` | **65.0%** | — |
-| **Prefill `pp64`** | **`523.4 tok/s`** (`122.3 ms`, +2.5%) | `507.2–550.3 tok/s` | `778.65 ± 32.90 tok/s` | **67.2%** | 1,215.88 *(f32)* |
-| **モデルロード時間（2× GPU 22 GiB）** | **`4.14–4.24 s`** *(旧 `54.7 s` から **13× 短縮**)* | `4.15–4.22 s` | 数秒台 *(並列 mmap→VRAM 転送)* | **同等到達** | — |
+| **長文 Decode `tg32 @ d=4096`** | **`78.09 tok/s`** (`12.80 ms/tok`) | `78.09 tok/s` | `80.40 ± 2.90 tok/s` | **97.1%（実質同等・1σ 圏内）** | — |
+| **Prefill `pp4096`** | **`2,046.1–2,057.4 tok/s`** (`1,990.8 ms`, **+3.4%・2 秒切り!!**) | `1,982.9–1,990.2 tok/s` (`2,058.1 ms`) | `2,070.53 ± 369.04 tok/s` | **99.4%（完全並走!!）** | — |
+| **Prefill `pp2048`** | **`1,948.4–1,951.8 tok/s`** (`1,049.3 ms`, **+0.8–2.3%**) | `1,935.6 tok/s` (`1,058.1 ms`) | `2,313.48 ± 10.26 tok/s` | **84.4%** *(旧 73.8%)* | — |
+| **Prefill `pp256`** | **`1,247.2–1,247.9 tok/s`** (`205.1 ms`, **+1.3%**) | `1,232.3 tok/s` (`207.7 ms`) | `1,895.95 ± 0.99 tok/s` | **65.8%** | — |
+| **Prefill `pp64`** | **`524.6 tok/s`** (`122.0 ms`, +0.2%) | `523.4 tok/s` (`122.3 ms`) | `778.65 ± 32.90 tok/s` | **67.4%** | 1,215.88 *(f32)* |
+| **モデルロード時間（2× GPU 22 GiB）** | **`4.15–4.24 s`** *(旧 `54.7 s` から **13× 短縮**)* | `4.14–4.24 s` | 数秒台 *(並列 mmap→VRAM 転送)* | **同等到達** | — |
 
 #### (A2) *(参考・条件差検証)* 2× RTX 5060 Ti 16 GB — WDDM 副 GPU `1,530 MHz` 制約下（2026-12-23）
 
@@ -246,6 +246,7 @@ NVIDIA 以外の GPU（Intel Xe2 / Battlemage）での初の実機検証とし�
 | **PR #116（Phase 11-4）** | 2026-12-25 | 514.0 tok/s (`124.5 ms`) | `256`: 1,179.7 (+1.9%) / **`2048`: 1,935.6 tok/s (`1,058.1 ms`, +2.9%)** | **MTP `draft=3`: `130.94 tok/s` (`26.73 ms/verify`, +12.2%) / `draft=2`: `119.58 tok/s` (+8.4%) / `pp256 draft=3`: `34.51 ms/verify` (-12.7%) / 1× 16 GB `draft=3`: `81.46 tok/s` (+5.3%)** | 2 waits (1+1)・-180 GDN 発火・-376 `quantize_q8_1`・-40 `moe_group_tiles`/verify | `HyperConnection` `[260×8192]` 結合＋`split_columns` 全 `seqLen` 統合（1-WG `[4×8192]` 滞留 `-3.65 ms` 解消）・`linear_q8_0_vec1_2col_vec4_r4`・`linear_q8_0` `subgroupShuffle`＋`rows=2..7` `dp4a` 回避・1 ディスパッチ多ステップ `gated_deltanet_step_snap`＋O(1) ロールバック・`kv_cache_append_vec4`・`seq=2..15` `tilesBuf` 共有 | [67-mtp-verify-batch-optimization.md](learn/67-mtp-verify-batch-optimization.md) |
 | **PR #118（Phase 12-1）** | 2026-12-25 | *(実用 `serve` `temp=0.6` TTFT)* **`16–32 ms` (キャッシュヒット) / `203 ms` (コールド)** | *(bench 回帰なし)* | **実用 `serve`（`temp=0.6, top_k=20, top_p=0.95`）: `22.44 → 77.44–78.93 tok/s`（`12.67–12.91 ms/tok`、3.52×・Greedy `77.44 tok/s` 完全同等!!） / `top_k=0`: `70.09` / `top_k=200` CPU 部分選択: `74.57 tok/s`** | **転送 `993 KB → 168 B`（1/5,912）・2 waits 維持** | 2 段階並列 GPU Top-K + Online Safe-Softmax（`topk_rows_stage1`/`stage2`・IEEE-754 順序保存 4 パス Radix Top-K・単一パック転送）・`top_k == 0` `coversFilterBounds` 自動高速経路・CPU $O(V)$ 部分選択化・`Qwen4Model.forwardLastTokenSampled`・`InferenceEngine` 統合 | [68-gpu-topk-sampling.md](learn/68-gpu-topk-sampling.md) |
 | **PR #119（Phase 12-2）** | 2026-12-25 | *(ライブ切替・再ロード不要・Prompt Cache 連携)* | *(bench MTP `d=3`: `130.69 tok/s` 回帰なし)* | **実用 `serve` コード生成 MTP `d=2/3`: Greedy `100.76–102.78 tok/s` (`9.73 ms/tok`, +52.6%・160 tok 完全一致) / `temp=0.6` `96.89–98.82 tok/s` (`10.12 ms/tok`, +26.2%・Phase 12 前比 4.40×!!)** | **疎 Leviathan 転送 `6.95 MB → 1.18 KB` / step** | `Qwen4MTPModule` GPU `topKRows` 化・`SpeculativeVerifier.verifySparse`（密分布版ビット完全一致）・`Qwen4SpeculativeSession`（マルチターン live MTP KV 引継・途中停止 O(1) 巻き戻し）・`Qwen4ChatEngine` / `serve --speculative` / Studio ライブ切替接続 | [69-server-mtp-speculative-streaming.md](learn/69-server-mtp-speculative-streaming.md) |
+| **PR #124（Phase 13-1）** | 2026-12-25 | **524.6 tok/s** (`122.0 ms`) | **`256`: 1,247.2–1,247.9 (`205.1 ms`) / `2048`: 1,948.4–1,951.8 (`1,049.3 ms`) / `4096`: 2,046.1–2,057.4 tok/s (`1,990.8 ms`, +3.4%・対 `llama.cpp` 99.4%!!)**；**1× 16 GB**: `pp256` **555.1** (3.31×) / `pp2048` **588.7** | **`tg64`: 82.06 tok/s / MTP `d=3`: 127.34–129.16 tok/s (`7.74 ms/tok`, GPU `seq=4` `26.73 → 25.10 ms` [-6.1%]) / 1× 16 GB MTP `d=3`: 81.73 tok/s** | **2 waits (1+1)・-55 Attn ディスパッチ・-22 `positions` DMA・追加 VRAM 0 B** | `WeightLoader.tryLoadConcatenatedMatrices`（追加 VRAM 0 B 結合）・`SparseAttention` `[9216×2048]` 結合＋`attn_qkv_split_norm_rope`（`subgroupAdd`＋`shared` キャッシュ 1 ディスパッチ統合）・`GDN` `inProjBAFused` 全 `seqLen`＋`inProjQKVZFused` `seqLen <= 16` 融合（A/B 実測で Prefill コピー回避）・128-bit `split_columns_vec4` | [70-fused-gdn-attn-projections-and-rope.md](learn/70-fused-gdn-attn-projections-and-rope.md) |
 
 ### 2.2 Series A: RTX 4070 12 GB 単機ハイブリッド最適化（PR #25〜#105）
 
