@@ -252,22 +252,34 @@ Studio 実機検証で判明した「`amatsubame bench` は `83.8 / 130.9 tok/s`
 
 完了済み Phase 0〜12 と明確に分離し、中長期の拡張候補を領域別に管理するバックログです。
 
-### X-1. アプリ体験・運用基盤の拡張
+### X-1. アプリ体験・API 機能・運用基盤の拡張
 
 | 項目 | 状態 | 対象・内容 | 推奨モデル |
 | --- | --- | --- | --- |
+| **反復ペナルティ（`presence_penalty` / `frequency_penalty` / `repetition_penalty`）対応** | 未着手 | `Sources/AmatsubameModel/Sampler.swift`, `Sources/AmatsubameServer/OpenAITypes.swift`, `InferenceEngine.swift`, GPU ロジット補正カーネル — Qwen4 公式推奨（非思考時 `presence_penalty = 1.5` 等）と OpenAI API 互換を実現。出現トークンの疎リストを GPU Top-K 直前で補正し、PR #118/#119 の高速経路を犠牲にせず反復ループを抑止 | **Neon** |
+| **構造化出力（`response_format`: `json_object` / `json_schema` 制約付きデコード）** | 未着手 | `Sources/AmatsubameModel/`, `Sources/AmatsubameServer/` — JSON Schema から軽量 FSM / 許可トークンビットマスクを生成し GPU Top-K 直前で適用することで、エージェントハーネス（`dsh` / Codex / Cline 等）向けに 100% 破損しない JSON / ツール引数を出力 | **Neon** |
+| **Prefill / Vision 中の即時キャンセル応答 & HTTP Keep-Alive 対応** | 未着手 | `Sources/AmatsubameServer/InferenceEngine.swift`, `HTTPProtocol.swift`, `Qwen4Model.swift` — チャンク・層境界への `CancellationToken` 伝播による長文 Prefill / 画像処理中の即時 GPU 解放と、`Connection: close` 固定から HTTP/1.1 Keep-Alive 対応による Studio モニター定期ポーリングのオーバーヘッド削減 | 標準/軽量 |
 | **非 NVIDIA GPU 向けの列挙・テレメトリ拡張** | 未着手 | `Sources/AmatsubameServer/GPUPlacement.swift`, `SystemTelemetry.swift`, `VulkanDevice.swift` — `nvidia-smi` に依存せず Vulkan 物理デバイス列挙および `VK_EXT_memory_budget` から直接 UUID / VRAM 容量・使用量を取得するフォールバック経路（Intel Arc / AMD GPU の Studio モニター・GPU 選択対応） | 標準/軽量 |
 | **分割 GGUF 単一ファイル指定の自動シャード解決 & 診断表示強化** | 未着手 | `*-00001-of-0000N.gguf` 形式の単一ファイルが CLI へ直接渡された場合に同ディレクトリの残りシャードを自動結合する改善（`llama.cpp` 互換 UX）、および `amatsubame bench` の `device` 出力へ CoopMat 実有効状態（例: `coopmat16=on/off` や検出タイル形状）を明示 | 標準/軽量 |
-| **プリビルドバイナリによる `stable` チャネル自己更新** | 未着手 | GitHub Releases の `.tar.gz` / `.zip` + SHA-256 を `amatsubame update --channel stable` で直接差し替え、Swift 未導入環境でもワンクリック更新可能にする（現状はソースビルド方式まで実装済み） | 標準/軽量 |
+| **プリビルドバイナリによる `stable` チャネル自己更新** | 未着手 | GitHub Releases の `.tar.gz` / `.zip` + SHA-256 を `amatsubame update --channel stable`（および `--prebuilt`）で直接差し替え、Swift 未導入環境でもワンクリック更新可能にする（現状はソースビルド方式まで実装済み） | 標準/軽量 |
 | **システムトレイ常駐＋クイック呼び出し** | 未着手 | ウィンドウを閉じても裏で API サーバーを維持し、トレイアイコンから再表示・アンロード・終了を操作 | **Neon** |
 | **軽量ローカル RAG（ローカルフォルダ参照）** | 未着手 | 指定フォルダの Markdown / ドキュメントをローカル全文検索し、引用付きで回答 | **Neon** |
 
-### X-2. さらなる推論高速化アイデア（将来検討）
+### X-2. さらなる推論高速化・メモリ最適化（将来検討）
 
+- **【バグ修正兼メモリ半減】GPU `--kv-precision q8`（`int8Block32`）の本格 GPU 実装（推奨: Neon）**:
+  - 現状 `Qwen4Model.makeCache`（および `Qwen4MTP`）で `kvDType = (kvPrecision == .float16) ? .float16 : .float32` となっており、CLI / Studio UI で `q8` を指定すると GPU 常駐 KV が逆に FP32（`f16` の 2 倍 VRAM）で確保されている。`kv_cache_append_q8_0` と GQA / Split-K / Sparse Attention シェーダー内でのオンザフライ展開を実装し、32K〜128K 長文時の KV VRAM を `f16` 比約 47% 削減する。
+- **GatedDeltaNet（30 層）・SparseAttention（10 層）の結合射影を `seqLen >= 2` へ拡大（推奨: Neon）**:
+  - `Qwen4GatedDeltaNet.forward` の結合重み（`inProjQKVZFused [12288×2048]`・`inProjBAFused [64×2048]`）が `seqLen == 1` 限定のままとなっており、`Qwen4SparseAttention.forward` でも Q+Gate/K/V（`[9216×2048]`）の 3 分割ディスパッチ＋毎層 2 回の `positions` ホスト転送が残っている。PR #116 の `HyperConnection` 統合と同様に全 `seqLen` へ適用し、2× GPU の `pp64`〜`pp256` ギャップ縮小と MTP 検証（`seq=2..4`）のさらなる高速化を図る。
+- **Vision Encoder（27 層 ViT）の 100% GPU 完結化（推奨: Neon）**:
+  - 現状 `Qwen4VisionEncoder.encode` は `layerNorm`・2D Vision RoPE・非因果 `multiHeadAttention`（$O(N^2 D)$ 三重ループ）・`GELU`・バイアス加算が CPU シングルスレッド実行で、線形層 111 回ごとに PCIe 往復＋同期が発生している。専用 GPU シェーダー 4 本（LayerNorm+Bias / Bias+GELU / 2D Vision RoPE / 非因果 FlashAttention）を導入し、PCIe 往復を 111 回 → 1 回・画像エンコードを数秒 → 数十 ms へ短縮する。
 - **Intel Arc（Xe2 / XMX）向け Vulkan 最適化（[docs/performance.md](performance.md) §1.3 実機プロファイル由来・推奨: Neon）**:
   - **CoopMat `8×16×16` タイル対応**: 現状の `supportsCooperativeMatrix16x16x16F16F32` は `16×16×16` 固定のため Intel Xe2（XMX ネイティブ `8×16×16`）で CoopMat が 0 回となり、`pp256` GPU 時間の 52%（`300.5 ms`）を `linear_q8_0_dp4a` が占めている。Specialization Constant 等で `M=8` / `M=16` 双方へ対応し、Prefill 行列積（`Q8_0` / `BF16` / MoE K-Quant）を XMX 化する。
   - **Decode `gqa_attention` のレジスタ削減 / SIMD16 最適化**: Intel Arc B580 で Decode GPU 時間 `20.9 ms` の 22%（`4.63 ms / tok`、10 層）を `gqa_attention` が占めており、SIMD32 時の GRF 半減によるスピルを解消することで Decode `31.3 → 36+ tok/s` 圏を狙う。
-- **`VkPipelineCache` ディスク永続化による初回起動・モード切替遅延の削減（推奨: 標準/軽量）**: 現状の `VulkanPipelineCache` はメモリ内キャッシュのみで、Intel 環境等で未コンパイルの KV 精度・MTP 経路を通る初回実行が 15〜25% 低下する。`vkCreatePipelineCache` / `vkGetPipelineCacheData` を `~/.amatsubame/` へ永続化し、プロセス再起動後の初回レイテンシを短縮する。
+- **`VkPipelineCache` ディスク永続化 ＋ `VkShaderModule` 即時破棄（推奨: 標準/軽量）**:
+  - 現状 `VulkanPipeline.swift` は `pipelineCache: nil` のまま推論ホットパス上で遅延コンパイルし、`VkShaderModule` も保持し続けている。`vkCreatePipelineCache` / `vkGetPipelineCacheData` を `~/.amatsubame/` へ永続化し、初回起動・KV 精度切替・512/2048 境界・MTP 初回の 15〜25% 低下および引っかかりを解消する。
+- **長文入力向け BPE トークナイザ $O(N \log N)$・ゼロアロケーション化（推奨: 標準/軽量）**:
+  - `ByteLevelBPE.encodeChunkBytes` の反復マージごとの `Array(bytes[start..<end])` ヒープ確保と線形探索（$O(N^2)$）を連結インデックス＋優先度付きキュー（またはスライスハッシュキー）へ置き換え、長大な minified JSON / Base64 / ログ入力時の CPU 詰まりを防ぐ。
 - **MTP `draft=2`（`seq=3` 検証バッチ）の微小丸め分岐調査（推奨: Neon）**: Intel Arc B580 実測で非投機 `64/64` と `MTP draft=3` が完全一致する一方、`draft=2` のみ 15 トークン目で分岐（受諾率 `90.2% → 74.0%`）した要因（`seq=3` vs `seq=4` の演算経路・丸め差）を確認する。
 - **NVIDIA 専用 `VK_NV_cooperative_matrix2` テンソルレイアウト本格対応 / 実行時特化**: 汎用 `VK_KHR_cooperative_matrix` で `pp4096` 96.1% まで到達済みだが、`pp64`〜`pp2048` の残り差を詰める場合の NVIDIA 固有高速経路候補（クロスベンダー保守性とのトレードオフを要検討）。
 - **AMD GPU（RDNA Wave64 等）向け Vulkan Subgroup 最適化・実機検証**: X-1 の非 NVIDIA GPU 列挙と合わせ、AMD RDNA（`subgroupSize == 64`）環境での Subgroup 還元・Split-K FlashDecoding・CoopMat 経路のチューニングとベンチマーク検証。
@@ -288,3 +300,12 @@ Studio 実機検証で判明した「`amatsubame bench` は `83.8 / 130.9 tok/s`
    - **Ubuntu `.deb` パッケージ / APT リポジトリ（PPA）配布**: `dpkg` / `apt install amatsubame` でシステム標準のパッケージ管理・依存解決・デスクトップランチャー登録・更新を完結できるようにする。
    - **Windows 公式ストア / `winget` 配布（将来希望）**: まず `winget` 公式マニフェスト登録（`winget install amatsubame`）を検討し、コード署名・MSIX パッケージング体制が整った段階で **Microsoft Store** 公開も視野に入れる。
    - **macOS 公式ストア / Homebrew Cask 配布（将来希望）**: `MetalBackend` と `.app` バンドル・公証済み `.dmg` が整った段階で Homebrew Cask 配布を行い、将来的に **Mac App Store** 公開（サンドボックス制約下での `NSOpenPanel` / Security-Scoped Bookmarks 設計を含む）も検討する。
+
+### X-4. リファクタリング・保守性・安全性改善
+
+| 項目 | 状態 | 対象・内容 | 推奨モデル |
+| --- | --- | --- | --- |
+| **肥大化したモノリスファイルの責務分割** | 未着手 | `WebUI.swift`（5,730 行・HTML/CSS/JS リソース分離）、`VulkanBackend.swift`（3,539 行）・`VulkanDevice.swift`（2,488 行・Linear/Attention/Qwen4Ops/Pool へ分割）、`HTTPProtocol.swift`（2,044 行・TCP/Chat/Responses/Admin ルート分離）、`Qwen4Model.swift`（2,035 行）・`Qwen4SparseMoE.swift`（1,902 行）を段階的に分割 | 標準/軽量（設計は **Neon**） |
+| **`DeviceBuffer` の手動 `defer release` を Swift 6 `~Copyable` / Scoped Arena 化** | 未着手 | モデル層全体で数百箇所ある手動 `defer { backend.release(...) }` と `keepHidden` フラグを `~Copyable` 所有型（`OwnedTensor`）または `withScratchScope` へ移行し、例外経路の VRAM リーク・二重解放をコンパイル時に防止 | **Neon** |
+| **GLSL シェーダー（133 本）の `#include` 共通化と Spec Constant 整理** | 未着手 | `Shaders/glsl/common/*.glsl` へ K-Quant ブロック展開・Subgroup 還元・IEEE-754 Radix ヘルパを集約し、重複コード削減と教材としての見通しを向上（Intel Xe2 `8×16×16` CoopMat 対応の土台にもなる） | **Neon** |
+| **`ComputeBackend` プロトコル（1,488 行）の 2 層分離と `@unchecked Sendable`（46 箇所）整理** | 未着手 | 最小基本演算プロトコルと Qwen4 固有融合演算プロトコル（`Qwen4AcceleratedBackend` 等）を分離して将来の `MetalBackend`・第 2 モデル立ち上げコストを低減。サーバー層の `NSLock` + `@unchecked Sendable` の一部を Swift 6 `Mutex` / `actor` へ移行 | **Neon** |
