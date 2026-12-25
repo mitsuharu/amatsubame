@@ -235,7 +235,7 @@ public struct Qwen4MTPModule: Sendable {
       if let backend, backend.capabilities.vramBytes > 0 {
         AttentionDeviceKVBox(
           backend: backend,
-          storageDType: (kvPrecision == .float16) ? .float16 : .float32
+          storageDType: kvPrecision.deviceStorageDType(headDim: config.headDim)
         )
       } else {
         nil

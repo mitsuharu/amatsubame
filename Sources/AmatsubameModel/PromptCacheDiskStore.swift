@@ -357,7 +357,13 @@ public final class PromptCacheDiskStore: @unchecked Sendable {
       appendU32(UInt32(kv.seqLen))
       appendU32(UInt32(kv.numKVHeads))
       appendU32(UInt32(kv.headDim))
-      appendU32(kv.storageDType == .float16 ? 1 : 0)
+      let dtypeCode: UInt32
+      switch kv.storageDType {
+      case .float16: dtypeCode = 1
+      case .int8: dtypeCode = 2
+      default: dtypeCode = 0
+      }
+      appendU32(dtypeCode)
       appendU32(UInt32(kv.kRawBytes.count))
       buf.append(kv.kRawBytes)
       appendU32(UInt32(kv.vRawBytes.count))
@@ -483,11 +489,17 @@ public final class PromptCacheDiskStore: @unchecked Sendable {
         let idxLen = readU32(),
         let idxRaw = readBytes(Int(idxLen))
       else { return nil }
+      let storageDType: DType
+      switch dtypeCode {
+      case 1: storageDType = .float16
+      case 2: storageDType = .int8
+      default: storageDType = .float32
+      }
       kvLayers[Int(layerIdx)] = LayerKVSnapshot(
         seqLen: Int(seqLen),
         numKVHeads: Int(numKVHeads),
         headDim: Int(headDim),
-        storageDType: dtypeCode == 1 ? .float16 : .float32,
+        storageDType: storageDType,
         kRawBytes: kRaw,
         vRawBytes: vRaw,
         indexerSeqLen: Int(idxSeq),

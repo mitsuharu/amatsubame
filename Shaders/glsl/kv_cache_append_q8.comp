@@ -1,0 +1,117 @@
+#version 450
+
+// FP32 K / V テンソル [seqLen, numKVHeads, headDim] を 32 要素対称 Int8 ブロック形式（Q8_0）へ
+// オンライン量子化しながら GPU 常駐 KV キャッシュへ追記するカーネル。
+// 1 ヘッド行（headDim % 32 == 0）のバイナリレイアウト（最低 4B アライン、headDim == 256 で 16B 完全アライン）:
+//   [ int8 quants (headDim B = headDim/4 uint32) | float16 scales (ceil(numBlocks/2) uint32) ]
+// Qwen4（headDim == 256, numBlocks == 8）では 256 + 16 = 272 B = 17 uvec4（FP16 512 B 比 -46.875%）。
+// Workgroup 配置:
+//   local_size_x = 64（2 ブロック = 64 要素を担当し、2 個の float16 スケールを 1 uint32 へ競合ゼロ書込）
+//   groupCountX = (numBlocks + 1) / 2
+//   groupCountY = seqLen * numKVHeads
+//   groupCountZ = copyBoth ? 2 : 1（0 = K, 1 = V）
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer KSrcBuf {
+  float kSrc[];
+};
+layout(set = 0, binding = 1) readonly buffer VSrcBuf {
+  float vSrc[];
+};
+layout(set = 0, binding = 2) writeonly buffer KDstBuf {
+  uint kDst[];
+};
+layout(set = 0, binding = 3) writeonly buffer VDstBuf {
+  uint vDst[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint numHeadRows;    // seqLen * numKVHeads
+  uint headDim;        // 32 の倍数
+  uint dstHeadRowBase; // 追記先ヘッド行オフセット（dstElementOffset / headDim）
+  uint copyBoth;       // 1 = K/V 両方, 0 = K のみ
+  uint srcKOffset;     // float 要素オフセット
+  uint srcVOffset;     // float 要素オフセット
+} pc;
+
+shared float sMax[64];
+shared uint sByte[64];
+
+void main() {
+  uint pairIdx = gl_WorkGroupID.x;
+  uint headRow = gl_WorkGroupID.y;
+  uint isV = gl_WorkGroupID.z;
+  if (headRow >= pc.numHeadRows || (isV != 0u && pc.copyBoth == 0u)) {
+    return;
+  }
+
+  uint numBlocks = pc.headDim >> 5u;
+  uint scaleWords = (numBlocks + 1u) >> 1u;
+  if (pairIdx >= scaleWords) {
+    return;
+  }
+
+  uint tid = gl_LocalInvocationID.x;
+  uint localBlk = tid >> 5u; // 0 or 1
+  uint lane = tid & 31u;
+  uint blkIdx = (pairIdx << 1u) + localBlk;
+  uint elemInHead = (blkIdx << 5u) + lane;
+  bool valid = elemInHead < pc.headDim;
+
+  float x = 0.0;
+  if (valid) {
+    uint srcIdx = headRow * pc.headDim + elemInHead;
+    x = (isV == 0u) ? kSrc[pc.srcKOffset + srcIdx] : vSrc[pc.srcVOffset + srcIdx];
+  }
+
+  sMax[tid] = abs(x);
+  barrier();
+
+  // 2 つの 32 要素ブロックそれぞれで独立に最大絶対値を算出（任意 SubgroupSize 環境でポータブル動作）
+  uint blkBase = localBlk << 5u;
+  for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+    if (lane < stride) {
+      sMax[blkBase + lane] = max(sMax[blkBase + lane], sMax[blkBase + lane + stride]);
+    }
+    barrier();
+  }
+
+  float rawScale = clamp(sMax[blkBase] / 127.0, 0.0, 65504.0);
+  // 格納する FP16 スケール丸め後の値で除算することで、オンザフライ展開時の再構成誤差を最小化する。
+  float qScale = unpackHalf2x16(packHalf2x16(vec2(rawScale, 0.0))).x;
+  float invScale = (qScale > 0.0) ? (1.0 / qScale) : 0.0;
+  int qi = valid ? clamp(int(roundEven(x * invScale)), -127, 127) : 0;
+  sByte[tid] = uint(qi) & 0xFFu;
+  barrier();
+
+  uint qWords = pc.headDim >> 2u;
+  uint rowU32 = qWords + scaleWords;
+  uint dstRowBase = (pc.dstHeadRowBase + headRow) * rowU32;
+
+  if (tid < 16u) {
+    uint qWordIdx = (pairIdx << 4u) + tid;
+    if (qWordIdx < qWords) {
+      uint b0 = sByte[(tid << 2u) + 0u];
+      uint b1 = sByte[(tid << 2u) + 1u];
+      uint b2 = sByte[(tid << 2u) + 2u];
+      uint b3 = sByte[(tid << 2u) + 3u];
+      uint packed = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+      if (isV == 0u) {
+        kDst[dstRowBase + qWordIdx] = packed;
+      } else {
+        vDst[dstRowBase + qWordIdx] = packed;
+      }
+    }
+  }
+
+  if (tid == 0u) {
+    float s0 = clamp(sMax[0] / 127.0, 0.0, 65504.0);
+    float s1 = ((pairIdx << 1u) + 1u < numBlocks) ? clamp(sMax[32] / 127.0, 0.0, 65504.0) : 0.0;
+    uint packedScales = packHalf2x16(vec2(s0, s1));
+    if (isV == 0u) {
+      kDst[dstRowBase + qWords + pairIdx] = packedScales;
+    } else {
+      vDst[dstRowBase + qWords + pairIdx] = packedScales;
+    }
+  }
+}

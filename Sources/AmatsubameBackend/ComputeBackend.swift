@@ -541,6 +541,39 @@ extension ComputeBackend {
           try download(from: src.buffer, offset: src.byteOffset, into: $0)
         }
         try raw.withUnsafeBytes { try upload($0, to: dst, offset: dstElementOffset * 2) }
+      case (.float32, .int8):
+        let headDim = src.shape.dimensions[src.shape.rank - 1]
+        guard headDim > 0, headDim.isMultiple(of: 32), dstElementOffset.isMultiple(of: headDim)
+        else {
+          throw BackendError.shapeMismatch(
+            operation: "copyTensorSlice.q8",
+            expected: "headDim % 32 == 0 and dstElementOffset % headDim == 0",
+            actual: "headDim=\(headDim), dstElementOffset=\(dstElementOffset)"
+          )
+        }
+        let vals = try downloadFloat32(src)
+        let packed = Q8KVBlockLayout.quantizeHeadRows(vals, headDim: headDim)
+        let rowBytes = Q8KVBlockLayout.headRowBytes(headDim: headDim)
+        let dstByteOffset = (dstElementOffset / headDim) * rowBytes
+        try packed.withUnsafeBytes { try upload($0, to: dst, offset: dstByteOffset) }
+      case (.int8, .int8):
+        let headDim = src.shape.dimensions[src.shape.rank - 1]
+        guard headDim > 0, headDim.isMultiple(of: 32), dstElementOffset.isMultiple(of: headDim)
+        else {
+          throw BackendError.shapeMismatch(
+            operation: "copyTensorSlice.q8",
+            expected: "headDim % 32 == 0 and dstElementOffset % headDim == 0",
+            actual: "headDim=\(headDim), dstElementOffset=\(dstElementOffset)"
+          )
+        }
+        let headRows = src.shape.elementCount / headDim
+        let rowBytes = Q8KVBlockLayout.headRowBytes(headDim: headDim)
+        var raw = [UInt8](repeating: 0, count: headRows * rowBytes)
+        try raw.withUnsafeMutableBytes {
+          try download(from: src.buffer, offset: src.byteOffset, into: $0)
+        }
+        let dstByteOffset = (dstElementOffset / headDim) * rowBytes
+        try raw.withUnsafeBytes { try upload($0, to: dst, offset: dstByteOffset) }
       default:
         throw BackendError.unsupportedDType(operation: "copyTensorSlice", dtype: dstDType)
       }
@@ -1070,6 +1103,16 @@ extension ComputeBackend {
           try download(from: view.buffer, offset: view.byteOffset, into: $0)
         }
         return bits.map { Float16Bits(bitPattern: $0).floatValue }
+      case .int8:
+        let headRows = view.shape.elementCount / headDim
+        let rowBytes = Q8KVBlockLayout.headRowBytes(headDim: headDim)
+        var raw = [UInt8](repeating: 0, count: headRows * rowBytes)
+        try raw.withUnsafeMutableBytes {
+          try download(from: view.buffer, offset: view.byteOffset, into: $0)
+        }
+        return raw.withUnsafeBytes {
+          Q8KVBlockLayout.dequantizeHeadRows($0, headRows: headRows, headDim: headDim)
+        }
       default:
         throw BackendError.unsupportedDType(operation: "causalGQAAttention", dtype: view.dtype)
       }

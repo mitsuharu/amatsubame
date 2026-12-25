@@ -1610,10 +1610,13 @@ import Foundation
     ) throws {
       try requireFloat32(q, operation: "causalGQAAttention.q")
       try requireFloat32(output, operation: "causalGQAAttention.output")
-      guard k.dtype == v.dtype, k.dtype == .float32 || k.dtype == .float16 else {
+      guard k.dtype == v.dtype, k.dtype == .float32 || k.dtype == .float16 || k.dtype == .int8
+      else {
         throw BackendError.unsupportedDType(operation: "causalGQAAttention.kv", dtype: k.dtype)
       }
       let kvIsF16 = (k.dtype == .float16)
+      let kvIsQ8 = (k.dtype == .int8)
+      let kvMode: UInt32 = kvIsQ8 ? 2 : (kvIsF16 ? 1 : 0)
       let seqLen = q.shape.dimensions[0]
       let numQHeads = q.shape.dimensions[1]
       let headDim = q.shape.dimensions[2]
@@ -1632,9 +1635,17 @@ import Foundation
               "causalGQAAttention FP16 KV requires even headDim and 4-byte aligned offsets (headDim=\(headDim), kOff=\(k.byteOffset), vOff=\(v.byteOffset))."
           )
         }
+      } else if kvIsQ8 {
+        guard headDim % 32 == 0, k.byteOffset % 4 == 0, v.byteOffset % 4 == 0 else {
+          throw VulkanError.invalidDispatch(
+            reason:
+              "causalGQAAttention Q8_0 KV requires headDim % 32 == 0 and 4-byte aligned offsets (headDim=\(headDim), kOff=\(k.byteOffset), vOff=\(v.byteOffset))."
+          )
+        }
       }
 
-      let kvElemBytes = kvIsF16 ? 2 : 4
+      // FP32 は float 単位(/4)、FP16 は f16 単位(/2)、Q8_0 は uint32 単位(/4) オフセット。
+      let kvOffsetDivisor = kvIsF16 ? 2 : 4
       // 長コンテキスト Decode（seqLen == 1, validKeyCount >= 512）では 1 Q ヘッド=1 WG だと
       // 全 SM を使い切れないため、KV 軸を最大 32 分割する 2 段階 Split-K FlashDecoding を使用する。
       // subgroupSize == 32（NVIDIA / AMD RDNA Wave32）限定で有効化し、非 Wave32 環境（Lavapipe 等）は
@@ -1646,7 +1657,7 @@ import Foundation
         k.byteOffset.isMultiple(of: 4), v.byteOffset.isMultiple(of: 4)
       {
         let useGQA8SplitK =
-          kvIsF16
+          (kvIsF16 || kvIsQ8)
           && headDim == 256
           && numKVHeads > 0
           && numQHeads == numKVHeads * 8
@@ -1684,8 +1695,15 @@ import Foundation
           let outOffset: UInt32
           let numSplits: UInt32
         }
+        let stage1PipeName: String
+        if useGQA8SplitK {
+          stage1PipeName =
+            kvIsQ8 ? "gqa_attention_splitk_gqa8_stage1_q8" : "gqa_attention_splitk_gqa8_stage1"
+        } else {
+          stage1PipeName = "gqa_attention_splitk_stage1"
+        }
         let stage1Pipe = try pipelines.pipeline(
-          named: useGQA8SplitK ? "gqa_attention_splitk_gqa8_stage1" : "gqa_attention_splitk_stage1",
+          named: stage1PipeName,
           bindingCount: 5,
           pushConstantSize: MemoryLayout<SplitKStage1PC>.size
         )
@@ -1706,10 +1724,10 @@ import Foundation
             numKVHeads: UInt32(numKVHeads),
             headDim: UInt32(headDim),
             qOffset: UInt32(q.byteOffset / 4),
-            kOffset: UInt32(k.byteOffset / kvElemBytes),
-            vOffset: UInt32(v.byteOffset / kvElemBytes),
+            kOffset: UInt32(k.byteOffset / kvOffsetDivisor),
+            vOffset: UInt32(v.byteOffset / kvOffsetDivisor),
             scale: scale,
-            kvIsF16: kvIsF16 ? 1 : 0,
+            kvIsF16: kvMode,
             numSplits: UInt32(numSplits)
           ),
           groupCountX: UInt32(useGQA8SplitK ? numKVHeads : numQHeads),
@@ -1748,11 +1766,11 @@ import Foundation
         let scale: Float
         let kvIsF16: UInt32
       }
-      // Prefill（seqLen >= 4）かつ FP16 KV・headDim == 256・GQA 比率 8（Qwen4: 16 Q / 2 KV）・Wave32 では、
+      // Prefill（seqLen >= 4）かつ FP16/Q8_0 KV・headDim == 256・GQA 比率 8（Qwen4: 16 Q / 2 KV）・Wave32 では、
       // 同一 kvHead を共有する 8 個の Q ヘッドを 1 Workgroup（8 ワープ）へ集約し、
       // TILE_KV=16 単位で K / V を uvec4 (128-bit) 共有メモリへ協調ロードしてグローバル読込を 1/8 へ削減する。
       let useGQA8 =
-        kvIsF16
+        (kvIsF16 || kvIsQ8)
         && seqLen >= 4
         && device.capabilities.subgroupSize == 32
         && headDim == 256
@@ -1763,8 +1781,14 @@ import Foundation
         && v.byteOffset.isMultiple(of: 16)
         && output.byteOffset.isMultiple(of: 16)
 
+      let densePipeName: String
+      if useGQA8 {
+        densePipeName = kvIsQ8 ? "gqa_attention_gqa8_q8" : "gqa_attention_gqa8"
+      } else {
+        densePipeName = "gqa_attention"
+      }
       let pipe = try pipelines.pipeline(
-        named: useGQA8 ? "gqa_attention_gqa8" : "gqa_attention",
+        named: densePipeName,
         bindingCount: 4,
         pushConstantSize: MemoryLayout<GQAAttnPC>.size
       )
@@ -1776,11 +1800,11 @@ import Foundation
         numKVHeads: UInt32(numKVHeads),
         headDim: UInt32(headDim),
         qOffset: UInt32(q.byteOffset / 4),
-        kOffset: UInt32(k.byteOffset / kvElemBytes),
-        vOffset: UInt32(v.byteOffset / kvElemBytes),
+        kOffset: UInt32(k.byteOffset / kvOffsetDivisor),
+        vOffset: UInt32(v.byteOffset / kvOffsetDivisor),
         outOffset: UInt32(output.byteOffset / 4),
         scale: scale,
-        kvIsF16: kvIsF16 ? 1 : 0
+        kvIsF16: kvMode
       )
       try pipe.dispatch4(
         qVk, kVk, vVk, oVk,
@@ -1848,11 +1872,14 @@ import Foundation
       try requireFloat32(indexerQ, operation: "sparseCausalGQAAttention.indexerQ")
       try requireFloat32(indexerGroupK, operation: "sparseCausalGQAAttention.indexerGroupK")
       try requireFloat32(output, operation: "sparseCausalGQAAttention.output")
-      guard k.dtype == v.dtype, k.dtype == .float32 || k.dtype == .float16 else {
+      guard k.dtype == v.dtype, k.dtype == .float32 || k.dtype == .float16 || k.dtype == .int8
+      else {
         throw BackendError.unsupportedDType(
           operation: "sparseCausalGQAAttention.kv", dtype: k.dtype)
       }
       let kvIsF16 = (k.dtype == .float16)
+      let kvIsQ8 = (k.dtype == .int8)
+      let kvMode: UInt32 = kvIsQ8 ? 2 : (kvIsF16 ? 1 : 0)
       let seqLen = q.shape.dimensions[0]
       let numQHeads = q.shape.dimensions[1]
       let headDim = q.shape.dimensions[2]
@@ -1879,6 +1906,13 @@ import Foundation
         guard headDim % 2 == 0, k.byteOffset % 4 == 0, v.byteOffset % 4 == 0 else {
           throw VulkanError.invalidDispatch(
             reason: "sparseCausalGQAAttention FP16 KV requires even headDim and 4B-aligned offsets."
+          )
+        }
+      } else if kvIsQ8 {
+        guard headDim % 32 == 0, k.byteOffset % 4 == 0, v.byteOffset % 4 == 0 else {
+          throw VulkanError.invalidDispatch(
+            reason:
+              "sparseCausalGQAAttention Q8_0 KV requires headDim % 32 == 0 and 4B-aligned offsets."
           )
         }
       }
@@ -1975,7 +2009,7 @@ import Foundation
 
       // 2. Decode（seqLen == 1）かつ Wave32 環境では選択トークン群を Split-K 並列化（最大 32 分割）して
       //    既存の gqa_attention_splitk_stage2 で厳密結合する。
-      let kvElemBytes = kvIsF16 ? 2 : 4
+      let kvOffsetDivisor = kvIsF16 ? 2 : 4
       let validTokens = min(pastLen + 1, totalKVLen)
       let completeGroups = validTokens / compressRatio
       let totalSelected =
@@ -1987,7 +2021,7 @@ import Foundation
         k.byteOffset.isMultiple(of: 4), v.byteOffset.isMultiple(of: 4)
       {
         let useGQA8SparseSplitK =
-          kvIsF16
+          (kvIsF16 || kvIsQ8)
           && headDim == 256
           && numKVHeads > 0
           && numQHeads == numKVHeads * 8
@@ -2027,10 +2061,17 @@ import Foundation
           let outOffset: UInt32
           let numSplits: UInt32
         }
+        let sparseSplitKStage1Name: String
+        if useGQA8SparseSplitK {
+          sparseSplitKStage1Name =
+            kvIsQ8
+            ? "gqa_attention_sparse_splitk_gqa8_stage1_q8"
+            : "gqa_attention_sparse_splitk_gqa8_stage1"
+        } else {
+          sparseSplitKStage1Name = "gqa_attention_sparse_splitk_stage1"
+        }
         let stage1Pipe = try pipelines.pipeline(
-          named: useGQA8SparseSplitK
-            ? "gqa_attention_sparse_splitk_gqa8_stage1"
-            : "gqa_attention_sparse_splitk_stage1",
+          named: sparseSplitKStage1Name,
           bindingCount: 6,
           pushConstantSize: MemoryLayout<SparseSplitKStage1PC>.size
         )
@@ -2051,10 +2092,10 @@ import Foundation
             numKVHeads: UInt32(numKVHeads),
             headDim: UInt32(headDim),
             qOffset: UInt32(q.byteOffset / 4),
-            kOffset: UInt32(k.byteOffset / kvElemBytes),
-            vOffset: UInt32(v.byteOffset / kvElemBytes),
+            kOffset: UInt32(k.byteOffset / kvOffsetDivisor),
+            vOffset: UInt32(v.byteOffset / kvOffsetDivisor),
             scale: scale,
-            kvIsF16: kvIsF16 ? 1 : 0,
+            kvIsF16: kvMode,
             numSplits: UInt32(numSplits),
             compressRatio: UInt32(compressRatio),
             groupBudget: UInt32(groupBudget)
@@ -2097,7 +2138,7 @@ import Foundation
         let groupBudget: UInt32
       }
       let useSparseGQA8 =
-        kvIsF16
+        (kvIsF16 || kvIsQ8)
         && seqLen >= 4
         && device.capabilities.subgroupSize == 32
         && headDim == 256
@@ -2107,8 +2148,14 @@ import Foundation
         && k.byteOffset.isMultiple(of: 16)
         && v.byteOffset.isMultiple(of: 16)
         && output.byteOffset.isMultiple(of: 16)
+      let sparsePipeName: String
+      if useSparseGQA8 {
+        sparsePipeName = kvIsQ8 ? "gqa_attention_sparse_gqa8_q8" : "gqa_attention_sparse_gqa8"
+      } else {
+        sparsePipeName = "gqa_attention_sparse"
+      }
       let sparsePipe = try pipelines.pipeline(
-        named: useSparseGQA8 ? "gqa_attention_sparse_gqa8" : "gqa_attention_sparse",
+        named: sparsePipeName,
         bindingCount: 5,
         pushConstantSize: MemoryLayout<SparseGQAPC>.size
       )
@@ -2125,11 +2172,11 @@ import Foundation
           numKVHeads: UInt32(numKVHeads),
           headDim: UInt32(headDim),
           qOffset: UInt32(q.byteOffset / 4),
-          kOffset: UInt32(k.byteOffset / kvElemBytes),
-          vOffset: UInt32(v.byteOffset / kvElemBytes),
+          kOffset: UInt32(k.byteOffset / kvOffsetDivisor),
+          vOffset: UInt32(v.byteOffset / kvOffsetDivisor),
           outOffset: UInt32(output.byteOffset / 4),
           scale: scale,
-          kvIsF16: kvIsF16 ? 1 : 0,
+          kvIsF16: kvMode,
           compressRatio: UInt32(compressRatio),
           groupBudget: UInt32(groupBudget)
         ),
@@ -2519,6 +2566,84 @@ import Foundation
         mode = 2
         dispatchCount = elemCount / 2
         pcDstOffset = UInt32(dstElementOffset / 2)
+        pcSrcKOffset = UInt32(srcK.byteOffset / 4)
+        pcSrcVOffset = UInt32((srcV?.byteOffset ?? 0) / 4)
+      case (.float32, .int8):
+        let headDim = srcK.shape.dimensions[srcK.shape.rank - 1]
+        guard headDim > 0, headDim.isMultiple(of: 32), dstElementOffset.isMultiple(of: headDim),
+          srcK.byteOffset.isMultiple(of: 4), (srcV?.byteOffset ?? 0).isMultiple(of: 4)
+        else {
+          throw VulkanError.invalidDispatch(
+            reason:
+              "copyTensorSlice FP32->Q8_0 requires headDim % 32 == 0, dstElementOffset % headDim == 0, and 4B-aligned offsets."
+          )
+        }
+        let numHeadRows = elemCount / headDim
+        let numBlocks = headDim >> 5
+        let scaleWords = (numBlocks + 1) >> 1
+        let kSrcAlloc = try device.lookupAllocation(for: srcK.buffer)
+        let kDstAlloc = try device.lookupAllocation(for: dstK)
+        let copyBoth = (srcV != nil && dstV != nil)
+        let vSrcBuf: VkBuffer
+        let vDstBuf: VkBuffer
+        if let srcV, let dstV {
+          guard srcV.dtype == .float32 else {
+            throw BackendError.unsupportedDType(
+              operation: "copyTensorSlice.srcV", dtype: srcV.dtype)
+          }
+          vSrcBuf = try device.lookupAllocation(for: srcV.buffer).buffer
+          vDstBuf = try device.lookupAllocation(for: dstV).buffer
+        } else {
+          vSrcBuf = kSrcAlloc.buffer
+          vDstBuf = kDstAlloc.buffer
+        }
+        struct CopyQ8PC {
+          let numHeadRows: UInt32
+          let headDim: UInt32
+          let dstHeadRowBase: UInt32
+          let copyBoth: UInt32
+          let srcKOffset: UInt32
+          let srcVOffset: UInt32
+        }
+        let pipe = try pipelines.pipeline(
+          named: "kv_cache_append_q8",
+          bindingCount: 4,
+          pushConstantSize: MemoryLayout<CopyQ8PC>.size
+        )
+        try pipe.dispatch4(
+          kSrcAlloc.buffer,
+          vSrcBuf,
+          kDstAlloc.buffer,
+          vDstBuf,
+          pushConstants: CopyQ8PC(
+            numHeadRows: UInt32(numHeadRows),
+            headDim: UInt32(headDim),
+            dstHeadRowBase: UInt32(dstElementOffset / headDim),
+            copyBoth: copyBoth ? 1 : 0,
+            srcKOffset: UInt32(srcK.byteOffset / 4),
+            srcVOffset: UInt32((srcV?.byteOffset ?? 0) / 4)
+          ),
+          groupCountX: UInt32(scaleWords),
+          groupCountY: UInt32(numHeadRows),
+          groupCountZ: UInt32(copyBoth ? 2 : 1),
+          writeBindingMask: copyBoth ? ((1 << 2) | (1 << 3)) : (1 << 2)
+        )
+        return
+      case (.int8, .int8):
+        let headDim = srcK.shape.dimensions[srcK.shape.rank - 1]
+        guard headDim > 0, headDim.isMultiple(of: 32), dstElementOffset.isMultiple(of: headDim),
+          srcK.byteOffset.isMultiple(of: 4), (srcV?.byteOffset ?? 0).isMultiple(of: 4)
+        else {
+          throw VulkanError.invalidDispatch(
+            reason:
+              "copyTensorSlice Q8_0->Q8_0 requires headDim % 32 == 0, dstElementOffset % headDim == 0, and 4B-aligned offsets."
+          )
+        }
+        let numHeadRows = elemCount / headDim
+        let rowU32 = Q8KVBlockLayout.headRowU32Count(headDim: headDim)
+        mode = 0
+        dispatchCount = numHeadRows * rowU32
+        pcDstOffset = UInt32((dstElementOffset / headDim) * rowU32)
         pcSrcKOffset = UInt32(srcK.byteOffset / 4)
         pcSrcVOffset = UInt32((srcV?.byteOffset ?? 0) / 4)
       default:

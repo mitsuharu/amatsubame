@@ -272,7 +272,22 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
 
   public init(backend: any ComputeBackend, storageDType: DType = .float32) {
     self.backend = backend
-    self.storageDType = (storageDType == .float16) ? .float16 : .float32
+    switch storageDType {
+    case .float16: self.storageDType = .float16
+    case .int8: self.storageDType = .int8
+    default: self.storageDType = .float32
+    }
+  }
+
+  private func kvTokenBytes(numKVHeads: Int, headDim: Int) -> Int {
+    switch storageDType {
+    case .float16:
+      return numKVHeads * headDim * 2
+    case .int8:
+      return numKVHeads * Q8KVBlockLayout.headRowBytes(headDim: headDim)
+    default:
+      return numKVHeads * headDim * 4
+    }
   }
 
   deinit {
@@ -294,10 +309,9 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
   public var activeBytes: Int {
     lock.lock()
     defer { lock.unlock() }
-    let elemBytes = (storageDType == .float16) ? 2 : 4
     var total = 0
     for entry in layers.values {
-      total += entry.seqLen * entry.kvRowDim * elemBytes * 2
+      total += entry.seqLen * kvTokenBytes(numKVHeads: entry.numKVHeads, headDim: entry.headDim) * 2
       if entry.indexerKBuffer != nil {
         total += entry.indexerSeqLen * entry.indexerRowDim * 4
       }
@@ -322,10 +336,10 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
     var entry = layers[layerIndex]
     lock.unlock()
 
-    let elemBytes = (storageDType == .float16) ? 2 : 4
+    let tokenBytes = kvTokenBytes(numKVHeads: numKVHeads, headDim: headDim)
     if entry == nil {
       let cap = max(512, seqLen)
-      let bytes = cap * kvRowDim * elemBytes
+      let bytes = cap * tokenBytes
       let kBuf = try backend.allocate(bytes: bytes, usage: .state)
       let vBuf: DeviceBuffer
       do {
@@ -356,7 +370,7 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
     let needed = current.seqLen + seqLen
     if needed > current.capacity {
       let newCap = max(current.capacity * 2, needed)
-      let newBytes = newCap * kvRowDim * elemBytes
+      let newBytes = newCap * tokenBytes
       let newK = try backend.allocate(bytes: newBytes, usage: .state)
       let newV: DeviceBuffer
       do {
@@ -546,6 +560,23 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
         }
         kHost = kBits.map { Float16Bits(bitPattern: $0).floatValue }
         vHost = vBits.map { Float16Bits(bitPattern: $0).floatValue }
+      } else if storageDType == .int8 {
+        let headRows = entry.seqLen * entry.numKVHeads
+        let totalBytes = headRows * Q8KVBlockLayout.headRowBytes(headDim: entry.headDim)
+        var kRaw = [UInt8](repeating: 0, count: totalBytes)
+        var vRaw = [UInt8](repeating: 0, count: totalBytes)
+        try kRaw.withUnsafeMutableBytes {
+          try backend.download(from: entry.kBuffer, offset: 0, into: $0)
+        }
+        try vRaw.withUnsafeMutableBytes {
+          try backend.download(from: entry.vBuffer, offset: 0, into: $0)
+        }
+        kHost = kRaw.withUnsafeBytes {
+          Q8KVBlockLayout.dequantizeHeadRows($0, headRows: headRows, headDim: entry.headDim)
+        }
+        vHost = vRaw.withUnsafeBytes {
+          Q8KVBlockLayout.dequantizeHeadRows($0, headRows: headRows, headDim: entry.headDim)
+        }
       } else {
         let kView = try TensorView(buffer: entry.kBuffer, shape: fullShape, dtype: .float32)
         let vView = try TensorView(buffer: entry.vBuffer, shape: fullShape, dtype: .float32)
@@ -586,8 +617,7 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
     lock.unlock()
     guard let entry = entryOpt else { return nil }
     let seqLen = min(entry.seqLen, maxTokens ?? entry.seqLen)
-    let elemBytes = (storageDType == .float16) ? 2 : 4
-    let kvBytes = seqLen * entry.kvRowDim * elemBytes
+    let kvBytes = seqLen * kvTokenBytes(numKVHeads: entry.numKVHeads, headDim: entry.headDim)
     var kData = Data(count: kvBytes)
     var vData = Data(count: kvBytes)
     if kvBytes > 0 {
@@ -630,9 +660,8 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
   // 既存バッファ容量が足りる場合は再利用し、セッション切替時の VRAM 再確保をゼロに抑える。
   public func restoreLayerRaw(layerIndex: Int, snapshot: LayerKVSnapshot) throws -> Bool {
     guard snapshot.storageDType == storageDType else { return false }
-    let elemBytes = (storageDType == .float16) ? 2 : 4
-    let kvRowDim = snapshot.numKVHeads * snapshot.headDim
-    let expectedKVBytes = snapshot.seqLen * kvRowDim * elemBytes
+    let tokenBytes = kvTokenBytes(numKVHeads: snapshot.numKVHeads, headDim: snapshot.headDim)
+    let expectedKVBytes = snapshot.seqLen * tokenBytes
     guard snapshot.kRawBytes.count == expectedKVBytes,
       snapshot.vRawBytes.count == expectedKVBytes
     else {
@@ -654,7 +683,7 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
     {
       if snapshot.seqLen > existing.capacity {
         let newCap = max(existing.capacity * 2, snapshot.seqLen)
-        let newBytes = newCap * kvRowDim * elemBytes
+        let newBytes = newCap * tokenBytes
         let newK = try backend.allocate(bytes: newBytes, usage: .state)
         let newV: DeviceBuffer
         do {
@@ -678,7 +707,7 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
         if let grp = old.indexerGroupKBuffer { backend.release(grp) }
       }
       let cap = max(512, snapshot.seqLen)
-      let bytes = cap * kvRowDim * elemBytes
+      let bytes = cap * tokenBytes
       let kBuf = try backend.allocate(bytes: bytes, usage: .state)
       let vBuf: DeviceBuffer
       do {
@@ -1184,6 +1213,14 @@ public struct Qwen4Cache: Sendable {
           }
           kData = kBits.withUnsafeBytes { Data($0) }
           vData = vBits.withUnsafeBytes { Data($0) }
+        } else if kvPrecision == .int8Block32 && hostKV.headDim.isMultiple(of: 32) {
+          dtype = .int8
+          let kPacked = Q8KVBlockLayout.quantizeHeadRows(
+            Array(kVals.prefix(elemCount)), headDim: hostKV.headDim)
+          let vPacked = Q8KVBlockLayout.quantizeHeadRows(
+            Array(vVals.prefix(elemCount)), headDim: hostKV.headDim)
+          kData = kPacked.withUnsafeBytes { Data($0) }
+          vData = vPacked.withUnsafeBytes { Data($0) }
         } else {
           dtype = .float32
           kData = kVals.prefix(elemCount).withUnsafeBytes { Data($0) }
@@ -1255,6 +1292,14 @@ public struct Qwen4Cache: Sendable {
             var out = [Float](repeating: 0, count: elemCount)
             for i in 0..<elemCount { out[i] = Float16Bits(bitPattern: ptr[i]).floatValue }
             return out
+          }
+        } else if snap.storageDType == .int8 {
+          let headRows = snap.seqLen * snap.numKVHeads
+          kFloats = snap.kRawBytes.withUnsafeBytes {
+            Q8KVBlockLayout.dequantizeHeadRows($0, headRows: headRows, headDim: snap.headDim)
+          }
+          vFloats = snap.vRawBytes.withUnsafeBytes {
+            Q8KVBlockLayout.dequantizeHeadRows($0, headRows: headRows, headDim: snap.headDim)
           }
         } else {
           kFloats = snap.kRawBytes.withUnsafeBytes {

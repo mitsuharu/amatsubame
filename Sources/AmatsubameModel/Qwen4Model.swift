@@ -584,7 +584,7 @@ public struct Qwen4Model: Sendable {
         stateBoxes[key] = box
         states[layer.layerIndex] = box
       case .full:
-        let kvDType: DType = (kvPrecision == .float16) ? .float16 : .float32
+        let kvDType = kvPrecision.deviceStorageDType(headDim: config.headDim)
         let box =
           kvBoxes[key] ?? AttentionDeviceKVBox(backend: layer.backend, storageDType: kvDType)
         kvBoxes[key] = box

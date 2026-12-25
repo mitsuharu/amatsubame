@@ -37,11 +37,31 @@ layout(push_constant) uniform PushConstants {
   uint kOffset;
   uint vOffset;
   float scale;
-  uint kvIsF16;
+  uint kvIsF16; // 0 = FP32, 1 = FP16, 2 = Q8_0
   uint numSplits;
   uint compressRatio;
   uint groupBudget;
 } pc;
+
+vec2 loadKQ8Pair(uint rowBaseU32, uint d, uint qWords) {
+  uint w = kU32[rowBaseU32 + (d >> 2u)];
+  int sh = int((d & 2u) << 3u);
+  vec2 qv = vec2(float(bitfieldExtract(int(w), sh, 8)), float(bitfieldExtract(int(w), sh + 8, 8)));
+  uint blk = d >> 5u;
+  vec2 sp = unpackHalf2x16(kU32[rowBaseU32 + qWords + (blk >> 1u)]);
+  float sc = ((blk & 1u) == 0u) ? sp.x : sp.y;
+  return qv * sc;
+}
+
+vec2 loadVQ8Pair(uint rowBaseU32, uint d, uint qWords) {
+  uint w = vU32[rowBaseU32 + (d >> 2u)];
+  int sh = int((d & 2u) << 3u);
+  vec2 qv = vec2(float(bitfieldExtract(int(w), sh, 8)), float(bitfieldExtract(int(w), sh + 8, 8)));
+  uint blk = d >> 5u;
+  vec2 sp = unpackHalf2x16(vU32[rowBaseU32 + qWords + (blk >> 1u)]);
+  float sc = ((blk & 1u) == 0u) ? sp.x : sp.y;
+  return qv * sc;
+}
 
 void main() {
   uint qHead = gl_WorkGroupID.x;
@@ -96,7 +116,44 @@ void main() {
   float runningMax = -3.402823466e+38;
   float runningSum = 0.0;
 
-  if (pc.kvIsF16 != 0u) {
+  if (pc.kvIsF16 == 2u) {
+    uint qWords = pc.headDim >> 2u;
+    uint scaleWords = ((pc.headDim >> 5u) + 1u) >> 1u;
+    uint rowU32 = qWords + scaleWords;
+    for (uint sIdx = sStart; sIdx < sEnd; ++sIdx) {
+      uint kIdx;
+      if (sIdx < groupTokens) {
+        uint gSlot = sIdx / pc.compressRatio;
+        uint gRem = sIdx - gSlot * pc.compressRatio;
+        kIdx = selectedGroups[gSlot] * pc.compressRatio + gRem;
+      } else {
+        kIdx = tailStart + (sIdx - groupTokens);
+      }
+      uint headRowU32 = (kIdx * pc.numKVHeads + kvHead) * rowU32;
+      uint kBaseU32 = pc.kOffset + headRowU32;
+      float partial = 0.0;
+      for (uint i = 0u; i < 4u; ++i) {
+        uint p = tid + i * 32u;
+        if (p < numPairs) {
+          partial += dot(qReg[i], loadKQ8Pair(kBaseU32, p << 1u, qWords));
+        }
+      }
+      float score = subgroupAdd(partial) * pc.scale;
+      float newMax = max(runningMax, score);
+      float alpha = (sIdx == sStart) ? 0.0 : exp(runningMax - newMax);
+      float beta = exp(score - newMax);
+      runningSum = runningSum * alpha + beta;
+      runningMax = newMax;
+
+      uint vBaseU32 = pc.vOffset + headRowU32;
+      for (uint i = 0u; i < 4u; ++i) {
+        uint p = tid + i * 32u;
+        if (p < numPairs) {
+          oReg[i] = oReg[i] * alpha + beta * loadVQ8Pair(vBaseU32, p << 1u, qWords);
+        }
+      }
+    }
+  } else if (pc.kvIsF16 == 1u) {
     uint kPairOffset = pc.kOffset >> 1u;
     uint vPairOffset = pc.vOffset >> 1u;
     for (uint sIdx = sStart; sIdx < sEnd; ++sIdx) {
