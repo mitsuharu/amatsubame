@@ -215,22 +215,27 @@ Ubuntu + RTX 4070 12 GB（PR #84 実測）および Windows 1× RTX 5060 Ti 16 G
 
 ---
 
-## Phase 11: 残る明確な伸び代の回収 — Prefill 徹底高速化 & 体感速度拡張（進行中）
+## Phase 11: 残る明確な伸び代の回収 — Prefill 徹底高速化 & 体感速度拡張（完了・PR #113〜#116）
 
-Decode が 2× GPU・1× 16 GB・1× 12 GB のすべてで Vulkan 理論帯域近傍（`llama.cpp` Vulkan 比 97〜139%）へ到達したのを受け、**まだ明確な伸び代が残る 3 領域**（① 2× GPU 長文 Prefill、② 12 GB 単 GPU の長文 Prefill、③ MTP 検証／マルチセッション Prompt Caching の体感速度）を集中的に詰めるフェーズです。
+Decode が 2× GPU・1× 16 GB・1× 12 GB のすべてで Vulkan 理論帯域近傍（`llama.cpp` Vulkan 比 97〜139%）へ到達したのを受け、**まだ明確な伸び代が残る 3 領域**（① 2× GPU 長文 Prefill、② 12 GB 単 GPU の長文 Prefill、③ マルチセッション Prompt Caching & MTP 検証の体感速度）を集中的に回収したフェーズです。
 
 | 順序 | 状態 | 最適化・拡張項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
 | **11-1** | 完了（PR #113） | **2× GPU Prefill 高速化（`uvec4` `LDG.E.128` K-Quant CoopMat・重み `clamp` 削減・`tilesBuf` 共有）** | `Q4_K`/`Q5_K` MoE CoopMat の真の 128-bit `uvec4` ロード化、`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`Q8_0` CoopMat の不要な重み `clamp` 削減、`forwardIndirectMoERoutedPrefill` による Gate+Up/Down 間 `tilesBuf` 共有（-40 `moe_group_tiles`/chunk）を実装。2× RTX 5060 Ti で **`pp4096` `1,775 → 1,983–1,990 tok/s`（+12.1%, `llama.cpp` 比 96.1%）・`pp2048` `1,708 → 1,893–1,895 tok/s`（+11.0%, 81.9%）・`pp256` `1,232.3`・`pp64` `523.4 tok/s`** を達成（Blackwell SMEM 二重バッファ・直接 `coopMatStore` は実測不採用） | `64-prefill-coopmat-uvec4-and-tile-sharing.md` | **Neon** |
 | **11-2** | 完了（PR #114） | **12 GB 単 GPU 長文 Prefill の動的 GPU ストリーミング MoE 経路** | Zipf 高集中コールド Expert（`>= max(16, 3/16 * seqLen)`）を一時ピンポン GPU バッファ（`<= 30 MiB`）へ単一 `vkCmdCopyBuffer`（`uploadContiguousSegments`）で非同期転送しつつ CoopMat16/32（`forwardStreamedMoEMiniBatch`＋`moe_reduce_weighted_id` ゼロ重みスキップ）で一括実行し、残りの均一な軽量 Expert 群を CPU AVX2 と並列重複実行（`evictions == 0`・定常 VRAM 増 0 B）。1× RTX 5060 Ti 12 GB 相当で **`pp2048` `302.9 → 470.0–471.5 tok/s`（+55.7%, `-2.42 s`）・`pp256` `280.2 → 395.2–407.7 tok/s`（+41〜45.5%）・`pp128` `258.3 → 318.2 tok/s`（+23.2%）・`pp64` `217.2 → 233.6 tok/s`（+7.5%）**、1× 16 GB フルでも **`pp256` `541.6`（+25.0%, `llama.cpp` 比 3.23×）・`pp2048` `587.8 tok/s`（+26.3%, 1.72×）** を達成 | `65-dynamic-gpu-streaming-moe-prefill.md` | **Neon** |
 | **11-3** | 完了（PR #115） | **マルチセッション圧縮 Radix Tree＋ディスク永続 Prompt Caching** | `Qwen4FullPrefixSnapshot`（10 層生 KV/Indexer + 30 層 GDN + PLE、因果 O(1) KV スライス）・4 階層ルックアップ（`live_exact` → `checkpoint_rollback` / `radix_ram_hit` / `disk_hit`）・`PromptCacheDiskStore`（`~/.amatsubame/prompt-cache/`・`AMPC0001` バイナリ・FNV-1a チェックサム・アトミック置換・非同期書込・モデルフィンガープリント隔離）・`/api/metrics` 拡張を実装。2× RTX 5060 Ti 実モデル（2.3K〜2.8K tok・異 system 交互切替）で **`radix_ram_hit` `172 ms`（11.8〜15.1× 高速）・再起動後 `disk_hit` `516 ms`（3.78× 高速・出力 100% 完全一致）** を達成 | `66-radix-tree-and-disk-prompt-cache.md` | **Neon** |
-| **11-4** | 次 PR | **MTP 投機的デコードの検証バッチ（`seq = 2..4`）専用カーネル最適化** | MTP 投機的デコード（`draft = 1..3`, `verify seq = 2..4`）のボトルネックを `AMATSUBAME_GPU_TIMING=1` で分解し、非 MoE / MoE / GDN / Attention の小バッチ（`rows = 2..4`）経路を最適化して常用時の実効 Decode 速度を引き上げる | `67-mtp-verify-batch-optimization.md` | **Neon** |
+| **11-4** | 完了（PR #116） | **MTP 投機的デコードの検証バッチ（`seq = 2..4`）専用カーネル最適化** | `HyperConnection` 結合重み `[260×8192]`＋`split_columns` の全 `seqLen` 適用（1-WG `[4×8192]` 滞留 `-3.65 ms` 解消）、`linear_q8_0_vec1_2col_vec4_r4`（8 ワープ/2 列重み共有）、`linear_q8_0.comp` `rCount=2..4` `subgroupShuffle` 3 ロード＋`rows=2..7` の `quantize_q8_1` 回避（420→44 回）、1 ディスパッチ多ステップ `gated_deltanet_step_snap`（28→10 MiB/層）＋O(1) スワップロールバック、`kv_cache_append_vec4`（128-bit）、`seq=2..15` `dp4a_grouped_id` `tilesBuf` 共有を実装。2× RTX 5060 Ti（`f16` KV）で **MTP `draft=3` `116.69 → 130.94 tok/s`（+12.2%, `-3.26 ms/verify`）・`draft=2` `110.30 → 119.58 tok/s`（+8.4%）・高棄却 `pp256 draft=3` `39.55 → 34.51 ms/verify`（-12.7%）・副次効果で `pp2048` `1,881.1 → 1,935.6 tok/s`（+2.9%）**、1× 16 GB でも **MTP `draft=3` `77.33 → 81.46 tok/s`（+5.3%）** を達成 | `67-mtp-verify-batch-optimization.md` | **Neon** |
+
+> **マイルストーン 6 達成（Phase 11 全 4 項目完了）**:
+> - **2× GPU Prefill & MTP**: `pp4096` **`1,990.2 tok/s`**（`llama.cpp` 比 **96.1%**）、`pp2048` **`1,935.6 tok/s`**（**83.7%**）、MTP `draft=3` **`130.94 tok/s`**（通常 `tg64` 比 **1.56×**）。
+> - **1× GPU 12 GB / 16 GB 長文 Prefill**: 12 GB 相当 `pp2048` **`471.5 tok/s`（+55.7%）**・`pp256` **`407.7 tok/s`（+45.5%）**、16 GB フル `pp2048` **`587.8 tok/s`（1.72×）**・`pp256` **`541.6 tok/s`（3.23×）**・MTP `draft=3` **`81.46 tok/s`**。
+> - **マルチセッション Prompt Caching**: 2.3K–2.8K tok 交互切替 **`radix_ram_hit` `172 ms`（11.8–15.1×）**・再起動後 **`disk_hit` `516 ms`（3.78×、出力完全一致）**。
 
 ---
 
 ## Phase X: 次期・将来開発プラン（バックログ）
 
-完了済み Phase 0〜10 および進行中の Phase 11 と明確に分離し、中長期の拡張候補を領域別に管理するバックログです。
+完了済み Phase 0〜11 と明確に分離し、中長期の拡張候補を領域別に管理するバックログです。
 
 ### X-1. アプリ体験・運用基盤の拡張
 
