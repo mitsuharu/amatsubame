@@ -92,6 +92,20 @@ struct Phase14TelemetryAndPathTests {
     #expect(scanned.count == 1)
     #expect(scanned[0].isLoaded)
     #expect(scanned[0].name == "UD-Q4_K_M")
+
+    // 親ディレクトリとサブディレクトリの両方が models_dirs に含まれても二重カードにならないこと。
+    let storeBoth = AppSettingsStore(
+      configURL: root.appendingPathComponent("config-both.json"),
+      extraModelsDirs: [subDir.path, root.path]
+    )
+    let managerBoth = ModelSessionManager(
+      initialBackend: nil,
+      initialModelPath: shard1.path,
+      settingsStore: storeBoth
+    )
+    let scannedBoth = managerBoth.scanLocalModels()
+    #expect(scannedBoth.count == 1)
+    #expect(scannedBoth[0].isLoaded)
   }
 
   @Test("AppSettingsStore.mutate performs atomic read-modify-write under concurrency")

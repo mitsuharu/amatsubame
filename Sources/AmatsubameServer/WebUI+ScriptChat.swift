@@ -224,26 +224,45 @@ extension WebUI {
               container.appendChild(bq);
               continue;
             }
-            // Unordered list
+            // Unordered list（空行を挟む loose リストも 1 つの <ul> として連続描画）
             if (/^[-*+]\s+/.test(trimmed)) {
               const ul = document.createElement("ul");
-              while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
-                const li = document.createElement("li");
-                li.innerHTML = renderInlineMarkdown(lines[i].trim().replace(/^[-*+]\s+/, ""));
-                ul.appendChild(li);
-                i++;
+              while (i < lines.length) {
+                const cur = lines[i].trim();
+                if (/^[-*+]\s+/.test(cur)) {
+                  const li = document.createElement("li");
+                  li.innerHTML = renderInlineMarkdown(cur.replace(/^[-*+]\s+/, ""));
+                  ul.appendChild(li);
+                  i++;
+                } else if (!cur && i + 1 < lines.length && /^[-*+]\s+/.test(lines[i + 1].trim())) {
+                  i++;
+                } else {
+                  break;
+                }
               }
               container.appendChild(ul);
               continue;
             }
-            // Ordered list
+            // Ordered list（空行を挟む loose 番号付きリストも 1 つの <ol> で連番維持・開始番号対応）
             if (/^\d+\.\s+/.test(trimmed)) {
               const ol = document.createElement("ol");
-              while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-                const li = document.createElement("li");
-                li.innerHTML = renderInlineMarkdown(lines[i].trim().replace(/^\d+\.\s+/, ""));
-                ol.appendChild(li);
-                i++;
+              const startMatch = trimmed.match(/^(\d+)\.\s+/);
+              const startNum = startMatch ? parseInt(startMatch[1], 10) : 1;
+              if (Number.isFinite(startNum) && startNum !== 1) {
+                ol.start = startNum;
+              }
+              while (i < lines.length) {
+                const cur = lines[i].trim();
+                if (/^\d+\.\s+/.test(cur)) {
+                  const li = document.createElement("li");
+                  li.innerHTML = renderInlineMarkdown(cur.replace(/^\d+\.\s+/, ""));
+                  ol.appendChild(li);
+                  i++;
+                } else if (!cur && i + 1 < lines.length && /^\d+\.\s+/.test(lines[i + 1].trim())) {
+                  i++;
+                } else {
+                  break;
+                }
               }
               container.appendChild(ol);
               continue;
@@ -601,6 +620,10 @@ extension WebUI {
           }
           updateChatToolbarState();
           updateContextMeter();
+          requestAnimationFrame(() => {
+            const msgBox = el("messages");
+            if (msgBox) msgBox.scrollTop = msgBox.scrollHeight;
+          });
         }
 
         async function deleteMessageAt(index) {
@@ -716,6 +739,10 @@ extension WebUI {
           renderSessionList();
           updateChatToolbarState();
           updateContextMeter();
+          requestAnimationFrame(() => {
+            const msgBox = el("messages");
+            if (msgBox) msgBox.scrollTop = msgBox.scrollHeight;
+          });
         }
 
         async function renameCurrentChatSession() {
@@ -1049,6 +1076,8 @@ extension WebUI {
               reasoning_duration_sec: reasoningDurationSec != null ? Number(reasoningDurationSec.toFixed(2)) : undefined,
               created_at: Math.floor(Date.now() / 1000),
             });
+            // 再描画時にユーザー発言の「編集して再送信」「削除」が有効になるよう先に activeAbort を解除する。
+            activeAbort = null;
             renderAllHistoryMessages();
             await persistCurrentChatSession();
           } catch (err) {
@@ -1063,6 +1092,7 @@ extension WebUI {
                   reasoning_duration_sec: reasoningDurationSec != null ? Number(reasoningDurationSec.toFixed(2)) : undefined,
                   created_at: Math.floor(Date.now() / 1000),
                 });
+                activeAbort = null;
                 renderAllHistoryMessages();
                 await persistCurrentChatSession();
               }

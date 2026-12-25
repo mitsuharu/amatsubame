@@ -44,6 +44,30 @@ extension OpenAIRouter {
       return
     }
 
+    // SSE 200 ヘッダを送出する前にサンプリング・ペナルティパラメータを検証し、
+    // 不正値時は空ストリームではなく HTTP 400 JSON エラーを確実に返す。
+    do {
+      try SamplingParameters(
+        temperature: chatReq.temperature ?? 0.0,
+        topK: chatReq.topK ?? 20,
+        topP: chatReq.topP ?? 0.95,
+        minP: chatReq.minP ?? 0.0,
+        presencePenalty: chatReq.presencePenalty ?? 0.0,
+        frequencyPenalty: chatReq.frequencyPenalty ?? 0.0,
+        repetitionPenalty: chatReq.repetitionPenalty ?? 1.0,
+        seed: chatReq.seed ?? 42
+      ).validate()
+    } catch {
+      _ = writeChunk(
+        errorResponse(
+          statusCode: 400,
+          statusText: "Bad Request",
+          message: "\(error)"
+        ).serialize()
+      )
+      return
+    }
+
     let rawUUID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
     let completionId = "chatcmpl-\(rawUUID.prefix(24))"
     let created = Int(Date().timeIntervalSince1970)
@@ -72,6 +96,12 @@ extension OpenAIRouter {
           completionTokens: summary?.completionTokens ?? 0,
           durationMs: elapsedMs,
           finishReason: summary?.finishReason ?? (error != nil ? "error" : ""),
+          temperature: chatReq.temperature,
+          topP: chatReq.topP,
+          topK: chatReq.topK,
+          presencePenalty: chatReq.presencePenalty,
+          frequencyPenalty: chatReq.frequencyPenalty,
+          repetitionPenalty: chatReq.repetitionPenalty,
           requestPreview: reqPreview,
           responsePreview: summary?.fullContent ?? "",
           errorMessage: error
@@ -303,6 +333,29 @@ extension OpenAIRouter {
       return
     }
 
+    // /v1/responses でも SSE 200 送出前にサンプリング・ペナルティパラメータを検証する。
+    do {
+      try SamplingParameters(
+        temperature: chatReq.temperature ?? 0.0,
+        topK: chatReq.topK ?? 20,
+        topP: chatReq.topP ?? 0.95,
+        minP: chatReq.minP ?? 0.0,
+        presencePenalty: chatReq.presencePenalty ?? 0.0,
+        frequencyPenalty: chatReq.frequencyPenalty ?? 0.0,
+        repetitionPenalty: chatReq.repetitionPenalty ?? 1.0,
+        seed: chatReq.seed ?? 42
+      ).validate()
+    } catch {
+      _ = writeChunk(
+        errorResponse(
+          statusCode: 400,
+          statusText: "Bad Request",
+          message: "\(error)"
+        ).serialize()
+      )
+      return
+    }
+
     let rawUUID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
     let responseId = "resp_\(rawUUID.prefix(24))"
     let reasoningItemId = "rs_\(rawUUID.prefix(24))"
@@ -338,6 +391,12 @@ extension OpenAIRouter {
           completionTokens: summary?.completionTokens ?? 0,
           durationMs: elapsedMs,
           finishReason: summary?.finishReason ?? (error != nil ? "error" : ""),
+          temperature: chatReq.temperature,
+          topP: chatReq.topP,
+          topK: chatReq.topK,
+          presencePenalty: chatReq.presencePenalty,
+          frequencyPenalty: chatReq.frequencyPenalty,
+          repetitionPenalty: chatReq.repetitionPenalty,
           requestPreview: respReqPreview,
           responsePreview: summary?.fullContent ?? "",
           errorMessage: error

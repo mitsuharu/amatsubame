@@ -93,6 +93,7 @@ extension WebUI {
         }
 
         function switchTab(tabName) {
+          if (typeof hideParamTooltip === "function") hideParamTooltip();
           document.querySelectorAll(".tab-btn").forEach((btn) => {
             btn.classList.toggle("active", btn.dataset.tab === tabName);
           });
@@ -985,6 +986,7 @@ extension WebUI {
         let selectedPresetId = "builtin:recommended";
 
         function readSamplingFromForm() {
+          const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
           const tempVal = parseFloat(el("temperature").value);
           const topPVal = parseFloat(el("topP").value);
           const topKVal = parseInt(el("topK").value, 10);
@@ -994,13 +996,19 @@ extension WebUI {
           const repVal = parseFloat(el("repetitionPenalty").value);
           const maxTokVal = parseInt(el("maxTokens").value, 10);
           return {
-            temperature: Number.isFinite(tempVal) ? tempVal : RECOMMENDED_SAMPLING.temperature,
-            top_p: Number.isFinite(topPVal) ? topPVal : RECOMMENDED_SAMPLING.top_p,
-            top_k: Number.isFinite(topKVal) ? topKVal : RECOMMENDED_SAMPLING.top_k,
-            min_p: Number.isFinite(minPVal) ? minPVal : RECOMMENDED_SAMPLING.min_p,
-            presence_penalty: Number.isFinite(presVal) ? presVal : RECOMMENDED_SAMPLING.presence_penalty,
-            frequency_penalty: Number.isFinite(freqVal) ? freqVal : RECOMMENDED_SAMPLING.frequency_penalty,
-            repetition_penalty: Number.isFinite(repVal) && repVal > 0 ? repVal : RECOMMENDED_SAMPLING.repetition_penalty,
+            temperature: Number.isFinite(tempVal) ? clamp(tempVal, 0, 2) : RECOMMENDED_SAMPLING.temperature,
+            top_p: Number.isFinite(topPVal) ? clamp(topPVal, 0.01, 1) : RECOMMENDED_SAMPLING.top_p,
+            top_k: Number.isFinite(topKVal) ? Math.max(0, topKVal) : RECOMMENDED_SAMPLING.top_k,
+            min_p: Number.isFinite(minPVal) ? clamp(minPVal, 0, 1) : RECOMMENDED_SAMPLING.min_p,
+            presence_penalty: Number.isFinite(presVal)
+              ? clamp(presVal, -2, 2)
+              : RECOMMENDED_SAMPLING.presence_penalty,
+            frequency_penalty: Number.isFinite(freqVal)
+              ? clamp(freqVal, -2, 2)
+              : RECOMMENDED_SAMPLING.frequency_penalty,
+            repetition_penalty: Number.isFinite(repVal) && repVal > 0
+              ? clamp(repVal, 0.01, 100)
+              : RECOMMENDED_SAMPLING.repetition_penalty,
             max_tokens: Number.isFinite(maxTokVal) && maxTokVal > 0 ? maxTokVal : RECOMMENDED_SAMPLING.max_tokens,
             reasoning_effort: el("reasoningEffort").value || RECOMMENDED_SAMPLING.reasoning_effort,
             system_prompt: el("systemPrompt").value || "",

@@ -566,8 +566,22 @@ extension WebUI {
           const toolNames = Array.isArray(entry.tool_call_names) && entry.tool_call_names.length
             ? ` · tools: ${entry.tool_call_names.join(", ")}`
             : "";
+          const samplingParts = [];
+          if (typeof entry.temperature === "number") samplingParts.push(`temp=${entry.temperature}`);
+          if (typeof entry.top_p === "number") samplingParts.push(`top_p=${entry.top_p}`);
+          if (typeof entry.top_k === "number") samplingParts.push(`top_k=${entry.top_k}`);
+          if (typeof entry.presence_penalty === "number" && entry.presence_penalty !== 0) {
+            samplingParts.push(`pres=${entry.presence_penalty}`);
+          }
+          if (typeof entry.frequency_penalty === "number" && entry.frequency_penalty !== 0) {
+            samplingParts.push(`freq=${entry.frequency_penalty}`);
+          }
+          if (typeof entry.repetition_penalty === "number" && entry.repetition_penalty !== 1) {
+            samplingParts.push(`rep=${entry.repetition_penalty}`);
+          }
+          const samplingMeta = samplingParts.length ? ` · ${samplingParts.join(" ")}` : "";
           el("devLogDetailMeta").textContent =
-            `model=${entry.model} · messages=${entry.message_count} · images=${entry.image_count} · prompt=${entry.prompt_tokens} (cached ${entry.cached_tokens}) · completion=${entry.completion_tokens} · ${(entry.duration_ms || 0).toFixed(1)} ms${toolNames}`;
+            `model=${entry.model} · messages=${entry.message_count} · images=${entry.image_count} · prompt=${entry.prompt_tokens} (cached ${entry.cached_tokens}) · completion=${entry.completion_tokens} · ${(entry.duration_ms || 0).toFixed(1)} ms${samplingMeta}${toolNames}`;
           el("devLogDetailReq").textContent = entry.request_preview || "(empty)";
           el("devLogDetailResp").textContent = entry.response_preview || "(empty)";
           if (entry.error_message) {
@@ -1122,7 +1136,7 @@ extension WebUI {
           },
           top_p: {
             title: "Top-P (Nucleus Sampling)",
-            meta: "0.0 〜 1.0",
+            meta: "0.01 〜 1.0",
             desc: "確率の高い順に累積和が Top-P に達する候補トークンだけから次の語を選びます。",
             hint: "下げると破綻が減り堅実になり、上げると表現の幅が広がります（推奨: 0.80〜0.95）。",
           },
@@ -1157,6 +1171,8 @@ extension WebUI {
             hint: "1.0 で無効。通常は 1.05〜1.15 の範囲で緩やかに効かせます。",
           },
         };
+
+        let hideParamTooltip = () => {};
 
         function initParamTooltips() {
           const tip = el("paramTooltip");
@@ -1221,6 +1237,7 @@ extension WebUI {
             tip.classList.remove("show");
             tip.setAttribute("aria-hidden", "true");
           }
+          hideParamTooltip = hideTip;
 
           document.querySelectorAll(".param-panel .field[data-param-tip]").forEach((field) => {
             field.addEventListener("mouseenter", () => showTip(field));

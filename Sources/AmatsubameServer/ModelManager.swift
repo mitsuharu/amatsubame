@@ -528,14 +528,46 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
 
     var entries: [LocalModelEntry] = []
     var seenPaths: Set<String> = []
+    var fileEntryIndexByParentDir: [String: Int] = [:]
     var loadedMatched = false
     let fm = FileManager.default
 
     func addEntry(_ entry: LocalModelEntry) {
-      let canonical = AppSettings.normalizePathKey(
-        URL(fileURLWithPath: entry.path).standardizedFileURL.path
-      )
+      let url = URL(fileURLWithPath: entry.path).standardizedFileURL
+      let canonical = AppSettings.normalizePathKey(url.path)
       guard seenPaths.insert(canonical).inserted else { return }
+      let ext = url.pathExtension.lowercased()
+      let isGGUFFile = (ext == "gguf" || ext == "gguf_file")
+      if isGGUFFile {
+        let parentKey = AppSettings.normalizePathKey(
+          url.deletingLastPathComponent().standardizedFileURL.path
+        )
+        // 親ディレクトリが既にモデルカードとして登録済みなら重複追加しない。
+        if seenPaths.contains(parentKey) {
+          if entry.isLoaded { loadedMatched = true }
+          return
+        }
+        fileEntryIndexByParentDir[parentKey] = entries.count
+      } else if let prevIdx = fileEntryIndexByParentDir[canonical] {
+        // 先に同ディレクトリ直下のシャードファイルが登録されていた場合はディレクトリ版へ統合する。
+        let mergedLoaded = entries[prevIdx].isLoaded || entry.isLoaded
+        if mergedLoaded { loadedMatched = true }
+        entries[prevIdx] = LocalModelEntry(
+          id: entry.id,
+          name: entry.name,
+          path: entry.path,
+          format: entry.format,
+          fileCount: entry.fileCount,
+          totalBytes: entry.totalBytes,
+          quantHint: entry.quantHint,
+          architecture: entry.architecture,
+          isSupported: entry.isSupported,
+          isLoaded: mergedLoaded,
+          hasVision: entry.hasVision || entries[prevIdx].hasVision,
+          mmprojPath: entry.mmprojPath ?? entries[prevIdx].mmprojPath
+        )
+        return
+      }
       if entry.isLoaded { loadedMatched = true }
       entries.append(entry)
     }
