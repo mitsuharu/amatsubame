@@ -1590,6 +1590,142 @@ struct VulkanQwen4ParityTests {
     #expect(sTopK == sFull)
   }
 
+  @Test("融合 attn_qkv_split_norm_rope と split_columns_vec4 が CPU 参照実装と厳密一致する")
+  func testFusedAttnQKVSplitNormRoPEAndVec4SplitColumnsParity() throws {
+    guard ProcessInfo.processInfo.environment["AMATSUBAME_RUN_VULKAN_TESTS"] == "1" else { return }
+    let cpu = CPUBackend()
+    let gpu = try VulkanBackend()
+
+    // 1. splitLastDim（128-bit vec4 経路 + 非 4 倍数フォールバック経路）
+    for (rows, firstCols, secondCols) in [(1, 256, 4), (4, 32, 32), (16, 128, 64), (5, 5, 3)] {
+      let totalCols = firstCols + secondCols
+      let input = (0..<(rows * totalCols)).map { Float(($0 % 37) - 18) * 0.125 }
+      let cIn = try cpu.uploadFloat32(input, shape: try TensorShape([rows, totalCols]))
+      let cA = try cpu.allocateTensor(shape: try TensorShape([rows, firstCols]))
+      let cB = try cpu.allocateTensor(shape: try TensorShape([rows, secondCols]))
+      defer {
+        cpu.release(cIn.buffer)
+        cpu.release(cA.buffer)
+        cpu.release(cB.buffer)
+      }
+      try cpu.splitLastDim(input: cIn, firstCols: firstCols, first: cA, second: cB)
+
+      let gIn = try gpu.uploadFloat32(input, shape: try TensorShape([rows, totalCols]))
+      let gA = try gpu.allocateTensor(shape: try TensorShape([rows, firstCols]))
+      let gB = try gpu.allocateTensor(shape: try TensorShape([rows, secondCols]))
+      defer {
+        gpu.release(gIn.buffer)
+        gpu.release(gA.buffer)
+        gpu.release(gB.buffer)
+      }
+      try gpu.splitLastDim(input: gIn, firstCols: firstCols, first: gA, second: gB)
+
+      #expect(try gpu.downloadFloat32(gA) == (try cpu.downloadFloat32(cA)))
+      #expect(try gpu.downloadFloat32(gB) == (try cpu.downloadFloat32(cB)))
+    }
+
+    // 2. fusedAttnQKVSplitNormRoPE（実モデル形状 numHeads=16, numKVHeads=2, headDim=256, rotaryDim=64）
+    let numHeads = 16
+    let numKVHeads = 2
+    let headDim = 256
+    let rotaryDim = 64
+    let rowStride = (numHeads * 2 + numKVHeads * 2) * headDim
+    let qNorm = (0..<headDim).map { Float(($0 % 19) - 9) * 0.05 }
+    let kNorm = (0..<headDim).map { Float((($0 * 7) % 17) - 8) * 0.05 }
+
+    let cQN = try cpu.uploadFloat32(qNorm, shape: try TensorShape([headDim]))
+    let cKN = try cpu.uploadFloat32(kNorm, shape: try TensorShape([headDim]))
+    let gQN = try gpu.uploadFloat32(qNorm, shape: try TensorShape([headDim]))
+    let gKN = try gpu.uploadFloat32(kNorm, shape: try TensorShape([headDim]))
+    defer {
+      cpu.release(cQN.buffer)
+      cpu.release(cKN.buffer)
+      gpu.release(gQN.buffer)
+      gpu.release(gKN.buffer)
+    }
+
+    for (seqLen, posBase, wOff) in [
+      (1, 0, Float(0.0)), (4, 37, Float(1.0)), (16, 128, Float(0.0)),
+    ] {
+      let raw = (0..<(seqLen * rowStride)).map { i in
+        sinf(Float(i) * 0.0173) * 1.5 + cosf(Float(i % 257) * 0.031) * 0.4
+      }
+      let qShape = try TensorShape([seqLen, numHeads, headDim])
+      let kShape = try TensorShape([seqLen, numKVHeads, headDim])
+      let vShape = try TensorShape([seqLen, numKVHeads * headDim])
+      let gShape = try TensorShape([seqLen, numHeads * headDim])
+
+      let cIn = try cpu.uploadFloat32(raw, shape: try TensorShape([seqLen, rowStride]))
+      let cQ = try cpu.allocateTensor(shape: qShape)
+      let cK = try cpu.allocateTensor(shape: kShape)
+      let cV = try cpu.allocateTensor(shape: vShape)
+      let cG = try cpu.allocateTensor(shape: gShape)
+      defer {
+        cpu.release(cIn.buffer)
+        cpu.release(cQ.buffer)
+        cpu.release(cK.buffer)
+        cpu.release(cV.buffer)
+        cpu.release(cG.buffer)
+      }
+      try cpu.fusedAttnQKVSplitNormRoPE(
+        qkvCombined: cIn,
+        qNormWeight: cQN,
+        kNormWeight: cKN,
+        numHeads: numHeads,
+        numKVHeads: numKVHeads,
+        headDim: headDim,
+        rotaryDim: rotaryDim,
+        posBase: posBase,
+        ropeTheta: 10_000_000.0,
+        eps: 1e-6,
+        weightOffset: wOff,
+        qOut: cQ,
+        kOut: cK,
+        vOut: cV,
+        gateOut: cG
+      )
+
+      let gIn = try gpu.uploadFloat32(raw, shape: try TensorShape([seqLen, rowStride]))
+      let gQ = try gpu.allocateTensor(shape: qShape)
+      let gK = try gpu.allocateTensor(shape: kShape)
+      let gV = try gpu.allocateTensor(shape: vShape)
+      let gG = try gpu.allocateTensor(shape: gShape)
+      defer {
+        gpu.release(gIn.buffer)
+        gpu.release(gQ.buffer)
+        gpu.release(gK.buffer)
+        gpu.release(gV.buffer)
+        gpu.release(gG.buffer)
+      }
+      try gpu.fusedAttnQKVSplitNormRoPE(
+        qkvCombined: gIn,
+        qNormWeight: gQN,
+        kNormWeight: gKN,
+        numHeads: numHeads,
+        numKVHeads: numKVHeads,
+        headDim: headDim,
+        rotaryDim: rotaryDim,
+        posBase: posBase,
+        ropeTheta: 10_000_000.0,
+        eps: 1e-6,
+        weightOffset: wOff,
+        qOut: gQ,
+        kOut: gK,
+        vOut: gV,
+        gateOut: gG
+      )
+
+      let qErr = maxAbsError(try gpu.downloadFloat32(gQ), try cpu.downloadFloat32(cQ))
+      let kErr = maxAbsError(try gpu.downloadFloat32(gK), try cpu.downloadFloat32(cK))
+      let vErr = maxAbsError(try gpu.downloadFloat32(gV), try cpu.downloadFloat32(cV))
+      let gErr = maxAbsError(try gpu.downloadFloat32(gG), try cpu.downloadFloat32(cG))
+      #expect(qErr < 1e-4, "fusedAttn Q maxAbsError=\(qErr) (seq=\(seqLen))")
+      #expect(kErr < 1e-4, "fusedAttn K maxAbsError=\(kErr) (seq=\(seqLen))")
+      #expect(vErr == 0, "fusedAttn V maxAbsError=\(vErr) (seq=\(seqLen))")
+      #expect(gErr == 0, "fusedAttn Gate maxAbsError=\(gErr) (seq=\(seqLen))")
+    }
+  }
+
   private func quantizeQ80BlockBytes(_ values: [Float]) -> [UInt8] {
     var out = [UInt8]()
     out.reserveCapacity((values.count / 32) * 34)

@@ -3468,6 +3468,40 @@ import Foundation
         let dstAOffset: UInt32
         let dstBOffset: UInt32
       }
+      if firstCols.isMultiple(of: 4),
+        secondCols.isMultiple(of: 4),
+        input.byteOffset.isMultiple(of: 16),
+        first.byteOffset.isMultiple(of: 16),
+        second.byteOffset.isMultiple(of: 16)
+      {
+        let first4 = firstCols / 4
+        let second4 = secondCols / 4
+        let totalCols4 = first4 + second4
+        let pipe = try pipelines.pipeline(
+          named: "split_columns_vec4",
+          bindingCount: 3,
+          pushConstantSize: MemoryLayout<SplitColsPC>.size
+        )
+        try pipe.dispatch3(
+          srcBuf,
+          dstABuf,
+          dstBBuf,
+          pushConstants: SplitColsPC(
+            rows: UInt32(rows),
+            firstCols: UInt32(first4),
+            secondCols: UInt32(second4),
+            srcOffset: UInt32(input.byteOffset / 16),
+            dstAOffset: UInt32(first.byteOffset / 16),
+            dstBOffset: UInt32(second.byteOffset / 16)
+          ),
+          groupCountX: UInt32((totalCols4 + 255) / 256),
+          groupCountY: UInt32(rows),
+          writeBindingMask: (1 << 1) | (1 << 2),
+          timingLabel: device.isGPUTimingEnabled
+            ? "split_columns_vec4[\(rows)x\(firstCols)+\(secondCols)]" : nil
+        )
+        return
+      }
       let pipe = try pipelines.pipeline(
         named: "split_columns",
         bindingCount: 3,
@@ -3486,7 +3520,102 @@ import Foundation
           dstBOffset: UInt32(second.byteOffset / 4)
         ),
         groupCountX: UInt32((total + 255) / 256),
-        writeBindingMask: (1 << 1) | (1 << 2)
+        writeBindingMask: (1 << 1) | (1 << 2),
+        timingLabel: device.isGPUTimingEnabled
+          ? "split_columns[\(rows)x\(firstCols)+\(secondCols)]" : nil
+      )
+    }
+
+    public func fusedAttnQKVSplitNormRoPE(
+      qkvCombined: TensorView,
+      qNormWeight: TensorView,
+      kNormWeight: TensorView,
+      numHeads: Int,
+      numKVHeads: Int,
+      headDim: Int,
+      rotaryDim: Int,
+      posBase: Int,
+      ropeTheta: Double,
+      eps: Float,
+      weightOffset: Float,
+      qOut: TensorView,
+      kOut: TensorView,
+      vOut: TensorView,
+      gateOut: TensorView
+    ) throws {
+      try requireFloat32(qkvCombined, operation: "fusedAttnQKVSplitNormRoPE.qkv")
+      try requireFloat32(qNormWeight, operation: "fusedAttnQKVSplitNormRoPE.qNorm")
+      try requireFloat32(kNormWeight, operation: "fusedAttnQKVSplitNormRoPE.kNorm")
+      try requireFloat32(qOut, operation: "fusedAttnQKVSplitNormRoPE.qOut")
+      try requireFloat32(kOut, operation: "fusedAttnQKVSplitNormRoPE.kOut")
+      try requireFloat32(vOut, operation: "fusedAttnQKVSplitNormRoPE.vOut")
+      try requireFloat32(gateOut, operation: "fusedAttnQKVSplitNormRoPE.gateOut")
+
+      let rowStride = (numHeads * 2 + numKVHeads * 2) * headDim
+      guard qkvCombined.shape.rank == 2, qkvCombined.shape.dimensions[1] == rowStride else {
+        throw BackendError.shapeMismatch(
+          operation: "fusedAttnQKVSplitNormRoPE",
+          expected: "[seqLen, \(rowStride)]",
+          actual: "\(qkvCombined.shape)"
+        )
+      }
+      let seqLen = qkvCombined.shape.dimensions[0]
+      if seqLen == 0 { return }
+
+      let (qkvBuf, qnBuf, knBuf) = try device.lookupBuffers(
+        qkvCombined.buffer, qNormWeight.buffer, kNormWeight.buffer
+      )
+      let (qBuf, kBuf, vBuf, gBuf) = try device.lookupBuffers(
+        qOut.buffer, kOut.buffer, vOut.buffer, gateOut.buffer
+      )
+
+      struct FusedAttnPC {
+        let seqLen: UInt32
+        let numHeads: UInt32
+        let numKVHeads: UInt32
+        let headDim: UInt32
+        let rotaryDim: UInt32
+        let posBase: Int32
+        let logRopeTheta: Float
+        let eps: Float
+        let weightOffset: Float
+        let qkvOffset: UInt32
+        let qNormOffset: UInt32
+        let kNormOffset: UInt32
+        let qOutOffset: UInt32
+        let kOutOffset: UInt32
+        let vOutOffset: UInt32
+        let gateOutOffset: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "attn_qkv_split_norm_rope",
+        bindingCount: 7,
+        pushConstantSize: MemoryLayout<FusedAttnPC>.size
+      )
+      try pipe.dispatch(
+        buffers: [qkvBuf, qnBuf, knBuf, qBuf, kBuf, vBuf, gBuf],
+        pushConstants: FusedAttnPC(
+          seqLen: UInt32(seqLen),
+          numHeads: UInt32(numHeads),
+          numKVHeads: UInt32(numKVHeads),
+          headDim: UInt32(headDim),
+          rotaryDim: UInt32(rotaryDim),
+          posBase: Int32(posBase),
+          logRopeTheta: Float(log(ropeTheta)),
+          eps: eps,
+          weightOffset: weightOffset,
+          qkvOffset: UInt32(qkvCombined.byteOffset / 4),
+          qNormOffset: UInt32(qNormWeight.byteOffset / 4),
+          kNormOffset: UInt32(kNormWeight.byteOffset / 4),
+          qOutOffset: UInt32(qOut.byteOffset / 4),
+          kOutOffset: UInt32(kOut.byteOffset / 4),
+          vOutOffset: UInt32(vOut.byteOffset / 4),
+          gateOutOffset: UInt32(gateOut.byteOffset / 4)
+        ),
+        groupCountX: UInt32(numHeads + numKVHeads * 2),
+        groupCountY: UInt32(seqLen),
+        groupCountZ: 1,
+        writeBindingMask: (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6)
       )
     }
 

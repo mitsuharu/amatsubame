@@ -333,6 +333,24 @@ public protocol ComputeBackend: Sendable {
     first: TensorView,
     second: TensorView
   ) throws
+
+  func fusedAttnQKVSplitNormRoPE(
+    qkvCombined: TensorView,
+    qNormWeight: TensorView,
+    kNormWeight: TensorView,
+    numHeads: Int,
+    numKVHeads: Int,
+    headDim: Int,
+    rotaryDim: Int,
+    posBase: Int,
+    ropeTheta: Double,
+    eps: Float,
+    weightOffset: Float,
+    qOut: TensorView,
+    kOut: TensorView,
+    vOut: TensorView,
+    gateOut: TensorView
+  ) throws
 }
 
 // 連続層マルチ GPU で、前段 GPU の実行完了を待つ間に次段 GPU のコマンドバッファを先行記録するための
@@ -1216,6 +1234,109 @@ extension ComputeBackend {
     }
     try dstA.withUnsafeBytes { try upload($0, to: first.buffer, offset: first.byteOffset) }
     try dstB.withUnsafeBytes { try upload($0, to: second.buffer, offset: second.byteOffset) }
+  }
+
+  public func fusedAttnQKVSplitNormRoPE(
+    qkvCombined: TensorView,
+    qNormWeight: TensorView,
+    kNormWeight: TensorView,
+    numHeads: Int,
+    numKVHeads: Int,
+    headDim: Int,
+    rotaryDim: Int,
+    posBase: Int,
+    ropeTheta: Double,
+    eps: Float,
+    weightOffset: Float,
+    qOut: TensorView,
+    kOut: TensorView,
+    vOut: TensorView,
+    gateOut: TensorView
+  ) throws {
+    let qGateDim = numHeads * headDim * 2
+    let kvDim = numKVHeads * headDim
+    let rowStride = qGateDim + kvDim * 2
+    guard qkvCombined.shape.rank == 2, qkvCombined.shape.dimensions[1] == rowStride else {
+      throw BackendError.shapeMismatch(
+        operation: "fusedAttnQKVSplitNormRoPE",
+        expected: "[seqLen, \(rowStride)]",
+        actual: "\(qkvCombined.shape)"
+      )
+    }
+    let seqLen = qkvCombined.shape.dimensions[0]
+    if seqLen == 0 { return }
+
+    let qkv = try downloadFloat32(qkvCombined)
+    let qw = try downloadFloat32(qNormWeight)
+    let kw = try downloadFloat32(kNormWeight)
+
+    var qRes = [Float](repeating: 0, count: seqLen * numHeads * headDim)
+    var kRes = [Float](repeating: 0, count: seqLen * numKVHeads * headDim)
+    var vRes = [Float](repeating: 0, count: seqLen * numKVHeads * headDim)
+    var gRes = [Float](repeating: 0, count: seqLen * numHeads * headDim)
+
+    let halfRot = rotaryDim / 2
+    let logTheta = Float(log(ropeTheta))
+
+    for t in 0..<seqLen {
+      let rowBase = t * rowStride
+      let pos = Float(posBase + t)
+
+      for h in 0..<numHeads {
+        let srcQ = rowBase + h * (headDim * 2)
+        let srcG = srcQ + headDim
+        let dstBase = (t * numHeads + h) * headDim
+        var sumSq: Float = 0
+        for d in 0..<headDim {
+          let v = qkv[srcQ + d]
+          sumSq += v * v
+          gRes[dstBase + d] = qkv[srcG + d]
+        }
+        let invRms = 1.0 / sqrtf(sumSq / Float(headDim) + eps)
+        for d in 0..<halfRot {
+          let x0 = qkv[srcQ + d] * invRms * (weightOffset + qw[d])
+          let x1 = qkv[srcQ + halfRot + d] * invRms * (weightOffset + qw[halfRot + d])
+          let angle = pos * expf(-(Float(2 * d) / Float(rotaryDim)) * logTheta)
+          let c = cosf(angle)
+          let s = sinf(angle)
+          qRes[dstBase + d] = x0 * c - x1 * s
+          qRes[dstBase + halfRot + d] = x1 * c + x0 * s
+        }
+        for d in rotaryDim..<headDim {
+          qRes[dstBase + d] = qkv[srcQ + d] * invRms * (weightOffset + qw[d])
+        }
+      }
+
+      for kv in 0..<numKVHeads {
+        let srcK = rowBase + qGateDim + kv * headDim
+        let srcV = rowBase + qGateDim + kvDim + kv * headDim
+        let dstBase = (t * numKVHeads + kv) * headDim
+        var sumSq: Float = 0
+        for d in 0..<headDim {
+          let v = qkv[srcK + d]
+          sumSq += v * v
+          vRes[dstBase + d] = qkv[srcV + d]
+        }
+        let invRms = 1.0 / sqrtf(sumSq / Float(headDim) + eps)
+        for d in 0..<halfRot {
+          let x0 = qkv[srcK + d] * invRms * (weightOffset + kw[d])
+          let x1 = qkv[srcK + halfRot + d] * invRms * (weightOffset + kw[halfRot + d])
+          let angle = pos * expf(-(Float(2 * d) / Float(rotaryDim)) * logTheta)
+          let c = cosf(angle)
+          let s = sinf(angle)
+          kRes[dstBase + d] = x0 * c - x1 * s
+          kRes[dstBase + halfRot + d] = x1 * c + x0 * s
+        }
+        for d in rotaryDim..<headDim {
+          kRes[dstBase + d] = qkv[srcK + d] * invRms * (weightOffset + kw[d])
+        }
+      }
+    }
+
+    try qRes.withUnsafeBytes { try upload($0, to: qOut.buffer, offset: qOut.byteOffset) }
+    try kRes.withUnsafeBytes { try upload($0, to: kOut.buffer, offset: kOut.byteOffset) }
+    try vRes.withUnsafeBytes { try upload($0, to: vOut.buffer, offset: vOut.byteOffset) }
+    try gRes.withUnsafeBytes { try upload($0, to: gateOut.buffer, offset: gateOut.byteOffset) }
   }
 
   public func gatedDeltaNetRecurrenceWithSnapshots(

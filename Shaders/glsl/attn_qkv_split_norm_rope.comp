@@ -1,0 +1,188 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Qwen4 SparseAttention 融合前処理カーネル:
+// 結合線形射影出力 qkvCombined [seqLen, numHeads * 2 * headDim + numKVHeads * 2 * headDim]
+// （行内レイアウト: [Q0, Gate0, Q1, Gate1, ..., K0, ..., V0, ...]）から 1 ディスパッチで
+//   1) Q / Gate 分離（gateOut へ書き出し）
+//   2) Q ヘッド別 RMSNorm + Partial NeoX RoPE（qOut へ書き出し）
+//   3) K ヘッド別 RMSNorm + Partial NeoX RoPE（kOut へ書き出し）
+//   4) V 抽出（vOut へ書き出し）
+// を一括実行し、5 ディスパッチ・5 バリア・4 中間バッファ確保を 1 回へ削減する。
+// Workgroup 配置: X = numHeads + 2 * numKVHeads, Y = seqLen, local_size_x = 256。
+// subgroupAdd + 2 バリア集約および headDim <= 256 時の shared キャッシュにより、
+// グローバルメモリ再読込と 8 段ツリーリダクションの同期コストを排除する。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QKVBuf {
+  float qkvData[];
+};
+layout(set = 0, binding = 1) readonly buffer QNormBuf {
+  float qNormW[];
+};
+layout(set = 0, binding = 2) readonly buffer KNormBuf {
+  float kNormW[];
+};
+layout(set = 0, binding = 3) writeonly buffer QOutBuf {
+  float qOut[];
+};
+layout(set = 0, binding = 4) writeonly buffer KOutBuf {
+  float kOut[];
+};
+layout(set = 0, binding = 5) writeonly buffer VOutBuf {
+  float vOut[];
+};
+layout(set = 0, binding = 6) writeonly buffer GateOutBuf {
+  float gateOut[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint numHeads;
+  uint numKVHeads;
+  uint headDim;
+  uint rotaryDim;
+  int posBase;
+  float logRopeTheta;
+  float eps;
+  float weightOffset;
+  uint qkvOffset;
+  uint qNormOffset;
+  uint kNormOffset;
+  uint qOutOffset;
+  uint kOutOffset;
+  uint vOutOffset;
+  uint gateOutOffset;
+} pc;
+
+// gl_SubgroupSize >= 4 の任意アーキテクチャ（Wave8/16/32/64）に対応する 64 スロット。
+shared float sWarp[64];
+shared float sVal[256];
+
+float computeInvRms(float partial) {
+  float sub = subgroupAdd(partial);
+  if (subgroupElect()) {
+    sWarp[gl_SubgroupID] = sub;
+  }
+  barrier();
+  if (gl_LocalInvocationID.x == 0u) {
+    float total = 0.0;
+    uint nSub = gl_NumSubgroups;
+    for (uint i = 0u; i < nSub; ++i) {
+      total += sWarp[i];
+    }
+    sWarp[0] = inversesqrt(total / float(pc.headDim) + pc.eps);
+  }
+  barrier();
+  return sWarp[0];
+}
+
+void main() {
+  uint wg = gl_WorkGroupID.x;
+  uint t = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  if (t >= pc.seqLen) {
+    return;
+  }
+
+  uint qGateDim = pc.numHeads * pc.headDim * 2u;
+  uint kvDim = pc.numKVHeads * pc.headDim;
+  uint rowStride = qGateDim + kvDim * 2u;
+  uint rowBase = pc.qkvOffset + t * rowStride;
+  uint halfRot = pc.rotaryDim >> 1u;
+  bool cached = pc.headDim <= 256u;
+
+  if (wg < pc.numHeads) {
+    // Q ヘッド h: 入力 [Q_h (headDim) | Gate_h (headDim)]
+    uint h = wg;
+    uint srcQBase = rowBase + h * (pc.headDim * 2u);
+    uint srcGateBase = srcQBase + pc.headDim;
+    uint dstQBase = pc.qOutOffset + (t * pc.numHeads + h) * pc.headDim;
+    uint dstGateBase = pc.gateOutOffset + (t * pc.numHeads + h) * pc.headDim;
+
+    float partial = 0.0;
+    for (uint d = tid; d < pc.headDim; d += 256u) {
+      float qv = qkvData[srcQBase + d];
+      partial += qv * qv;
+      if (cached) {
+        sVal[d] = qv;
+      }
+      gateOut[dstGateBase + d] = qkvData[srcGateBase + d];
+    }
+    float invRms = computeInvRms(partial);
+    float pos = float(pc.posBase + int(t));
+
+    for (uint d = tid; d < pc.headDim; d += 256u) {
+      if (d < halfRot) {
+        float w0 = pc.weightOffset + qNormW[pc.qNormOffset + d];
+        float w1 = pc.weightOffset + qNormW[pc.qNormOffset + halfRot + d];
+        float raw0 = cached ? sVal[d] : qkvData[srcQBase + d];
+        float raw1 = cached ? sVal[halfRot + d] : qkvData[srcQBase + halfRot + d];
+        float x0 = raw0 * invRms * w0;
+        float x1 = raw1 * invRms * w1;
+        float exponent = float(2u * d) / float(pc.rotaryDim);
+        float angle = pos * exp(-exponent * pc.logRopeTheta);
+        float c = cos(angle);
+        float s = sin(angle);
+        qOut[dstQBase + d] = x0 * c - x1 * s;
+        qOut[dstQBase + halfRot + d] = x1 * c + x0 * s;
+      } else if (d >= pc.rotaryDim) {
+        float w = pc.weightOffset + qNormW[pc.qNormOffset + d];
+        float raw = cached ? sVal[d] : qkvData[srcQBase + d];
+        qOut[dstQBase + d] = raw * invRms * w;
+      }
+    }
+    return;
+  }
+
+  if (wg < pc.numHeads + pc.numKVHeads) {
+    // K ヘッド kv
+    uint kv = wg - pc.numHeads;
+    uint srcKBase = rowBase + qGateDim + kv * pc.headDim;
+    uint dstKBase = pc.kOutOffset + (t * pc.numKVHeads + kv) * pc.headDim;
+
+    float partial = 0.0;
+    for (uint d = tid; d < pc.headDim; d += 256u) {
+      float kvVal = qkvData[srcKBase + d];
+      partial += kvVal * kvVal;
+      if (cached) {
+        sVal[d] = kvVal;
+      }
+    }
+    float invRms = computeInvRms(partial);
+    float pos = float(pc.posBase + int(t));
+
+    for (uint d = tid; d < pc.headDim; d += 256u) {
+      if (d < halfRot) {
+        float w0 = pc.weightOffset + kNormW[pc.kNormOffset + d];
+        float w1 = pc.weightOffset + kNormW[pc.kNormOffset + halfRot + d];
+        float raw0 = cached ? sVal[d] : qkvData[srcKBase + d];
+        float raw1 = cached ? sVal[halfRot + d] : qkvData[srcKBase + halfRot + d];
+        float x0 = raw0 * invRms * w0;
+        float x1 = raw1 * invRms * w1;
+        float exponent = float(2u * d) / float(pc.rotaryDim);
+        float angle = pos * exp(-exponent * pc.logRopeTheta);
+        float c = cos(angle);
+        float s = sin(angle);
+        kOut[dstKBase + d] = x0 * c - x1 * s;
+        kOut[dstKBase + halfRot + d] = x1 * c + x0 * s;
+      } else if (d >= pc.rotaryDim) {
+        float w = pc.weightOffset + kNormW[pc.kNormOffset + d];
+        float raw = cached ? sVal[d] : qkvData[srcKBase + d];
+        kOut[dstKBase + d] = raw * invRms * w;
+      }
+    }
+    return;
+  }
+
+  // V ヘッド kv
+  uint kv = wg - pc.numHeads - pc.numKVHeads;
+  if (kv >= pc.numKVHeads) {
+    return;
+  }
+  uint srcVBase = rowBase + qGateDim + kvDim + kv * pc.headDim;
+  uint dstVBase = pc.vOutOffset + (t * pc.numKVHeads + kv) * pc.headDim;
+  for (uint d = tid; d < pc.headDim; d += 256u) {
+    vOut[dstVBase + d] = qkvData[srcVBase + d];
+  }
+}
