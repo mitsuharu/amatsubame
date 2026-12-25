@@ -196,15 +196,17 @@ NVIDIA 以外の GPU（Intel Xe2 / Battlemage）での初の実機検証とし�
 
 #### Intel Arc B580 12 GB 単機（Vulkan 同士比較）から見えたポイント
 - **NVIDIA 以外のベンダー（Intel Xe2）でも修正なし・完全動作を確認**:
-  - `amatsubame v0.1.4` プリビルドは Intel Arc B580 の `tier: cooperative_matrix`・`dp4a`・`VK_KHR_push_descriptor` を自動選択してエラーなく動作し、同一条件の複数回計測および MTP `draft=3` で非投機 `64/64` と **100% ビット一致**（`evictions = 0`）を達成しました。
+  - `amatsubame v0.1.4` プリビルドは Intel Arc B580 の `dp4a`・`VK_KHR_push_descriptor` 経路でエラーなく動作し、同一条件の複数回計測および MTP `draft=3` で非投機 `64/64` と **100% ビット一致**（`evictions = 0`）を達成しました。
 - **Decode 全項目・短文 Prefill・長文 Decode・モデルロードで Unsloth `llama.cpp b13656` Vulkan を全面超過**:
   - 単機 12 GB ハイブリッド環境で **`pp64` 111.1–113.8%、`tg16 @ d=64` 107.0–107.2%、`tg64 @ d=64` 113.2–115.4%、`tg128 @ d=64` 108.2–115.4%、長文 `tg16 @ d=2048` 131.3–132.5%** とすべての Decode 項目および短文 Prefill で上回り、さらに **MTP `draft=3` で `56.30–56.50 tok/s`（`llama.cpp` Vulkan 比 2.08×）** を記録しました。モデルロードも `2.33–2.39 s` で `llama-bench`（`8.86–16.04 s`）比 3.7–6.8× 高速です。
-- **中・長文 Prefill（`pp256` / `pp2048`）の差と今後の Intel Arc 最適化余地**:
-  - `pp256`（`192.9–198.4` vs `274.3 tok/s`、70.3–72.3%）および `pp2048`（`205.5–206.5` vs `319.9 tok/s`、64.2–64.5%）では、実行時 `shaderc` 生成と Intel Xe2 向け `KHR_coopmat` を組み合わせる `llama.cpp` Vulkan に一定の差が残っています。
-  - NVIDIA 向け 32-lane 固定前提の CoopMat タイル形状・共有メモリ設定（Intel Xe2 は `minSubgroupSize=16 / maxSubgroupSize=32`）や、P+E ハイブリッド CPU（i7-12700）での AVX2 バッチ GEMM スレッド配置が主な改善候補です。
-- **コールド初回実行と `llama-bench` 連続実行の注記**:
-  - OS ページキャッシュおよび Vulkan パイプラインキャッシュが冷えた完全初回起動時は `load 5.96 s`・`pp64 74.65 tok/s`・`tg16 11.31 tok/s` となりますが、2 回目以降は表の定常値で安定します（MTP `draft=2` は `batch=3` 検証時の微小丸め差で系列が分岐し受諾率 `74.0%`・定常 `36.55 tok/s`）。
-  - Unsloth `llama-bench` で `-p 64,256,2048 -n 64` を 1 プロセス連続実行した場合、Windows WDDM 下での VRAM 解放遅延により後半の `pp2048`（`53.54 tok/s`）・`tg64`（`9.93 tok/s`）で GPU 割り当てが崩れる現象を確認したため、上表には独立プロセス実行によるクリーンな正常値を採用しています。
+- **実測プロファイル（`AMATSUBAME_GPU_TIMING=1`・`pp256 / tg8`）で判明した 2 大ボトルネック**:
+  1. **CoopMat `16×16×16` 固定判定による全フォールバック（Prefill 差の主因）**: `bench` 出力では `tier: cooperative_matrix` と表示される一方、`VulkanDevice.supportsCooperativeMatrix16x16x16F16F32` が `16×16×16` 固定のため Intel Xe2（XMX ネイティブ `8×16×16`）では CoopMat カーネルが **0 回** となり、全 Prefill 行列積が非 CoopMat 経路へ落ちていました（`pp256` GPU 合計 `577.41 ms` のうち `linear_q8_0_dp4a = 300.50 ms` [52%]・`linear_bf16_f16 = 37.28 ms`・MoE `dp4a` 群計 `135 ms`）。Intel XMX 向け `8×16×16` 対応により `pp256` / `pp2048` の大幅な伸び代があります。
+  2. **Decode 最大の GPU ボトルネックが `gqa_attention`（`4.63 ms / tok`、GPU 時間の 22%）**: `seq=1` Decode の GPU 合計 `20.90 ms` のうち、10 層の `gqa_attention` のみで `4.63 ms`（`0.46 ms / 層`、`lm_head` `1.45 ms` や 30 層 `linear_q8_0_vec4[12288×2048]` `2.35 ms` より重い）を消費していました。Intel Xe2 は `subgroupSize [16..32]` 可変で SIMD32 時にスレッドあたりのレジスタ（GRF）容量が半減するため、レジスタ常駐 Flash GQA のスピル解消（レジスタ削減・SIMD16 化）で Decode も `36 tok/s` 圏への伸長が見込めます。
+- **初回実行・運用／UX 面で確認された改善点（[docs/roadmap.md](roadmap.md) Phase X へ反映）**:
+  - **初回実行遅延（`VkPipelineCache` 未永続化）**: OS ページキャッシュおよびドライバのパイプラインコンパイルが冷えた完全初回起動時は `load 5.96 s`・`pp64 74.65 tok/s`・`tg16 11.31 tok/s`、また新条件（`f32` KV・MTP）の初回実行でも 15〜25% 低下します（2 回目以降で定常安定）。`vkCreatePipelineCache` のディスク永続化が有効です。
+  - **分割 GGUF 先頭ファイル指定の UX**: `amatsubame bench` に `-00001-of-00002.gguf` を直接渡すと残りシャードを自動検出せず `Tensor not found` となるため、親ディレクトリ指定が必要でした（`llama.cpp` 互換の自動シャード解決が望ましい）。
+  - **診断表示・非 NVIDIA テレメトリ・`MTP draft=2`**: `bench` 出力に CoopMat 実有効状態（タイル形状）の明示がない点、Studio モニター・GPU 選択の `nvidia-smi` 依存、および `MTP draft=2`（`seq=3` 検証バッチ）のみ 15 トークン目の微小丸め差で分岐し受諾率 `74.0%`・定常 `36.55 tok/s` となった点を確認しました。
+  - **比較側 `llama-bench` 連続実行の注記**: Unsloth `llama-bench` で `-p 64,256,2048 -n 64` を 1 プロセス連続実行した場合、Windows WDDM 下での VRAM 解放遅延により後半の `pp2048`（`53.54 tok/s`）・`tg64`（`9.93 tok/s`）で GPU 割り当てが崩れる現象を確認したため、上表には独立プロセス実行によるクリーンな正常値を採用しています。
 
 ---
 

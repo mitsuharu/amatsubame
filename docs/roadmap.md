@@ -256,15 +256,21 @@ Studio 実機検証で判明した「`amatsubame bench` は `83.8 / 130.9 tok/s`
 
 | 項目 | 状態 | 対象・内容 | 推奨モデル |
 | --- | --- | --- | --- |
-| **非 NVIDIA GPU 向けの列挙拡張** | 未着手 | `Sources/AmatsubameServer/GPUPlacement.swift`, `VulkanDevice.swift` — `nvidia-smi` に依存せず Vulkan 物理デバイス列挙から直接 UUID / VRAM 容量を取得するフォールバック経路（AMD / Intel GPU 対応） | 標準/軽量 |
+| **非 NVIDIA GPU 向けの列挙・テレメトリ拡張** | 未着手 | `Sources/AmatsubameServer/GPUPlacement.swift`, `SystemTelemetry.swift`, `VulkanDevice.swift` — `nvidia-smi` に依存せず Vulkan 物理デバイス列挙および `VK_EXT_memory_budget` から直接 UUID / VRAM 容量・使用量を取得するフォールバック経路（Intel Arc / AMD GPU の Studio モニター・GPU 選択対応） | 標準/軽量 |
+| **分割 GGUF 単一ファイル指定の自動シャード解決 & 診断表示強化** | 未着手 | `*-00001-of-0000N.gguf` 形式の単一ファイルが CLI へ直接渡された場合に同ディレクトリの残りシャードを自動結合する改善（`llama.cpp` 互換 UX）、および `amatsubame bench` の `device` 出力へ CoopMat 実有効状態（例: `coopmat16=on/off` や検出タイル形状）を明示 | 標準/軽量 |
 | **プリビルドバイナリによる `stable` チャネル自己更新** | 未着手 | GitHub Releases の `.tar.gz` / `.zip` + SHA-256 を `amatsubame update --channel stable` で直接差し替え、Swift 未導入環境でもワンクリック更新可能にする（現状はソースビルド方式まで実装済み） | 標準/軽量 |
 | **システムトレイ常駐＋クイック呼び出し** | 未着手 | ウィンドウを閉じても裏で API サーバーを維持し、トレイアイコンから再表示・アンロード・終了を操作 | **Neon** |
 | **軽量ローカル RAG（ローカルフォルダ参照）** | 未着手 | 指定フォルダの Markdown / ドキュメントをローカル全文検索し、引用付きで回答 | **Neon** |
 
 ### X-2. さらなる推論高速化アイデア（将来検討）
 
+- **Intel Arc（Xe2 / XMX）向け Vulkan 最適化（[docs/performance.md](performance.md) §1.3 実機プロファイル由来・推奨: Neon）**:
+  - **CoopMat `8×16×16` タイル対応**: 現状の `supportsCooperativeMatrix16x16x16F16F32` は `16×16×16` 固定のため Intel Xe2（XMX ネイティブ `8×16×16`）で CoopMat が 0 回となり、`pp256` GPU 時間の 52%（`300.5 ms`）を `linear_q8_0_dp4a` が占めている。Specialization Constant 等で `M=8` / `M=16` 双方へ対応し、Prefill 行列積（`Q8_0` / `BF16` / MoE K-Quant）を XMX 化する。
+  - **Decode `gqa_attention` のレジスタ削減 / SIMD16 最適化**: Intel Arc B580 で Decode GPU 時間 `20.9 ms` の 22%（`4.63 ms / tok`、10 層）を `gqa_attention` が占めており、SIMD32 時の GRF 半減によるスピルを解消することで Decode `31.3 → 36+ tok/s` 圏を狙う。
+- **`VkPipelineCache` ディスク永続化による初回起動・モード切替遅延の削減（推奨: 標準/軽量）**: 現状の `VulkanPipelineCache` はメモリ内キャッシュのみで、Intel 環境等で未コンパイルの KV 精度・MTP 経路を通る初回実行が 15〜25% 低下する。`vkCreatePipelineCache` / `vkGetPipelineCacheData` を `~/.amatsubame/` へ永続化し、プロセス再起動後の初回レイテンシを短縮する。
+- **MTP `draft=2`（`seq=3` 検証バッチ）の微小丸め分岐調査（推奨: Neon）**: Intel Arc B580 実測で非投機 `64/64` と `MTP draft=3` が完全一致する一方、`draft=2` のみ 15 トークン目で分岐（受諾率 `90.2% → 74.0%`）した要因（`seq=3` vs `seq=4` の演算経路・丸め差）を確認する。
 - **NVIDIA 専用 `VK_NV_cooperative_matrix2` テンソルレイアウト本格対応 / 実行時特化**: 汎用 `VK_KHR_cooperative_matrix` で `pp4096` 96.1% まで到達済みだが、`pp64`〜`pp2048` の残り差を詰める場合の NVIDIA 固有高速経路候補（クロスベンダー保守性とのトレードオフを要検討）。
-- **AMD / Intel GPU（Wave64 等）向け Vulkan Subgroup 最適化・実機検証**: X-1 の非 NVIDIA GPU 列挙と合わせ、AMD RDNA（`subgroupSize == 64`）や Intel Xe 環境での Subgroup 還元・Split-K FlashDecoding・CoopMat 経路のチューニングとベンチマーク検証。
+- **AMD GPU（RDNA Wave64 等）向け Vulkan Subgroup 最適化・実機検証**: X-1 の非 NVIDIA GPU 列挙と合わせ、AMD RDNA（`subgroupSize == 64`）環境での Subgroup 還元・Split-K FlashDecoding・CoopMat 経路のチューニングとベンチマーク検証。
 - **GPU 間 P2P 直接転送（Vulkan External Memory）**: 連続層分割後の Decode で GPU 間を跨ぐデータは 1 トークンあたり 32 KB × 1 回のみ（ホスト Pinned 経由でも 10 µs 未満）であり、Windows GeForce WDDM 上での複雑性に対して効果が小さいため保留。
 - **Tensor Parallelism（層内分割）**: 1 層あたり AllReduce 2 回（計 80 同期/tok）が PCIe + Windows WDDM で逆効果になりやすいため、大規模バッチ向けとして後回し。
 - **マルチ GPU クロック制御 / サーマル実態に応じた重み再配分**: Windows WDDM 下の副 GPU クロック制約や異種 GPU の実測ステップ時間に応じて、起動後またはベンチ結果から層境界を自動微調整する拡張。
