@@ -121,6 +121,49 @@ public final class GGUFWeightStore: WeightStore {
 
   private let lookupTable: [String: (source: EntrySource, meta: TensorMetadata)]
 
+  // `*-00001-of-0000N.gguf`（任意シャード番号指定含む）の単一ファイルが渡されたとき、
+  // 同一ディレクトリ内の兄弟シャード（00001..0000N）を番号順に自動解決して返す（llama.cpp 互換 UX）。
+  public static func resolveSplitShardURLs(for url: URL) -> [URL] {
+    let ext = url.pathExtension
+    guard ext.lowercased() == "gguf" || ext.lowercased() == "gguf_file" else {
+      return [url]
+    }
+    let stem = url.deletingPathExtension().lastPathComponent
+    guard let ofRange = stem.range(of: "-of-", options: .backwards) else {
+      return [url]
+    }
+    let totalStr = String(stem[ofRange.upperBound...])
+    let beforeOf = stem[..<ofRange.lowerBound]
+    guard let idxDash = beforeOf.lastIndex(of: "-") else {
+      return [url]
+    }
+    let idxStr = String(beforeOf[beforeOf.index(after: idxDash)...])
+    guard idxStr.count >= 4, totalStr.count >= 4,
+      idxStr.allSatisfy(\.isNumber), totalStr.allSatisfy(\.isNumber),
+      let shardIndex = Int(idxStr), let totalShards = Int(totalStr),
+      totalShards >= 2, shardIndex >= 1, shardIndex <= totalShards
+    else {
+      return [url]
+    }
+
+    let prefix = String(beforeOf[..<idxDash])
+    let width = idxStr.count
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+
+    var resolved: [URL] = []
+    resolved.reserveCapacity(totalShards)
+    for idx in 1...totalShards {
+      let padded = String(format: "%0\(width)d", idx)
+      let candidateName = "\(prefix)-\(padded)-of-\(totalStr).\(ext)"
+      let candidateURL = dir.appendingPathComponent(candidateName)
+      if fm.fileExists(atPath: candidateURL.path) {
+        resolved.append(candidateURL)
+      }
+    }
+    return resolved.isEmpty ? [url] : resolved
+  }
+
   public init(urls: [URL], mapQwen4Names: Bool = true) throws {
     guard !urls.isEmpty else {
       throw WeightsError.noWeightsFound(path: "<empty GGUF file list>")

@@ -303,4 +303,47 @@ struct GGUFTests {
     )
     #expect(mtpInjectVals == Array(hcDownInject[(3 * 8)..<(5 * 8)]))
   }
+
+  @Test("分割 GGUF（*-00001-of-0000N.gguf）の単一ファイル指定から兄弟シャードを自動解決する")
+  func testResolveSplitShardURLs() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent(
+        "amatsubame-split-gguf-\(UUID().uuidString)",
+        isDirectory: true
+      )
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let s1 = dir.appendingPathComponent("Qwen4-UD-Q4_K_M-00001-of-00003.gguf")
+    let s2 = dir.appendingPathComponent("Qwen4-UD-Q4_K_M-00002-of-00003.gguf")
+    let s3 = dir.appendingPathComponent("Qwen4-UD-Q4_K_M-00003-of-00003.gguf")
+    let single = dir.appendingPathComponent("Qwen4-single.gguf")
+    for f in [s1, s2, s3, single] {
+      try Data("stub".utf8).write(to: f)
+    }
+
+    // シャード 1 でもシャード 2 指定でも全 3 ファイルを番号順に返すこと
+    let from1 = GGUFWeightStore.resolveSplitShardURLs(for: s1)
+    let from2 = GGUFWeightStore.resolveSplitShardURLs(for: s2)
+    let expectedAll = [
+      "Qwen4-UD-Q4_K_M-00001-of-00003.gguf",
+      "Qwen4-UD-Q4_K_M-00002-of-00003.gguf",
+      "Qwen4-UD-Q4_K_M-00003-of-00003.gguf",
+    ]
+    #expect(from1.map(\.lastPathComponent) == expectedAll)
+    #expect(from2.map(\.lastPathComponent) == from1.map(\.lastPathComponent))
+
+    // 単一ファイルはそのまま 1 要素で返ること
+    let fromSingle = GGUFWeightStore.resolveSplitShardURLs(for: single)
+    #expect(fromSingle.map(\.lastPathComponent) == ["Qwen4-single.gguf"])
+
+    // 一部欠損しても存在するシャードだけを安全に返すこと
+    try FileManager.default.removeItem(at: s2)
+    let partial = GGUFWeightStore.resolveSplitShardURLs(for: s1)
+    let expectedPartial = [
+      "Qwen4-UD-Q4_K_M-00001-of-00003.gguf",
+      "Qwen4-UD-Q4_K_M-00003-of-00003.gguf",
+    ]
+    #expect(partial.map(\.lastPathComponent) == expectedPartial)
+  }
 }

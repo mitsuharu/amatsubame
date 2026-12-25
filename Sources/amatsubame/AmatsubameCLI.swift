@@ -1238,7 +1238,8 @@ struct AmatsubameCLI {
     var urls: [URL] = []
     if !isDirectory {
       if url.pathExtension == "gguf" || url.pathExtension == "gguf_file" {
-        urls.append(url)
+        // `*-00001-of-0000N.gguf` の単一指定時も同一ディレクトリの全シャードを自動解決する。
+        urls.append(contentsOf: GGUFWeightStore.resolveSplitShardURLs(for: url))
       }
     } else if let entries = try? FileManager.default.contentsOfDirectory(
       at: url,

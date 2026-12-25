@@ -111,6 +111,9 @@ struct BenchmarkTests {
 
     let readable = report.formatHumanReadable()
     #expect(readable.contains("Amatsubame Benchmark Report"))
+    #expect(readable.contains("subgroup:"))
+    #expect(readable.contains("coopmat16:"))
+    #expect(readable.contains("dp4a:"))
     #expect(readable.contains("offload:"))
 
     let jsonData = try JSONEncoder().encode(report)
