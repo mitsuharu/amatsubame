@@ -2031,6 +2031,365 @@ struct VulkanQwen4ParityTests {
     }
   }
 
+  @Test(
+    "Phase 13-4: Vision GPU 4 カーネル（LayerNorm/BiasGELU/2D RoPE/Bidirectional FlashAttn）と ViT E2E が CPU と一致する",
+    .enabled(if: isVulkanModelParityEnabled())
+  )
+  func testVisionGPUKernelsAndEndToEndParity() throws {
+    let cpu = CPUBackend()
+    let gpu = try VulkanBackend()
+
+    func makeDet(_ count: Int, seed: Int, scale: Float = 0.25) -> [Float] {
+      (0..<count).map { i in
+        sinf(Float(i * 13 + seed * 29) * 0.17) * scale
+      }
+    }
+
+    // 1. layerNorm（非2冪行数 37 × 実スケール embd = 1152）
+    do {
+      let rows = 37
+      let dim = 1152
+      let xArr = makeDet(rows * dim, seed: 1, scale: 1.8)
+      let wArr = makeDet(dim, seed: 2, scale: 0.9)
+      let bArr = makeDet(dim, seed: 3, scale: 0.4)
+      let cX = try cpu.uploadFloat32(xArr, shape: TensorShape([rows, dim]))
+      let cW = try cpu.uploadFloat32(wArr, shape: TensorShape([dim]))
+      let cB = try cpu.uploadFloat32(bArr, shape: TensorShape([dim]))
+      let cY = try cpu.allocateTensor(shape: TensorShape([rows, dim]))
+      let gX = try gpu.uploadFloat32(xArr, shape: TensorShape([rows, dim]))
+      let gW = try gpu.uploadFloat32(wArr, shape: TensorShape([dim]))
+      let gB = try gpu.uploadFloat32(bArr, shape: TensorShape([dim]))
+      let gY = try gpu.allocateTensor(shape: TensorShape([rows, dim]))
+      defer {
+        for b in [cX.buffer, cW.buffer, cB.buffer, cY.buffer] { cpu.release(b) }
+        for b in [gX.buffer, gW.buffer, gB.buffer, gY.buffer] { gpu.release(b) }
+      }
+      try cpu.layerNorm(input: cX, weight: cW, bias: cB, eps: 1e-6, output: cY)
+      try gpu.layerNorm(input: gX, weight: gW, bias: gB, eps: 1e-6, output: gY)
+      let err = maxAbsError(try gpu.downloadFloat32(gY), try cpu.downloadFloat32(cY))
+      #expect(err < 1e-4, "layerNorm maxAbsError=\(err)")
+    }
+
+    // 2. addBiasPostLinear（mode 0: bias / mode 1: bias+GELU（極端値含む） / mode 2: bias+residual）
+    do {
+      let rows = 37
+      let cols = 512
+      var dArr = makeDet(rows * cols, seed: 4, scale: 2.0)
+      dArr[0] = 25.0
+      dArr[1] = -25.0
+      let bArr = makeDet(cols, seed: 5, scale: 0.5)
+      let rArr = makeDet(rows * cols, seed: 6, scale: 1.0)
+
+      for (applyGELU, useRes) in [(false, false), (true, false), (false, true)] {
+        let cD = try cpu.uploadFloat32(dArr, shape: TensorShape([rows, cols]))
+        let cB = try cpu.uploadFloat32(bArr, shape: TensorShape([cols]))
+        let cR = try cpu.uploadFloat32(rArr, shape: TensorShape([rows, cols]))
+        let gD = try gpu.uploadFloat32(dArr, shape: TensorShape([rows, cols]))
+        let gB = try gpu.uploadFloat32(bArr, shape: TensorShape([cols]))
+        let gR = try gpu.uploadFloat32(rArr, shape: TensorShape([rows, cols]))
+        defer {
+          for b in [cD.buffer, cB.buffer, cR.buffer] { cpu.release(b) }
+          for b in [gD.buffer, gB.buffer, gR.buffer] { gpu.release(b) }
+        }
+        try cpu.addBiasPostLinear(
+          data: cD, bias: cB, residual: useRes ? cR : nil, applyGELU: applyGELU
+        )
+        try gpu.addBiasPostLinear(
+          data: gD, bias: gB, residual: useRes ? gR : nil, applyGELU: applyGELU
+        )
+        let gOut = try gpu.downloadFloat32(useRes ? gR : gD)
+        let cOut = try cpu.downloadFloat32(useRes ? cR : cD)
+        let err = maxAbsError(gOut, cOut)
+        #expect(err < 1e-5, "addBiasPostLinear(gelu=\(applyGELU), res=\(useRes)) err=\(err)")
+      }
+    }
+
+    // 3. visionRoPE2D & visionBidirectionalAttention（Qwen4 実寸 headDim=72 および fallback headDim=136）
+    for (nPos, heads, headDim) in [(37, 4, 72), (19, 2, 136)] {
+      let embd = heads * headDim
+      let halfDim = headDim / 2
+      let qkvArr = makeDet(nPos * embd * 3, seed: 7 + headDim, scale: 0.6)
+      var cosArr = [Float](repeating: 0, count: nPos * halfDim)
+      var sinArr = [Float](repeating: 0, count: nPos * halfDim)
+      for i in 0..<(nPos * halfDim) {
+        let ang = Float(i) * 0.031
+        cosArr[i] = cosf(ang)
+        sinArr[i] = sinf(ang)
+      }
+
+      let cQKV = try cpu.uploadFloat32(qkvArr, shape: TensorShape([nPos, embd * 3]))
+      let cCos = try cpu.uploadFloat32(cosArr, shape: TensorShape([nPos, halfDim]))
+      let cSin = try cpu.uploadFloat32(sinArr, shape: TensorShape([nPos, halfDim]))
+      let cOut = try cpu.allocateTensor(shape: TensorShape([nPos, embd]))
+
+      let gQKV = try gpu.uploadFloat32(qkvArr, shape: TensorShape([nPos, embd * 3]))
+      let gCos = try gpu.uploadFloat32(cosArr, shape: TensorShape([nPos, halfDim]))
+      let gSin = try gpu.uploadFloat32(sinArr, shape: TensorShape([nPos, halfDim]))
+      let gOut = try gpu.allocateTensor(shape: TensorShape([nPos, embd]))
+      defer {
+        for b in [cQKV.buffer, cCos.buffer, cSin.buffer, cOut.buffer] { cpu.release(b) }
+        for b in [gQKV.buffer, gCos.buffer, gSin.buffer, gOut.buffer] { gpu.release(b) }
+      }
+
+      try cpu.visionRoPE2D(
+        qkv: cQKV, cosTable: cCos, sinTable: cSin, numHeads: heads, headDim: headDim
+      )
+      try gpu.visionRoPE2D(
+        qkv: gQKV, cosTable: gCos, sinTable: gSin, numHeads: heads, headDim: headDim
+      )
+      let ropeErr = maxAbsError(try gpu.downloadFloat32(gQKV), try cpu.downloadFloat32(cQKV))
+      #expect(ropeErr < 1e-5, "visionRoPE2D(headDim=\(headDim)) err=\(ropeErr)")
+
+      let scale = 1.0 / sqrtf(Float(headDim))
+      try cpu.visionBidirectionalAttention(
+        qkv: cQKV, output: cOut, numHeads: heads, headDim: headDim, scale: scale
+      )
+      try gpu.visionBidirectionalAttention(
+        qkv: gQKV, output: gOut, numHeads: heads, headDim: headDim, scale: scale
+      )
+      let attnErr = maxAbsError(try gpu.downloadFloat32(gOut), try cpu.downloadFloat32(cOut))
+      // FP16 Tensor Core（vision_bidirectional_attn_coopmat）は FP16 入力丸めにより ~1e-4 程度の誤差を含む。
+      #expect(attnErr < 1e-3, "visionBidirectionalAttention(headDim=\(headDim)) err=\(attnErr)")
+    }
+
+    // 4. Tiny Qwen4VisionEncoder End-to-End（2 層 ViT・headDim=72）CPU vs Vulkan 完全一致 & 中間 DL ゼロ検証
+    final class MemoryStore: WeightStore, @unchecked Sendable {
+      let map: [String: (TensorMetadata, Data)]
+      let tensorNames: [String]
+      let totalWeightBytes: Int
+      init(_ list: [(String, [Int], [Float])]) throws {
+        var m: [String: (TensorMetadata, Data)] = [:]
+        var tot = 0
+        for (n, shape, vals) in list {
+          var d = Data(count: vals.count * 4)
+          d.withUnsafeMutableBytes { dst in vals.withUnsafeBytes { dst.copyBytes(from: $0) } }
+          let meta = TensorMetadata(
+            name: n, shape: try TensorShape(shape), quantFormat: .none(.float32),
+            byteOffset: 0, byteLength: d.count, shardName: "mem"
+          )
+          m[n] = (meta, d)
+          tot += d.count
+        }
+        self.map = m
+        self.tensorNames = m.keys.sorted()
+        self.totalWeightBytes = tot
+      }
+      func metadata(for name: String) -> TensorMetadata? { map[name]?.0 }
+      func withTensorBytes<R>(
+        for name: String, _ body: (UnsafeRawBufferPointer) throws -> R
+      ) throws -> R {
+        guard let e = map[name] else { throw WeightsError.tensorNotFound(name) }
+        return try e.1.withUnsafeBytes(body)
+      }
+    }
+
+    let cfg = Qwen4VisionConfig(
+      imageSize: 16,
+      patchSize: 4,
+      spatialMergeSize: 2,
+      embeddingLength: 144,  // 2 heads x 72 headDim（Qwen4 実寸の非 2 冪 headDim）
+      feedForwardLength: 288,
+      blockCount: 2,
+      headCount: 2,
+      projectionDim: 64
+    )
+    let embd = cfg.embeddingLength
+    let ffn = cfg.feedForwardLength
+    let patchFeat = cfg.patchFeatureDim
+    let mergedDim = cfg.mergedEmbeddingLength
+    let projDim = cfg.projectionDim
+    var tensors: [(String, [Int], [Float])] = [
+      ("v.patch_embd.weight", [embd, 3, 4, 4], makeDet(embd * patchFeat, seed: 1, scale: 0.08)),
+      ("v.patch_embd.weight.1", [embd, 3, 4, 4], makeDet(embd * patchFeat, seed: 2, scale: 0.08)),
+      ("v.patch_embd.bias", [embd], makeDet(embd, seed: 3, scale: 0.1)),
+      ("v.position_embd.weight", [16, embd], makeDet(16 * embd, seed: 4, scale: 0.1)),
+      ("v.post_ln.weight", [embd], [Float](repeating: 1.0, count: embd)),
+      ("v.post_ln.bias", [embd], [Float](repeating: 0.0, count: embd)),
+      (
+        "mm.0.weight",
+        [mergedDim, mergedDim],
+        makeDet(mergedDim * mergedDim, seed: 5, scale: 0.04)
+      ),
+      ("mm.0.bias", [mergedDim], makeDet(mergedDim, seed: 6, scale: 0.05)),
+      ("mm.2.weight", [projDim, mergedDim], makeDet(projDim * mergedDim, seed: 7, scale: 0.04)),
+      ("mm.2.bias", [projDim], makeDet(projDim, seed: 8, scale: 0.05)),
+    ]
+    for b in 0..<cfg.blockCount {
+      let p = "v.blk.\(b)"
+      tensors.append(("\(p).ln1.weight", [embd], [Float](repeating: 1.0, count: embd)))
+      tensors.append(("\(p).ln1.bias", [embd], [Float](repeating: 0.0, count: embd)))
+      tensors.append(
+        (
+          "\(p).attn_qkv.weight",
+          [embd * 3, embd],
+          makeDet(embd * 3 * embd, seed: 10 + b, scale: 0.06)
+        )
+      )
+      tensors.append(
+        ("\(p).attn_qkv.bias", [embd * 3], makeDet(embd * 3, seed: 20 + b, scale: 0.05))
+      )
+      tensors.append(
+        ("\(p).attn_out.weight", [embd, embd], makeDet(embd * embd, seed: 30 + b, scale: 0.06))
+      )
+      tensors.append(
+        ("\(p).attn_out.bias", [embd], makeDet(embd, seed: 40 + b, scale: 0.05))
+      )
+      tensors.append(("\(p).ln2.weight", [embd], [Float](repeating: 1.0, count: embd)))
+      tensors.append(("\(p).ln2.bias", [embd], [Float](repeating: 0.0, count: embd)))
+      tensors.append(
+        ("\(p).ffn_up.weight", [ffn, embd], makeDet(ffn * embd, seed: 50 + b, scale: 0.06))
+      )
+      tensors.append(("\(p).ffn_up.bias", [ffn], makeDet(ffn, seed: 60 + b, scale: 0.05)))
+      tensors.append(
+        ("\(p).ffn_down.weight", [embd, ffn], makeDet(embd * ffn, seed: 70 + b, scale: 0.06))
+      )
+      tensors.append(
+        ("\(p).ffn_down.bias", [embd], makeDet(embd, seed: 80 + b, scale: 0.05))
+      )
+    }
+    let store = try MemoryStore(tensors)
+    let cpuEnc = try Qwen4VisionEncoder(from: store, config: cfg, backend: cpu)
+    let gpuEnc = try Qwen4VisionEncoder(from: store, config: cfg, backend: gpu)
+
+    var pixels = [UInt8](repeating: 0, count: 16 * 16 * 3)
+    for i in 0..<(16 * 16) {
+      pixels[i * 3] = UInt8((i * 7) % 256)
+      pixels[i * 3 + 1] = UInt8((i * 13 + 40) % 256)
+      pixels[i * 3 + 2] = UInt8((i * 19 + 80) % 256)
+    }
+    let img = try RGBImage(width: 16, height: 16, pixels: pixels)
+    let cpuRes = try cpuEnc.encode(image: img, minPixels: 256, maxPixels: 256)
+    let profBefore = gpu.readProfileCounters()
+    let gpuRes = try gpuEnc.encode(image: img, minPixels: 256, maxPixels: 256)
+    let profAfter = gpu.readProfileCounters()
+
+    #expect(gpuRes.tokenCount == cpuRes.tokenCount)
+    #expect(gpuRes.hiddenSize == cpuRes.hiddenSize)
+    let e2eErr = maxAbsError(gpuRes.embeddings, cpuRes.embeddings)
+    #expect(e2eErr < 1e-3, "Vision E2E CPU vs Vulkan maxAbsError=\(e2eErr)")
+    // AMATSUBAME_PROFILE=1 時は最終埋め込み [tokenCount, hiddenSize] の 1 回のみダウンロードされること
+    let dlDelta = profAfter.hostDownloadBytes &- profBefore.hostDownloadBytes
+    if dlDelta > 0 {
+      let expectedDLBytes = UInt64(gpuRes.tokenCount * gpuRes.hiddenSize * MemoryLayout<Float>.size)
+      #expect(dlDelta == expectedDLBytes)
+    }
+  }
+
+  @Test(
+    "Optional real mmproj-F16.gguf GPU parity & benchmark when AMATSUBAME_MMPROJ_BENCH_PATH is set",
+    .enabled(if: isVulkanModelParityEnabled())
+  )
+  func testRealMMProjGPUParityAndBenchIfConfigured() throws {
+    guard let path = ProcessInfo.processInfo.environment["AMATSUBAME_MMPROJ_BENCH_PATH"],
+      !path.isEmpty
+    else { return }
+    let url = URL(fileURLWithPath: path)
+    let gpu = try VulkanBackend()
+    let gpuEnc = try Qwen4VisionEncoder(contentsOf: url, backend: gpu)
+
+    func makePatternImage(width: Int, height: Int) throws -> RGBImage {
+      var pixels = [UInt8](repeating: 0, count: width * height * 3)
+      for y in 0..<height {
+        for x in 0..<width {
+          let p = (y * width + x) * 3
+          pixels[p] = UInt8((x * 255) / max(1, width - 1))
+          pixels[p + 1] = UInt8((y * 255) / max(1, height - 1))
+          pixels[p + 2] = UInt8(((x ^ y) & 0xFF))
+        }
+      }
+      return try RGBImage(width: width, height: height, pixels: pixels)
+    }
+
+    // 1. 実 mmproj-F16.gguf（27 層全層）で 128x128 画像の CPU vs GPU 数値一致を検証
+    if ProcessInfo.processInfo.environment["AMATSUBAME_MMPROJ_SKIP_CPU_PARITY"] != "1" {
+      let cpu = CPUBackend()
+      let cpuEnc = try Qwen4VisionEncoder(contentsOf: url, backend: cpu)
+      let smallImg = try makePatternImage(width: 128, height: 128)
+      let tCPU0 = ContinuousClock.now
+      let cpuOut = try cpuEnc.encode(
+        image: smallImg, minPixels: 128 * 128, maxPixels: 128 * 128
+      )
+      let cpuMs = durationMs(tCPU0.duration(to: .now))
+
+      let tGPU0 = ContinuousClock.now
+      let gpuOut = try gpuEnc.encode(
+        image: smallImg, minPixels: 128 * 128, maxPixels: 128 * 128
+      )
+      let gpuSmallMs = durationMs(tGPU0.duration(to: .now))
+
+      let maxErr = maxAbsError(gpuOut.embeddings, cpuOut.embeddings)
+      let cosSim = cosineSimilarity(gpuOut.embeddings, cpuOut.embeddings)
+      print(
+        String(
+          format:
+            "[VisionBench] 128x128 parity: CPU=%.1f ms, GPU=%.1f ms, maxAbsErr=%.5f, cosSim=%.6f",
+          cpuMs, gpuSmallMs, maxErr, cosSim
+        )
+      )
+      #expect(cosSim > 0.9995, "real mmproj cosine similarity too low: \(cosSim)")
+      let gpuFinite = gpuOut.embeddings.allSatisfy(\.isFinite)
+      #expect(gpuFinite)
+    }
+
+    // 2. 実解像度（512 / 768 / 1024 / 1536）の GPU 常駐エンコード速度を計測（ウォームアップ後 3 回中央値）
+    for side in [512, 768, 1024, 1536] {
+      let img = try makePatternImage(width: side, height: side)
+      let pre = Qwen4ImagePreprocessor.preprocess(
+        image: img, config: gpuEnc.config, minPixels: side * side, maxPixels: side * side
+      )
+      _ = try gpuEnc.encodePreprocessed(pre)  // warmup
+      _ = gpu.consumeGPUTimingSummary()
+      var samples: [Double] = []
+      var tokenCount = 0
+      for _ in 0..<3 {
+        let t0 = ContinuousClock.now
+        let out = try gpuEnc.encodePreprocessed(pre)
+        samples.append(durationMs(t0.duration(to: .now)))
+        tokenCount = out.tokenCount
+        let isFinite = out.embeddings.allSatisfy(\.isFinite)
+        #expect(isFinite)
+      }
+      samples.sort()
+      print(
+        String(
+          format: "[VisionBench] %dx%d (%d patches -> %d tok): median=%.1f ms (all=%.1f/%.1f/%.1f)",
+          side, side, pre.patchCount, tokenCount, samples[1], samples[0], samples[1], samples[2]
+        )
+      )
+      let timing = gpu.consumeGPUTimingSummary()
+      if !timing.isEmpty {
+        let top = timing.sorted { $0.ms > $1.ms }.prefix(8)
+        for item in top {
+          let avgMs = String(format: "%.1f", item.ms / 3.0)
+          let totMs = String(format: "%.1f", item.ms)
+          print(
+            "    [GPUTiming \(side)x\(side)] \(item.name) calls=\(item.calls) total=\(totMs) ms (avg/run=\(avgMs) ms)"
+          )
+        }
+      }
+    }
+  }
+
+  private func durationMs(_ d: Duration) -> Double {
+    let c = d.components
+    return Double(c.seconds) * 1000.0 + Double(c.attoseconds) * 1e-15
+  }
+
+  private func cosineSimilarity(_ a: [Float], _ b: [Float]) -> Double {
+    guard a.count == b.count, !a.isEmpty else { return 0 }
+    var dot = 0.0
+    var na = 0.0
+    var nb = 0.0
+    for i in 0..<a.count {
+      let x = Double(a[i])
+      let y = Double(b[i])
+      dot += x * y
+      na += x * x
+      nb += y * y
+    }
+    return dot / max(sqrt(na * nb), 1e-12)
+  }
+
   private func quantizeQ80BlockBytes(_ values: [Float]) -> [UInt8] {
     var out = [UInt8]()
     out.reserveCapacity((values.count / 32) * 34)

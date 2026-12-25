@@ -381,6 +381,42 @@ public protocol ComputeBackend: Sendable {
     vOut: TensorView,
     gateOut: TensorView
   ) throws
+
+  // Vision Encoder (ViT) GPU 常駐化プリミティブ 4 種。
+  func layerNorm(
+    input: TensorView,
+    weight: TensorView,
+    bias: TensorView,
+    eps: Float,
+    output: TensorView
+  ) throws
+
+  // Linear 出力直後の融合後処理:
+  // - residual == nil && !applyGELU: data[r, c] += bias[c]
+  // - residual == nil && applyGELU:  data[r, c] = gelu_tanh(data[r, c] + bias[c])
+  // - residual != nil:               residual[r, c] += data[r, c] + bias[c]
+  func addBiasPostLinear(
+    data: TensorView,
+    bias: TensorView,
+    residual: TensorView?,
+    applyGELU: Bool
+  ) throws
+
+  func visionRoPE2D(
+    qkv: TensorView,
+    cosTable: TensorView,
+    sinTable: TensorView,
+    numHeads: Int,
+    headDim: Int
+  ) throws
+
+  func visionBidirectionalAttention(
+    qkv: TensorView,
+    output: TensorView,
+    numHeads: Int,
+    headDim: Int,
+    scale: Float
+  ) throws
 }
 
 // 連続層マルチ GPU で、前段 GPU の実行完了を待つ間に次段 GPU のコマンドバッファを先行記録するための
@@ -1243,6 +1279,261 @@ extension ComputeBackend {
     }
     try values.withUnsafeBytes { raw in
       try upload(raw, to: logits.buffer, offset: logits.byteOffset)
+    }
+  }
+
+  public func layerNorm(
+    input: TensorView,
+    weight: TensorView,
+    bias: TensorView,
+    eps: Float,
+    output: TensorView
+  ) throws {
+    guard input.shape.rank == 2, output.shape == input.shape,
+      weight.shape.rank == 1, bias.shape.rank == 1
+    else {
+      throw BackendError.shapeMismatch(
+        operation: "layerNorm",
+        expected: "input/output [rows, dim], weight/bias [dim]",
+        actual: "\(input.shape), \(output.shape), \(weight.shape), \(bias.shape)"
+      )
+    }
+    let rows = input.shape.dimensions[0]
+    let dim = input.shape.dimensions[1]
+    guard weight.shape.dimensions[0] == dim, bias.shape.dimensions[0] == dim else {
+      throw BackendError.shapeMismatch(
+        operation: "layerNorm.weightBias",
+        expected: "[\(dim)]",
+        actual: "\(weight.shape), \(bias.shape)"
+      )
+    }
+    if rows == 0 || dim == 0 { return }
+
+    let x = try downloadFloat32(input)
+    let w = try downloadFloat32(weight)
+    let b = try downloadFloat32(bias)
+    var out = [Float](repeating: 0, count: rows * dim)
+    let invDim = 1.0 / Float(dim)
+
+    for r in 0..<rows {
+      let base = r * dim
+      var mean: Float = 0
+      for c in 0..<dim { mean += x[base + c] }
+      mean *= invDim
+      var variance: Float = 0
+      for c in 0..<dim {
+        let d = x[base + c] - mean
+        variance += d * d
+      }
+      let invStd = 1.0 / sqrtf(variance * invDim + eps)
+      for c in 0..<dim {
+        out[base + c] = ((x[base + c] - mean) * invStd) * w[c] + b[c]
+      }
+    }
+    try out.withUnsafeBytes { raw in
+      try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
+
+  public func addBiasPostLinear(
+    data: TensorView,
+    bias: TensorView,
+    residual: TensorView?,
+    applyGELU: Bool
+  ) throws {
+    guard data.shape.rank == 2, bias.shape.rank == 1 else {
+      throw BackendError.shapeMismatch(
+        operation: "addBiasPostLinear",
+        expected: "data [rows, cols], bias [cols]",
+        actual: "\(data.shape), \(bias.shape)"
+      )
+    }
+    let rows = data.shape.dimensions[0]
+    let cols = data.shape.dimensions[1]
+    guard bias.shape.dimensions[0] == cols else {
+      throw BackendError.shapeMismatch(
+        operation: "addBiasPostLinear.bias",
+        expected: "[\(cols)]",
+        actual: "\(bias.shape)"
+      )
+    }
+    if let residual {
+      guard residual.shape == data.shape else {
+        throw BackendError.shapeMismatch(
+          operation: "addBiasPostLinear.residual",
+          expected: "\(data.shape)",
+          actual: "\(residual.shape)"
+        )
+      }
+      if applyGELU {
+        throw BackendError.shapeMismatch(
+          operation: "addBiasPostLinear",
+          expected: "residual == nil or applyGELU == false",
+          actual: "residual != nil && applyGELU == true"
+        )
+      }
+    }
+    if rows == 0 || cols == 0 { return }
+
+    var vals = try downloadFloat32(data)
+    let b = try downloadFloat32(bias)
+    if let residual {
+      var res = try downloadFloat32(residual)
+      for r in 0..<rows {
+        let base = r * cols
+        for c in 0..<cols {
+          res[base + c] += vals[base + c] + b[c]
+        }
+      }
+      try res.withUnsafeBytes { raw in
+        try upload(raw, to: residual.buffer, offset: residual.byteOffset)
+      }
+      return
+    }
+
+    if applyGELU {
+      let kSqrt2OverPi: Float = 0.7978845608028654
+      for r in 0..<rows {
+        let base = r * cols
+        for c in 0..<cols {
+          let v = vals[base + c] + b[c]
+          let inner = kSqrt2OverPi * (v + 0.044715 * v * v * v)
+          vals[base + c] = 0.5 * v * (1.0 + tanhf(inner))
+        }
+      }
+    } else {
+      for r in 0..<rows {
+        let base = r * cols
+        for c in 0..<cols {
+          vals[base + c] += b[c]
+        }
+      }
+    }
+    try vals.withUnsafeBytes { raw in
+      try upload(raw, to: data.buffer, offset: data.byteOffset)
+    }
+  }
+
+  public func visionRoPE2D(
+    qkv: TensorView,
+    cosTable: TensorView,
+    sinTable: TensorView,
+    numHeads: Int,
+    headDim: Int
+  ) throws {
+    let embd = numHeads * headDim
+    let halfDim = headDim / 2
+    guard qkv.shape.rank == 2, qkv.shape.dimensions[1] == embd * 3,
+      headDim % 2 == 0, cosTable.shape.rank == 2, sinTable.shape == cosTable.shape
+    else {
+      throw BackendError.shapeMismatch(
+        operation: "visionRoPE2D",
+        expected: "qkv [nPos, 3*embd], cos/sin [nPos, headDim/2]",
+        actual: "\(qkv.shape), \(cosTable.shape), \(sinTable.shape)"
+      )
+    }
+    let nPos = qkv.shape.dimensions[0]
+    guard cosTable.shape.dimensions[0] == nPos, cosTable.shape.dimensions[1] == halfDim else {
+      throw BackendError.shapeMismatch(
+        operation: "visionRoPE2D.trig",
+        expected: "[\(nPos), \(halfDim)]",
+        actual: "\(cosTable.shape)"
+      )
+    }
+    if nPos == 0 || embd == 0 { return }
+
+    var buf = try downloadFloat32(qkv)
+    let cosVals = try downloadFloat32(cosTable)
+    let sinVals = try downloadFloat32(sinTable)
+    let stride = embd * 3
+
+    for t in 0..<nPos {
+      let rowBase = t * stride
+      let trigBase = t * halfDim
+      for h in 0..<numHeads {
+        let qBase = rowBase + h * headDim
+        let kBase = rowBase + embd + h * headDim
+        for i in 0..<halfDim {
+          let c = cosVals[trigBase + i]
+          let s = sinVals[trigBase + i]
+          let q0 = buf[qBase + i]
+          let q1 = buf[qBase + i + halfDim]
+          buf[qBase + i] = q0 * c - q1 * s
+          buf[qBase + i + halfDim] = q0 * s + q1 * c
+
+          let k0 = buf[kBase + i]
+          let k1 = buf[kBase + i + halfDim]
+          buf[kBase + i] = k0 * c - k1 * s
+          buf[kBase + i + halfDim] = k0 * s + k1 * c
+        }
+      }
+    }
+    try buf.withUnsafeBytes { raw in
+      try upload(raw, to: qkv.buffer, offset: qkv.byteOffset)
+    }
+  }
+
+  public func visionBidirectionalAttention(
+    qkv: TensorView,
+    output: TensorView,
+    numHeads: Int,
+    headDim: Int,
+    scale: Float
+  ) throws {
+    let embd = numHeads * headDim
+    guard qkv.shape.rank == 2, output.shape.rank == 2,
+      qkv.shape.dimensions[1] == embd * 3,
+      output.shape.dimensions[0] == qkv.shape.dimensions[0],
+      output.shape.dimensions[1] == embd
+    else {
+      throw BackendError.shapeMismatch(
+        operation: "visionBidirectionalAttention",
+        expected: "qkv [nPos, 3*embd], output [nPos, embd]",
+        actual: "\(qkv.shape), \(output.shape)"
+      )
+    }
+    let nPos = qkv.shape.dimensions[0]
+    if nPos == 0 || embd == 0 { return }
+
+    let qkvVals = try downloadFloat32(qkv)
+    let stride = embd * 3
+    var out = [Float](repeating: 0, count: nPos * embd)
+    var scores = [Float](repeating: 0, count: nPos)
+
+    for h in 0..<numHeads {
+      let hOff = h * headDim
+      for i in 0..<nPos {
+        let qBase = i * stride + hOff
+        var maxScore = -Float.greatestFiniteMagnitude
+        for j in 0..<nPos {
+          let kBase = j * stride + embd + hOff
+          var dot: Float = 0
+          for d in 0..<headDim {
+            dot += qkvVals[qBase + d] * qkvVals[kBase + d]
+          }
+          let s = dot * scale
+          scores[j] = s
+          if s > maxScore { maxScore = s }
+        }
+        var sumExp: Float = 0
+        for j in 0..<nPos {
+          let e = expf(scores[j] - maxScore)
+          scores[j] = e
+          sumExp += e
+        }
+        let invSum = 1.0 / max(sumExp, 1e-20)
+        let oBase = i * embd + hOff
+        for j in 0..<nPos {
+          let w = scores[j] * invSum
+          let vBase = j * stride + embd * 2 + hOff
+          for d in 0..<headDim {
+            out[oBase + d] += w * qkvVals[vBase + d]
+          }
+        }
+      }
+    }
+    try out.withUnsafeBytes { raw in
+      try upload(raw, to: output.buffer, offset: output.byteOffset)
     }
   }
 

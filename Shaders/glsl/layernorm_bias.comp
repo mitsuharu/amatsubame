@@ -1,0 +1,114 @@
+#version 450
+
+// 標準 LayerNorm + Weight + Bias:
+//   y[r, c] = ((x[r, c] - mean_r) / sqrt(var_r + eps)) * w[c] + b[c]
+// 1 Workgroup (256 threads) が 1 行を担当する。
+// dim <= 2048（Qwen4 ViT embd = 1152 等）では入力をレジスタ regX[8] に保持し、
+// グローバルメモリからの x 読み込みを 1 回に抑えつつ厳密 2-pass 分散計算を行う。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  float wData[];
+};
+layout(set = 0, binding = 2) readonly buffer BiasBuf {
+  float bData[];
+};
+layout(set = 0, binding = 3) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint dim;
+  uint xOffset;
+  uint wOffset;
+  uint bOffset;
+  uint yOffset;
+  float eps;
+} pc;
+
+shared float sRed[256];
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= pc.rows) {
+    return;
+  }
+
+  uint tid = gl_LocalInvocationID.x;
+  uint rowIn = pc.xOffset + row * pc.dim;
+  uint rowOut = pc.yOffset + row * pc.dim;
+  float invDim = 1.0 / float(pc.dim);
+
+  float regX[8];
+  float localSum = 0.0;
+  if (pc.dim <= 2048u) {
+    for (uint k = 0u; k < 8u; ++k) {
+      uint c = tid + k * 256u;
+      if (c < pc.dim) {
+        float v = xData[rowIn + c];
+        regX[k] = v;
+        localSum += v;
+      }
+    }
+  } else {
+    for (uint c = tid; c < pc.dim; c += 256u) {
+      localSum += xData[rowIn + c];
+    }
+  }
+
+  sRed[tid] = localSum;
+  barrier();
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) {
+      sRed[tid] += sRed[tid + s];
+    }
+    barrier();
+  }
+  float mean = sRed[0] * invDim;
+  barrier();
+
+  float localVar = 0.0;
+  if (pc.dim <= 2048u) {
+    for (uint k = 0u; k < 8u; ++k) {
+      uint c = tid + k * 256u;
+      if (c < pc.dim) {
+        float d = regX[k] - mean;
+        localVar += d * d;
+      }
+    }
+  } else {
+    for (uint c = tid; c < pc.dim; c += 256u) {
+      float d = xData[rowIn + c] - mean;
+      localVar += d * d;
+    }
+  }
+
+  sRed[tid] = localVar;
+  barrier();
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) {
+      sRed[tid] += sRed[tid + s];
+    }
+    barrier();
+  }
+  float invStd = inversesqrt(sRed[0] * invDim + pc.eps);
+
+  if (pc.dim <= 2048u) {
+    for (uint k = 0u; k < 8u; ++k) {
+      uint c = tid + k * 256u;
+      if (c < pc.dim) {
+        float normVal = (regX[k] - mean) * invStd;
+        yData[rowOut + c] = normVal * wData[pc.wOffset + c] + bData[pc.bOffset + c];
+      }
+    }
+  } else {
+    for (uint c = tid; c < pc.dim; c += 256u) {
+      float normVal = (xData[rowIn + c] - mean) * invStd;
+      yData[rowOut + c] = normVal * wData[pc.wOffset + c] + bData[pc.bOffset + c];
+    }
+  }
+}

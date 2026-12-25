@@ -458,8 +458,8 @@ import Foundation
           wBuf,
           yBuf,
           pushConstants: pc,
-          groupCountX: UInt32(outFeatures / 16),
-          groupCountY: UInt32(rows / 16),
+          groupCountX: UInt32((outFeatures + 63) / 64),
+          groupCountY: UInt32((rows + 63) / 64),
           groupCountZ: 1
         )
 
@@ -3523,6 +3523,269 @@ import Foundation
           writeBindingMask: (1 << 1)
         )
       }
+    }
+
+    public func layerNorm(
+      input: TensorView,
+      weight: TensorView,
+      bias: TensorView,
+      eps: Float,
+      output: TensorView
+    ) throws {
+      try requireFloat32(input, operation: "layerNorm.input")
+      try requireFloat32(weight, operation: "layerNorm.weight")
+      try requireFloat32(bias, operation: "layerNorm.bias")
+      try requireFloat32(output, operation: "layerNorm.output")
+      guard input.shape.rank == 2, output.shape == input.shape,
+        weight.shape.rank == 1, bias.shape.rank == 1,
+        input.byteOffset.isMultiple(of: 4), weight.byteOffset.isMultiple(of: 4),
+        bias.byteOffset.isMultiple(of: 4), output.byteOffset.isMultiple(of: 4)
+      else {
+        throw VulkanError.invalidDispatch(reason: "layerNorm の形状またはオフセットが不正です")
+      }
+      let rows = input.shape.dimensions[0]
+      let dim = input.shape.dimensions[1]
+      guard weight.shape.dimensions[0] == dim, bias.shape.dimensions[0] == dim else {
+        throw BackendError.shapeMismatch(
+          operation: "layerNorm.weightBias",
+          expected: "[\(dim)]",
+          actual: "\(weight.shape), \(bias.shape)"
+        )
+      }
+      if rows == 0 || dim == 0 { return }
+
+      struct LayerNormPC {
+        let rows: UInt32
+        let dim: UInt32
+        let xOffset: UInt32
+        let wOffset: UInt32
+        let bOffset: UInt32
+        let yOffset: UInt32
+        let eps: Float
+      }
+
+      let pipe = try pipelines.pipeline(
+        named: "layernorm_bias",
+        bindingCount: 4,
+        pushConstantSize: MemoryLayout<LayerNormPC>.size
+      )
+      let (xVk, wVk, bVk, yVk) = try device.lookupBuffers(
+        input.buffer, weight.buffer, bias.buffer, output.buffer
+      )
+      try pipe.dispatch4(
+        xVk, wVk, bVk, yVk,
+        pushConstants: LayerNormPC(
+          rows: UInt32(rows),
+          dim: UInt32(dim),
+          xOffset: UInt32(input.byteOffset / 4),
+          wOffset: UInt32(weight.byteOffset / 4),
+          bOffset: UInt32(bias.byteOffset / 4),
+          yOffset: UInt32(output.byteOffset / 4),
+          eps: eps
+        ),
+        groupCountX: UInt32(rows),
+        writeBindingMask: (1 << 3)
+      )
+    }
+
+    public func addBiasPostLinear(
+      data: TensorView,
+      bias: TensorView,
+      residual: TensorView?,
+      applyGELU: Bool
+    ) throws {
+      try requireFloat32(data, operation: "addBiasPostLinear.data")
+      try requireFloat32(bias, operation: "addBiasPostLinear.bias")
+      guard data.shape.rank == 2, bias.shape.rank == 1,
+        data.byteOffset.isMultiple(of: 4), bias.byteOffset.isMultiple(of: 4)
+      else {
+        throw VulkanError.invalidDispatch(reason: "addBiasPostLinear の形状またはオフセットが不正です")
+      }
+      let rows = data.shape.dimensions[0]
+      let cols = data.shape.dimensions[1]
+      guard bias.shape.dimensions[0] == cols else {
+        throw BackendError.shapeMismatch(
+          operation: "addBiasPostLinear.bias",
+          expected: "[\(cols)]",
+          actual: "\(bias.shape)"
+        )
+      }
+      if let residual {
+        try requireFloat32(residual, operation: "addBiasPostLinear.residual")
+        guard residual.shape == data.shape, residual.byteOffset.isMultiple(of: 4) else {
+          throw BackendError.shapeMismatch(
+            operation: "addBiasPostLinear.residual",
+            expected: "\(data.shape)",
+            actual: "\(residual.shape)"
+          )
+        }
+        if applyGELU {
+          throw BackendError.shapeMismatch(
+            operation: "addBiasPostLinear",
+            expected: "residual == nil or applyGELU == false",
+            actual: "residual != nil && applyGELU == true"
+          )
+        }
+      }
+      if rows == 0 || cols == 0 { return }
+
+      struct BiasPC {
+        let rows: UInt32
+        let cols: UInt32
+        let dataOffset: UInt32
+        let biasOffset: UInt32
+        let resOffset: UInt32
+        let mode: UInt32
+      }
+
+      let mode: UInt32 = (residual != nil) ? 2 : (applyGELU ? 1 : 0)
+      let resBuffer = residual?.buffer ?? data.buffer
+      let resOffset = UInt32((residual?.byteOffset ?? data.byteOffset) / 4)
+      let writeMask: UInt32 = (residual != nil) ? (1 << 2) : (1 << 0)
+
+      let pipe = try pipelines.pipeline(
+        named: "bias_gelu_add",
+        bindingCount: 3,
+        pushConstantSize: MemoryLayout<BiasPC>.size
+      )
+      let (dVk, bVk, rVk) = try device.lookupBuffers(data.buffer, bias.buffer, resBuffer)
+      try pipe.dispatch3(
+        dVk, bVk, rVk,
+        pushConstants: BiasPC(
+          rows: UInt32(rows),
+          cols: UInt32(cols),
+          dataOffset: UInt32(data.byteOffset / 4),
+          biasOffset: UInt32(bias.byteOffset / 4),
+          resOffset: resOffset,
+          mode: mode
+        ),
+        groupCountX: UInt32((cols + 255) / 256),
+        groupCountY: UInt32(rows),
+        writeBindingMask: writeMask
+      )
+    }
+
+    public func visionRoPE2D(
+      qkv: TensorView,
+      cosTable: TensorView,
+      sinTable: TensorView,
+      numHeads: Int,
+      headDim: Int
+    ) throws {
+      try requireFloat32(qkv, operation: "visionRoPE2D.qkv")
+      try requireFloat32(cosTable, operation: "visionRoPE2D.cosTable")
+      try requireFloat32(sinTable, operation: "visionRoPE2D.sinTable")
+      let embd = numHeads * headDim
+      let halfDim = headDim / 2
+      guard qkv.shape.rank == 2, qkv.shape.dimensions[1] == embd * 3,
+        headDim % 2 == 0, cosTable.shape.rank == 2, sinTable.shape == cosTable.shape,
+        qkv.byteOffset.isMultiple(of: 4), cosTable.byteOffset.isMultiple(of: 4),
+        sinTable.byteOffset.isMultiple(of: 4)
+      else {
+        throw VulkanError.invalidDispatch(reason: "visionRoPE2D の形状またはオフセットが不正です")
+      }
+      let nPos = qkv.shape.dimensions[0]
+      guard cosTable.shape.dimensions[0] == nPos, cosTable.shape.dimensions[1] == halfDim else {
+        throw BackendError.shapeMismatch(
+          operation: "visionRoPE2D.trig",
+          expected: "[\(nPos), \(halfDim)]",
+          actual: "\(cosTable.shape)"
+        )
+      }
+      if nPos == 0 || embd == 0 { return }
+
+      struct VisionRoPEPC {
+        let nPos: UInt32
+        let embd: UInt32
+        let numHeads: UInt32
+        let headDim: UInt32
+        let qkvOffset: UInt32
+        let cosOffset: UInt32
+        let sinOffset: UInt32
+      }
+
+      let pipe = try pipelines.pipeline(
+        named: "vision_rope_2d",
+        bindingCount: 3,
+        pushConstantSize: MemoryLayout<VisionRoPEPC>.size
+      )
+      let (qkvVk, cosVk, sinVk) = try device.lookupBuffers(
+        qkv.buffer, cosTable.buffer, sinTable.buffer
+      )
+      let total = nPos * numHeads * halfDim
+      try pipe.dispatch3(
+        qkvVk, cosVk, sinVk,
+        pushConstants: VisionRoPEPC(
+          nPos: UInt32(nPos),
+          embd: UInt32(embd),
+          numHeads: UInt32(numHeads),
+          headDim: UInt32(headDim),
+          qkvOffset: UInt32(qkv.byteOffset / 4),
+          cosOffset: UInt32(cosTable.byteOffset / 4),
+          sinOffset: UInt32(sinTable.byteOffset / 4)
+        ),
+        groupCountX: UInt32((total + 255) / 256),
+        writeBindingMask: (1 << 0)
+      )
+    }
+
+    public func visionBidirectionalAttention(
+      qkv: TensorView,
+      output: TensorView,
+      numHeads: Int,
+      headDim: Int,
+      scale: Float
+    ) throws {
+      try requireFloat32(qkv, operation: "visionBidirectionalAttention.qkv")
+      try requireFloat32(output, operation: "visionBidirectionalAttention.output")
+      let embd = numHeads * headDim
+      guard qkv.shape.rank == 2, output.shape.rank == 2,
+        qkv.shape.dimensions[1] == embd * 3,
+        output.shape.dimensions[0] == qkv.shape.dimensions[0],
+        output.shape.dimensions[1] == embd,
+        qkv.byteOffset.isMultiple(of: 4), output.byteOffset.isMultiple(of: 4)
+      else {
+        throw VulkanError.invalidDispatch(
+          reason: "visionBidirectionalAttention の形状またはオフセットが不正です"
+        )
+      }
+      let nPos = qkv.shape.dimensions[0]
+      if nPos == 0 || embd == 0 { return }
+
+      struct VisionAttnPC {
+        let nPos: UInt32
+        let embd: UInt32
+        let numHeads: UInt32
+        let headDim: UInt32
+        let qkvOffset: UInt32
+        let outOffset: UInt32
+        let scale: Float
+      }
+
+      let useCoopMat =
+        dispatcher.cooperativeMatrixTile16Enabled && headDim <= 80 && nPos >= 16
+      let pipe = try pipelines.pipeline(
+        named: useCoopMat ? "vision_bidirectional_attn_coopmat" : "vision_bidirectional_attn",
+        bindingCount: 2,
+        pushConstantSize: MemoryLayout<VisionAttnPC>.size
+      )
+      let (qkvVk, outVk) = try device.lookupBuffers(qkv.buffer, output.buffer)
+      let qTile = useCoopMat ? 64 : 32
+      try pipe.dispatch2(
+        qkvVk, outVk,
+        pushConstants: VisionAttnPC(
+          nPos: UInt32(nPos),
+          embd: UInt32(embd),
+          numHeads: UInt32(numHeads),
+          headDim: UInt32(headDim),
+          qkvOffset: UInt32(qkv.byteOffset / 4),
+          outOffset: UInt32(output.byteOffset / 4),
+          scale: scale
+        ),
+        groupCountX: UInt32((nPos + qTile - 1) / qTile),
+        groupCountY: UInt32(numHeads),
+        writeBindingMask: (1 << 1)
+      )
     }
 
     public func topKRows(
