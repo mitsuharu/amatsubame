@@ -38,25 +38,7 @@ layout(push_constant) uniform PushConstants {
   uint numSplits;
 } pc;
 
-vec2 loadKQ8Pair(uint rowBaseU32, uint d, uint qWords) {
-  uint w = kU32[rowBaseU32 + (d >> 2u)];
-  int sh = int((d & 2u) << 3u);
-  vec2 qv = vec2(float(bitfieldExtract(int(w), sh, 8)), float(bitfieldExtract(int(w), sh + 8, 8)));
-  uint blk = d >> 5u;
-  vec2 sp = unpackHalf2x16(kU32[rowBaseU32 + qWords + (blk >> 1u)]);
-  float sc = ((blk & 1u) == 0u) ? sp.x : sp.y;
-  return qv * sc;
-}
-
-vec2 loadVQ8Pair(uint rowBaseU32, uint d, uint qWords) {
-  uint w = vU32[rowBaseU32 + (d >> 2u)];
-  int sh = int((d & 2u) << 3u);
-  vec2 qv = vec2(float(bitfieldExtract(int(w), sh, 8)), float(bitfieldExtract(int(w), sh + 8, 8)));
-  uint blk = d >> 5u;
-  vec2 sp = unpackHalf2x16(vU32[rowBaseU32 + qWords + (blk >> 1u)]);
-  float sc = ((blk & 1u) == 0u) ? sp.x : sp.y;
-  return qv * sc;
-}
+#include "common/kv_cache_unpack.glsl"
 
 void main() {
   uint qHead = gl_WorkGroupID.x;

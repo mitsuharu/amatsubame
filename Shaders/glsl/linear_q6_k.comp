@@ -33,29 +33,7 @@ layout(push_constant) uniform PushConstants {
 
 shared float sReduce[4][32];
 
-uint readU8(uint byteIdx) {
-  uint word = wU32[byteIdx >> 2u];
-  return (word >> ((byteIdx & 3u) * 8u)) & 0xFFu;
-}
-
-float readI8(uint byteIdx) {
-  int v = int(readU8(byteIdx));
-  if (v >= 128) {
-    v -= 256;
-  }
-  return float(v);
-}
-
-uint readU16LE(uint byteIdx) {
-  uint wordIdx = byteIdx >> 2u;
-  uint rem = byteIdx & 3u;
-  uint lo = wU32[wordIdx];
-  if (rem <= 2u) {
-    return (lo >> (rem * 8u)) & 0xFFFFu;
-  }
-  uint hi = wU32[wordIdx + 1u];
-  return (lo >> 24u) | ((hi & 0xFFu) << 8u);
-}
+#include "common/kquant_unpack.glsl"
 
 void reduceAndStore(uint subRow, uint laneId, bool validCol, uint row, uint outCol, float val) {
   if (gl_SubgroupSize == 32u) {

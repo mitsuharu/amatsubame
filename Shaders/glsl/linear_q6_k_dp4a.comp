@@ -42,31 +42,7 @@ shared float sReduce[4][32];
 shared float sReduceUp[4][32];
 #endif
 
-uint readU32LE(uint byteIdx) {
-  uint wordIdx = byteIdx >> 2u;
-  uint shift = (byteIdx & 3u) * 8u;
-  uint lo = wU32[wordIdx];
-  if (shift == 0u) {
-    return lo;
-  }
-  return (lo >> shift) | (wU32[wordIdx + 1u] << (32u - shift));
-}
-
-uint readU16LE(uint byteIdx) {
-  uint wordIdx = byteIdx >> 2u;
-  uint rem = byteIdx & 3u;
-  uint lo = wU32[wordIdx];
-  if (rem <= 2u) {
-    return (lo >> (rem * 8u)) & 0xFFFFu;
-  }
-  return (lo >> 24u) | ((wU32[wordIdx + 1u] & 0xFFu) << 8u);
-}
-
-float readI8(uint byteIdx) {
-  uint word = wU32[byteIdx >> 2u];
-  int v = bitfieldExtract(int(word), int((byteIdx & 3u) * 8u), 8);
-  return float(v);
-}
+#include "common/kquant_unpack.glsl"
 
 #ifdef FUSED_GATE_UP
 uint readUpU32LE(uint byteIdx) {

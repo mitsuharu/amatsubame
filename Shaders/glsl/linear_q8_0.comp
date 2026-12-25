@@ -48,27 +48,7 @@ layout(push_constant) uniform PushConstants {
 
 shared float sReduce[4][32];
 
-uint readU16LE(uint byteIdx) {
-  uint wordIdx = byteIdx >> 2u;
-  uint rem = byteIdx & 3u;
-  uint lo = wU32[wordIdx];
-  if (rem <= 2u) {
-    return (lo >> (rem * 8u)) & 0xFFFFu;
-  }
-  uint hi = wU32[wordIdx + 1u];
-  return (lo >> 24u) | ((hi & 0xFFu) << 8u);
-}
-
-uint readU32LE(uint byteIdx) {
-  uint wordIdx = byteIdx >> 2u;
-  uint shift = (byteIdx & 3u) * 8u;
-  uint lo = wU32[wordIdx];
-  if (shift == 0u) {
-    return lo;
-  }
-  uint hi = wU32[wordIdx + 1u];
-  return (lo >> shift) | (hi << (32u - shift));
-}
+#include "common/kquant_unpack.glsl"
 
 vec4 unpackI8x4(uint word) {
   int iw = int(word);
