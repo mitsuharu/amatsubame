@@ -226,6 +226,9 @@ public struct ResponsesRequest: Sendable, Codable, Equatable {
   public let topP: Float?
   public let topK: Int?
   public let minP: Float?
+  public let presencePenalty: Float?
+  public let frequencyPenalty: Float?
+  public let repetitionPenalty: Float?
   public let stream: Bool?
   public let store: Bool?
   public let metadata: [String: String]?
@@ -244,6 +247,9 @@ public struct ResponsesRequest: Sendable, Codable, Equatable {
     case topP = "top_p"
     case topK = "top_k"
     case minP = "min_p"
+    case presencePenalty = "presence_penalty"
+    case frequencyPenalty = "frequency_penalty"
+    case repetitionPenalty = "repetition_penalty"
     case stream
     case store
     case metadata
@@ -263,6 +269,9 @@ public struct ResponsesRequest: Sendable, Codable, Equatable {
     topP: Float? = nil,
     topK: Int? = nil,
     minP: Float? = nil,
+    presencePenalty: Float? = nil,
+    frequencyPenalty: Float? = nil,
+    repetitionPenalty: Float? = nil,
     stream: Bool? = nil,
     store: Bool? = nil,
     metadata: [String: String]? = nil
@@ -280,6 +289,9 @@ public struct ResponsesRequest: Sendable, Codable, Equatable {
     self.topP = topP
     self.topK = topK
     self.minP = minP
+    self.presencePenalty = presencePenalty
+    self.frequencyPenalty = frequencyPenalty
+    self.repetitionPenalty = repetitionPenalty
     self.stream = stream
     self.store = store
     self.metadata = metadata
@@ -828,6 +840,9 @@ public enum ResponsesRequestConverter {
       topP: request.topP,
       topK: request.topK,
       minP: request.minP,
+      presencePenalty: request.presencePenalty,
+      frequencyPenalty: request.frequencyPenalty,
+      repetitionPenalty: request.repetitionPenalty,
       maxTokens: request.maxOutputTokens,
       maxCompletionTokens: request.maxOutputTokens,
       stream: request.stream,

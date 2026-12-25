@@ -44,6 +44,26 @@ public struct TopKRowResult: Sendable, Equatable {
   }
 }
 
+public struct LogitPenaltyConfig: Sendable, Equatable {
+  public let presencePenalty: Float
+  public let frequencyPenalty: Float
+  public let repetitionPenalty: Float
+
+  public init(
+    presencePenalty: Float = 0.0,
+    frequencyPenalty: Float = 0.0,
+    repetitionPenalty: Float = 1.0
+  ) {
+    self.presencePenalty = presencePenalty
+    self.frequencyPenalty = frequencyPenalty
+    self.repetitionPenalty = repetitionPenalty
+  }
+
+  public var isActive: Bool {
+    presencePenalty != 0.0 || frequencyPenalty != 0.0 || repetitionPenalty != 1.0
+  }
+}
+
 public protocol ComputeBackend: Sendable {
   func readProfileCounters() -> BackendProfileCounters
   func consumeGPUTimingSummary() -> [(name: String, calls: UInt64, ms: Double)]
@@ -326,6 +346,16 @@ public protocol ComputeBackend: Sendable {
   func argmaxRows(logits: TensorView) throws -> [Int]
 
   func topKRows(logits: TensorView, k: Int, temperature: Float) throws -> [TopKRowResult]
+
+  // 出現済みトークン（疎ペア配列 (tokenId, baseCount)）と MTP 検証バッチ行ごとの追加トークンに対して
+  // repetition_penalty / frequency_penalty / presence_penalty をインプレース適用する。
+  func applyLogitPenalties(
+    logits: TensorView,
+    tokenIds: [UInt32],
+    tokenCounts: [UInt32],
+    rowAddedTokens: [UInt32],
+    config: LogitPenaltyConfig
+  ) throws
 
   func splitLastDim(
     input: TensorView,
@@ -1159,6 +1189,60 @@ extension ComputeBackend {
     }
     try attnOut.withUnsafeBytes { raw in
       try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
+
+  public func applyLogitPenalties(
+    logits: TensorView,
+    tokenIds: [UInt32],
+    tokenCounts: [UInt32],
+    rowAddedTokens: [UInt32],
+    config: LogitPenaltyConfig
+  ) throws {
+    guard config.isActive else { return }
+    guard logits.shape.rank == 2 else {
+      throw BackendError.shapeMismatch(
+        operation: "applyLogitPenalties",
+        expected: "rank 2",
+        actual: "\(logits.shape)"
+      )
+    }
+    guard tokenIds.count == tokenCounts.count else {
+      throw BackendError.shapeMismatch(
+        operation: "applyLogitPenalties",
+        expected: "tokenIds.count == tokenCounts.count",
+        actual: "\(tokenIds.count) vs \(tokenCounts.count)"
+      )
+    }
+    let rows = logits.shape.dimensions[0]
+    let vocabSize = logits.shape.dimensions[1]
+    if rows == 0 || vocabSize == 0 || tokenIds.isEmpty { return }
+
+    var values = try downloadFloat32(logits)
+    for row in 0..<rows {
+      let rowBase = row * vocabSize
+      let addedEnd = min(row, rowAddedTokens.count)
+      for idx in 0..<tokenIds.count {
+        let tok = Int(tokenIds[idx])
+        guard tok >= 0 && tok < vocabSize else { continue }
+        var cnt = Int(tokenCounts[idx])
+        if addedEnd > 0 {
+          let tokU32 = tokenIds[idx]
+          for r in 0..<addedEnd where rowAddedTokens[r] == tokU32 {
+            cnt += 1
+          }
+        }
+        if cnt <= 0 { continue }
+        var z = values[rowBase + tok]
+        if config.repetitionPenalty != 1.0 {
+          z = (z > 0) ? (z / config.repetitionPenalty) : (z * config.repetitionPenalty)
+        }
+        z -= config.frequencyPenalty * Float(cnt) + config.presencePenalty
+        values[rowBase + tok] = z
+      }
+    }
+    try values.withUnsafeBytes { raw in
+      try upload(raw, to: logits.buffer, offset: logits.byteOffset)
     }
   }
 

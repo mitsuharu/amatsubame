@@ -14,6 +14,9 @@ public struct SamplingParameters: Sendable, Equatable {
   public let topK: Int
   public let topP: Float
   public let minP: Float
+  public let presencePenalty: Float
+  public let frequencyPenalty: Float
+  public let repetitionPenalty: Float
   public let seed: UInt64
 
   public static let greedy = SamplingParameters(
@@ -21,6 +24,9 @@ public struct SamplingParameters: Sendable, Equatable {
     topK: 1,
     topP: 1.0,
     minP: 0.0,
+    presencePenalty: 0.0,
+    frequencyPenalty: 0.0,
+    repetitionPenalty: 1.0,
     seed: 0
   )
 
@@ -29,13 +35,27 @@ public struct SamplingParameters: Sendable, Equatable {
     topK: Int = 20,
     topP: Float = 0.95,
     minP: Float = 0.0,
+    presencePenalty: Float = 0.0,
+    frequencyPenalty: Float = 0.0,
+    repetitionPenalty: Float = 1.0,
     seed: UInt64 = 42
   ) {
     self.temperature = temperature
     self.topK = topK
     self.topP = topP
     self.minP = minP
+    self.presencePenalty = presencePenalty
+    self.frequencyPenalty = frequencyPenalty
+    self.repetitionPenalty = repetitionPenalty
     self.seed = seed
+  }
+
+  public var logitPenaltyConfig: LogitPenaltyConfig {
+    LogitPenaltyConfig(
+      presencePenalty: presencePenalty,
+      frequencyPenalty: frequencyPenalty,
+      repetitionPenalty: repetitionPenalty
+    )
   }
 
   public func validate() throws {
@@ -50,6 +70,15 @@ public struct SamplingParameters: Sendable, Equatable {
     }
     guard minP >= 0 && minP <= 1.0 else {
       throw ModelError.invalidSamplingParameter("minP must be in [0, 1].")
+    }
+    guard presencePenalty.isFinite && presencePenalty >= -2.0 && presencePenalty <= 2.0 else {
+      throw ModelError.invalidSamplingParameter("presencePenalty must be in [-2.0, 2.0].")
+    }
+    guard frequencyPenalty.isFinite && frequencyPenalty >= -2.0 && frequencyPenalty <= 2.0 else {
+      throw ModelError.invalidSamplingParameter("frequencyPenalty must be in [-2.0, 2.0].")
+    }
+    guard repetitionPenalty.isFinite && repetitionPenalty > 0.0 else {
+      throw ModelError.invalidSamplingParameter("repetitionPenalty must be > 0.")
     }
   }
 }
@@ -78,6 +107,55 @@ public struct SeededGenerator: RandomNumberGenerator, Sendable {
 }
 
 public enum TokenSampler {
+  // 出現済みトークン回数辞書に対して repetition / frequency / presence ペナルティをインプレース適用する。
+  public static func applyPenalties(
+    logits: inout [Float],
+    tokenCounts: [Int: Int],
+    parameters: SamplingParameters
+  ) {
+    let cfg = parameters.logitPenaltyConfig
+    guard cfg.isActive, !tokenCounts.isEmpty else { return }
+    let vocabSize = logits.count
+    for (tok, count) in tokenCounts where count > 0 && tok >= 0 && tok < vocabSize {
+      var z = logits[tok]
+      if cfg.repetitionPenalty != 1.0 {
+        z = (z > 0) ? (z / cfg.repetitionPenalty) : (z * cfg.repetitionPenalty)
+      }
+      z -= cfg.frequencyPenalty * Float(count) + cfg.presencePenalty
+      logits[tok] = z
+    }
+  }
+
+  // GPU applyLogitPenalties カーネル向けの疎ペア配列とバッチ行追加トークン列を構築する。
+  // rowAddedTokens のみに出現する新規トークンも baseCount = 0 で含めることで、
+  // MTP 検証バッチ全行（K + 1 行）を 1 ディスパッチで正確に補正できる。
+  public static func buildPenaltyPairs(
+    baseCounts: [Int: Int],
+    rowAddedTokens: [Int] = [],
+    vocabSize: Int
+  ) -> (tokenIds: [UInt32], tokenCounts: [UInt32], rowAdded: [UInt32]) {
+    var merged = baseCounts
+    for tok in rowAddedTokens where tok >= 0 && tok < vocabSize {
+      if merged[tok] == nil {
+        merged[tok] = 0
+      }
+    }
+    var ids: [UInt32] = []
+    var counts: [UInt32] = []
+    ids.reserveCapacity(merged.count)
+    counts.reserveCapacity(merged.count)
+    for (tok, cnt) in merged where tok >= 0 && tok < vocabSize {
+      if cnt > 0 || rowAddedTokens.contains(tok) {
+        ids.append(UInt32(tok))
+        counts.append(UInt32(max(0, cnt)))
+      }
+    }
+    let addedU32: [UInt32] = rowAddedTokens.map { tok in
+      (tok >= 0 && tok < vocabSize) ? UInt32(tok) : UInt32.max
+    }
+    return (ids, counts, addedU32)
+  }
+
   public static func sample(
     logits: [Float],
     parameters: SamplingParameters,

@@ -56,6 +56,9 @@ public struct DefaultSamplingSettings: Sendable, Codable, Equatable {
   public var topP: Float
   public var topK: Int
   public var minP: Float
+  public var presencePenalty: Float
+  public var frequencyPenalty: Float
+  public var repetitionPenalty: Float
   public var maxTokens: Int
   public var reasoningEffort: String
   public var systemPrompt: String
@@ -65,6 +68,9 @@ public struct DefaultSamplingSettings: Sendable, Codable, Equatable {
     case topP = "top_p"
     case topK = "top_k"
     case minP = "min_p"
+    case presencePenalty = "presence_penalty"
+    case frequencyPenalty = "frequency_penalty"
+    case repetitionPenalty = "repetition_penalty"
     case maxTokens = "max_tokens"
     case reasoningEffort = "reasoning_effort"
     case systemPrompt = "system_prompt"
@@ -79,6 +85,9 @@ public struct DefaultSamplingSettings: Sendable, Codable, Equatable {
     topP: Float = 0.95,
     topK: Int = 20,
     minP: Float = 0.0,
+    presencePenalty: Float = 0.0,
+    frequencyPenalty: Float = 0.0,
+    repetitionPenalty: Float = 1.0,
     maxTokens: Int = 4096,
     reasoningEffort: String = "high",
     systemPrompt: String = ""
@@ -87,9 +96,27 @@ public struct DefaultSamplingSettings: Sendable, Codable, Equatable {
     self.topP = topP
     self.topK = topK
     self.minP = minP
+    self.presencePenalty = presencePenalty
+    self.frequencyPenalty = frequencyPenalty
+    self.repetitionPenalty = repetitionPenalty
     self.maxTokens = max(1, maxTokens)
     self.reasoningEffort = reasoningEffort
     self.systemPrompt = systemPrompt
+  }
+
+  // 既存の config.json（ペナルティ項目未保存）との後方互換性を維持する。
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.temperature = try c.decodeIfPresent(Float.self, forKey: .temperature) ?? 1.0
+    self.topP = try c.decodeIfPresent(Float.self, forKey: .topP) ?? 0.95
+    self.topK = try c.decodeIfPresent(Int.self, forKey: .topK) ?? 20
+    self.minP = try c.decodeIfPresent(Float.self, forKey: .minP) ?? 0.0
+    self.presencePenalty = try c.decodeIfPresent(Float.self, forKey: .presencePenalty) ?? 0.0
+    self.frequencyPenalty = try c.decodeIfPresent(Float.self, forKey: .frequencyPenalty) ?? 0.0
+    self.repetitionPenalty = try c.decodeIfPresent(Float.self, forKey: .repetitionPenalty) ?? 1.0
+    self.maxTokens = max(1, try c.decodeIfPresent(Int.self, forKey: .maxTokens) ?? 4096)
+    self.reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort) ?? "high"
+    self.systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? ""
   }
 }
 

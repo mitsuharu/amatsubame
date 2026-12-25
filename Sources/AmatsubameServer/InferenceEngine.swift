@@ -256,6 +256,9 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       topK: request.topK ?? 20,
       topP: request.topP ?? 0.95,
       minP: request.minP ?? 0.0,
+      presencePenalty: request.presencePenalty ?? 0.0,
+      frequencyPenalty: request.frequencyPenalty ?? 0.0,
+      repetitionPenalty: request.repetitionPenalty ?? 1.0,
       seed: request.seed ?? 42
     )
     try params.validate()
@@ -675,18 +678,27 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
             }
           }
         } else {
+          let hasPenalties = params.logitPenaltyConfig.isActive
+          var generatedCounts: [Int: Int] = [:]
+          if hasPenalties {
+            generatedCounts[nextToken, default: 0] += 1
+          }
           var currentToken = nextToken
           while keepGoing && completionTokens < maxNewTokens {
             let fedToken = currentToken
-            if isGreedy {
+            if isGreedy && !hasPenalties {
               currentToken = try model.forwardLastTokenGreedy(inputIds: [fedToken], cache: &cache)
             } else {
               currentToken = try model.forwardLastTokenSampled(
                 inputIds: [fedToken],
                 cache: &cache,
                 parameters: params,
-                generator: &rng
+                generator: &rng,
+                penaltyTokenCounts: generatedCounts
               )
+            }
+            if hasPenalties {
+              generatedCounts[currentToken, default: 0] += 1
             }
             processedTokenHistory.append(fedToken)
             decodeStepCount += 1

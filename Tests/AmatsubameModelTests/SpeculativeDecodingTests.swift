@@ -759,4 +759,88 @@ struct SpeculativeDecodingTests {
     #expect(sTokens == stochRes.tokens)
     #expect(stochCache?.processedTokens == sHist.count)
   }
+
+  @Test("反復ペナルティの検証・数式精度・MTP Qwen4SpeculativeSession と通常生成の完全一致を確認する")
+  func repetitionPenaltiesParityWithSpeculativeSession() throws {
+    // 1. 境界値バリデーション
+    try SamplingParameters(presencePenalty: 2.0, frequencyPenalty: -2.0, repetitionPenalty: 1.2)
+      .validate()
+    #expect(throws: ModelError.self) {
+      try SamplingParameters(presencePenalty: 2.1).validate()
+    }
+    #expect(throws: ModelError.self) {
+      try SamplingParameters(frequencyPenalty: -2.1).validate()
+    }
+    #expect(throws: ModelError.self) {
+      try SamplingParameters(repetitionPenalty: 0.0).validate()
+    }
+
+    // 2. applyPenalties の正負ロジット数式検証（repetition -> frequency + presence）
+    var logits: [Float] = [4.0, -2.0, 3.0, 1.0]
+    let p = SamplingParameters(
+      temperature: 0.7,
+      presencePenalty: 1.5,
+      frequencyPenalty: 0.25,
+      repetitionPenalty: 2.0
+    )
+    TokenSampler.applyPenalties(logits: &logits, tokenCounts: [0: 1, 1: 3], parameters: p)
+    // tok 0 (+4.0, cnt=1): 4.0 / 2.0 - 0.25*1 - 1.5 = 0.25
+    // tok 1 (-2.0, cnt=3): -2.0 * 2.0 - 0.25*3 - 1.5 = -6.25
+    // tok 2, 3 (cnt=0): 無変更
+    #expect(abs(logits[0] - 0.25) < 1e-5)
+    #expect(abs(logits[1] - (-6.25)) < 1e-5)
+    #expect(logits[2] == 3.0)
+    #expect(logits[3] == 1.0)
+
+    // 3. Tiny Qwen4 + MTP で Greedy + 反復ペナルティ有効時に通常 generate() と Qwen4SpeculativeSession が完全一致すること
+    let (model, _) = try loadTinyModel(withMTP: true)
+    let session = try #require(Qwen4SpeculativeSession(model: model, kvPrecision: .float16))
+    let prompt = [1, 5, 12, 34, 7]
+    let penaltyGreedy = SamplingParameters(
+      temperature: 0.0,
+      topK: 1,
+      topP: 1.0,
+      minP: 0.0,
+      presencePenalty: 1.5,
+      frequencyPenalty: 0.5,
+      repetitionPenalty: 1.25,
+      seed: 42
+    )
+    let baseline = try model.generate(
+      promptTokens: prompt,
+      maxNewTokens: 8,
+      parameters: penaltyGreedy,
+      kvPrecision: .float16,
+      kvPageSize: 8
+    )
+    #expect(baseline.count == 8)
+
+    var specCache: Qwen4Cache? = model.makeCache(kvPrecision: .float16, kvPageSize: 8)
+    var rng = SeededGenerator(seed: 42)
+    var draftRng = SeededGenerator(seed: 99)
+    let pre = try session.beginRequest(
+      promptTokens: prompt,
+      reusedTokens: 0,
+      cache: &specCache,
+      parameters: penaltyGreedy,
+      generator: &rng
+    )
+    var specTokens: [Int] = [pre.firstToken]
+    while specTokens.count < 8 {
+      let stepRes = try session.step(
+        cache: &specCache,
+        draftTokens: 2,
+        maxAdditionalTokens: 8 - specTokens.count,
+        parameters: penaltyGreedy,
+        generator: &rng,
+        draftGenerator: &draftRng,
+        onEmittedToken: { tok in
+          specTokens.append(tok)
+          return specTokens.count < 8
+        }
+      )
+      if stepRes.stoppedEarly { break }
+    }
+    #expect(specTokens == baseline)
+  }
 }

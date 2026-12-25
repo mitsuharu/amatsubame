@@ -357,6 +357,9 @@ public struct ChatCompletionRequest: Sendable, Codable, Equatable {
   public let topP: Float?
   public let topK: Int?
   public let minP: Float?
+  public let presencePenalty: Float?
+  public let frequencyPenalty: Float?
+  public let repetitionPenalty: Float?
   public let maxTokens: Int?
   public let maxCompletionTokens: Int?
   public let stream: Bool?
@@ -375,6 +378,9 @@ public struct ChatCompletionRequest: Sendable, Codable, Equatable {
     case topP = "top_p"
     case topK = "top_k"
     case minP = "min_p"
+    case presencePenalty = "presence_penalty"
+    case frequencyPenalty = "frequency_penalty"
+    case repetitionPenalty = "repetition_penalty"
     case maxTokens = "max_tokens"
     case maxCompletionTokens = "max_completion_tokens"
     case stream
@@ -398,6 +404,9 @@ public struct ChatCompletionRequest: Sendable, Codable, Equatable {
     topP: Float? = nil,
     topK: Int? = nil,
     minP: Float? = nil,
+    presencePenalty: Float? = nil,
+    frequencyPenalty: Float? = nil,
+    repetitionPenalty: Float? = nil,
     maxTokens: Int? = nil,
     maxCompletionTokens: Int? = nil,
     stream: Bool? = nil,
@@ -415,6 +424,9 @@ public struct ChatCompletionRequest: Sendable, Codable, Equatable {
     self.topP = topP
     self.topK = topK
     self.minP = minP
+    self.presencePenalty = presencePenalty
+    self.frequencyPenalty = frequencyPenalty
+    self.repetitionPenalty = repetitionPenalty
     self.maxTokens = maxTokens
     self.maxCompletionTokens = maxCompletionTokens
     self.stream = stream
@@ -435,6 +447,9 @@ public struct ChatCompletionRequest: Sendable, Codable, Equatable {
     self.topP = try container.decodeIfPresent(Float.self, forKey: .topP)
     self.topK = try container.decodeIfPresent(Int.self, forKey: .topK)
     self.minP = try container.decodeIfPresent(Float.self, forKey: .minP)
+    self.presencePenalty = try container.decodeIfPresent(Float.self, forKey: .presencePenalty)
+    self.frequencyPenalty = try container.decodeIfPresent(Float.self, forKey: .frequencyPenalty)
+    self.repetitionPenalty = try container.decodeIfPresent(Float.self, forKey: .repetitionPenalty)
     self.maxTokens = try container.decodeIfPresent(Int.self, forKey: .maxTokens)
     self.maxCompletionTokens = try container.decodeIfPresent(Int.self, forKey: .maxCompletionTokens)
     self.stream = try container.decodeIfPresent(Bool.self, forKey: .stream)

@@ -86,6 +86,7 @@ import Foundation
     private var sparseSelectedScratch: (buffer: DeviceBuffer, capacity: Int)?
     private var splitKPartialOutScratch: (buffer: DeviceBuffer, capacity: Int)?
     private var splitKPartialLSEScratch: (buffer: DeviceBuffer, capacity: Int)?
+    private var logitPenaltyPairsScratch: (buffer: DeviceBuffer, capacity: Int)?
 
     deinit {
       scratchLock.lock()
@@ -94,11 +95,13 @@ import Foundation
         sparseSelectedScratch?.buffer,
         splitKPartialOutScratch?.buffer,
         splitKPartialLSEScratch?.buffer,
+        logitPenaltyPairsScratch?.buffer,
       ]
       sparseScoresScratch = nil
       sparseSelectedScratch = nil
       splitKPartialOutScratch = nil
       splitKPartialLSEScratch = nil
+      logitPenaltyPairsScratch = nil
       scratchLock.unlock()
       for b in bufs.compactMap({ $0 }) {
         device.releaseBuffer(b)
@@ -110,6 +113,7 @@ import Foundation
       case sparseSelected
       case splitKPartialOut
       case splitKPartialLSE
+      case logitPenaltyPairs
     }
 
     private func persistentScratchBuffer(
@@ -124,6 +128,7 @@ import Foundation
       case .sparseSelected: current = sparseSelectedScratch
       case .splitKPartialOut: current = splitKPartialOutScratch
       case .splitKPartialLSE: current = splitKPartialLSEScratch
+      case .logitPenaltyPairs: current = logitPenaltyPairsScratch
       }
       if let current, current.capacity >= needed {
         scratchLock.unlock()
@@ -147,6 +152,9 @@ import Foundation
       case .splitKPartialLSE:
         old = splitKPartialLSEScratch?.buffer
         splitKPartialLSEScratch = (newBuf, needed)
+      case .logitPenaltyPairs:
+        old = logitPenaltyPairsScratch?.buffer
+        logitPenaltyPairsScratch = (newBuf, needed)
       }
       scratchLock.unlock()
       if let old {
@@ -3393,6 +3401,126 @@ import Foundation
         try device.download(from: outBuf, offset: 0, into: dst)
       }
       return rawIds.map(Int.init)
+    }
+
+    public func applyLogitPenalties(
+      logits: TensorView,
+      tokenIds: [UInt32],
+      tokenCounts: [UInt32],
+      rowAddedTokens: [UInt32],
+      config: LogitPenaltyConfig
+    ) throws {
+      guard config.isActive else { return }
+      try requireFloat32(logits, operation: "applyLogitPenalties.logits")
+      guard logits.shape.rank == 2, logits.byteOffset.isMultiple(of: 4) else {
+        throw VulkanError.invalidDispatch(
+          reason: "applyLogitPenalties の形状またはオフセットが不正です")
+      }
+      guard tokenIds.count == tokenCounts.count else {
+        throw BackendError.shapeMismatch(
+          operation: "applyLogitPenalties",
+          expected: "tokenIds.count == tokenCounts.count",
+          actual: "\(tokenIds.count) vs \(tokenCounts.count)"
+        )
+      }
+      let rows = logits.shape.dimensions[0]
+      let vocabSize = logits.shape.dimensions[1]
+      let uniqueCount = tokenIds.count
+      if rows == 0 || vocabSize == 0 || uniqueCount == 0 { return }
+
+      var packedPairs = [UInt32](repeating: 0, count: uniqueCount * 2)
+      for i in 0..<uniqueCount {
+        packedPairs[i * 2] = tokenIds[i]
+        packedPairs[i * 2 + 1] = tokenCounts[i]
+      }
+      let pairsBytes = packedPairs.count * MemoryLayout<UInt32>.stride
+      let pairsBuf = try persistentScratchBuffer(.logitPenaltyPairs, minBytes: pairsBytes)
+      try packedPairs.withUnsafeBytes { raw in
+        try device.upload(raw, to: pairsBuf, offset: 0)
+      }
+
+      struct PenaltyPC {
+        let numRows: UInt32
+        let vocabSize: UInt32
+        let uniqueCount: UInt32
+        let logitsOffset: UInt32
+        let presencePenalty: Float
+        let frequencyPenalty: Float
+        let repetitionPenalty: Float
+        let rowAddedCount: UInt32
+        let r0: UInt32
+        let r1: UInt32
+        let r2: UInt32
+        let r3: UInt32
+        let r4: UInt32
+        let r5: UInt32
+        let r6: UInt32
+        let r7: UInt32
+      }
+
+      let pipe = try pipelines.pipeline(
+        named: "apply_logit_penalties",
+        bindingCount: 2,
+        pushConstantSize: MemoryLayout<PenaltyPC>.size
+      )
+      let (pairsVk, logitsVk) = try device.lookupBuffers(pairsBuf, logits.buffer)
+
+      if rowAddedTokens.count <= 8 {
+        let added = rowAddedTokens + Array(repeating: UInt32.max, count: max(0, 8 - rowAddedTokens.count))
+        try pipe.dispatch2(
+          pairsVk,
+          logitsVk,
+          pushConstants: PenaltyPC(
+            numRows: UInt32(rows),
+            vocabSize: UInt32(vocabSize),
+            uniqueCount: UInt32(uniqueCount),
+            logitsOffset: UInt32(logits.byteOffset / 4),
+            presencePenalty: config.presencePenalty,
+            frequencyPenalty: config.frequencyPenalty,
+            repetitionPenalty: config.repetitionPenalty,
+            rowAddedCount: UInt32(rowAddedTokens.count),
+            r0: added[0], r1: added[1], r2: added[2], r3: added[3],
+            r4: added[4], r5: added[5], r6: added[6], r7: added[7]
+          ),
+          groupCountX: UInt32((uniqueCount + 255) / 256),
+          groupCountY: UInt32(rows),
+          writeBindingMask: (1 << 1)
+        )
+        return
+      }
+
+      // rowAddedTokens > 8 の稀な大バッチ時は、行ごとに累積カウントを更新して安全に適用する。
+      var counts = tokenCounts
+      for row in 0..<rows {
+        if row > 0 && row - 1 < rowAddedTokens.count {
+          let addedTok = rowAddedTokens[row - 1]
+          for i in 0..<uniqueCount where tokenIds[i] == addedTok {
+            counts[i] &+= 1
+            packedPairs[i * 2 + 1] = counts[i]
+          }
+          try packedPairs.withUnsafeBytes { raw in
+            try device.upload(raw, to: pairsBuf, offset: 0)
+          }
+        }
+        try pipe.dispatch2(
+          pairsVk,
+          logitsVk,
+          pushConstants: PenaltyPC(
+            numRows: 1,
+            vocabSize: UInt32(vocabSize),
+            uniqueCount: UInt32(uniqueCount),
+            logitsOffset: UInt32(logits.byteOffset / 4 + row * vocabSize),
+            presencePenalty: config.presencePenalty,
+            frequencyPenalty: config.frequencyPenalty,
+            repetitionPenalty: config.repetitionPenalty,
+            rowAddedCount: 0,
+            r0: 0, r1: 0, r2: 0, r3: 0, r4: 0, r5: 0, r6: 0, r7: 0
+          ),
+          groupCountX: UInt32((uniqueCount + 255) / 256),
+          groupCountY: 1,
+          writeBindingMask: (1 << 1)
+        )
+      }
     }
 
     public func topKRows(

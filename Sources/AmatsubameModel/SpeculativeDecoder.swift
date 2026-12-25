@@ -598,6 +598,7 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
     count: Int,
     parameters: SamplingParameters,
     generator: inout SeededGenerator,
+    penaltyTokenCounts: [Int: Int] = [:],
     model: Qwen4Model
   ) throws -> [DraftStep] {
     guard count > 0 else { return [] }
@@ -607,6 +608,8 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
     steps.reserveCapacity(count)
 
     let isGreedy = parameters.temperature == 0 || parameters.topK == 1
+    let penaltyCfg = parameters.logitPenaltyConfig
+    var runningCounts = penaltyCfg.isActive ? penaltyTokenCounts : [:]
     var token = currentToken
     var curView = currentHyperHiddenView
     var ownedView: TensorView? = nil
@@ -628,6 +631,8 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
         skipLogits: false,
         greedyArgmax: isGreedy,
         topKRequest: isGreedy ? nil : parameters,
+        penaltyConfig: penaltyCfg.isActive ? penaltyCfg : nil,
+        penaltyTokenCounts: runningCounts,
         captureFinalHyperHidden: stepIdx + 1 < count
       )
       if let old = ownedView {
@@ -674,6 +679,9 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
           sparseDraftProbabilities: sparseProbs
         )
       )
+      if penaltyCfg.isActive {
+        runningCounts[nextTok, default: 0] += 1
+      }
       token = nextTok
     }
     return steps
@@ -825,6 +833,7 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
   private var currentToken: Int = 0
   private var isFullContextSynced: Bool = false
   private var trackedTokens: [Int] = []
+  private var generatedTokenCounts: [Int: Int] = [:]
 
   public init?(model: Qwen4Model, kvPrecision: KVStoragePrecision = .float32) {
     guard let mtp = model.mtp else { return nil }
@@ -850,6 +859,7 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
     }
     isFullContextSynced = false
     trackedTokens.removeAll(keepingCapacity: false)
+    generatedTokenCounts.removeAll(keepingCapacity: false)
   }
 
   public func beginRequest(
@@ -1030,6 +1040,10 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
       }
 
       currentToken = firstToken
+      generatedTokenCounts.removeAll(keepingCapacity: true)
+      if parameters.logitPenaltyConfig.isActive {
+        generatedTokenCounts[firstToken, default: 0] += 1
+      }
       trackedTokens = isFullContextSynced ? promptTokens : []
       return SpeculativePrefillResult(
         firstToken: firstToken,
@@ -1057,6 +1071,7 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
 
     return try model.withInferenceScope {
       do {
+        let penaltyCfg = parameters.logitPenaltyConfig
         let draftSteps: [DraftStep]
         if draftCount > 0 {
           draftSteps = try drafter.proposeDevice(
@@ -1065,6 +1080,7 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
             count: draftCount,
             parameters: parameters,
             generator: &draftGenerator,
+            penaltyTokenCounts: generatedTokenCounts,
             model: model
           )
         } else {
@@ -1088,7 +1104,10 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
           captureStepSnapshots: k > 0,
           lastTokenOnly: false,
           greedyArgmaxOnly: isGreedy,
-          topKRequest: isGreedy ? nil : parameters
+          topKRequest: isGreedy ? nil : parameters,
+          penaltyConfig: penaltyCfg.isActive ? penaltyCfg : nil,
+          penaltyTokenCounts: generatedTokenCounts,
+          penaltyRowAddedTokens: draftSteps.map(\.tokenId)
         )
         guard let batchHyperView = verifyOut.finalHyperHiddenView else {
           throw ModelError.invalidCacheState("Missing finalHyperHiddenView from verification.")
@@ -1124,6 +1143,9 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
         var stopIdx: Int? = nil
         for (idx, tok) in verdict.emittedTokens.enumerated() {
           emittedCount += 1
+          if penaltyCfg.isActive {
+            generatedTokenCounts[tok, default: 0] += 1
+          }
           let keepGoing = try onEmittedToken(tok)
           if !keepGoing {
             stopIdx = idx
