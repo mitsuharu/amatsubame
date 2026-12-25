@@ -635,6 +635,80 @@ public enum WebUI {
           padding: 6px 8px;
           font-size: 12px;
         }
+        .param-panel .field[data-param-tip] label {
+          display: inline-block;
+          cursor: help;
+          border-bottom: 1px dotted var(--muted);
+          padding-bottom: 1px;
+          transition: color 0.12s ease, border-color 0.12s ease;
+        }
+        .param-panel .field[data-param-tip]:hover label,
+        .param-panel .field[data-param-tip]:focus-within label {
+          color: var(--text);
+          border-bottom-color: var(--accent);
+        }
+        .param-tooltip {
+          position: fixed;
+          top: 0;
+          left: 0;
+          z-index: 220;
+          width: 292px;
+          max-width: calc(100vw - 24px);
+          background: var(--surface);
+          color: var(--text);
+          border: 1px solid var(--border);
+          border-radius: 10px;
+          padding: 10px 12px;
+          box-shadow: 0 12px 30px rgba(0, 0, 0, 0.36);
+          pointer-events: none;
+          opacity: 0;
+          visibility: hidden;
+          transform: translateX(-4px);
+          transition: opacity 0.12s ease, transform 0.12s ease, visibility 0.12s ease;
+        }
+        :root[data-theme="light"] .param-tooltip {
+          box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16);
+        }
+        .param-tooltip.show {
+          opacity: 1;
+          visibility: visible;
+          transform: translateX(0);
+        }
+        .param-tooltip-head {
+          display: flex;
+          align-items: baseline;
+          justify-content: space-between;
+          gap: 8px;
+          margin-bottom: 6px;
+        }
+        .param-tooltip-head strong {
+          font-size: 12.5px;
+          font-weight: 700;
+          color: var(--text);
+        }
+        .param-tooltip-meta {
+          font-family: var(--mono);
+          font-size: 10.5px;
+          color: var(--accent);
+          background: var(--accent-soft);
+          border: 1px solid rgba(56, 189, 248, 0.28);
+          padding: 1px 6px;
+          border-radius: 999px;
+          white-space: nowrap;
+        }
+        .param-tooltip-desc {
+          font-size: 12px;
+          line-height: 1.55;
+          color: var(--text);
+        }
+        .param-tooltip-hint {
+          font-size: 11px;
+          line-height: 1.45;
+          color: var(--muted);
+          margin-top: 6px;
+          padding-top: 6px;
+          border-top: 1px solid var(--border);
+        }
         .chat-toolbar {
           display: flex;
           align-items: center;
@@ -1617,14 +1691,14 @@ public enum WebUI {
             <details class="param-panel" open>
               <summary>推論パラメータ</summary>
               <div class="param-body">
-                <div class="field">
+                <div class="field" data-param-tip="preset">
                   <label for="samplingPresetSelect">プリセット切替</label>
                   <div class="preset-row">
                     <select id="samplingPresetSelect"></select>
                     <button id="deletePresetBtn" class="sm danger" type="button" title="選択中の保存プリセットを削除" style="display:none;">削除</button>
                   </div>
                 </div>
-                <div class="field">
+                <div class="field" data-param-tip="system_prompt_template">
                   <label for="systemPromptTemplateSelect">System Prompt テンプレート</label>
                   <select id="systemPromptTemplateSelect">
                     <option value="">カスタム / 未選択</option>
@@ -1635,11 +1709,11 @@ public enum WebUI {
                     <option value="strict_json">厳密 JSON 出力</option>
                   </select>
                 </div>
-                <div class="field">
+                <div class="field" data-param-tip="system_prompt">
                   <label for="systemPrompt">System Prompt</label>
                   <textarea id="systemPrompt" placeholder="例: あなたは親切な日本語アシスタントです。"></textarea>
                 </div>
-                <div class="field">
+                <div class="field" data-param-tip="reasoning_effort">
                   <label for="reasoningEffort">Reasoning Effort (Qwen4)</label>
                   <select id="reasoningEffort">
                     <option value="high" selected>high（標準思考）</option>
@@ -1649,42 +1723,42 @@ public enum WebUI {
                   </select>
                 </div>
                 <div class="field-row">
-                  <div class="field">
+                  <div class="field" data-param-tip="max_tokens">
                     <label for="maxTokens">Max Tokens</label>
                     <input id="maxTokens" type="number" value="4096" min="1" max="32768" />
                   </div>
-                  <div class="field">
+                  <div class="field" data-param-tip="temperature">
                     <label for="temperature">Temperature</label>
                     <input id="temperature" type="number" value="1.0" min="0" max="2" step="0.05" />
                   </div>
                 </div>
                 <div class="field-row">
-                  <div class="field">
+                  <div class="field" data-param-tip="top_p">
                     <label for="topP">Top-P</label>
                     <input id="topP" type="number" value="0.95" min="0" max="1" step="0.01" />
                   </div>
-                  <div class="field">
+                  <div class="field" data-param-tip="top_k">
                     <label for="topK">Top-K</label>
                     <input id="topK" type="number" value="20" min="0" max="1000" />
                   </div>
                 </div>
                 <div class="field-row">
-                  <div class="field">
+                  <div class="field" data-param-tip="min_p">
                     <label for="minP">Min-P</label>
                     <input id="minP" type="number" value="0.0" min="0" max="1" step="0.01" />
                   </div>
-                  <div class="field">
-                    <label for="presencePenalty" title="出現済みトークンへの固定減点（Qwen4 非思考公式推奨: 1.5）">Presence Penalty</label>
+                  <div class="field" data-param-tip="presence_penalty">
+                    <label for="presencePenalty">Presence Penalty</label>
                     <input id="presencePenalty" type="number" value="0.0" min="-2" max="2" step="0.05" />
                   </div>
                 </div>
                 <div class="field-row">
-                  <div class="field">
-                    <label for="frequencyPenalty" title="出現回数に応じた減点（OpenAI 互換: -2.0〜2.0）">Frequency Penalty</label>
+                  <div class="field" data-param-tip="frequency_penalty">
+                    <label for="frequencyPenalty">Frequency Penalty</label>
                     <input id="frequencyPenalty" type="number" value="0.0" min="-2" max="2" step="0.05" />
                   </div>
-                  <div class="field">
-                    <label for="repetitionPenalty" title="出現済みトークンのロジット乗除補正（1.0 = 無効）">Repetition Penalty</label>
+                  <div class="field" data-param-tip="repetition_penalty">
+                    <label for="repetitionPenalty">Repetition Penalty</label>
                     <input id="repetitionPenalty" type="number" value="1.0" min="0.5" max="2" step="0.05" />
                   </div>
                 </div>
@@ -2292,6 +2366,14 @@ public enum WebUI {
       </section>
 
       <div id="toast" class="toast"></div>
+      <div id="paramTooltip" class="param-tooltip" role="tooltip" aria-hidden="true">
+        <div class="param-tooltip-head">
+          <strong id="paramTooltipTitle"></strong>
+          <span id="paramTooltipMeta" class="param-tooltip-meta"></span>
+        </div>
+        <div id="paramTooltipDesc" class="param-tooltip-desc"></div>
+        <div id="paramTooltipHint" class="param-tooltip-hint"></div>
+      </div>
 
       <script>
         const historyMessages = [];
@@ -6017,8 +6099,177 @@ public enum WebUI {
         el("monExportMdBtn").addEventListener("click", () => exportMonitorReport("markdown"));
         el("monExportJsonBtn").addEventListener("click", () => exportMonitorReport("json"));
 
+        const PARAM_TOOLTIPS = {
+          preset: {
+            title: "プリセット切替",
+            meta: "一括適用",
+            desc: "用途に合わせた推論パラメータの組み合わせ（思考重視・高速即答・コード作成など）を一括で切り替えます。",
+            hint: "自分で調整した設定は「プリセット保存」で登録し、ここからいつでも呼び出せます。",
+          },
+          system_prompt_template: {
+            title: "System Prompt テンプレート",
+            meta: "定型入力",
+            desc: "コードレビュー・翻訳・要約・JSON 出力などの定番プロンプトをワンクリックで下の入力欄に反映します。",
+            hint: "反映後に下の System Prompt 欄を自由に書き換えて調整できます。",
+          },
+          system_prompt: {
+            title: "System Prompt",
+            meta: "前提指示",
+            desc: "モデルの役割・口調・回答ルールなどの前提条件を指定します。会話全体を通して常に適用されます。",
+            hint: "例:「結論から簡潔に答えて」「出力は必ず日本語 Markdown で」など。",
+          },
+          reasoning_effort: {
+            title: "Reasoning Effort (Qwen4)",
+            meta: "off 〜 xhigh",
+            desc: "Qwen4 の内部思考（Thinking）の深さを調整します。複雑な問題ほど上位モードが有効です。",
+            hint: "off は思考を省いて高速即答、low → high → xhigh の順に丁寧な推論を行います。",
+          },
+          max_tokens: {
+            title: "Max Tokens",
+            meta: "1 〜 32,768",
+            desc: "1 回の応答で生成できる最大トークン数です（思考トークンも含まれます）。",
+            hint: "回答が途中で切れる場合は増やしてください。大きくしても終了記号で自然に止まります。",
+          },
+          temperature: {
+            title: "Temperature",
+            meta: "0.0 〜 2.0",
+            desc: "出力のランダムさ（創造性）を制御します。確率分布の鋭さを変える最も基本的なパラメータです。",
+            hint: "0 に近いほど決定的・再現性重視。Qwen4 推奨: 思考時 1.0 / 非思考時 0.7。",
+          },
+          top_p: {
+            title: "Top-P (Nucleus Sampling)",
+            meta: "0.0 〜 1.0",
+            desc: "確率の高い順に累積和が Top-P に達する候補トークンだけから次の語を選びます。",
+            hint: "下げると破綻が減り堅実になり、上げると表現の幅が広がります（推奨: 0.80〜0.95）。",
+          },
+          top_k: {
+            title: "Top-K",
+            meta: "0 〜 1000",
+            desc: "確率の高い上位 K 個のトークンだけに候補を絞り、極端に低い確率の語を除外します。",
+            hint: "0 で無効。Qwen4 公式推奨は 20 です。",
+          },
+          min_p: {
+            title: "Min-P",
+            meta: "0.0 〜 1.0",
+            desc: "最も確率が高いトークンに対する相対しきい値未満の候補を切り捨てます。",
+            hint: "0.0 で無効。0.05 前後にすると高い Temperature でも突飛な誤語を抑えやすくなります。",
+          },
+          presence_penalty: {
+            title: "Presence Penalty",
+            meta: "-2.0 〜 2.0",
+            desc: "一度でも出現したトークンへ一律の減点を与え、同じ話題や言い回しの繰り返しを抑えます。",
+            hint: "0.0 で無効。Qwen4 非思考モードの公式推奨値は 1.5 です。",
+          },
+          frequency_penalty: {
+            title: "Frequency Penalty",
+            meta: "-2.0 〜 2.0",
+            desc: "トークンの出現回数に比例して減点を強め、同じ語句の連続・多用を抑制します。",
+            hint: "0.0 で無効。長文で同じ単語を繰り返すときに 0.1〜0.5 程度で試してください。",
+          },
+          repetition_penalty: {
+            title: "Repetition Penalty",
+            meta: "0.5 〜 2.0",
+            desc: "出現済みトークンのロジットを乗除補正して反復を抑えます（1.0 より大きいと抑制）。",
+            hint: "1.0 で無効。通常は 1.05〜1.15 の範囲で緩やかに効かせます。",
+          },
+        };
+
+        function initParamTooltips() {
+          const tip = el("paramTooltip");
+          const titleEl = el("paramTooltipTitle");
+          const metaEl = el("paramTooltipMeta");
+          const descEl = el("paramTooltipDesc");
+          const hintEl = el("paramTooltipHint");
+          if (!tip || !titleEl || !metaEl || !descEl || !hintEl) return;
+
+          let activeField = null;
+
+          function positionTooltip(field) {
+            const fieldRect = field.getBoundingClientRect();
+            const sidebar = field.closest("aside.sidebar");
+            const sidebarRect = sidebar ? sidebar.getBoundingClientRect() : fieldRect;
+            const tipRect = tip.getBoundingClientRect();
+            const margin = 12;
+
+            let left = sidebarRect.right + 10;
+            let top = fieldRect.top - 4;
+
+            if (left + tipRect.width > window.innerWidth - margin) {
+              // 狭い画面ではサイドバー右ではなく対象フィールドの下（入らなければ上）へ出す
+              left = Math.max(margin, Math.min(fieldRect.left, window.innerWidth - tipRect.width - margin));
+              top = fieldRect.bottom + 8;
+              if (top + tipRect.height > window.innerHeight - margin) {
+                top = Math.max(margin, fieldRect.top - tipRect.height - 8);
+              }
+            } else {
+              top = Math.max(margin, Math.min(top, window.innerHeight - tipRect.height - margin));
+            }
+
+            tip.style.left = Math.round(left) + "px";
+            tip.style.top = Math.round(top) + "px";
+          }
+
+          function showTip(field) {
+            const key = field.dataset.paramTip;
+            const info = PARAM_TOOLTIPS[key];
+            if (!info) return;
+            activeField = field;
+            titleEl.textContent = info.title;
+            metaEl.textContent = info.meta || "";
+            metaEl.style.display = info.meta ? "inline-block" : "none";
+            descEl.textContent = info.desc;
+            hintEl.textContent = info.hint || "";
+            hintEl.style.display = info.hint ? "block" : "none";
+            tip.setAttribute("aria-hidden", "false");
+            tip.classList.add("show");
+            positionTooltip(field);
+          }
+
+          function hideTip() {
+            if (activeField) {
+              activeField.querySelectorAll("input, select, textarea").forEach((ctrl) => {
+                if (ctrl.getAttribute("aria-describedby") === "paramTooltip") {
+                  ctrl.removeAttribute("aria-describedby");
+                }
+              });
+            }
+            activeField = null;
+            tip.classList.remove("show");
+            tip.setAttribute("aria-hidden", "true");
+          }
+
+          document.querySelectorAll(".param-panel .field[data-param-tip]").forEach((field) => {
+            field.addEventListener("mouseenter", () => showTip(field));
+            field.addEventListener("mouseleave", () => {
+              if (activeField === field) hideTip();
+            });
+            field.addEventListener("focusin", (e) => {
+              showTip(field);
+              if (e.target && e.target.setAttribute) {
+                e.target.setAttribute("aria-describedby", "paramTooltip");
+              }
+            });
+            field.addEventListener("focusout", () => {
+              if (activeField === field) hideTip();
+            });
+            field.querySelectorAll("select").forEach((sel) => {
+              sel.addEventListener("mousedown", hideTip);
+            });
+          });
+
+          const sidebar = document.querySelector("#tab-chat aside.sidebar");
+          if (sidebar) {
+            sidebar.addEventListener("scroll", hideTip, { passive: true });
+          }
+          window.addEventListener("resize", hideTip);
+          document.addEventListener("keydown", (e) => {
+            if (e.key === "Escape") hideTip();
+          });
+        }
+
         // Initial Bootstrap
         (async function init() {
+          initParamTooltips();
           await Promise.all([
             refreshSettings(),
             refreshLocalModels(),

@@ -2966,4 +2966,29 @@ struct OpenAIServerTests {
     #expect(WebUI.indexHTML.contains("id=\"repetitionPenalty\""))
     #expect(WebUI.indexHTML.contains("presence_penalty: 1.5"))
   }
+
+  @Test("Studio WebUI の全推論パラメータにホバー説明ツールチップが紐付いている")
+  func testStudioParameterTooltipsWiring() {
+    let html = WebUI.indexHTML
+    #expect(html.contains("id=\"paramTooltip\""))
+    #expect(html.contains("function initParamTooltips()"))
+    let expectedTips = [
+      "preset",
+      "system_prompt_template",
+      "system_prompt",
+      "reasoning_effort",
+      "max_tokens",
+      "temperature",
+      "top_p",
+      "top_k",
+      "min_p",
+      "presence_penalty",
+      "frequency_penalty",
+      "repetition_penalty",
+    ]
+    for key in expectedTips {
+      #expect(html.contains("data-param-tip=\"\(key)\""))
+      #expect(html.contains("\(key): {"))
+    }
+  }
 }
