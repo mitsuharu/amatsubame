@@ -1889,14 +1889,16 @@ struct VulkanQwen4ParityTests {
         gpu.release(gOutF32.buffer)
       }
 
-      try gpu.sparseCausalGQAAttention(
+      let gpuAsCompute: any ComputeBackend = gpu
+      let sparseGPU = try #require(gpuAsCompute as? any DeviceSparseAttentionBackend)
+      try sparseGPU.sparseCausalGQAAttention(
         q: gQ, k: kvViewGPU!.kView, v: kvViewGPU!.vView,
         indexerQ: gIdxQ, indexerGroupK: gIdxGroupK,
         pastLen: pastLen, scale: scale,
         budget: budget, compressRatio: compressRatio,
         output: gOutQ8
       )
-      try gpu.sparseCausalGQAAttention(
+      try sparseGPU.sparseCausalGQAAttention(
         q: gQ, k: gKF32, v: gVF32,
         indexerQ: gIdxQ, indexerGroupK: gIdxGroupK,
         pastLen: pastLen, scale: scale,
