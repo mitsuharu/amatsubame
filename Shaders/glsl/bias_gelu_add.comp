@@ -1,0 +1,50 @@
+#version 450
+
+// Linear 出力直後の融合後処理カーネル（Vision Encoder 用）。
+//   mode == 0: data[r, c] += bias[c]
+//   mode == 1: v = data[r, c] + bias[c]; data[r, c] = gelu_pytorch_tanh(v)
+//   mode == 2: res[r, c] += data[r, c] + bias[c]
+// 2D グリッド（X = 列ブロック, Y = 行）でディスパッチし、高解像度画像（1536px 等）でも
+// maxComputeWorkGroupCount.x (65535 下限) を超えず、整数剰余演算も排除する。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer DataBuf {
+  float data[];
+};
+layout(set = 0, binding = 1) readonly buffer BiasBuf {
+  float bias[];
+};
+layout(set = 0, binding = 2) buffer ResidualBuf {
+  float res[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint cols;
+  uint dataOffset;
+  uint biasOffset;
+  uint resOffset;
+  uint mode; // 0 = addBias, 1 = addBiasGELU, 2 = addBiasToResidual
+} pc;
+
+void main() {
+  uint col = gl_GlobalInvocationID.x;
+  uint row = gl_WorkGroupID.y;
+  if (row >= pc.rows || col >= pc.cols) {
+    return;
+  }
+
+  uint idx = row * pc.cols + col;
+  float v = data[pc.dataOffset + idx] + bias[pc.biasOffset + col];
+  if (pc.mode == 0u) {
+    data[pc.dataOffset + idx] = v;
+  } else if (pc.mode == 1u) {
+    // PyTorch / GGML `gelu_pytorch_tanh` 近似。極端な入力での tanh 発散を防ぐため [-15, 15] にクランプ。
+    const float kSqrt2OverPi = 0.7978845608028654;
+    float inner = kSqrt2OverPi * (v + 0.044715 * v * v * v);
+    float clamped = clamp(inner, -15.0, 15.0);
+    data[pc.dataOffset + idx] = 0.5 * v * (1.0 + tanh(clamped));
+  } else {
+    res[pc.resOffset + idx] += v;
+  }
+}

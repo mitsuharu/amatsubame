@@ -1,0 +1,58 @@
+#version 450
+
+// 2D Vision RoPE（GGML_ROPE_TYPE_VISION / Qwen3-VL / Qwen4 ViT 準拠）。
+// 連続 [Q | K | V] レイアウト（行幅 3 * embd）の Q（オフセット 0）と K（オフセット embd）に対し、
+// 事前計算済みの cos/sin テーブル [nPos, halfDim] を用いて (i, i + halfDim) NeoX 回転を in-place 適用する。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer QKVBuf {
+  float qkvData[];
+};
+layout(set = 0, binding = 1) readonly buffer CosBuf {
+  float cosData[];
+};
+layout(set = 0, binding = 2) readonly buffer SinBuf {
+  float sinData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint nPos;
+  uint embd;
+  uint numHeads;
+  uint headDim;
+  uint qkvOffset;
+  uint cosOffset;
+  uint sinOffset;
+} pc;
+
+void main() {
+  uint halfDim = pc.headDim >> 1u;
+  uint total = pc.nPos * pc.numHeads * halfDim;
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= total) {
+    return;
+  }
+
+  uint i = idx % halfDim;
+  uint tmp = idx / halfDim;
+  uint h = tmp % pc.numHeads;
+  uint t = tmp / pc.numHeads;
+
+  uint trigIdx = t * halfDim + i;
+  float c = cosData[pc.cosOffset + trigIdx];
+  float s = sinData[pc.sinOffset + trigIdx];
+
+  uint rowBase = pc.qkvOffset + t * (pc.embd * 3u);
+  uint qBase = rowBase + h * pc.headDim;
+  uint kBase = rowBase + pc.embd + h * pc.headDim;
+
+  float q0 = qkvData[qBase + i];
+  float q1 = qkvData[qBase + i + halfDim];
+  qkvData[qBase + i] = q0 * c - q1 * s;
+  qkvData[qBase + i + halfDim] = q0 * s + q1 * c;
+
+  float k0 = qkvData[kBase + i];
+  float k1 = qkvData[kBase + i + halfDim];
+  qkvData[kBase + i] = k0 * c - k1 * s;
+  qkvData[kBase + i + halfDim] = k0 * s + k1 * c;
+}

@@ -95,12 +95,9 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
       return .baselineHalf
 
     case .none(.float16):
-      // Prefill GEMM 等の 16 倍数タイルかつ Cooperative Matrix 有効時は Tensor Core 経路を選択する。
+      // Prefill / Vision GEMM かつ Cooperative Matrix 有効時は 4-warp 64x64x32 Tensor Core 経路を選択する。
       if cooperativeMatrixTile16Enabled,
         rows >= 16,
-        rows % 16 == 0,
-        outFeatures % 16 == 0,
-        inFeatures % 16 == 0,
         byteOffset % 2 == 0
       {
         return .cooperativeMatrixF16

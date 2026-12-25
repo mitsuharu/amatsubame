@@ -1,0 +1,347 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Vision Encoder 向け Bidirectional FlashAttention（Online Softmax タイル化カーネル）。
+// 連続 [Q | K | V] レイアウト（行幅 3 * embd）から転置コピーなしで直接計算し、[nPos, embd] へ書き出す。
+//
+// 設計:
+// - local_size = (32, 8, 1) = 8 ワープ (256 スレッド)
+// - 最速経路 (gl_SubgroupSize == 32 && headDim <= 96、Qwen4 ViT headDim = 72 に特化):
+//   配列インデックスを一切使わず完全スカラレジスタ（4 クエリ x 3 要素/レーン）で保持することで
+//   ローカルメモリスピルをゼロ化し、16 K/V タイルを sK/sV (16 KiB) で 32 倍再利用 + exp2() で演算する。
+// - 中汎用経路 (headDim <= 128、Lavapipe 等の非 Wave32 環境含む)
+// - 汎用フォールバック (headDim > 128)
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QKVBuf {
+  float qkvData[];
+};
+layout(set = 0, binding = 1) buffer OutBuf {
+  float outData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint nPos;
+  uint embd;
+  uint numHeads;
+  uint headDim;
+  uint qkvOffset;
+  uint outOffset;
+  float scale;
+} pc;
+
+shared float sK[16 * 128];
+shared float sV[16 * 128];
+shared float sRed[8 * 32];
+
+float reduceWarp32(float val, uint warpId, uint lane) {
+  if (gl_SubgroupSize == 32u) {
+    return subgroupAdd(val);
+  }
+  uint base = warpId * 32u;
+  sRed[base + lane] = val;
+  barrier();
+  for (uint s = 16u; s > 0u; s >>= 1u) {
+    if (lane < s) {
+      sRed[base + lane] += sRed[base + lane + s];
+    }
+    barrier();
+  }
+  float total = sRed[base];
+  barrier();
+  return total;
+}
+
+void main() {
+  uint head = gl_WorkGroupID.y;
+  if (head >= pc.numHeads) {
+    return;
+  }
+
+  uint lane = gl_LocalInvocationID.x;
+  uint warpId = gl_LocalInvocationID.y;
+  uint tid = warpId * 32u + lane;
+  uint stride = pc.embd * 3u;
+  uint hOff = head * pc.headDim;
+  uint qTileStart = gl_WorkGroupID.x * 32u;
+
+  // 1. Wave32 + headDim <= 96 最速経路（完全スカラレジスタ常駐・スピルゼロ・exp2）
+  if (gl_SubgroupSize == 32u && pc.headDim <= 96u) {
+    uint d0 = lane;
+    uint d1 = lane + 32u;
+    uint d2 = lane + 64u;
+    bool v0 = d0 < pc.headDim;
+    bool v1 = d1 < pc.headDim;
+    bool v2 = d2 < pc.headDim;
+
+    uint rA = qTileStart + warpId * 4u + 0u;
+    uint rB = qTileStart + warpId * 4u + 1u;
+    uint rC = qTileStart + warpId * 4u + 2u;
+    uint rD = qTileStart + warpId * 4u + 3u;
+
+    uint bA = pc.qkvOffset + rA * stride + hOff;
+    uint bB = pc.qkvOffset + rB * stride + hOff;
+    uint bC = pc.qkvOffset + rC * stride + hOff;
+    uint bD = pc.qkvOffset + rD * stride + hOff;
+
+    float qa0 = (rA < pc.nPos && v0) ? qkvData[bA + d0] : 0.0;
+    float qa1 = (rA < pc.nPos && v1) ? qkvData[bA + d1] : 0.0;
+    float qa2 = (rA < pc.nPos && v2) ? qkvData[bA + d2] : 0.0;
+
+    float qb0 = (rB < pc.nPos && v0) ? qkvData[bB + d0] : 0.0;
+    float qb1 = (rB < pc.nPos && v1) ? qkvData[bB + d1] : 0.0;
+    float qb2 = (rB < pc.nPos && v2) ? qkvData[bB + d2] : 0.0;
+
+    float qc0 = (rC < pc.nPos && v0) ? qkvData[bC + d0] : 0.0;
+    float qc1 = (rC < pc.nPos && v1) ? qkvData[bC + d1] : 0.0;
+    float qc2 = (rC < pc.nPos && v2) ? qkvData[bC + d2] : 0.0;
+
+    float qd0 = (rD < pc.nPos && v0) ? qkvData[bD + d0] : 0.0;
+    float qd1 = (rD < pc.nPos && v1) ? qkvData[bD + d1] : 0.0;
+    float qd2 = (rD < pc.nPos && v2) ? qkvData[bD + d2] : 0.0;
+
+    float oa0 = 0.0, oa1 = 0.0, oa2 = 0.0, ma = -1e30, la = 0.0;
+    float ob0 = 0.0, ob1 = 0.0, ob2 = 0.0, mb = -1e30, lb = 0.0;
+    float oc0 = 0.0, oc1 = 0.0, oc2 = 0.0, mc = -1e30, lc = 0.0;
+    float od0 = 0.0, od1 = 0.0, od2 = 0.0, md = -1e30, ld = 0.0;
+
+    // exp(x) = exp2(x * log2(e)) でハードウェア単一命令 MUFU.EX2 を使う。
+    float log2Scale = pc.scale * 1.4426950408889634;
+
+    for (uint kvStart = 0u; kvStart < pc.nPos; kvStart += 16u) {
+      uint tileLen = min(16u, pc.nPos - kvStart);
+      uint tileElems = tileLen * pc.headDim;
+      for (uint e = tid; e < tileElems; e += 256u) {
+        uint tk = e / pc.headDim;
+        uint td = e - tk * pc.headDim;
+        uint kvRowBase = pc.qkvOffset + (kvStart + tk) * stride + hOff;
+        uint sIdx = tk * 128u + td;
+        sK[sIdx] = qkvData[kvRowBase + pc.embd + td];
+        sV[sIdx] = qkvData[kvRowBase + pc.embd * 2u + td];
+      }
+      barrier();
+
+      for (uint tk = 0u; tk < tileLen; ++tk) {
+        uint sBase = tk * 128u;
+        float k0 = v0 ? sK[sBase + d0] : 0.0;
+        float k1 = v1 ? sK[sBase + d1] : 0.0;
+        float k2 = v2 ? sK[sBase + d2] : 0.0;
+
+        float vv0 = v0 ? sV[sBase + d0] : 0.0;
+        float vv1 = v1 ? sV[sBase + d1] : 0.0;
+        float vv2 = v2 ? sV[sBase + d2] : 0.0;
+
+        float sa = subgroupAdd(qa0 * k0 + qa1 * k1 + qa2 * k2) * log2Scale;
+        float nMa = max(ma, sa);
+        float aA = exp2(ma - nMa);
+        float wA = exp2(sa - nMa);
+        la = la * aA + wA;
+        oa0 = oa0 * aA + wA * vv0;
+        oa1 = oa1 * aA + wA * vv1;
+        oa2 = oa2 * aA + wA * vv2;
+        ma = nMa;
+
+        float sb = subgroupAdd(qb0 * k0 + qb1 * k1 + qb2 * k2) * log2Scale;
+        float nMb = max(mb, sb);
+        float aB = exp2(mb - nMb);
+        float wB = exp2(sb - nMb);
+        lb = lb * aB + wB;
+        ob0 = ob0 * aB + wB * vv0;
+        ob1 = ob1 * aB + wB * vv1;
+        ob2 = ob2 * aB + wB * vv2;
+        mb = nMb;
+
+        float sc = subgroupAdd(qc0 * k0 + qc1 * k1 + qc2 * k2) * log2Scale;
+        float nMc = max(mc, sc);
+        float aC = exp2(mc - nMc);
+        float wC = exp2(sc - nMc);
+        lc = lc * aC + wC;
+        oc0 = oc0 * aC + wC * vv0;
+        oc1 = oc1 * aC + wC * vv1;
+        oc2 = oc2 * aC + wC * vv2;
+        mc = nMc;
+
+        float sd = subgroupAdd(qd0 * k0 + qd1 * k1 + qd2 * k2) * log2Scale;
+        float nMd = max(md, sd);
+        float aD = exp2(md - nMd);
+        float wD = exp2(sd - nMd);
+        ld = ld * aD + wD;
+        od0 = od0 * aD + wD * vv0;
+        od1 = od1 * aD + wD * vv1;
+        od2 = od2 * aD + wD * vv2;
+        md = nMd;
+      }
+      barrier();
+    }
+
+    if (rA < pc.nPos) {
+      float invL = 1.0 / max(la, 1e-20);
+      uint oB = pc.outOffset + rA * pc.embd + hOff;
+      if (v0) outData[oB + d0] = oa0 * invL;
+      if (v1) outData[oB + d1] = oa1 * invL;
+      if (v2) outData[oB + d2] = oa2 * invL;
+    }
+    if (rB < pc.nPos) {
+      float invL = 1.0 / max(lb, 1e-20);
+      uint oB = pc.outOffset + rB * pc.embd + hOff;
+      if (v0) outData[oB + d0] = ob0 * invL;
+      if (v1) outData[oB + d1] = ob1 * invL;
+      if (v2) outData[oB + d2] = ob2 * invL;
+    }
+    if (rC < pc.nPos) {
+      float invL = 1.0 / max(lc, 1e-20);
+      uint oB = pc.outOffset + rC * pc.embd + hOff;
+      if (v0) outData[oB + d0] = oc0 * invL;
+      if (v1) outData[oB + d1] = oc1 * invL;
+      if (v2) outData[oB + d2] = oc2 * invL;
+    }
+    if (rD < pc.nPos) {
+      float invL = 1.0 / max(ld, 1e-20);
+      uint oB = pc.outOffset + rD * pc.embd + hOff;
+      if (v0) outData[oB + d0] = od0 * invL;
+      if (v1) outData[oB + d1] = od1 * invL;
+      if (v2) outData[oB + d2] = od2 * invL;
+    }
+    return;
+  }
+
+  // 2. headDim <= 128 汎用タイル経路（非 Wave32 / Lavapipe / headDim 97..128 対応）
+  if (pc.headDim <= 128u) {
+    uint d0 = lane;
+    uint d1 = lane + 32u;
+    uint d2 = lane + 64u;
+    uint d3 = lane + 96u;
+    bool v0 = d0 < pc.headDim;
+    bool v1 = d1 < pc.headDim;
+    bool v2 = d2 < pc.headDim;
+    bool v3 = d3 < pc.headDim;
+
+    uint qRow[4];
+    float q0[4], q1[4], q2[4], q3[4];
+    float o0[4], o1[4], o2[4], o3[4];
+    float m[4];
+    float l[4];
+
+    for (uint r = 0u; r < 4u; ++r) {
+      qRow[r] = qTileStart + warpId * 4u + r;
+      m[r] = -3.402823466e+38;
+      l[r] = 0.0;
+      o0[r] = 0.0;
+      o1[r] = 0.0;
+      o2[r] = 0.0;
+      o3[r] = 0.0;
+      if (qRow[r] < pc.nPos) {
+        uint qBase = pc.qkvOffset + qRow[r] * stride + hOff;
+        q0[r] = v0 ? qkvData[qBase + d0] : 0.0;
+        q1[r] = v1 ? qkvData[qBase + d1] : 0.0;
+        q2[r] = v2 ? qkvData[qBase + d2] : 0.0;
+        q3[r] = v3 ? qkvData[qBase + d3] : 0.0;
+      } else {
+        q0[r] = 0.0;
+        q1[r] = 0.0;
+        q2[r] = 0.0;
+        q3[r] = 0.0;
+      }
+    }
+
+    for (uint kvStart = 0u; kvStart < pc.nPos; kvStart += 16u) {
+      uint tileLen = min(16u, pc.nPos - kvStart);
+      uint tileElems = tileLen * pc.headDim;
+      for (uint e = tid; e < tileElems; e += 256u) {
+        uint tk = e / pc.headDim;
+        uint td = e - tk * pc.headDim;
+        uint kvRowBase = pc.qkvOffset + (kvStart + tk) * stride + hOff;
+        uint sIdx = tk * 128u + td;
+        sK[sIdx] = qkvData[kvRowBase + pc.embd + td];
+        sV[sIdx] = qkvData[kvRowBase + pc.embd * 2u + td];
+      }
+      barrier();
+
+      for (uint tk = 0u; tk < tileLen; ++tk) {
+        uint sBase = tk * 128u;
+        float k0 = v0 ? sK[sBase + d0] : 0.0;
+        float k1 = v1 ? sK[sBase + d1] : 0.0;
+        float k2 = v2 ? sK[sBase + d2] : 0.0;
+        float k3 = v3 ? sK[sBase + d3] : 0.0;
+
+        float vv0 = v0 ? sV[sBase + d0] : 0.0;
+        float vv1 = v1 ? sV[sBase + d1] : 0.0;
+        float vv2 = v2 ? sV[sBase + d2] : 0.0;
+        float vv3 = v3 ? sV[sBase + d3] : 0.0;
+
+        for (uint r = 0u; r < 4u; ++r) {
+          float pDot = q0[r] * k0 + q1[r] * k1 + q2[r] * k2 + q3[r] * k3;
+          float score = reduceWarp32(pDot, warpId, lane) * pc.scale;
+          float newM = max(m[r], score);
+          float alpha = exp(m[r] - newM);
+          float w = exp(score - newM);
+          l[r] = l[r] * alpha + w;
+          o0[r] = o0[r] * alpha + w * vv0;
+          o1[r] = o1[r] * alpha + w * vv1;
+          o2[r] = o2[r] * alpha + w * vv2;
+          o3[r] = o3[r] * alpha + w * vv3;
+          m[r] = newM;
+        }
+      }
+      barrier();
+    }
+
+    for (uint r = 0u; r < 4u; ++r) {
+      if (qRow[r] < pc.nPos) {
+        float invL = 1.0 / max(l[r], 1e-20);
+        uint oBase = pc.outOffset + qRow[r] * pc.embd + hOff;
+        if (v0) outData[oBase + d0] = o0[r] * invL;
+        if (v1) outData[oBase + d1] = o1[r] * invL;
+        if (v2) outData[oBase + d2] = o2[r] * invL;
+        if (v3) outData[oBase + d3] = o3[r] * invL;
+      }
+    }
+    return;
+  }
+
+  // 3. 汎用フォールバック（headDim > 128）: 任意次元で厳密な 2-pass Softmax を実行する。
+  for (uint r = 0u; r < 4u; ++r) {
+    uint qRow = qTileStart + warpId * 4u + r;
+    uint qBase = pc.qkvOffset + min(qRow, pc.nPos - 1u) * stride + hOff;
+    uint oBase = pc.outOffset + min(qRow, pc.nPos - 1u) * pc.embd + hOff;
+
+    float maxScore = -3.402823466e+38;
+    for (uint kv = 0u; kv < pc.nPos; ++kv) {
+      uint kBase = pc.qkvOffset + kv * stride + pc.embd + hOff;
+      float pDot = 0.0;
+      for (uint d = lane; d < pc.headDim; d += 32u) {
+        pDot += qkvData[qBase + d] * qkvData[kBase + d];
+      }
+      float score = reduceWarp32(pDot, warpId, lane) * pc.scale;
+      maxScore = max(maxScore, score);
+    }
+
+    float sumExp = 0.0;
+    for (uint d = lane; d < pc.headDim; d += 32u) {
+      if (qRow < pc.nPos) {
+        outData[oBase + d] = 0.0;
+      }
+    }
+    for (uint kv = 0u; kv < pc.nPos; ++kv) {
+      uint kBase = pc.qkvOffset + kv * stride + pc.embd + hOff;
+      uint vBase = pc.qkvOffset + kv * stride + pc.embd * 2u + hOff;
+      float pDot = 0.0;
+      for (uint d = lane; d < pc.headDim; d += 32u) {
+        pDot += qkvData[qBase + d] * qkvData[kBase + d];
+      }
+      float w = exp(reduceWarp32(pDot, warpId, lane) * pc.scale - maxScore);
+      sumExp += w;
+      if (qRow < pc.nPos) {
+        for (uint d = lane; d < pc.headDim; d += 32u) {
+          outData[oBase + d] += w * qkvData[vBase + d];
+        }
+      }
+    }
+    if (qRow < pc.nPos) {
+      float invSum = 1.0 / max(sumExp, 1e-20);
+      for (uint d = lane; d < pc.headDim; d += 32u) {
+        outData[oBase + d] *= invSum;
+      }
+    }
+  }
+}

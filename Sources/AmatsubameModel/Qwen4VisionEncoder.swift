@@ -311,34 +311,34 @@ public struct EncodedVisionImage: Sendable, Equatable {
 
 public final class Qwen4VisionEncoder: @unchecked Sendable {
   private struct BlockWeights {
-    let ln1Weight: [Float]
-    let ln1Bias: [Float]
+    let ln1Weight: TensorView
+    let ln1Bias: TensorView
     let attnQKVWeight: MatrixWeightView
-    let attnQKVBias: [Float]
+    let attnQKVBias: TensorView
     let attnOutWeight: MatrixWeightView
-    let attnOutBias: [Float]
-    let ln2Weight: [Float]
-    let ln2Bias: [Float]
+    let attnOutBias: TensorView
+    let ln2Weight: TensorView
+    let ln2Bias: TensorView
     let ffnUpWeight: MatrixWeightView
-    let ffnUpBias: [Float]
+    let ffnUpBias: TensorView
     let ffnDownWeight: MatrixWeightView
-    let ffnDownBias: [Float]
+    let ffnDownBias: TensorView
   }
 
   public let config: Qwen4VisionConfig
   public let backend: any ComputeBackend
 
   private let patchWeightCombined: MatrixWeightView
-  private let patchBias: [Float]
+  private let patchBias: TensorView
   private let positionEmbedding: [Float]
   private let positionGridSize: Int
   private let blocks: [BlockWeights]
-  private let postLNWeight: [Float]
-  private let postLNBias: [Float]
+  private let postLNWeight: TensorView
+  private let postLNBias: TensorView
   private let mm0Weight: MatrixWeightView
-  private let mm0Bias: [Float]
+  private let mm0Bias: TensorView
   private let mm2Weight: MatrixWeightView
-  private let mm2Bias: [Float]
+  private let mm2Bias: TensorView
   private let ownedBuffers: [DeviceBuffer]
 
   // モデルディレクトリまたは親ディレクトリから対応する mmproj*.gguf を自動検出する。
@@ -440,10 +440,12 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
         inFeatures: patchFeat,
         quantFormat: .none(.float32)
       )
-      self.patchBias = try Self.loadFloatArray(
+      self.patchBias = try Self.loadVectorTensor(
         named: "v.patch_embd.bias",
         expectedCount: embd,
-        from: store
+        from: store,
+        onto: backend,
+        allocated: &allocated
       )
 
       // 2. Absolute Position Embedding: [origGrid * origGrid, embd]
@@ -462,7 +464,7 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
       self.positionEmbedding = posArr
       self.positionGridSize = gridSide
 
-      // 3. ViT Blocks
+      // 3. ViT Blocks（重み・LayerNorm・バイアスをすべてデバイスへ事前常駐させる）
       var loadedBlocks: [BlockWeights] = []
       loadedBlocks.reserveCapacity(config.blockCount)
       for idx in 0..<config.blockCount {
@@ -502,33 +504,41 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
 
         loadedBlocks.append(
           BlockWeights(
-            ln1Weight: try Self.loadFloatArray(
-              named: "\(p).ln1.weight", expectedCount: embd, from: store
+            ln1Weight: try Self.loadVectorTensor(
+              named: "\(p).ln1.weight", expectedCount: embd,
+              from: store, onto: backend, allocated: &allocated
             ),
-            ln1Bias: try Self.loadFloatArray(
-              named: "\(p).ln1.bias", expectedCount: embd, from: store
+            ln1Bias: try Self.loadVectorTensor(
+              named: "\(p).ln1.bias", expectedCount: embd,
+              from: store, onto: backend, allocated: &allocated
             ),
             attnQKVWeight: qkvW,
-            attnQKVBias: try Self.loadFloatArray(
-              named: "\(p).attn_qkv.bias", expectedCount: embd * 3, from: store
+            attnQKVBias: try Self.loadVectorTensor(
+              named: "\(p).attn_qkv.bias", expectedCount: embd * 3,
+              from: store, onto: backend, allocated: &allocated
             ),
             attnOutWeight: outW,
-            attnOutBias: try Self.loadFloatArray(
-              named: "\(p).attn_out.bias", expectedCount: embd, from: store
+            attnOutBias: try Self.loadVectorTensor(
+              named: "\(p).attn_out.bias", expectedCount: embd,
+              from: store, onto: backend, allocated: &allocated
             ),
-            ln2Weight: try Self.loadFloatArray(
-              named: "\(p).ln2.weight", expectedCount: embd, from: store
+            ln2Weight: try Self.loadVectorTensor(
+              named: "\(p).ln2.weight", expectedCount: embd,
+              from: store, onto: backend, allocated: &allocated
             ),
-            ln2Bias: try Self.loadFloatArray(
-              named: "\(p).ln2.bias", expectedCount: embd, from: store
+            ln2Bias: try Self.loadVectorTensor(
+              named: "\(p).ln2.bias", expectedCount: embd,
+              from: store, onto: backend, allocated: &allocated
             ),
             ffnUpWeight: upW,
-            ffnUpBias: try Self.loadFloatArray(
-              named: "\(p).ffn_up.bias", expectedCount: ffn, from: store
+            ffnUpBias: try Self.loadVectorTensor(
+              named: "\(p).ffn_up.bias", expectedCount: ffn,
+              from: store, onto: backend, allocated: &allocated
             ),
             ffnDownWeight: downW,
-            ffnDownBias: try Self.loadFloatArray(
-              named: "\(p).ffn_down.bias", expectedCount: embd, from: store
+            ffnDownBias: try Self.loadVectorTensor(
+              named: "\(p).ffn_down.bias", expectedCount: embd,
+              from: store, onto: backend, allocated: &allocated
             )
           )
         )
@@ -536,11 +546,13 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
       self.blocks = loadedBlocks
 
       // 4. Post-LN & Spatial Merger (mm.0 -> GELU -> mm.2)
-      self.postLNWeight = try Self.loadFloatArray(
-        named: "v.post_ln.weight", expectedCount: embd, from: store
+      self.postLNWeight = try Self.loadVectorTensor(
+        named: "v.post_ln.weight", expectedCount: embd, from: store, onto: backend,
+        allocated: &allocated
       )
-      self.postLNBias = try Self.loadFloatArray(
-        named: "v.post_ln.bias", expectedCount: embd, from: store
+      self.postLNBias = try Self.loadVectorTensor(
+        named: "v.post_ln.bias", expectedCount: embd, from: store, onto: backend,
+        allocated: &allocated
       )
       let mm0W = try WeightLoader.loadMatrix(
         named: "mm.0.weight",
@@ -551,8 +563,9 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
       )
       allocated.append(mm0W.buffer)
       self.mm0Weight = mm0W
-      self.mm0Bias = try Self.loadFloatArray(
-        named: "mm.0.bias", expectedCount: mergedDim, from: store
+      self.mm0Bias = try Self.loadVectorTensor(
+        named: "mm.0.bias", expectedCount: mergedDim, from: store, onto: backend,
+        allocated: &allocated
       )
 
       let mm2W = try WeightLoader.loadMatrix(
@@ -564,8 +577,9 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
       )
       allocated.append(mm2W.buffer)
       self.mm2Weight = mm2W
-      self.mm2Bias = try Self.loadFloatArray(
-        named: "mm.2.bias", expectedCount: projDim, from: store
+      self.mm2Bias = try Self.loadVectorTensor(
+        named: "mm.2.bias", expectedCount: projDim, from: store, onto: backend,
+        allocated: &allocated
       )
 
       self.ownedBuffers = allocated
@@ -606,30 +620,17 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
     let eps = config.layerNormEpsilon
     let merge = config.spatialMergeSize
     let mergeFactor = config.mergeFactor
+    let mergedTokens = nPos / mergeFactor
+    let mergedDim = config.mergedEmbeddingLength
 
-    // 1. Patch Embedding: [nPos, patchFeat] -> [nPos, embd] + bias
-    var hidden = try runLinear(
-      input: pre.patches,
-      rows: nPos,
-      inFeatures: config.patchFeatureDim,
-      weight: patchWeightCombined,
-      bias: patchBias
-    )
-
-    // 2. Bilinear align_corners=true Position Embedding Interpolation + Add
+    // 入力パッチ・補間済み位置埋め込み・2D RoPE テーブルを最初にまとめてデバイスへ転送し、
+    // 27 層 ViT + Post-LN + Spatial Merger を中間ダウンロードゼロ（100% デバイス常駐）で実行する。
     let posEmb = interpolatePositionEmbeddings(
       gridHeight: pre.gridHeight,
       gridWidth: pre.gridWidth,
       patchCoords: pre.patchCoords
     )
-    for i in 0..<hidden.count {
-      hidden[i] += posEmb[i]
-    }
 
-    // 3. 2D Vision RoPE (GGML_ROPE_TYPE_VISION / Qwen3-VL):
-    //    halfDim = headDim / 2, quarterDim = headDim / 4
-    //    i in 0..<quarterDim -> y 座標, i in quarterDim..<halfDim -> x 座標
-    //    (i, i + halfDim) ペアで NeoX 回転を適用する。
     let halfDim = headDim / 2
     let quarterDim = halfDim / 2
     var invFreq = [Float](repeating: 0, count: quarterDim)
@@ -652,110 +653,131 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
       }
     }
 
-    let attnScale: Float = 1.0 / sqrtf(Float(headDim))
-
-    // 4. ViT Transformer Blocks
-    for block in blocks {
-      let norm1 = layerNorm(
-        hidden, rows: nPos, dim: embd, weight: block.ln1Weight, bias: block.ln1Bias, eps: eps
-      )
-      var qkv = try runLinear(
-        input: norm1,
-        rows: nPos,
-        inFeatures: embd,
-        weight: block.attnQKVWeight,
-        bias: block.attnQKVBias
-      )
-
-      // Apply 2D Vision RoPE to Q (offset 0) and K (offset embd) in contiguous [Q | K | V] layout
-      for t in 0..<nPos {
-        let rowBase = t * (embd * 3)
-        let trigBase = t * halfDim
-        for h in 0..<heads {
-          let qBase = rowBase + h * headDim
-          let kBase = rowBase + embd + h * headDim
-          for i in 0..<halfDim {
-            let c = cosTable[trigBase + i]
-            let s = sinTable[trigBase + i]
-            let q0 = qkv[qBase + i]
-            let q1 = qkv[qBase + i + halfDim]
-            qkv[qBase + i] = q0 * c - q1 * s
-            qkv[qBase + i + halfDim] = q0 * s + q1 * c
-
-            let k0 = qkv[kBase + i]
-            let k1 = qkv[kBase + i + halfDim]
-            qkv[kBase + i] = k0 * c - k1 * s
-            qkv[kBase + i + halfDim] = k0 * s + k1 * c
-          }
-        }
-      }
-
-      // Bidirectional Multi-Head Attention
-      let attnCtx = multiHeadAttention(
-        qkv: qkv,
-        nPos: nPos,
-        embd: embd,
-        heads: heads,
-        headDim: headDim,
-        scale: attnScale
-      )
-
-      let attnOut = try runLinear(
-        input: attnCtx,
-        rows: nPos,
-        inFeatures: embd,
-        weight: block.attnOutWeight,
-        bias: block.attnOutBias
-      )
-      for i in 0..<hidden.count {
-        hidden[i] += attnOut[i]
-      }
-
-      let norm2 = layerNorm(
-        hidden, rows: nPos, dim: embd, weight: block.ln2Weight, bias: block.ln2Bias, eps: eps
-      )
-      var ffnMid = try runLinear(
-        input: norm2,
-        rows: nPos,
-        inFeatures: embd,
-        weight: block.ffnUpWeight,
-        bias: block.ffnUpBias
-      )
-      applyGELUInPlace(&ffnMid)
-      let ffnOut = try runLinear(
-        input: ffnMid,
-        rows: nPos,
-        inFeatures: ffn,
-        weight: block.ffnDownWeight,
-        bias: block.ffnDownBias
-      )
-      for i in 0..<hidden.count {
-        hidden[i] += ffnOut[i]
+    var scratchBuffers: [DeviceBuffer] = []
+    defer {
+      for buf in scratchBuffers {
+        backend.release(buf)
       }
     }
 
-    // 5. Post-LN + Spatial 2x2 Merger (reshape [nPos, embd] -> [nPos / 4, embd * 4] -> mm.0 -> GELU -> mm.2)
-    let postNormed = layerNorm(
-      hidden, rows: nPos, dim: embd, weight: postLNWeight, bias: postLNBias, eps: eps
-    )
-    let mergedTokens = nPos / mergeFactor
-    let mergedDim = config.mergedEmbeddingLength
+    func allocScratch(_ dims: [Int]) throws -> TensorView {
+      let view = try backend.allocateTensor(shape: TensorShape(dims))
+      scratchBuffers.append(view.buffer)
+      return view
+    }
 
-    var mmHidden = try runLinear(
-      input: postNormed,
-      rows: mergedTokens,
-      inFeatures: mergedDim,
-      weight: mm0Weight,
-      bias: mm0Bias
+    func uploadScratch(_ data: [Float], dims: [Int]) throws -> TensorView {
+      let view = try backend.uploadFloat32(data, shape: TensorShape(dims))
+      scratchBuffers.append(view.buffer)
+      return view
+    }
+
+    // 1. Patch Embedding + Bias + Position Embedding Add（1 回の融合カーネルで完了）
+    let patchInView = try uploadScratch(pre.patches, dims: [nPos, config.patchFeatureDim])
+    let hiddenView = try uploadScratch(posEmb, dims: [nPos, embd])
+    let cosView = try uploadScratch(cosTable, dims: [nPos, halfDim])
+    let sinView = try uploadScratch(sinTable, dims: [nPos, halfDim])
+
+    let normView = try allocScratch([nPos, embd])
+    let projOutView = try allocScratch([nPos, embd])
+    let qkvView = try allocScratch([nPos, embd * 3])
+    let ffnMidView = try allocScratch([nPos, ffn])
+    let projectedView = try allocScratch([mergedTokens, config.projectionDim])
+
+    try backend.linear(input: patchInView, weight: patchWeightCombined, output: normView)
+    try backend.addBiasPostLinear(
+      data: normView, bias: patchBias, residual: hiddenView, applyGELU: false
     )
-    applyGELUInPlace(&mmHidden)
-    let projected = try runLinear(
-      input: mmHidden,
-      rows: mergedTokens,
-      inFeatures: mergedDim,
-      weight: mm2Weight,
-      bias: mm2Bias
+
+    let attnScale: Float = 1.0 / sqrtf(Float(headDim))
+
+    // 2. ViT Transformer Blocks（27 層すべてデバイス常駐、中間 PCIe 往復ゼロ）
+    for (blockIdx, block) in blocks.enumerated() {
+      try backend.layerNorm(
+        input: hiddenView,
+        weight: block.ln1Weight,
+        bias: block.ln1Bias,
+        eps: eps,
+        output: normView
+      )
+      try backend.linear(input: normView, weight: block.attnQKVWeight, output: qkvView)
+      try backend.addBiasPostLinear(
+        data: qkvView, bias: block.attnQKVBias, residual: nil, applyGELU: false
+      )
+      try backend.visionRoPE2D(
+        qkv: qkvView,
+        cosTable: cosView,
+        sinTable: sinView,
+        numHeads: heads,
+        headDim: headDim
+      )
+      try backend.visionBidirectionalAttention(
+        qkv: qkvView,
+        output: normView,
+        numHeads: heads,
+        headDim: headDim,
+        scale: attnScale
+      )
+      try backend.linear(input: normView, weight: block.attnOutWeight, output: projOutView)
+      try backend.addBiasPostLinear(
+        data: projOutView, bias: block.attnOutBias, residual: hiddenView, applyGELU: false
+      )
+
+      try backend.layerNorm(
+        input: hiddenView,
+        weight: block.ln2Weight,
+        bias: block.ln2Bias,
+        eps: eps,
+        output: normView
+      )
+      try backend.linear(input: normView, weight: block.ffnUpWeight, output: ffnMidView)
+      try backend.addBiasPostLinear(
+        data: ffnMidView, bias: block.ffnUpBias, residual: nil, applyGELU: true
+      )
+      try backend.linear(input: ffnMidView, weight: block.ffnDownWeight, output: projOutView)
+      try backend.addBiasPostLinear(
+        data: projOutView, bias: block.ffnDownBias, residual: hiddenView, applyGELU: false
+      )
+
+      // 高解像度画像（1024px / 1536px 等）で 27 層を一括 submit すると Windows WDDM の 2 秒 TDR に
+      // 抵触する恐れがあるため、数ブロックごとにフェンス待ちなしの非同期フラッシュを挟む。
+      if (blockIdx + 1) % 3 == 0 && (blockIdx + 1) < blocks.count {
+        try backend.kickPendingWork()
+      }
+    }
+
+    // 3. Post-LN + Spatial 2x2 Merger（ゼロコピーリシェイプ: [nPos, embd] -> [nPos/4, 4*embd]）
+    try backend.layerNorm(
+      input: hiddenView,
+      weight: postLNWeight,
+      bias: postLNBias,
+      eps: eps,
+      output: normView
     )
+    let mergedInView = try TensorView(
+      buffer: normView.buffer,
+      shape: TensorShape([mergedTokens, mergedDim]),
+      dtype: .float32,
+      byteOffset: normView.byteOffset
+    )
+    // hiddenView は postLN 読込完了済みかつ要素数が mergedTokens * mergedDim と完全一致するため再利用する。
+    let mmHiddenView = try TensorView(
+      buffer: hiddenView.buffer,
+      shape: TensorShape([mergedTokens, mergedDim]),
+      dtype: .float32,
+      byteOffset: hiddenView.byteOffset
+    )
+    try backend.linear(input: mergedInView, weight: mm0Weight, output: mmHiddenView)
+    try backend.addBiasPostLinear(
+      data: mmHiddenView, bias: mm0Bias, residual: nil, applyGELU: true
+    )
+    try backend.linear(input: mmHiddenView, weight: mm2Weight, output: projectedView)
+    try backend.addBiasPostLinear(
+      data: projectedView, bias: mm2Bias, residual: nil, applyGELU: false
+    )
+
+    // 唯一のダウンロード（最終画像トークン埋め込み [mergedTokens, projectionDim]）。
+    let projected = try backend.downloadFloat32(projectedView)
 
     return EncodedVisionImage(
       gridWidth: pre.gridWidth,
@@ -770,27 +792,23 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
 
   // MARK: - Internal Helpers
 
-  private func runLinear(
-    input: [Float],
-    rows: Int,
-    inFeatures: Int,
-    weight: MatrixWeightView,
-    bias: [Float]
-  ) throws -> [Float] {
-    let outFeatures = weight.outFeatures
-    let inView = try backend.uploadFloat32(input, shape: TensorShape([rows, inFeatures]))
-    defer { backend.release(inView.buffer) }
-    let outView = try backend.allocateTensor(shape: TensorShape([rows, outFeatures]))
-    defer { backend.release(outView.buffer) }
-    try backend.linear(input: inView, weight: weight, output: outView)
-    var out = try backend.downloadFloat32(outView)
-    for r in 0..<rows {
-      let base = r * outFeatures
-      for c in 0..<outFeatures {
-        out[base + c] += bias[c]
-      }
+  private static func loadVectorTensor(
+    named name: String,
+    expectedCount: Int,
+    from store: any WeightStore,
+    onto backend: any ComputeBackend,
+    allocated: inout [DeviceBuffer]
+  ) throws -> TensorView {
+    let values = try loadFloatArray(named: name, expectedCount: expectedCount, from: store)
+    let buf = try backend.allocate(
+      bytes: values.count * MemoryLayout<Float>.size,
+      usage: .weights
+    )
+    allocated.append(buf)
+    try values.withUnsafeBytes { raw in
+      try backend.upload(raw, to: buf, offset: 0)
     }
-    return out
+    return try TensorView(buffer: buf, shape: TensorShape([expectedCount]), dtype: .float32)
   }
 
   // Bilinear align_corners = true 位置埋め込み補間（qwen3vl.cpp `GGML_SCALE_MODE_BILINEAR | ALIGN_CORNERS` 準拠）。
@@ -835,91 +853,6 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
       }
     }
     return out
-  }
-
-  private func layerNorm(
-    _ x: [Float],
-    rows: Int,
-    dim: Int,
-    weight: [Float],
-    bias: [Float],
-    eps: Float
-  ) -> [Float] {
-    var out = [Float](repeating: 0, count: rows * dim)
-    let invDim = 1.0 / Float(dim)
-    for r in 0..<rows {
-      let base = r * dim
-      var mean: Float = 0
-      for i in 0..<dim { mean += x[base + i] }
-      mean *= invDim
-      var variance: Float = 0
-      for i in 0..<dim {
-        let d = x[base + i] - mean
-        variance += d * d
-      }
-      let invStd = 1.0 / sqrtf(variance * invDim + eps)
-      for i in 0..<dim {
-        out[base + i] = ((x[base + i] - mean) * invStd) * weight[i] + bias[i]
-      }
-    }
-    return out
-  }
-
-  private func multiHeadAttention(
-    qkv: [Float],
-    nPos: Int,
-    embd: Int,
-    heads: Int,
-    headDim: Int,
-    scale: Float
-  ) -> [Float] {
-    let stride = embd * 3
-    var out = [Float](repeating: 0, count: nPos * embd)
-    var scores = [Float](repeating: 0, count: nPos)
-
-    for h in 0..<heads {
-      let hOff = h * headDim
-      for i in 0..<nPos {
-        let qBase = i * stride + hOff
-        var maxScore = -Float.greatestFiniteMagnitude
-        for j in 0..<nPos {
-          let kBase = j * stride + embd + hOff
-          var dot: Float = 0
-          for d in 0..<headDim {
-            dot += qkv[qBase + d] * qkv[kBase + d]
-          }
-          let s = dot * scale
-          scores[j] = s
-          if s > maxScore { maxScore = s }
-        }
-        var sumExp: Float = 0
-        for j in 0..<nPos {
-          let e = expf(scores[j] - maxScore)
-          scores[j] = e
-          sumExp += e
-        }
-        let invSum = 1.0 / max(sumExp, 1e-20)
-        let oBase = i * embd + hOff
-        for j in 0..<nPos {
-          let w = scores[j] * invSum
-          let vBase = j * stride + embd * 2 + hOff
-          for d in 0..<headDim {
-            out[oBase + d] += w * qkv[vBase + d]
-          }
-        }
-      }
-    }
-    return out
-  }
-
-  private func applyGELUInPlace(_ x: inout [Float]) {
-    // PyTorch / GGML `gelu_pytorch_tanh` 近似: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
-    let kSqrt2OverPi: Float = 0.7978845608028654
-    for i in 0..<x.count {
-      let v = x[i]
-      let inner = kSqrt2OverPi * (v + 0.044715 * v * v * v)
-      x[i] = 0.5 * v * (1.0 + tanhf(inner))
-    }
   }
 
   private static func loadFloatArray(
