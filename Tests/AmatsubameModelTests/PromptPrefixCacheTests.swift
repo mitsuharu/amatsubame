@@ -252,4 +252,147 @@ struct PromptPrefixCacheTests {
       promptTokens: prompt + [13], model: model, kvPrecision: .float16, kvPageSize: 4)
     #expect(lookupAfterAbort.mode == .miss)
   }
+
+  @Test("Phase 11-3A: マルチセッション Radix Tree 切替・再起動後ディスク復元・フィンガープリント隔離・破損耐性")
+  func multiSessionRadixTreeSwitchAndDiskPersistenceParity() throws {
+    let model = try loadTinyModel()
+    let tempDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("amatsubame-prompt-cache-test-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let fpA = PromptCacheDiskStore.makeModelFingerprint(
+      modelId: "tiny-qwen4", config: model.config, kvPrecision: .float32, kvPageSize: 4)
+
+    let config = Qwen4PromptCacheConfig(
+      enabled: true,
+      maxCheckpoints: 4,
+      checkpointStride: 0,
+      minCheckpointTokens: 2,
+      maxRadixRAMBytes: 64 * 1024 * 1024,
+      diskCacheDirectory: tempDir,
+      diskCacheMaxBytes: 64 * 1024 * 1024,
+      modelFingerprint: fpA
+    )
+    let promptCache = Qwen4PromptCache(config: config)
+
+    let sysA = [3, 5, 7, 11, 13]
+    let sessionATurn1 = sysA + [17, 19, 23, 29]
+    let sysB = [31, 37, 41, 43, 47]
+    let sessionBTurn1 = sysB + [53, 59, 61, 67]
+
+    // 1. Agent A Turn 1（コールド）
+    let (ca1, lookA1, _) = try promptCache.prepare(
+      promptTokens: sessionATurn1, model: model, kvPrecision: .float32, kvPageSize: 4)
+    #expect(lookA1.mode == .miss)
+    var cacheA1: Qwen4Cache? = ca1
+    let outA1 = try model.forwardPrefillSuffix(
+      suffixTokens: sessionATurn1,
+      cache: &cacheA1,
+      checkpointAtAbsoluteTokenCounts: [sysA.count]
+    )
+    let cpsA1 = outA1.capturedCheckpoints.map {
+      PromptPrefixCheckpoint(
+        tokenCount: $0.tokenCount, snapshot: $0.snapshot, isPinned: $0.tokenCount == sysA.count)
+    }
+    promptCache.commit(
+      cache: try #require(cacheA1),
+      processedTokens: sessionATurn1,
+      checkpoints: cpsA1,
+      kvPrecision: .float32,
+      kvPageSize: 4
+    )
+
+    // 2. Agent B Turn 1（全く別 system のセッションへ切替 -> コールド）
+    let (cb1, lookB1, _) = try promptCache.prepare(
+      promptTokens: sessionBTurn1, model: model, kvPrecision: .float32, kvPageSize: 4)
+    #expect(lookB1.mode == .miss)
+    var cacheB1: Qwen4Cache? = cb1
+    let outB1 = try model.forwardPrefillSuffix(
+      suffixTokens: sessionBTurn1,
+      cache: &cacheB1,
+      checkpointAtAbsoluteTokenCounts: [sysB.count]
+    )
+    let cpsB1 = outB1.capturedCheckpoints.map {
+      PromptPrefixCheckpoint(
+        tokenCount: $0.tokenCount, snapshot: $0.snapshot, isPinned: $0.tokenCount == sysB.count)
+    }
+    promptCache.commit(
+      cache: try #require(cacheB1),
+      processedTokens: sessionBTurn1,
+      checkpoints: cpsB1,
+      kvPrecision: .float32,
+      kvPageSize: 4
+    )
+
+    // 3. Agent A Turn 2（Agent B が VRAM を占有した直後でも Radix RAM から完全復帰！）
+    let sessionATurn2 = sessionATurn1 + [71, 73, 79]
+    let (ca2, lookA2, _) = try promptCache.prepare(
+      promptTokens: sessionATurn2, model: model, kvPrecision: .float32, kvPageSize: 4)
+    #expect(lookA2.mode == .radixRAMHit)
+    #expect(lookA2.reusedTokens == sessionATurn1.count)
+    var cacheA2: Qwen4Cache? = ca2
+    let outA2 = try model.forwardPrefillSuffix(
+      suffixTokens: Array(sessionATurn2[lookA2.reusedTokens...]),
+      cache: &cacheA2
+    )
+    let coldA2 = try coldLogits(model: model, prompt: sessionATurn2)
+    #expect(maxAbsDiff(outA2.lastTokenLogits, coldA2) < 1e-5)
+
+    // 4. Agent C（sysA のみ共有する別ユーザー -> Radix 上の pinned sysA ノードへヒット）
+    let sessionC = sysA + [83, 89, 97]
+    let (cc1, lookC1, _) = try promptCache.prepare(
+      promptTokens: sessionC, model: model, kvPrecision: .float32, kvPageSize: 4)
+    #expect(lookC1.mode == .radixRAMHit)
+    #expect(lookC1.reusedTokens == sysA.count)
+    var cacheC1: Qwen4Cache? = cc1
+    let outC1 = try model.forwardPrefillSuffix(
+      suffixTokens: Array(sessionC[lookC1.reusedTokens...]),
+      cache: &cacheC1
+    )
+    let coldC1 = try coldLogits(model: model, prompt: sessionC)
+    #expect(maxAbsDiff(outC1.lastTokenLogits, coldC1) < 1e-5)
+
+    // ディスク書込の完了を待ってからサーバー再起動（新 Qwen4PromptCache インスタンス）を再現
+    promptCache.flushDiskWrites()
+    let statsBeforeRestart = promptCache.stats()
+    #expect(statsBeforeRestart.radixRAMHits == 2)
+    #expect(statsBeforeRestart.radixNodeCount >= 4)
+    #expect(statsBeforeRestart.diskEntryCount >= 4)
+
+    // 5. 再起動後の新インスタンスから Agent A / Agent B の双方が disk_hit でビット一致復元すること
+    let restartedCache = Qwen4PromptCache(config: config)
+    let (caRestart, lookARestart, _) = try restartedCache.prepare(
+      promptTokens: sessionATurn2, model: model, kvPrecision: .float32, kvPageSize: 4)
+    #expect(lookARestart.mode == .diskHit)
+    #expect(lookARestart.reusedTokens == sessionATurn1.count)
+    var cacheARestart: Qwen4Cache? = caRestart
+    let outARestart = try model.forwardPrefillSuffix(
+      suffixTokens: Array(sessionATurn2[lookARestart.reusedTokens...]),
+      cache: &cacheARestart
+    )
+    #expect(maxAbsDiff(outARestart.lastTokenLogits, coldA2) < 1e-5)
+    #expect(restartedCache.stats().diskHits == 1)
+
+    // 6. 異なるモデルフィンガープリントではディスク上の既存スナップショットを誤ヒットしないこと
+    let otherConfig = config.withModelFingerprint("different-model-fp")
+    let otherCache = Qwen4PromptCache(config: otherConfig)
+    let (_, lookOther, _) = try otherCache.prepare(
+      promptTokens: sessionATurn2, model: model, kvPrecision: .float32, kvPageSize: 4)
+    #expect(lookOther.mode == .miss)
+
+    // 7. 破損した `.kvsnap` はチェックサム検証で安全に破棄され、クラッシュせず .miss へフォールバックすること
+    let diskKeyB = PromptCacheDiskStore.makeDiskKey(
+      modelFingerprint: fpA, tokenIds: sessionBTurn1)
+    let blobURL = tempDir.appendingPathComponent("\(diskKeyB).kvsnap")
+    var corrupt = try Data(contentsOf: blobURL)
+    corrupt[corrupt.count / 2] ^= 0xFF
+    try corrupt.write(to: blobURL)
+
+    let afterCorrupt = Qwen4PromptCache(config: config)
+    let sessionBTurn2 = sessionBTurn1 + [101, 103]
+    let (_, lookCorrupt, _) = try afterCorrupt.prepare(
+      promptTokens: sessionBTurn2, model: model, kvPrecision: .float32, kvPageSize: 4)
+    // sessionBTurn1 のみ破損したため .miss（または正常な sysB へフォールバック）になりクラッシュしないこと
+    #expect(lookCorrupt.reusedTokens != sessionBTurn1.count)
+  }
 }

@@ -8,6 +8,8 @@ public struct PromptCacheLookupResult: Sendable, Equatable {
     case miss
     case liveExact = "live_exact"
     case checkpointRollback = "checkpoint_rollback"
+    case radixRAMHit = "radix_ram_hit"
+    case diskHit = "disk_hit"
   }
 
   public let mode: Mode
@@ -28,38 +30,56 @@ public struct PromptCacheLookupResult: Sendable, Equatable {
   }
 }
 
-// Prompt Caching の累計ヒット統計とメモリ占有量。
+// Prompt Caching の累計ヒット統計とメモリ・ディスク占有量。
 public struct PromptCacheStats: Sendable, Codable, Equatable {
   public var hits: UInt64
   public var misses: UInt64
   public var liveHits: UInt64
   public var checkpointHits: UInt64
+  public var radixRAMHits: UInt64
+  public var diskHits: UInt64
   public var totalReusedTokens: UInt64
   public var totalPromptTokens: UInt64
   public var cachedTokenCount: Int
   public var checkpointCount: Int
   public var checkpointBytes: UInt64
+  public var radixNodeCount: Int
+  public var radixRAMBytes: UInt64
+  public var diskEntryCount: Int
+  public var diskBytes: UInt64
 
   public init(
     hits: UInt64 = 0,
     misses: UInt64 = 0,
     liveHits: UInt64 = 0,
     checkpointHits: UInt64 = 0,
+    radixRAMHits: UInt64 = 0,
+    diskHits: UInt64 = 0,
     totalReusedTokens: UInt64 = 0,
     totalPromptTokens: UInt64 = 0,
     cachedTokenCount: Int = 0,
     checkpointCount: Int = 0,
-    checkpointBytes: UInt64 = 0
+    checkpointBytes: UInt64 = 0,
+    radixNodeCount: Int = 0,
+    radixRAMBytes: UInt64 = 0,
+    diskEntryCount: Int = 0,
+    diskBytes: UInt64 = 0
   ) {
     self.hits = hits
     self.misses = misses
     self.liveHits = liveHits
     self.checkpointHits = checkpointHits
+    self.radixRAMHits = radixRAMHits
+    self.diskHits = diskHits
     self.totalReusedTokens = totalReusedTokens
     self.totalPromptTokens = totalPromptTokens
     self.cachedTokenCount = cachedTokenCount
     self.checkpointCount = checkpointCount
     self.checkpointBytes = checkpointBytes
+    self.radixNodeCount = radixNodeCount
+    self.radixRAMBytes = radixRAMBytes
+    self.diskEntryCount = diskEntryCount
+    self.diskBytes = diskBytes
   }
 
   public var hitRate: Double {
@@ -91,32 +111,85 @@ public struct Qwen4PromptCacheConfig: Sendable, Equatable {
   public let maxCheckpoints: Int
   public let checkpointStride: Int
   public let minCheckpointTokens: Int
+  // マルチセッション Radix Tree のホスト RAM 上限（0 で Radix フルスナップショット保持を無効化）。
+  public let maxRadixRAMBytes: UInt64
+  // ディスク永続キャッシュの保存ディレクトリ（nil でディスク永続化を無効化）。
+  public let diskCacheDirectory: URL?
+  // ディスク永続キャッシュの最大容量（既定 4 GiB）。
+  public let diskCacheMaxBytes: UInt64
+  // モデル構成・量子化・KV 精度を識別するフィンガープリント（空なら自動生成またはデフォルト）。
+  public let modelFingerprint: String
 
   public init(
     enabled: Bool = true,
     maxCheckpoints: Int = 8,
     checkpointStride: Int = 512,
-    minCheckpointTokens: Int = 16
+    minCheckpointTokens: Int = 16,
+    maxRadixRAMBytes: UInt64 = 1024 * 1024 * 1024,
+    diskCacheDirectory: URL? = nil,
+    diskCacheMaxBytes: UInt64 = 4 * 1024 * 1024 * 1024,
+    modelFingerprint: String = ""
   ) {
     self.enabled = enabled
     self.maxCheckpoints = max(0, maxCheckpoints)
     self.checkpointStride = max(0, checkpointStride)
     self.minCheckpointTokens = max(1, minCheckpointTokens)
+    self.maxRadixRAMBytes = maxRadixRAMBytes
+    self.diskCacheDirectory = diskCacheDirectory
+    self.diskCacheMaxBytes = diskCacheMaxBytes
+    self.modelFingerprint = modelFingerprint
+  }
+
+  public func withModelFingerprint(_ fingerprint: String) -> Qwen4PromptCacheConfig {
+    Qwen4PromptCacheConfig(
+      enabled: enabled,
+      maxCheckpoints: maxCheckpoints,
+      checkpointStride: checkpointStride,
+      minCheckpointTokens: minCheckpointTokens,
+      maxRadixRAMBytes: maxRadixRAMBytes,
+      diskCacheDirectory: diskCacheDirectory,
+      diskCacheMaxBytes: diskCacheMaxBytes,
+      modelFingerprint: fingerprint
+    )
+  }
+}
+
+// 複数セッション・複数ブランチの共通トークン列を圧縮保持する Radix Tree ノード。
+private final class RadixPrefixNode {
+  var edgeTokens: [Int]
+  var children: [Int: RadixPrefixNode] = [:]
+  weak var parent: RadixPrefixNode?
+  var tokenDepth: Int
+  var fullSnapshot: Qwen4FullPrefixSnapshot?
+  var diskKey: String?
+  var isPinned: Bool = false
+  var lastAccessSeq: UInt64 = 0
+
+  init(edgeTokens: [Int], tokenDepth: Int, parent: RadixPrefixNode? = nil) {
+    self.edgeTokens = edgeTokens
+    self.tokenDepth = tokenDepth
+    self.parent = parent
+  }
+
+  var hasStoredState: Bool {
+    fullSnapshot != nil || diskKey != nil
+  }
+
+  var ramBytes: UInt64 {
+    UInt64(fullSnapshot?.estimatedBytes ?? 0)
   }
 }
 
 // Qwen4 ハイブリッドモデル（Full Attention KV + 30 層 GatedDeltaNet SSM + Layer 1 PLE）向けの
-// プレフィックスキャッシュマネージャ。
+// マルチセッション Radix Tree + ディスク永続プレフィックスキャッシュマネージャ。
 //
-// 設計上の核心:
-// - Full Attention の KV キャッシュは任意位置へ O(1) で切り詰め（truncate）可能だが、
-//   GatedDeltaNet の再帰状態 S と PLE の Conv1D/N-gram 履歴は不可逆で巻き戻せない。
-// - そこで単一のライブ `Qwen4Cache` を VRAM 上に保持しつつ（追加 VRAM ゼロ）、
-//   system+tools 終端・生成プロンプト直前・一定間隔（既定 512 tok）のチェックポイントだけを
-//   ホスト RAM（35B 実モデルで 1 点あたり約 63 MiB）へスナップショット保存する。
-// - 同一会話の追記ターンではライブキャッシュが 0 ms でそのままヒットし、
-//   `<think>` 省略や別セッションの同一 system+tools でもチェックポイント復元（数 ms）+
-//   KV O(1) 切り詰めで共通プレフィックスをビット一致レベルで再利用できる。
+// 4 階層ルックアップ設計:
+// 1. live_exact (0 ms): 同一セッション追記ターンで VRAM 上のライブキャッシュをそのまま再利用。
+// 2. checkpoint_rollback (~2 ms): 同一ブランチ内の軽量 GDN+PLE スナップショット＋KV O(1) 切り詰め。
+// 3. radix_ram_hit (~8–15 ms): 別セッション・別ブランチへ切り替わっても Radix Tree の RAM フルスナップショット
+//    （10 層 KV + IndexerK + 30 層 GDN + PLE）から既存 VRAM バッファへ復元して再利用。
+// 4. disk_hit (~30–60 ms): サーバー再起動後や RAM 退避後も `~/.amatsubame/prompt-cache/` の
+//    バイナリスナップショット（FNV-1a チェックサム検証付き）から遅延復元して再利用。
 public final class Qwen4PromptCache: @unchecked Sendable {
   public let config: Qwen4PromptCacheConfig
 
@@ -128,27 +201,72 @@ public final class Qwen4PromptCache: @unchecked Sendable {
   private var cachedKVPageSize: Int?
   private var statistics = PromptCacheStats()
 
+  // マルチセッション Radix Tree 状態（すべて lock 保護下）
+  private let radixRoot = RadixPrefixNode(edgeTokens: [], tokenDepth: 0)
+  private var accessClock: UInt64 = 0
+  private var radixRAMBytes: UInt64 = 0
+  private let diskStore: PromptCacheDiskStore?
+  private let effectiveModelFingerprint: String
+
   public init(config: Qwen4PromptCacheConfig = Qwen4PromptCacheConfig()) {
     self.config = config
+    self.effectiveModelFingerprint =
+      config.modelFingerprint.isEmpty ? "default" : config.modelFingerprint
+    if config.enabled, let dir = config.diskCacheDirectory, config.diskCacheMaxBytes > 0 {
+      self.diskStore = try? PromptCacheDiskStore(
+        directoryURL: dir, maxBytes: config.diskCacheMaxBytes)
+    } else {
+      self.diskStore = nil
+    }
+    if let diskStore {
+      // 起動時は軽量 `index.json` からのみ Radix Tree 骨格を復元（重い `.kvsnap` はヒット時に遅延ロード）。
+      let entries = diskStore.entries(for: effectiveModelFingerprint)
+      lock.lock()
+      for entry in entries where !entry.tokenIds.isEmpty {
+        let node = insertPathLocked(tokens: entry.tokenIds)
+        node.diskKey = entry.diskKey
+        node.isPinned = node.isPinned || entry.isPinned
+        accessClock &+= 1
+        node.lastAccessSeq = accessClock
+      }
+      refreshRadixStatsLocked()
+      lock.unlock()
+    }
   }
 
   public func stats() -> PromptCacheStats {
     lock.lock()
     defer { lock.unlock() }
+    refreshRadixStatsLocked()
     return statistics
   }
 
-  public func invalidate() {
+  public func flushDiskWrites() {
+    diskStore?.flushPendingWrites()
+  }
+
+  public func invalidate(clearDisk: Bool = false) {
     lock.lock()
     activeCache = nil
     activeTokens.removeAll(keepingCapacity: false)
     checkpoints.removeAll(keepingCapacity: false)
     cachedKVPrecision = nil
     cachedKVPageSize = nil
+    radixRoot.children.removeAll(keepingCapacity: false)
+    radixRAMBytes = 0
     statistics.cachedTokenCount = 0
     statistics.checkpointCount = 0
     statistics.checkpointBytes = 0
+    statistics.radixNodeCount = 0
+    statistics.radixRAMBytes = 0
+    if clearDisk {
+      statistics.diskEntryCount = 0
+      statistics.diskBytes = 0
+    }
     lock.unlock()
+    if clearDisk {
+      diskStore?.clear(modelFingerprint: effectiveModelFingerprint)
+    }
   }
 
   // 次リクエストの promptTokens に対して最適なプレフィックス状態を用意して所有権を貸し出す。
@@ -180,6 +298,9 @@ public final class Qwen4PromptCache: @unchecked Sendable {
       )
     }
 
+    // 次トークンロジットを得るため最低 1 トークンは必ずフォワードへ残す。
+    let maxReusable = max(0, promptTokens.count - 1)
+
     lock.lock()
     let takenCache = activeCache
     let takenTokens = activeTokens
@@ -192,10 +313,20 @@ public final class Qwen4PromptCache: @unchecked Sendable {
     statistics.cachedTokenCount = 0
     statistics.checkpointCount = 0
     statistics.checkpointBytes = 0
+
+    // Radix Tree からも最長一致する RAM / Disk ノード候補を事前探索する。
+    let radixCandidate: (node: RadixPrefixNode, ramSnapshot: Qwen4FullPrefixSnapshot?, diskKey: String?)?
+    if maxReusable > 0, let matched = longestMatchLocked(tokens: promptTokens, limit: maxReusable) {
+      accessClock &+= 1
+      matched.lastAccessSeq = accessClock
+      radixCandidate = (matched, matched.fullSnapshot, matched.diskKey)
+    } else {
+      radixCandidate = nil
+    }
     lock.unlock()
 
-    // 次トークンロジットを得るため最低 1 トークンは必ずフォワードへ残す。
-    let maxReusable = max(0, promptTokens.count - 1)
+    // 1. 最優先: 同一セッションの VRAM ライブ完全一致（0 ms）
+    var bestActiveCP: PromptPrefixCheckpoint? = nil
     if var reusable = takenCache, precMatches, maxReusable > 0, !takenTokens.isEmpty {
       let commonLen = Self.commonPrefixLength(takenTokens, promptTokens, limit: maxReusable)
 
@@ -218,9 +349,15 @@ public final class Qwen4PromptCache: @unchecked Sendable {
         )
       }
 
-      if commonLen > 0,
-        let best = takenCheckpoints.last(where: { $0.tokenCount <= commonLen })
-      {
+      if commonLen > 0 {
+        bestActiveCP = takenCheckpoints.last(where: { $0.tokenCount <= commonLen })
+      }
+
+      // 2. 同一ブランチ内チェックポイント復元と Radix Tree ヒットの最長一致を比較し、
+      //    より長いプレフィックスを再利用できる方を選択する（同長なら高速な同一ブランチを優先）。
+      let activeCPLen = bestActiveCP?.tokenCount ?? 0
+      let radixLen = radixCandidate?.node.tokenDepth ?? 0
+      if let best = bestActiveCP, activeCPLen >= radixLen {
         let restoreStart = ProcessInfo.processInfo.systemUptime
         try reusable.rollback(to: best.tokenCount, snapshot: best.snapshot)
         let restoreMs = max(0, (ProcessInfo.processInfo.systemUptime - restoreStart) * 1000.0)
@@ -241,6 +378,75 @@ public final class Qwen4PromptCache: @unchecked Sendable {
             restoreMs: restoreMs
           ),
           kept
+        )
+      }
+    }
+
+    // 3. マルチセッション Radix Tree RAM ヒット / ディスク永続キャッシュヒット
+    if let candidate = radixCandidate, candidate.node.tokenDepth > 0 {
+      let restoreStart = ProcessInfo.processInfo.systemUptime
+      var loadedSnapshot: Qwen4FullPrefixSnapshot? = candidate.ramSnapshot
+      var wasDiskHit = false
+
+      if let ramSnap = loadedSnapshot, ramSnap.kvPrecision != kvPrecision {
+        loadedSnapshot = nil
+      }
+      if loadedSnapshot == nil, let key = candidate.diskKey, let diskStore {
+        if let fromDisk = diskStore.load(diskKey: key), fromDisk.kvPrecision == kvPrecision {
+          loadedSnapshot = fromDisk
+          wasDiskHit = true
+          // ディスクから復元したスナップショットを RAM 予算内へ昇格させる。
+          lock.lock()
+          promoteSnapshotToRAMLocked(node: candidate.node, snapshot: fromDisk)
+          lock.unlock()
+        } else {
+          // 破損・不整合エントリを Radix ノードから切り離す。
+          lock.lock()
+          if candidate.node.diskKey == key {
+            candidate.node.diskKey = nil
+            pruneDeadAncestorsLocked(from: candidate.node)
+          }
+          refreshRadixStatsLocked()
+          lock.unlock()
+        }
+      }
+
+      if let fullSnap = loadedSnapshot {
+        // 既存 VRAM バッファがあれば再利用し、なければ新規確保してフル復元する。
+        var targetCache: Qwen4Cache
+        if let reusable = takenCache, precMatches {
+          targetCache = reusable
+        } else {
+          targetCache = model.makeCache(kvPrecision: kvPrecision, kvPageSize: kvPageSize)
+        }
+        try targetCache.restoreFromFullSnapshot(fullSnap)
+        let restoreMs = max(0, (ProcessInfo.processInfo.systemUptime - restoreStart) * 1000.0)
+        let restoredCP = PromptPrefixCheckpoint(
+          tokenCount: fullSnap.tokenCount,
+          snapshot: fullSnap.stepState,
+          isPinned: candidate.node.isPinned
+        )
+
+        lock.lock()
+        statistics.hits += 1
+        if wasDiskHit {
+          statistics.diskHits += 1
+        } else {
+          statistics.radixRAMHits += 1
+        }
+        statistics.totalReusedTokens += UInt64(fullSnap.tokenCount)
+        statistics.totalPromptTokens += UInt64(promptTokens.count)
+        refreshRadixStatsLocked()
+        lock.unlock()
+        return (
+          targetCache,
+          PromptCacheLookupResult(
+            mode: wasDiskHit ? .diskHit : .radixRAMHit,
+            reusedTokens: fullSnap.tokenCount,
+            totalPromptTokens: promptTokens.count,
+            restoreMs: restoreMs
+          ),
+          [restoredCP]
         )
       }
     }
@@ -303,7 +509,6 @@ public final class Qwen4PromptCache: @unchecked Sendable {
 
     targets.sort()
     if targets.count > config.maxCheckpoints {
-      // 上限超過時は pinned と最新寄りのチェックポイントを優先して残す。
       var reduced: [Int] = []
       if let pinned = pinnedBoundary, targets.contains(pinned) {
         reduced.append(pinned)
@@ -317,7 +522,8 @@ public final class Qwen4PromptCache: @unchecked Sendable {
     return targets
   }
 
-  // 推論が正常完了したキャッシュ・処理済みトークン列・採取済みチェックポイントを保存する。
+  // 推論が正常完了したキャッシュ・処理済みトークン列・採取済みチェックポイントを保存し、
+  // マルチセッション Radix Tree（RAM LRU + 非同期ディスク永続化）へ登録する。
   public func commit(
     cache: Qwen4Cache,
     processedTokens: [Int],
@@ -347,8 +553,6 @@ public final class Qwen4PromptCache: @unchecked Sendable {
       ordered.removeAll()
     } else {
       while ordered.count > config.maxCheckpoints {
-        // 先頭 system+tools の pinned チェックポイントと最新チェックポイントを残し、
-        // 中間の古い未ピン留めチェックポイントから優先的に追い出す。
         if let victimIdx = ordered.firstIndex(where: { !$0.isPinned }) {
           ordered.remove(at: victimIdx)
         } else {
@@ -359,8 +563,37 @@ public final class Qwen4PromptCache: @unchecked Sendable {
 
     let totalBytes = ordered.reduce(UInt64(0)) { $0 + UInt64($1.snapshot.estimatedBytes) }
 
+    // マルチセッション Radix Tree / ディスクキャッシュが有効な場合は、
+    // 末尾状態のフルスナップショットを 1 回だけ採取し、pinned / 最新チェックポイントを
+    // O(1) KV スライスで分岐ノードとして登録する（追加 GPU ダウンロードなし）。
+    var mutableCache = cache
+    var radixEntriesToInsert: [(tokens: [Int], snapshot: Qwen4FullPrefixSnapshot, isPinned: Bool)] =
+      []
+    let shouldPersistRadix =
+      (config.maxRadixRAMBytes > 0 || diskStore != nil)
+      && processedTokens.count >= config.minCheckpointTokens
+    if shouldPersistRadix,
+      let leafFull = try? mutableCache.captureFullSnapshot(kvPrecision: kvPrecision)
+    {
+      // 1. ピン留め（system+tools 終端）ノードを登録（異セッション共有プレフィックスの核）
+      for cp in ordered where cp.isPinned && cp.tokenCount < processedTokens.count {
+        let prefixTokens = Array(processedTokens[0..<cp.tokenCount])
+        let sliced = leafFull.sliced(to: cp.tokenCount, stepState: cp.snapshot)
+        radixEntriesToInsert.append((prefixTokens, sliced, true))
+      }
+      // 2. 生成直前境界（最新未ピン留めチェックポイント）を登録（<think> 省略や途中編集時の再利用用）
+      if let lastCP = ordered.last(where: { !$0.isPinned && $0.tokenCount < processedTokens.count })
+      {
+        let prefixTokens = Array(processedTokens[0..<lastCP.tokenCount])
+        let sliced = leafFull.sliced(to: lastCP.tokenCount, stepState: lastCP.snapshot)
+        radixEntriesToInsert.append((prefixTokens, sliced, false))
+      }
+      // 3. ターン完了時点のリーフ状態を登録（別セッションからの復帰でそのまま再開可能）
+      radixEntriesToInsert.append((processedTokens, leafFull, false))
+    }
+
     lock.lock()
-    activeCache = cache
+    activeCache = mutableCache
     activeTokens = processedTokens
     checkpoints = ordered
     cachedKVPrecision = kvPrecision
@@ -368,7 +601,204 @@ public final class Qwen4PromptCache: @unchecked Sendable {
     statistics.cachedTokenCount = processedTokens.count
     statistics.checkpointCount = ordered.count
     statistics.checkpointBytes = totalBytes
+
+    for item in radixEntriesToInsert {
+      let node = insertPathLocked(tokens: item.tokens)
+      node.isPinned = node.isPinned || item.isPinned
+      accessClock &+= 1
+      node.lastAccessSeq = accessClock
+
+      if config.maxRadixRAMBytes > 0 {
+        promoteSnapshotToRAMLocked(node: node, snapshot: item.snapshot)
+      }
+      if let diskStore {
+        let key = PromptCacheDiskStore.makeDiskKey(
+          modelFingerprint: effectiveModelFingerprint, tokenIds: item.tokens)
+        let alreadyOnDisk = (node.diskKey == key && diskStore.contains(diskKey: key))
+        node.diskKey = key
+        if !alreadyOnDisk {
+          diskStore.saveAsync(
+            diskKey: key,
+            modelFingerprint: effectiveModelFingerprint,
+            tokenIds: item.tokens,
+            snapshot: item.snapshot,
+            isPinned: node.isPinned
+          )
+        }
+      }
+    }
+    refreshRadixStatsLocked()
     lock.unlock()
+  }
+
+  // MARK: - 圧縮 Radix Tree 内部操作（呼び出し時は常に lock 保持）
+
+  private func insertPathLocked(tokens: [Int]) -> RadixPrefixNode {
+    var current = radixRoot
+    var idx = 0
+    while idx < tokens.count {
+      let firstTok = tokens[idx]
+      guard let child = current.children[firstTok] else {
+        let created = RadixPrefixNode(
+          edgeTokens: Array(tokens[idx...]),
+          tokenDepth: tokens.count,
+          parent: current
+        )
+        current.children[firstTok] = created
+        return created
+      }
+
+      let edge = child.edgeTokens
+      let maxCmp = min(edge.count, tokens.count - idx)
+      var matched = 0
+      while matched < maxCmp && edge[matched] == tokens[idx + matched] {
+        matched += 1
+      }
+
+      if matched == edge.count {
+        current = child
+        idx += matched
+        continue
+      }
+
+      // エッジ途中で分岐するため中間ノードを挿入して圧縮木を維持する。
+      let splitNode = RadixPrefixNode(
+        edgeTokens: Array(edge[0..<matched]),
+        tokenDepth: current.tokenDepth + matched,
+        parent: current
+      )
+      child.edgeTokens = Array(edge[matched...])
+      child.parent = splitNode
+      splitNode.children[child.edgeTokens[0]] = child
+      current.children[firstTok] = splitNode
+
+      if idx + matched == tokens.count {
+        return splitNode
+      }
+      let leaf = RadixPrefixNode(
+        edgeTokens: Array(tokens[(idx + matched)...]),
+        tokenDepth: tokens.count,
+        parent: splitNode
+      )
+      splitNode.children[leaf.edgeTokens[0]] = leaf
+      return leaf
+    }
+    return current
+  }
+
+  private func longestMatchLocked(tokens: [Int], limit: Int) -> RadixPrefixNode? {
+    var current = radixRoot
+    var idx = 0
+    var best: RadixPrefixNode? = nil
+
+    while idx < limit {
+      guard let child = current.children[tokens[idx]] else { break }
+      let edge = child.edgeTokens
+      if idx + edge.count > limit {
+        // このエッジの終端は limit を超えるため、ノードに到達できない。
+        break
+      }
+      var allMatch = true
+      for j in 0..<edge.count {
+        if edge[j] != tokens[idx + j] {
+          allMatch = false
+          break
+        }
+      }
+      guard allMatch else { break }
+      current = child
+      idx += edge.count
+      if current.hasStoredState {
+        best = current
+      }
+    }
+    return best
+  }
+
+  private func promoteSnapshotToRAMLocked(
+    node: RadixPrefixNode,
+    snapshot: Qwen4FullPrefixSnapshot
+  ) {
+    let newBytes = UInt64(snapshot.estimatedBytes)
+    guard config.maxRadixRAMBytes > 0, newBytes <= config.maxRadixRAMBytes else { return }
+
+    let oldBytes = node.ramBytes
+    radixRAMBytes = radixRAMBytes >= oldBytes ? radixRAMBytes - oldBytes : 0
+    node.fullSnapshot = snapshot
+    radixRAMBytes += newBytes
+
+    if radixRAMBytes > config.maxRadixRAMBytes {
+      var ramNodes: [RadixPrefixNode] = []
+      collectStoredNodesLocked(from: radixRoot, into: &ramNodes)
+      let candidates = ramNodes
+        .filter { $0 !== node && $0.fullSnapshot != nil }
+        .sorted { lhs, rhs in
+          if lhs.isPinned != rhs.isPinned { return !lhs.isPinned }
+          return lhs.lastAccessSeq < rhs.lastAccessSeq
+        }
+      for victim in candidates {
+        guard radixRAMBytes > config.maxRadixRAMBytes else { break }
+        let freed = victim.ramBytes
+        victim.fullSnapshot = nil
+        radixRAMBytes = radixRAMBytes >= freed ? radixRAMBytes - freed : 0
+        // diskKey が残っていればディスク参照ノードとして木に残留させ、無ければ剪定する。
+        if !victim.hasStoredState {
+          pruneDeadAncestorsLocked(from: victim)
+        }
+      }
+    }
+  }
+
+  private func pruneDeadAncestorsLocked(from start: RadixPrefixNode) {
+    var node: RadixPrefixNode? = start
+    while let cur = node, let parent = cur.parent {
+      if cur.hasStoredState { break }
+      if cur.children.isEmpty {
+        if let firstTok = cur.edgeTokens.first {
+          parent.children.removeValue(forKey: firstTok)
+        }
+        cur.parent = nil
+        node = parent
+      } else if cur.children.count == 1, let onlyChild = cur.children.values.first {
+        // 子が 1 つだけの空の中間ノードを再圧縮する。
+        onlyChild.edgeTokens = cur.edgeTokens + onlyChild.edgeTokens
+        onlyChild.parent = parent
+        if let firstTok = cur.edgeTokens.first {
+          parent.children[firstTok] = onlyChild
+        }
+        cur.parent = nil
+        break
+      } else {
+        break
+      }
+    }
+  }
+
+  private func collectStoredNodesLocked(
+    from node: RadixPrefixNode,
+    into out: inout [RadixPrefixNode]
+  ) {
+    if node.hasStoredState {
+      out.append(node)
+    }
+    for child in node.children.values {
+      collectStoredNodesLocked(from: child, into: &out)
+    }
+  }
+
+  private func refreshRadixStatsLocked() {
+    var storedNodes: [RadixPrefixNode] = []
+    collectStoredNodesLocked(from: radixRoot, into: &storedNodes)
+    statistics.radixNodeCount = storedNodes.count
+    statistics.radixRAMBytes = radixRAMBytes
+    if let diskStore {
+      let s = diskStore.summary(for: effectiveModelFingerprint)
+      statistics.diskEntryCount = s.count
+      statistics.diskBytes = s.bytes
+    } else {
+      statistics.diskEntryCount = 0
+      statistics.diskBytes = 0
+    }
   }
 
   private static func commonPrefixLength(_ lhs: [Int], _ rhs: [Int], limit: Int) -> Int {

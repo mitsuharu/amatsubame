@@ -125,13 +125,29 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     self.offloadManager = offloadManager
     self.kvPrecision = kvPrecision
     self.kvPageSize = max(1, kvPageSize)
-    self.promptCache = Qwen4PromptCache(config: promptCacheConfig)
+    let resolvedCacheConfig: Qwen4PromptCacheConfig
+    if promptCacheConfig.modelFingerprint.isEmpty {
+      let fp = PromptCacheDiskStore.makeModelFingerprint(
+        modelId: modelId,
+        config: model.config,
+        kvPrecision: kvPrecision,
+        kvPageSize: self.kvPageSize
+      )
+      resolvedCacheConfig = promptCacheConfig.withModelFingerprint(fp)
+    } else {
+      resolvedCacheConfig = promptCacheConfig
+    }
+    self.promptCache = Qwen4PromptCache(config: resolvedCacheConfig)
   }
 
-  public func clearPromptCache() {
+  public func clearPromptCache(clearDisk: Bool = false) {
     inferenceLock.lock()
     defer { inferenceLock.unlock() }
-    promptCache.invalidate()
+    promptCache.invalidate(clearDisk: clearDisk)
+  }
+
+  public func flushPromptCacheToDisk() {
+    promptCache.flushDiskWrites()
   }
 
   public func promptCacheStats() -> PromptCacheStats {
