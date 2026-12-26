@@ -375,36 +375,10 @@ public struct Qwen4SparseMoE: Sendable {
       return fastOut
     }
 
-    // 1. hiddenStates のみを読み込む 4 つの完全独立な線形射影（routerGate / sharedGate / sharedUp /
-    //    sharedExpertGate）を連続投入することで、中間パイプラインバリアなしで GPU 並列実行させる。
     let routerShape = try TensorShape([seqLen, numExperts])
     let routerLogits = try backend.allocateTensor(shape: routerShape)
     defer { backend.release(routerLogits.buffer) }
     try backend.linear(input: hiddenStates, weight: routerGate, output: routerLogits)
-
-    let sharedInterShape = try TensorShape([seqLen, sharedIntermediateSize])
-    let sGate = try backend.allocateTensor(shape: sharedInterShape)
-    defer { backend.release(sGate.buffer) }
-    let sUp = try backend.allocateTensor(shape: sharedInterShape)
-    defer { backend.release(sUp.buffer) }
-    let sGateScalarShape = try TensorShape([seqLen, 1])
-    let sGateRaw = try backend.allocateTensor(shape: sGateScalarShape)
-    defer { backend.release(sGateRaw.buffer) }
-
-    try backend.linear(input: hiddenStates, weight: sharedGateProj, output: sGate)
-    try backend.linear(input: hiddenStates, weight: sharedUpProj, output: sUp)
-    try backend.linear(input: hiddenStates, weight: sharedExpertGate, output: sGateRaw)
-
-    let sAct = try backend.allocateTensor(shape: sharedInterShape)
-    defer { backend.release(sAct.buffer) }
-    let sOut = try backend.allocateTensor(shape: hiddenStates.shape)
-    defer { backend.release(sOut.buffer) }
-
-    try backend.siluMul(gate: sGate, up: sUp, output: sAct)
-    try backend.linear(input: sAct, weight: sharedDownProj, output: sOut)
-
-    let accumView = try backend.allocateTensor(shape: hiddenStates.shape)
-    try backend.sigmoidScaleRows(src: sOut, rowLogits: sGateRaw, dst: accumView)
 
     // GPU 上で Softmax + Top-K + 射影 + 重み付き合算を完結させ、
     // Decode（seqLen == 1）・MTP 検証（seqLen = 2..4）・Prefill（seqLen >= 2）すべてで
@@ -412,6 +386,30 @@ public struct Qwen4SparseMoE: Sendable {
     if seqLen >= 1, (1...16).contains(kCount), let indirect,
       let gpu = backend as? any IndirectMoEBackend
     {
+      let sharedInterShape = try TensorShape([seqLen, sharedIntermediateSize])
+      let sGate = try backend.allocateTensor(shape: sharedInterShape)
+      defer { backend.release(sGate.buffer) }
+      let sUp = try backend.allocateTensor(shape: sharedInterShape)
+      defer { backend.release(sUp.buffer) }
+      let sGateScalarShape = try TensorShape([seqLen, 1])
+      let sGateRaw = try backend.allocateTensor(shape: sGateScalarShape)
+      defer { backend.release(sGateRaw.buffer) }
+
+      try backend.linear(input: hiddenStates, weight: sharedGateProj, output: sGate)
+      try backend.linear(input: hiddenStates, weight: sharedUpProj, output: sUp)
+      try backend.linear(input: hiddenStates, weight: sharedExpertGate, output: sGateRaw)
+
+      let sAct = try backend.allocateTensor(shape: sharedInterShape)
+      defer { backend.release(sAct.buffer) }
+      let sOut = try backend.allocateTensor(shape: hiddenStates.shape)
+      defer { backend.release(sOut.buffer) }
+
+      try backend.siluMul(gate: sGate, up: sUp, output: sAct)
+      try backend.linear(input: sAct, weight: sharedDownProj, output: sOut)
+
+      let accumView = try backend.allocateTensor(shape: hiddenStates.shape)
+      try backend.sigmoidScaleRows(src: sOut, rowLogits: sGateRaw, dst: accumView)
+
       do {
         // 長大プロンプトでも中間バッファ（[chunk * topK, hiddenSize]）の VRAM を抑えつつ、
         // 512 トークンチャンク時は 1 パスで 16 行/Expert の CoopMat32 グルーピングを完結させる。
@@ -458,6 +456,9 @@ public struct Qwen4SparseMoE: Sendable {
         throw error
       }
     }
+
+    // オフロード経路では routerLogits のみを先にフラッシュして (Top-K, hiddenStates) を CPU へ取得し、
+    // Shared Expert とスラブヒット GPU Expert 群を後段の kickPendingWork() で CPU AVX2 と並列重複させる。
     let prefetchHiddenForCPU: Bool
     if let offloadedSource {
       let strat = offloadedSource.context.offloadManager.policy.missStrategy
@@ -484,6 +485,52 @@ public struct Qwen4SparseMoE: Sendable {
         normalizeWeights: normTopKProb
       )
     }
+
+    if seqLen == 1,
+      let offloadedSource,
+      let gpu = backend as? any IndirectMoEBackend
+    {
+      var selections: [ExpertSelection] = []
+      selections.reserveCapacity(kCount)
+      for j in 0..<kCount {
+        selections.append(
+          ExpertSelection(expertIndex: topKResult.indices[j], weight: topKResult.weights[j])
+        )
+      }
+      if let fastOffloadOut = try tryForwardOffloadedDecodeFast(
+        hiddenStates: hiddenStates,
+        selections: selections,
+        prefetchedHostInput: prefetchedHostInput,
+        source: offloadedSource,
+        gpu: gpu
+      ) {
+        return fastOffloadOut
+      }
+    }
+
+    let sharedInterShape = try TensorShape([seqLen, sharedIntermediateSize])
+    let sGate = try backend.allocateTensor(shape: sharedInterShape)
+    defer { backend.release(sGate.buffer) }
+    let sUp = try backend.allocateTensor(shape: sharedInterShape)
+    defer { backend.release(sUp.buffer) }
+    let sGateScalarShape = try TensorShape([seqLen, 1])
+    let sGateRaw = try backend.allocateTensor(shape: sGateScalarShape)
+    defer { backend.release(sGateRaw.buffer) }
+
+    try backend.linear(input: hiddenStates, weight: sharedGateProj, output: sGate)
+    try backend.linear(input: hiddenStates, weight: sharedUpProj, output: sUp)
+    try backend.linear(input: hiddenStates, weight: sharedExpertGate, output: sGateRaw)
+
+    let sAct = try backend.allocateTensor(shape: sharedInterShape)
+    defer { backend.release(sAct.buffer) }
+    let sOut = try backend.allocateTensor(shape: hiddenStates.shape)
+    defer { backend.release(sOut.buffer) }
+
+    try backend.siluMul(gate: sGate, up: sUp, output: sAct)
+    try backend.linear(input: sAct, weight: sharedDownProj, output: sOut)
+
+    let accumView = try backend.allocateTensor(shape: hiddenStates.shape)
+    try backend.sigmoidScaleRows(src: sOut, rowLogits: sGateRaw, dst: accumView)
 
     // 2A. Decode 高速経路（seqLen == 1）:
     //     全 Top-K エキスパートをウェーブ並列実行（全 gate+up -> 全 siluMul -> 全 down -> 合算）し、
@@ -909,7 +956,7 @@ public struct Qwen4SparseMoE: Sendable {
     var lazyHostInput: [Float]? = prefetchedHostInput
     var cpuFallbackItems: [CPUFallbackItem] = []
 
-    let orderedExperts: [(key: Int, value: [(token: Int, weight: Float)])]
+    var orderedExperts: [(key: Int, value: [(token: Int, weight: Float)])]
     if let offloadedSource {
       let manager = offloadedSource.context.offloadManager
       let layerIdx = self.layerIndex
@@ -920,6 +967,16 @@ public struct Qwen4SparseMoE: Sendable {
           return lHit
         }
         return lhs.key < rhs.key
+      }
+      if seqLen >= 16, let gpu = backend as? any IndirectMoEBackend {
+        orderedExperts = try dispatchResidentArenaPrefillBatches(
+          orderedExperts: orderedExperts,
+          hiddenStates: hiddenStates,
+          accumView: accumView,
+          source: offloadedSource,
+          gpu: gpu,
+          cpuFallbackItems: &cpuFallbackItems
+        )
       }
     } else {
       orderedExperts = assignmentsByExpert.sorted(by: { $0.key < $1.key })

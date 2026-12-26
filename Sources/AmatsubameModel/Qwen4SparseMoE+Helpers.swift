@@ -482,4 +482,408 @@ extension Qwen4SparseMoE {
     }
     return packed
   }
+
+  // MARK: - 単 GPU ハイブリッドオフロード アリーナスラブ間接バッチヘルパ（Phase 15-4）
+
+  internal static func isKQuantDecodeBatchFormat(_ format: QuantFormat) -> Bool {
+    switch format {
+    case .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlIQ4XS:
+      return true
+    default:
+      return false
+    }
+  }
+
+  internal func canUseOffloadedArenaDecodeBatch(
+    source: OffloadedExpertSource,
+    gpu: any IndirectMoEBackend
+  ) -> Bool {
+    let manager = source.context.offloadManager
+    let stride = manager.slabStrideBytes
+    guard manager.policy.expertSlabCount >= min(numExpertsPerTok, numExperts),
+      stride > 0, stride.isMultiple(of: 16),
+      hiddenSize >= 256, hiddenSize.isMultiple(of: 256),
+      moeIntermediateSize >= 256, moeIntermediateSize.isMultiple(of: 256),
+      Self.isKQuantDecodeBatchFormat(source.downFormat),
+      source.gateUpLayout.totalSliceBytes.isMultiple(of: 4),
+      gpu.supportsOffloadedMoEDecodeBatch
+    else {
+      return false
+    }
+    switch source.gateUpLayout {
+    case .split(_, _, let gFormat, let uFormat, let gSlice, _):
+      return gFormat == uFormat
+        && Self.isKQuantDecodeBatchFormat(gFormat)
+        && gSlice.isMultiple(of: 4)
+    case .fused(_, let format, let sliceBytes):
+      return Self.isKQuantDecodeBatchFormat(format)
+        && sliceBytes.isMultiple(of: 8)
+    }
+  }
+
+  internal func canUseOffloadedArenaPrefillCoopMat(
+    source: OffloadedExpertSource,
+    gpu: any IndirectMoEBackend
+  ) -> Bool {
+    let stride = source.context.offloadManager.slabStrideBytes
+    guard gpu.supportsFastMoEStreaming,
+      stride > 0, stride.isMultiple(of: 16),
+      hiddenSize >= 256, hiddenSize.isMultiple(of: 256),
+      moeIntermediateSize >= 256, moeIntermediateSize.isMultiple(of: 256),
+      Self.isKQuantDecodeBatchFormat(source.downFormat),
+      source.gateUpLayout.totalSliceBytes.isMultiple(of: 16)
+    else {
+      return false
+    }
+    switch source.gateUpLayout {
+    case .split(_, _, let gFormat, let uFormat, let gSlice, _):
+      return gFormat == uFormat
+        && Self.isKQuantDecodeBatchFormat(gFormat)
+        && gSlice.isMultiple(of: 16)
+    case .fused(_, let format, let sliceBytes):
+      return Self.isKQuantDecodeBatchFormat(format)
+        && sliceBytes.isMultiple(of: 32)
+    }
+  }
+
+  internal func makeArenaExpertMatrices(
+    arenaBuffer: DeviceBuffer,
+    minSlabIdx: Int,
+    spanCount: Int,
+    slabStride: Int,
+    source: OffloadedExpertSource
+  ) throws -> (gate: ExpertMatrix, up: ExpertMatrix, down: ExpertMatrix)? {
+    guard spanCount > 0, spanCount <= 4096 else { return nil }
+    let baseOffset = minSlabIdx * slabStride
+    let gFirst: MatrixWeightView
+    let uFirst: MatrixWeightView
+
+    switch source.gateUpLayout {
+    case .split(_, _, let gFormat, let uFormat, let gSlice, _):
+      guard gFormat == uFormat else { return nil }
+      gFirst = try MatrixWeightView(
+        buffer: arenaBuffer,
+        outFeatures: moeIntermediateSize,
+        inFeatures: hiddenSize,
+        quantFormat: gFormat,
+        byteOffset: baseOffset
+      )
+      uFirst = try MatrixWeightView(
+        buffer: arenaBuffer,
+        outFeatures: moeIntermediateSize,
+        inFeatures: hiddenSize,
+        quantFormat: uFormat,
+        byteOffset: baseOffset + gSlice
+      )
+    case .fused(_, let guFormat, let sliceBytes):
+      guard sliceBytes.isMultiple(of: 2) else { return nil }
+      let halfSlice = sliceBytes / 2
+      gFirst = try MatrixWeightView(
+        buffer: arenaBuffer,
+        outFeatures: moeIntermediateSize,
+        inFeatures: hiddenSize,
+        quantFormat: guFormat,
+        byteOffset: baseOffset
+      )
+      guard gFirst.byteLength == halfSlice else { return nil }
+      uFirst = try MatrixWeightView(
+        buffer: arenaBuffer,
+        outFeatures: moeIntermediateSize,
+        inFeatures: hiddenSize,
+        quantFormat: guFormat,
+        byteOffset: baseOffset + halfSlice
+      )
+    }
+
+    let dFirst = try MatrixWeightView(
+      buffer: arenaBuffer,
+      outFeatures: hiddenSize,
+      inFeatures: moeIntermediateSize,
+      quantFormat: source.downFormat,
+      byteOffset: baseOffset + source.gateUpLayout.totalSliceBytes
+    )
+
+    guard
+      let gMat = ExpertMatrix(first: gFirst, stride: slabStride, count: spanCount),
+      let uMat = ExpertMatrix(first: uFirst, stride: slabStride, count: spanCount),
+      let dMat = ExpertMatrix(first: dFirst, stride: slabStride, count: spanCount)
+    else {
+      return nil
+    }
+    return (gMat, uMat, dMat)
+  }
+
+  // 単 GPU オフロード層の Decode（seqLen == 1）高速経路:
+  // 1. Shared Expert を router 同期の後に回すことで、Shared + スラブヒット GPU Expert 群全体を
+  //    kickPendingWork() 経由で CPU AVX2 ミス Expert 群と 100% 並列重複させる。
+  // 2. 同一 256 MiB アリーナ内のスラブヒット群を OffloadedArenaMoEGroup へまとめ、
+  //    融合 Shared (gate_up_silu_vec4) + 単一 quantize_q8_1 + moe_gate_up_q81_dp4a + moe_down_reduce_dp4a で一括実行する。
+  internal func tryForwardOffloadedDecodeFast(
+    hiddenStates: TensorView,
+    selections: [ExpertSelection],
+    prefetchedHostInput: [Float]?,
+    source: OffloadedExpertSource,
+    gpu: any IndirectMoEBackend
+  ) throws -> TensorView? {
+    guard canUseOffloadedArenaDecodeBatch(source: source, gpu: gpu) else {
+      return nil
+    }
+    let manager = source.context.offloadManager
+    let slabStride = manager.slabStrideBytes
+
+    var acquiredOffload: [OffloadManager.AcquiredExpert] = []
+    acquiredOffload.reserveCapacity(selections.count)
+    defer {
+      for acq in acquiredOffload {
+        try? manager.releaseExpert(acq)
+      }
+    }
+
+    struct ArenaHit {
+      let expertIndex: Int
+      let slabIdx: Int
+      let weight: Float
+    }
+
+    var arenaOrder: [DeviceBuffer] = []
+    var hitsByArena: [UInt64: [ArenaHit]] = [:]
+    var cpuFallbackItems: [CPUFallbackItem] = []
+
+    for selection in selections {
+      let e = selection.expertIndex
+      let key = ExpertKey(layerIndex: layerIndex, expertIndex: e)
+      let acq = try manager.acquireExpertSegmented(
+        key: key,
+        byteLength: source.slabByteLength,
+        provideSegments: { uploadSegment in
+          try provideExpertSegments(expertIndex: e, source: source, uploadSegment: uploadSegment)
+        }
+      )
+      acquiredOffload.append(acq)
+      switch acq {
+      case .vramSlab(_, _, let slabBuffer, let slabOffset, _, _):
+        if slabOffset >= 0 && slabOffset.isMultiple(of: slabStride) {
+          if hitsByArena[slabBuffer.id] == nil {
+            arenaOrder.append(slabBuffer)
+            hitsByArena[slabBuffer.id] = []
+          }
+          hitsByArena[slabBuffer.id]?.append(
+            ArenaHit(expertIndex: e, slabIdx: slabOffset / slabStride, weight: selection.weight)
+          )
+        } else {
+          cpuFallbackItems.append(
+            CPUFallbackItem(expertIndex: e, tokenIndices: [0], tokenWeights: [selection.weight])
+          )
+        }
+      case .cpuFallback:
+        cpuFallbackItems.append(
+          CPUFallbackItem(expertIndex: e, tokenIndices: [0], tokenWeights: [selection.weight])
+        )
+      }
+    }
+
+    var arenaGroups: [OffloadedArenaMoEGroup] = []
+    arenaGroups.reserveCapacity(arenaOrder.count)
+    for arenaBuf in arenaOrder {
+      guard let hits = hitsByArena[arenaBuf.id], !hits.isEmpty else { continue }
+      let minIdx = hits.map(\.slabIdx).min()!
+      let maxIdx = hits.map(\.slabIdx).max()!
+      let span = maxIdx - minIdx + 1
+      if let mats = try makeArenaExpertMatrices(
+        arenaBuffer: arenaBuf,
+        minSlabIdx: minIdx,
+        spanCount: span,
+        slabStride: slabStride,
+        source: source
+      ) {
+        arenaGroups.append(
+          OffloadedArenaMoEGroup(
+            gate: mats.gate,
+            up: mats.up,
+            down: mats.down,
+            localExpertIndices: hits.map { $0.slabIdx - minIdx },
+            weights: hits.map(\.weight)
+          )
+        )
+      } else {
+        for hit in hits {
+          cpuFallbackItems.append(
+            CPUFallbackItem(
+              expertIndex: hit.expertIndex, tokenIndices: [0], tokenWeights: [hit.weight])
+          )
+        }
+      }
+    }
+
+    guard
+      let accumView = try gpu.forwardOffloadedMoEDecode(
+        hiddenStates: hiddenStates,
+        sharedGateProj: sharedGateProj,
+        sharedUpProj: sharedUpProj,
+        sharedDownProj: sharedDownProj,
+        sharedExpertGate: sharedExpertGate,
+        arenaGroups: arenaGroups
+      )
+    else {
+      return nil
+    }
+
+    do {
+      if !cpuFallbackItems.isEmpty {
+        try gpu.kickPendingWork()
+        let hostInput: [Float]
+        if let prefetchedHostInput {
+          hostInput = prefetchedHostInput
+        } else {
+          hostInput = try gpu.downloadFloat32(hiddenStates)
+        }
+        let cpuAccum = try runExpertsBatchOnCPUFallback(
+          items: cpuFallbackItems,
+          hiddenStates: hostInput,
+          seqLen: 1,
+          source: source
+        )
+        let cpuView = try gpu.uploadFloat32(cpuAccum, shape: hiddenStates.shape)
+        defer { gpu.release(cpuView.buffer) }
+        try gpu.elementwiseAdd(lhs: accumView, rhs: cpuView, output: accumView)
+      }
+      return accumView
+    } catch {
+      gpu.release(accumView.buffer)
+      throw error
+    }
+  }
+
+  // 単 GPU オフロード層の Prefill（seqLen >= 16）高速経路:
+  // すでに VRAM アリーナへ常駐しているスラブヒット Expert 群をアリーナごとにまとめ、
+  // gatherRows / quantize_q8_1 / scatterAdd ゼロの CoopMat Tensor Core (forwardStreamedMoEMiniBatch) で一括処理する。
+  internal func dispatchResidentArenaPrefillBatches(
+    orderedExperts: [(key: Int, value: [(token: Int, weight: Float)])],
+    hiddenStates: TensorView,
+    accumView: TensorView,
+    source: OffloadedExpertSource,
+    gpu: any IndirectMoEBackend,
+    cpuFallbackItems: inout [CPUFallbackItem]
+  ) throws -> [(key: Int, value: [(token: Int, weight: Float)])] {
+    let manager = source.context.offloadManager
+    let maxPin = min(256, manager.policy.expertSlabCount)
+    guard maxPin >= 4, canUseOffloadedArenaPrefillCoopMat(source: source, gpu: gpu) else {
+      return orderedExperts
+    }
+
+    var residentBatch: [(key: Int, value: [(token: Int, weight: Float)])] = []
+    var remaining: [(key: Int, value: [(token: Int, weight: Float)])] = []
+    for entry in orderedExperts {
+      let key = ExpertKey(layerIndex: layerIndex, expertIndex: entry.key)
+      if residentBatch.count < maxPin && manager.isResidentInVRAM(key) {
+        residentBatch.append(entry)
+      } else {
+        remaining.append(entry)
+      }
+    }
+    guard !residentBatch.isEmpty else { return orderedExperts }
+
+    let slabStride = manager.slabStrideBytes
+    var acquiredOffload: [OffloadManager.AcquiredExpert] = []
+    acquiredOffload.reserveCapacity(residentBatch.count)
+    defer {
+      for acq in acquiredOffload {
+        try? manager.releaseExpert(acq)
+      }
+    }
+
+    struct ArenaPrefillHit {
+      let expertIndex: Int
+      let slabIdx: Int
+      let assignments: [(token: Int, weight: Float)]
+    }
+
+    var arenaOrder: [DeviceBuffer] = []
+    var hitsByArena: [UInt64: [ArenaPrefillHit]] = [:]
+
+    for (e, assignments) in residentBatch {
+      let key = ExpertKey(layerIndex: layerIndex, expertIndex: e)
+      let acq = try manager.acquireExpertSegmented(
+        key: key,
+        byteLength: source.slabByteLength,
+        provideSegments: { uploadSegment in
+          try provideExpertSegments(expertIndex: e, source: source, uploadSegment: uploadSegment)
+        }
+      )
+      acquiredOffload.append(acq)
+      switch acq {
+      case .vramSlab(_, _, let slabBuffer, let slabOffset, _, _):
+        if slabOffset >= 0 && slabOffset.isMultiple(of: slabStride) {
+          if hitsByArena[slabBuffer.id] == nil {
+            arenaOrder.append(slabBuffer)
+            hitsByArena[slabBuffer.id] = []
+          }
+          hitsByArena[slabBuffer.id]?.append(
+            ArenaPrefillHit(
+              expertIndex: e,
+              slabIdx: slabOffset / slabStride,
+              assignments: assignments
+            )
+          )
+        } else {
+          cpuFallbackItems.append(
+            CPUFallbackItem(
+              expertIndex: e,
+              tokenIndices: assignments.map(\.token),
+              tokenWeights: assignments.map(\.weight)
+            )
+          )
+        }
+      case .cpuFallback:
+        cpuFallbackItems.append(
+          CPUFallbackItem(
+            expertIndex: e,
+            tokenIndices: assignments.map(\.token),
+            tokenWeights: assignments.map(\.weight)
+          )
+        )
+      }
+    }
+
+    for arenaBuf in arenaOrder {
+      guard let hits = hitsByArena[arenaBuf.id], !hits.isEmpty else { continue }
+      let minIdx = hits.map(\.slabIdx).min()!
+      let maxIdx = hits.map(\.slabIdx).max()!
+      let span = maxIdx - minIdx + 1
+      var dispatched = false
+      if let mats = try makeArenaExpertMatrices(
+        arenaBuffer: arenaBuf,
+        minSlabIdx: minIdx,
+        spanCount: span,
+        slabStride: slabStride,
+        source: source
+      ) {
+        var localAssignments = Array(repeating: [(token: Int, weight: Float)](), count: span)
+        for hit in hits {
+          localAssignments[hit.slabIdx - minIdx] = hit.assignments
+        }
+        dispatched = try gpu.forwardStreamedMoEMiniBatch(
+          input: hiddenStates,
+          gate: mats.gate,
+          up: mats.up,
+          down: mats.down,
+          assignmentsByLocalExpert: localAssignments,
+          accum: accumView
+        )
+      }
+      if !dispatched {
+        for hit in hits {
+          cpuFallbackItems.append(
+            CPUFallbackItem(
+              expertIndex: hit.expertIndex,
+              tokenIndices: hit.assignments.map(\.token),
+              tokenWeights: hit.assignments.map(\.weight)
+            )
+          )
+        }
+      }
+    }
+
+    return remaining
+  }
 }

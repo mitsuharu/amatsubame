@@ -54,6 +54,30 @@ public struct ExpertMatrix: Sendable {
   }
 }
 
+// 単 GPU ハイブリッドオフロード時に同一 VRAM アリーナバッファへ常駐しているスラブヒット群を
+// 1 本の規則ストライド ExpertMatrix としてまとめた間接バッチ記述子。
+public struct OffloadedArenaMoEGroup: Sendable {
+  public let gate: ExpertMatrix
+  public let up: ExpertMatrix
+  public let down: ExpertMatrix
+  public let localExpertIndices: [Int]
+  public let weights: [Float]
+
+  public init(
+    gate: ExpertMatrix,
+    up: ExpertMatrix,
+    down: ExpertMatrix,
+    localExpertIndices: [Int],
+    weights: [Float]
+  ) {
+    self.gate = gate
+    self.up = up
+    self.down = down
+    self.localExpertIndices = localExpertIndices
+    self.weights = weights
+  }
+}
+
 // ルーティング結果は同じデバイス、同じ Expert 数で生成したものを渡す。
 public protocol IndirectMoEBackend: ComputeBackend {
   func moeRouterTopKDevice(
@@ -81,6 +105,7 @@ public protocol IndirectMoEBackend: ComputeBackend {
   // オフロード層の長文 Prefill で、コールド Expert を一時 VRAM バッファへ動的ストリーミングして
   // CoopMat Tensor Core 実行するだけのハードウェア性能を備えるか。
   var supportsFastMoEStreaming: Bool { get }
+  var supportsOffloadedMoEDecodeBatch: Bool { get }
   // 複数のホスト側メモリ領域を 1 本の連続デバイス領域（offset ..< offset + sum）へ
   // 1 回の vkCmdCopyBuffer（スライス間バリアなし）で一括転送する。
   func uploadContiguousSegments(
@@ -115,6 +140,18 @@ public protocol IndirectMoEBackend: ComputeBackend {
     topK: Int,
     normalizeWeights: Bool
   ) throws -> TensorView?
+
+  // 単 GPU ハイブリッドオフロード層の Decode（seqLen == 1）向けに、
+  // 融合 Shared Expert（linear_q8_0_gate_up_silu_vec4）と単一 quantize_q8_1(hiddenStates) および
+  // アリーナ単位の間接スラブヒット Expert（moe_gate_up_q81_dp4a + moe_down_reduce_dp4a）を一括記録する。
+  func forwardOffloadedMoEDecode(
+    hiddenStates: TensorView,
+    sharedGateProj: MatrixWeightView,
+    sharedUpProj: MatrixWeightView,
+    sharedDownProj: MatrixWeightView,
+    sharedExpertGate: MatrixWeightView,
+    arenaGroups: [OffloadedArenaMoEGroup]
+  ) throws -> TensorView?
 }
 
 extension IndirectMoEBackend {
@@ -143,6 +180,7 @@ extension IndirectMoEBackend {
   }
 
   public var supportsFastMoEStreaming: Bool { false }
+  public var supportsOffloadedMoEDecodeBatch: Bool { false }
 
   public func uploadContiguousSegments(
     _ segments: [UnsafeRawBufferPointer],
@@ -181,6 +219,17 @@ extension IndirectMoEBackend {
     routedDown: ExpertMatrix,
     topK: Int,
     normalizeWeights: Bool
+  ) throws -> TensorView? {
+    nil
+  }
+
+  public func forwardOffloadedMoEDecode(
+    hiddenStates: TensorView,
+    sharedGateProj: MatrixWeightView,
+    sharedUpProj: MatrixWeightView,
+    sharedDownProj: MatrixWeightView,
+    sharedExpertGate: MatrixWeightView,
+    arenaGroups: [OffloadedArenaMoEGroup]
   ) throws -> TensorView? {
     nil
   }
