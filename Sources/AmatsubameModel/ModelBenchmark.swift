@@ -1,12 +1,15 @@
 import AmatsubameBackend
+
 import AmatsubameCore
+
 import Foundation
 
+// amatsubame bench で計測する推論ベンチマーク設定。
 #if os(Windows)
   import WinSDK
 #endif
 
-// amatsubame bench で計測する推論ベンチマーク設定。
+// TTFT・Prefill/Decode tok/s・RSS・オフロード統計を単調クロック（systemUptime）で計測する。
 public struct BenchmarkConfig: Sendable, Equatable {
   public let promptTokens: [Int]
   public let decodeTokens: Int
@@ -15,6 +18,7 @@ public struct BenchmarkConfig: Sendable, Equatable {
   public let kvPageSize: Int
   public let speculative: Bool
   public let draftTokens: Int
+  public let adaptiveDraft: Bool
 
   public init(
     promptTokens: [Int],
@@ -23,7 +27,8 @@ public struct BenchmarkConfig: Sendable, Equatable {
     kvPrecision: KVStoragePrecision = .float32,
     kvPageSize: Int = 16,
     speculative: Bool = false,
-    draftTokens: Int = 3
+    draftTokens: Int = 3,
+    adaptiveDraft: Bool = false
   ) {
     self.promptTokens = promptTokens
     self.decodeTokens = max(1, decodeTokens)
@@ -32,9 +37,9 @@ public struct BenchmarkConfig: Sendable, Equatable {
     self.kvPageSize = max(1, kvPageSize)
     self.speculative = speculative
     self.draftTokens = max(1, draftTokens)
+    self.adaptiveDraft = adaptiveDraft
   }
 }
-
 public struct BenchmarkSpeculativeSummary: Sendable, Codable, Equatable {
   public let drafterName: String
   public let verifySteps: Int
@@ -52,7 +57,6 @@ public struct BenchmarkSpeculativeSummary: Sendable, Codable, Equatable {
     self.tokensPerVerifyStep = metrics.tokensPerVerifyStep
   }
 }
-
 public struct BenchmarkOffloadSummary: Sendable, Codable, Equatable {
   public let cacheHits: UInt64
   public let cacheMisses: UInt64
@@ -72,7 +76,6 @@ public struct BenchmarkOffloadSummary: Sendable, Codable, Equatable {
     self.slabCapacity = stats.slabCapacity
   }
 }
-
 public struct BenchmarkReport: Sendable, Codable, Equatable {
   public let deviceName: String
   public let maxKernelTier: String
@@ -156,8 +159,6 @@ public struct BenchmarkReport: Sendable, Codable, Equatable {
     formatFixed2(Double(bytes) / (1024.0 * 1024.0))
   }
 }
-
-// TTFT・Prefill/Decode tok/s・RSS・オフロード統計を単調クロック（systemUptime）で計測する。
 public enum ModelBenchmark {
   public static func run(
     model: Qwen4Model,
@@ -193,7 +194,10 @@ public enum ModelBenchmark {
         promptTokens: config.promptTokens,
         maxNewTokens: config.decodeTokens,
         parameters: .greedy,
-        speculativeConfig: SpeculativeConfig(draftTokens: config.draftTokens),
+        speculativeConfig: SpeculativeConfig(
+          draftTokens: config.draftTokens,
+          adaptiveDraft: config.adaptiveDraft
+        ),
         kvPrecision: config.kvPrecision,
         kvPageSize: config.kvPageSize,
         finalCache: &cache,

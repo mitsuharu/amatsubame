@@ -96,8 +96,8 @@ struct AmatsubameCLI {
       \(AmatsubameInfo.name) \(AmatsubameInfo.version) (target: \(AmatsubameInfo.targetModel))
       Usage:
         amatsubame inspect <model-dir-or-gguf> [--ple <engram.gguf>] [--tensors]
-        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--image <img.png>] [--mmproj <mmproj.gguf>] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--min-p P] [--presence-penalty P] [--frequency-penalty F] [--repetition-penalty R] [--seed S]
-        amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--json]
+        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--image <img.png>] [--mmproj <mmproj.gguf>] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--adaptive-draft] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--min-p P] [--presence-penalty P] [--frequency-penalty F] [--repetition-penalty R] [--seed S]
+        amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--adaptive-draft] [--json]
         amatsubame serve [model-dir-or-gguf] [--mmproj <mmproj.gguf>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--open|--window] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K]
         amatsubame app [model-dir-or-gguf] [--mmproj <mmproj.gguf>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--window|--browser|--no-open] [--window-width W] [--window-height H] [--keep-alive] [--gpus all|<uuid1,uuid2>]
         amatsubame dsh-config [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
@@ -186,6 +186,7 @@ struct AmatsubameCLI {
     var seed: UInt64 = 42
     var useSpeculative = false
     var draftTokens = 3
+    var adaptiveDraft = false
     var kvPrecision: KVStoragePrecision = .float32
     var kvPageSize = 16
     var cliGPUPlacement = false
@@ -263,6 +264,8 @@ struct AmatsubameCLI {
         if idx < arguments.count, let v = UInt64(arguments[idx]) { seed = v }
       case "--speculative":
         useSpeculative = true
+      case "--adaptive-draft":
+        adaptiveDraft = true
       case "--draft-tokens":
         idx += 1
         if idx < arguments.count, let v = Int(arguments[idx]) { draftTokens = v }
@@ -340,7 +343,10 @@ struct AmatsubameCLI {
           promptTokens: promptTokens,
           maxNewTokens: maxTokens,
           parameters: params,
-          speculativeConfig: SpeculativeConfig(draftTokens: draftTokens),
+          speculativeConfig: SpeculativeConfig(
+            draftTokens: draftTokens,
+            adaptiveDraft: adaptiveDraft
+          ),
           stopTokenIds: stopIds,
           kvPrecision: kvPrecision,
           kvPageSize: kvPageSize
@@ -463,7 +469,10 @@ struct AmatsubameCLI {
         promptTokens: promptTokens,
         maxNewTokens: maxTokens,
         parameters: params,
-        speculativeConfig: SpeculativeConfig(draftTokens: draftTokens),
+        speculativeConfig: SpeculativeConfig(
+          draftTokens: draftTokens,
+          adaptiveDraft: adaptiveDraft
+        ),
         stopTokenIds: stopIds,
         kvPrecision: kvPrecision,
         kvPageSize: kvPageSize
@@ -499,6 +508,7 @@ struct AmatsubameCLI {
     var kvPageSize = 16
     var useSpeculative = false
     var draftTokens = 3
+    var adaptiveDraft = false
     var cliGPUPlacement = false
     var cliGPUUUIDs: [String]?
 
@@ -554,6 +564,8 @@ struct AmatsubameCLI {
         if idx < arguments.count, let v = Int(arguments[idx]) { kvPageSize = max(1, v) }
       case "--speculative":
         useSpeculative = true
+      case "--adaptive-draft":
+        adaptiveDraft = true
       case "--draft-tokens":
         idx += 1
         if idx < arguments.count, let v = Int(arguments[idx]) { draftTokens = max(1, v) }
@@ -612,7 +624,8 @@ struct AmatsubameCLI {
         kvPrecision: kvPrecision,
         kvPageSize: kvPageSize,
         speculative: useSpeculative,
-        draftTokens: draftTokens
+        draftTokens: draftTokens,
+        adaptiveDraft: adaptiveDraft
       ),
       loadDurationMs: loadMs,
       offloadManager: loaded.offloadManager
