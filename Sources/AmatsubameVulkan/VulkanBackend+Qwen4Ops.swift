@@ -1287,9 +1287,46 @@ import Foundation
       let rowWidth = src.shape.dimensions[src.shape.rank - 1]
       if numRows == 0 || rowWidth == 0 { return }
 
-      let srcAlloc = try device.lookupAllocation(for: src.buffer)
-      let wAlloc = try device.lookupAllocation(for: rowWeights.buffer)
-      let dstAlloc = try device.lookupAllocation(for: dst.buffer)
+      let (srcBuf, wBuf, dstBuf) = try device.lookupBuffers(
+        src.buffer, rowWeights.buffer, dst.buffer
+      )
+      if rowWidth.isMultiple(of: 4),
+        src.byteOffset.isMultiple(of: 16),
+        dst.byteOffset.isMultiple(of: 16),
+        rowWeights.byteOffset.isMultiple(of: 4)
+      {
+        struct GatherScatterVec4PC {
+          let numRows: UInt32
+          let rowWidth4: UInt32
+          let srcOffset4: UInt32
+          let wOffset: UInt32
+          let dstOffset4: UInt32
+          let op: UInt32
+        }
+        let rowWidth4 = rowWidth / 4
+        let pipe = try pipelines.pipeline(
+          named: "gather_scatter_rows_vec4",
+          bindingCount: 3,
+          pushConstantSize: MemoryLayout<GatherScatterVec4PC>.size
+        )
+        try pipe.dispatch3(
+          srcBuf,
+          wBuf,
+          dstBuf,
+          pushConstants: GatherScatterVec4PC(
+            numRows: UInt32(numRows),
+            rowWidth4: UInt32(rowWidth4),
+            srcOffset4: UInt32(src.byteOffset / 16),
+            wOffset: UInt32(rowWeights.byteOffset / 4),
+            dstOffset4: UInt32(dst.byteOffset / 16),
+            op: 0
+          ),
+          groupCountX: UInt32((rowWidth4 + 255) / 256),
+          groupCountY: UInt32(numRows),
+          writeBindingMask: (1 << 2)
+        )
+        return
+      }
 
       struct GatherScatterPC {
         let numRows: UInt32
@@ -1303,7 +1340,7 @@ import Foundation
       )
       let pc = GatherScatterPC(numRows: UInt32(numRows), rowWidth: UInt32(rowWidth), op: 2)
       try pipe.dispatch(
-        buffers: [srcAlloc.buffer, srcAlloc.buffer, wAlloc.buffer, dstAlloc.buffer],
+        buffers: [srcBuf, srcBuf, wBuf, dstBuf],
         pushConstants: pc,
         groupCountX: UInt32((rowWidth + 255) / 256),
         groupCountY: UInt32(numRows),
@@ -1322,9 +1359,46 @@ import Foundation
       let rowWidth = src.shape.dimensions[src.shape.rank - 1]
       if numRows == 0 || rowWidth == 0 { return }
 
-      let srcAlloc = try device.lookupAllocation(for: src.buffer)
-      let wAlloc = try device.lookupAllocation(for: rowLogits.buffer)
-      let dstAlloc = try device.lookupAllocation(for: dst.buffer)
+      let (srcBuf, wBuf, dstBuf) = try device.lookupBuffers(
+        src.buffer, rowLogits.buffer, dst.buffer
+      )
+      if rowWidth.isMultiple(of: 4),
+        src.byteOffset.isMultiple(of: 16),
+        dst.byteOffset.isMultiple(of: 16),
+        rowLogits.byteOffset.isMultiple(of: 4)
+      {
+        struct GatherScatterVec4PC {
+          let numRows: UInt32
+          let rowWidth4: UInt32
+          let srcOffset4: UInt32
+          let wOffset: UInt32
+          let dstOffset4: UInt32
+          let op: UInt32
+        }
+        let rowWidth4 = rowWidth / 4
+        let pipe = try pipelines.pipeline(
+          named: "gather_scatter_rows_vec4",
+          bindingCount: 3,
+          pushConstantSize: MemoryLayout<GatherScatterVec4PC>.size
+        )
+        try pipe.dispatch3(
+          srcBuf,
+          wBuf,
+          dstBuf,
+          pushConstants: GatherScatterVec4PC(
+            numRows: UInt32(numRows),
+            rowWidth4: UInt32(rowWidth4),
+            srcOffset4: UInt32(src.byteOffset / 16),
+            wOffset: UInt32(rowLogits.byteOffset / 4),
+            dstOffset4: UInt32(dst.byteOffset / 16),
+            op: 1
+          ),
+          groupCountX: UInt32((rowWidth4 + 255) / 256),
+          groupCountY: UInt32(numRows),
+          writeBindingMask: (1 << 2)
+        )
+        return
+      }
 
       struct GatherScatterPC {
         let numRows: UInt32
@@ -1338,7 +1412,7 @@ import Foundation
       )
       let pc = GatherScatterPC(numRows: UInt32(numRows), rowWidth: UInt32(rowWidth), op: 3)
       try pipe.dispatch(
-        buffers: [srcAlloc.buffer, srcAlloc.buffer, wAlloc.buffer, dstAlloc.buffer],
+        buffers: [srcBuf, srcBuf, wBuf, dstBuf],
         pushConstants: pc,
         groupCountX: UInt32((rowWidth + 255) / 256),
         groupCountY: UInt32(numRows),

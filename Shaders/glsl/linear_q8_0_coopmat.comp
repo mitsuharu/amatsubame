@@ -13,7 +13,7 @@
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InputBuf {
-  float xData[];
+  vec4 xData4[];
 };
 layout(set = 0, binding = 1) readonly buffer WeightBuf {
   uint wU32[];
@@ -98,9 +98,11 @@ void main() {
 
   uint numBlocks = pc.inFeatures >> 5u;
   uint rowWeightBytes = numBlocks * 34u;
+  uint inFeatures4 = pc.inFeatures >> 2u;
+  uint xOffset4 = pc.xOffset >> 2u;
 
-  uint xKLane = tid & 31u;
-  uint xRGroup = tid >> 5u;
+  uint xVec4Col = tid & 7u;
+  uint xRowGroup = tid >> 3u;
 
   uint wN = tid >> 1u;
   uint wHalf = tid & 1u;
@@ -110,18 +112,25 @@ void main() {
   uint sBDstBase = wN * TILE_STRIDE + wHalf * 16u;
 
   for (uint blk = 0u; blk < numBlocks; ++blk) {
-    uint kTile = blk << 5u;
+    uint kTile4 = blk << 3u;
 
-    // 1. 入力 X[tileRow..+64, kTile..+32] (FP32) を 128B コアレスロードで sA へ FP16 格納。
-    for (uint iter = 0u; iter < 16u; ++iter) {
-      uint r = xRGroup + iter * 4u;
+    // 1. 入力 X[tileRow..+64, kTile..+32] (FP32) を 128-bit vec4 ロード（16 行/反復 × 4 反復）で sA へ FP16 格納。
+    for (uint iter = 0u; iter < 4u; ++iter) {
+      uint r = xRowGroup + iter * 16u;
       uint globalR = tileRow + r;
-      float16_t v = float16_t(0.0);
+      vec4 xv = vec4(0.0);
       if (globalR < pc.rows) {
-        float xf = xData[pc.xOffset + globalR * pc.inFeatures + kTile + xKLane];
-        v = float16_t(clamp(xf, -65504.0, 65504.0));
+        xv = clamp(
+          xData4[xOffset4 + globalR * inFeatures4 + kTile4 + xVec4Col],
+          vec4(-65504.0),
+          vec4(65504.0)
+        );
       }
-      sA[r * TILE_STRIDE + xKLane] = v;
+      uint sABase = r * TILE_STRIDE + (xVec4Col << 2u);
+      sA[sABase + 0u] = float16_t(xv.x);
+      sA[sABase + 1u] = float16_t(xv.y);
+      sA[sABase + 2u] = float16_t(xv.z);
+      sA[sABase + 3u] = float16_t(xv.w);
     }
 
     // 2. 重み W[tileCol..+64, blk] (Q8_0: 34B/block) を 2 スレッド/ブロックで展開し sB へ格納。

@@ -134,6 +134,7 @@ for src in "${GLSL_DIR}"/*.comp; do
     linear_q8_0) variants+=("_id" "_vec4") ;;
     linear_q8_0_vec1) variants+=("_vec4") ;;
     linear_q8_0_vec1_2col_vec4) variants+=("_r4") ;;
+    linear_q8_0_coopmat32) variants+=("_m64") ;;
     rmsnorm|hc_stream_inject_rmsnorm|elementwise_unary|elementwise_binary) variants+=("_vec4") ;;
     hc_up_sigmoid_mul_mean_q8_0) variants+=("_4warp") ;;
     gated_deltanet_step|causal_conv1d_silu) variants+=("_snap") ;;
@@ -156,6 +157,7 @@ for src in "${GLSL_DIR}"/*.comp; do
     fi
     if [[ "$suffix" == "_4warp" ]]; then flags+=(-DSTREAM_PARALLEL); fi
     if [[ "$suffix" == "_r4" ]]; then flags+=(-DBATCH4); fi
+    if [[ "$suffix" == "_m64" ]]; then flags+=(-DTILE_M64); fi
     if [[ "$suffix" == "_snap" ]]; then flags+=(-DCAPTURE_SNAPSHOTS); fi
     if [[ "$suffix" == "_q8" ]]; then flags+=(-DKV_Q8); fi
     if [[ "$suffix" == "_gate_up_id" ]]; then flags+=(-DEXPERT_ID -DFUSED_GATE_UP); fi
@@ -168,7 +170,7 @@ for src in "${GLSL_DIR}"/*.comp; do
     fi
 
     target_env="vulkan1.2"
-    if [[ "${base}" == *_coopmat || "${base}" == *_coopmat32 || "${base}" == *_dp4a || "${base}" == *_dp4a_* ]]; then
+    if [[ "${base}" == *_coopmat || "${base}" == *_coopmat_* || "${base}" == *_coopmat32 || "${base}" == *_coopmat32_* || "${base}" == *_dp4a || "${base}" == *_dp4a_* ]]; then
       target_env="vulkan1.3"
     fi
 

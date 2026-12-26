@@ -1,0 +1,39 @@
+#version 450
+
+// 行別スカラー乗算（op = 0: scaleRows, op = 1: sigmoidScaleRows）の 128-bit vec4 高速経路。
+// src と dst が同一バッファ（インプレース更新）の場合も各スレッドは固有インデックスのみを読み書きするため競合ゼロで動作し、
+// Shared Expert 出力の一時バッファ確保（40 回/チャンク）を省きつつ WG 起動数とメモリ命令数を 1/4 へ削減する。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer SrcBuf {
+  vec4 srcData4[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  float weightData[];
+};
+layout(set = 0, binding = 2) writeonly buffer DstBuf {
+  vec4 dstData4[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint numRows;
+  uint rowWidth4;
+  uint srcOffset4;
+  uint wOffset;
+  uint dstOffset4;
+  uint op;
+} pc;
+
+void main() {
+  uint d4 = gl_GlobalInvocationID.x;
+  uint i = gl_WorkGroupID.y;
+  if (d4 >= pc.rowWidth4 || i >= pc.numRows) {
+    return;
+  }
+  float w = weightData[pc.wOffset + i];
+  if (pc.op != 0u) {
+    w = 1.0 / (1.0 + exp(-w));
+  }
+  dstData4[pc.dstOffset4 + i * pc.rowWidth4 + d4] =
+    srcData4[pc.srcOffset4 + i * pc.rowWidth4 + d4] * w;
+}

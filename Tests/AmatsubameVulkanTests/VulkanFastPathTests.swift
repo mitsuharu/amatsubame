@@ -78,10 +78,10 @@ struct VulkanFastPathTests {
         byteOffset: 0
       ) == .baselineHalf
     )
-    // Q8_0 Prefill (rows >= 16, tileCount >= 32, inFeatures % 32 == 0, byteOffset % 2 == 0) -> Cooperative Matrix Q8_0 経路
+    // Q8_0 Prefill (rows >= 16, tileCount64 >= 64, inFeatures % 32 == 0, byteOffset % 2 == 0) -> 64x64 CoopMat Q8_0 経路
     #expect(
       try rtxDispatcher.selectLinearKernel(
-        rows: 65,
+        rows: 193,
         outFeatures: 973,
         inFeatures: 96,
         format: .ggmlQ80,
@@ -119,7 +119,28 @@ struct VulkanFastPathTests {
         byteOffset: 0
       ) == .baselineQ80
     )
-    // Q8_0 中規模細長形状 (64x64 tileCount < 32 だが 32x32 tileCount >= 32) -> 32x32 CoopMat 経路
+    // Q8_0 2 ウェーブ（64 WG）基準の 3 段階タイル選択:
+    // - rows=256, [512x2048] (shared_expert): 64x64 tileCount=32 (<64) だが 64x32 tileCount=4*16=64 (>=64) -> 64x32 CoopMat 経路
+    // - rows=64, [2048x4096] (o_proj): 64x64 tileCount=32 (<64) だが 64x32 tileCount=1*64=64 (>=64) -> 64x32 CoopMat 経路
+    // - rows=256, [260x8192] (hc_down_inject): 64x32 tileCount=36 (<64) のため 32x32 tileCount=8*9=72 (>=32) -> 32x32 CoopMat 経路
+    #expect(
+      try rtxDispatcher.selectLinearKernel(
+        rows: 256,
+        outFeatures: 512,
+        inFeatures: 2048,
+        format: .ggmlQ80,
+        byteOffset: 0
+      ) == .cooperativeMatrixQ80Tile64x32
+    )
+    #expect(
+      try rtxDispatcher.selectLinearKernel(
+        rows: 64,
+        outFeatures: 2048,
+        inFeatures: 4096,
+        format: .ggmlQ80,
+        byteOffset: 0
+      ) == .cooperativeMatrixQ80Tile64x32
+    )
     #expect(
       try rtxDispatcher.selectLinearKernel(
         rows: 256,
@@ -725,10 +746,10 @@ struct VulkanFastPathTests {
     let cpu = CPUBackend()
     let gpu = try VulkanBackend(enableValidation: true)
 
-    // 1. Q8_0: tileCount >= 32 の 64 倍数整列形状と非64倍数・奇数ブロック・byteOffset%4==2 の境界形状を両方検証
+    // 1. Q8_0: tileCount64 >= 64 の 64 倍数整列形状と非64倍数・奇数ブロック・byteOffset%4==2 の境界形状を両方検証
     let q80Cases: [(rows: Int, outFeatures: Int, inFeatures: Int, byteOffset: Int)] = [
-      (64, 2048, 256, 0),
-      (65, 973, 96, 34),
+      (128, 2048, 256, 0),
+      (193, 973, 96, 34),
     ]
     for c in q80Cases {
       let rowBytes = try QuantFormat.ggmlQ80.byteCount(forElementCount: c.inFeatures)
