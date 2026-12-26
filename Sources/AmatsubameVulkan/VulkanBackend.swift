@@ -254,6 +254,10 @@ import Foundation
       try device.download(from: buffer, offset: offset, into: dest)
     }
 
+    public func downloadBatch(_ segments: [BufferDownloadSegment]) throws -> [Data] {
+      try device.downloadBatch(segments)
+    }
+
     public func kickPendingWork() throws {
       try device.kickPendingWork()
     }
@@ -1300,6 +1304,10 @@ import Foundation
       offset: Int,
       into dest: UnsafeMutableRawBufferPointer
     ) throws {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func downloadBatch(_ segments: [BufferDownloadSegment]) throws -> [Data] {
       throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
     }
 

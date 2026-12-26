@@ -286,4 +286,41 @@ struct VulkanDeviceTests {
       #expect(devC.pipelineCacheInitialBytes == mergedBytes)
     }
   }
+
+  @Test(
+    "downloadBatch が複数バッファ・非16Bアライン長・0バイト区間を単一フェンス同期で正確に回収する",
+    .enabled(if: isVulkanTestEnabled())
+  )
+  func downloadBatchPacksMultipleDeviceBuffersCleanly() throws {
+    let gpu = try VulkanBackend(enableValidation: true)
+    let a = try gpu.uploadFloat32([1.5, -2.5, 3.5], shape: TensorShape([3]))
+    let b = try gpu.uploadFloat32([10, 20, 30, 40, 50], shape: TensorShape([5]))
+    let y = try gpu.allocateTensor(shape: TensorShape([5]))
+    defer {
+      gpu.release(a.buffer)
+      gpu.release(b.buffer)
+      gpu.release(y.buffer)
+    }
+    try gpu.elementwiseScale(input: b, scale: 0.5, output: y)
+
+    let blobs = try gpu.downloadBatch([
+      BufferDownloadSegment(buffer: a.buffer, offset: 0, byteCount: 3 * 4),
+      BufferDownloadSegment(buffer: b.buffer, offset: 0, byteCount: 0),
+      BufferDownloadSegment(buffer: y.buffer, offset: 4, byteCount: 4 * 4),
+    ])
+    #expect(blobs.count == 3)
+    #expect(blobs[1].isEmpty)
+
+    let outA: [Float] = blobs[0].withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+    let outY: [Float] = blobs[2].withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+    #expect(outA == [1.5, -2.5, 3.5])
+    #expect(outY == [10, 15, 20, 25])
+
+    // 範囲外アクセスが確実にエラーになること
+    #expect(throws: (any Error).self) {
+      _ = try gpu.downloadBatch([
+        BufferDownloadSegment(buffer: a.buffer, offset: 0, byteCount: 64)
+      ])
+    }
+  }
 }

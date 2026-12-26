@@ -304,7 +304,7 @@ public final class ChatSessionStore: @unchecked Sendable {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     let data = try encoder.encode(normalized)
-    try data.write(to: url, options: .atomic)
+    try writeDataAtomicallyResilient(data, to: url)
     return normalized
   }
 
@@ -334,7 +334,7 @@ public final class ChatSessionStore: @unchecked Sendable {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     let encoded = try encoder.encode(record)
-    try encoded.write(to: url, options: .atomic)
+    try writeDataAtomicallyResilient(encoded, to: url)
     return record
   }
 

@@ -78,6 +78,68 @@ public final class DeltaNetDeviceStateBox: @unchecked Sendable {
     state.recurrentState = try backend.downloadFloat32(existing.recurrentState)
   }
 
+  // デバイス上の全 GatedDeltaNet 層の convHistory と recurrentState を単一 downloadBatch で一括回収する。
+  // 個別 downloadFloat32 による 60 回の同期フェンス往復を GPU あたり 1 回へ集約する。
+  public func syncAllLayersToHost(into hostStates: inout [Int: GatedDeltaNetState]) throws {
+    lock.lock()
+    let snapshotEntries = states
+    lock.unlock()
+    guard !snapshotEntries.isEmpty else { return }
+
+    struct TargetSlot {
+      let layerIndex: Int
+      let isConvHistory: Bool
+      let elementCount: Int
+    }
+
+    var segments: [BufferDownloadSegment] = []
+    var slots: [TargetSlot] = []
+    segments.reserveCapacity(snapshotEntries.count * 2)
+    slots.reserveCapacity(snapshotEntries.count * 2)
+
+    for layerIdx in snapshotEntries.keys.sorted() {
+      guard let dev = snapshotEntries[layerIdx], let host = hostStates[layerIdx] else { continue }
+      if host.convHistoryLength > 0 {
+        let count = dev.convHistory.shape.elementCount
+        segments.append(
+          BufferDownloadSegment(
+            buffer: dev.convHistory.buffer,
+            offset: dev.convHistory.byteOffset,
+            byteCount: count * MemoryLayout<Float>.size
+          )
+        )
+        slots.append(TargetSlot(layerIndex: layerIdx, isConvHistory: true, elementCount: count))
+      }
+      let recCount = dev.recurrentState.shape.elementCount
+      segments.append(
+        BufferDownloadSegment(
+          buffer: dev.recurrentState.buffer,
+          offset: dev.recurrentState.byteOffset,
+          byteCount: recCount * MemoryLayout<Float>.size
+        )
+      )
+      slots.append(TargetSlot(layerIndex: layerIdx, isConvHistory: false, elementCount: recCount))
+    }
+
+    guard !segments.isEmpty else { return }
+    let blobs = try backend.downloadBatch(segments)
+    for (slot, blob) in zip(slots, blobs) {
+      var floats = [Float](repeating: 0, count: slot.elementCount)
+      floats.withUnsafeMutableBytes { dst in
+        blob.withUnsafeBytes { src in
+          if src.count == dst.count {
+            dst.copyMemory(from: src)
+          }
+        }
+      }
+      if slot.isConvHistory {
+        hostStates[slot.layerIndex]?.convHistory = floats
+      } else {
+        hostStates[slot.layerIndex]?.recurrentState = floats
+      }
+    }
+  }
+
   // 投機的デコード検証バッチ用のスナップショットバッファ（count 個）を事前確保して返す。
   public func ensureSnapshotBuffers(layerIndex: Int, count: Int) throws -> [LayerDeviceState] {
     if count <= 0 { return [] }
@@ -690,6 +752,91 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
     )
   }
 
+  // このデバイスボックスが保持する全 Attention 層の KV・IndexerK を単一 downloadBatch で一括回収する。
+  public func captureAllLayersRaw(maxTokens: Int? = nil) throws -> [Int: LayerKVSnapshot] {
+    lock.lock()
+    let snapshotLayers = layers
+    lock.unlock()
+    guard !snapshotLayers.isEmpty else { return [:] }
+
+    struct LayerCapturePlan {
+      let layerIndex: Int
+      let seqLen: Int
+      let numKVHeads: Int
+      let headDim: Int
+      let kSlot: Int?
+      let vSlot: Int?
+      let idxSeqLen: Int
+      let indexerRowDim: Int
+      let indexerCompressRatio: Int
+      let idxSlot: Int?
+    }
+
+    var segments: [BufferDownloadSegment] = []
+    var plans: [LayerCapturePlan] = []
+    segments.reserveCapacity(snapshotLayers.count * 3)
+    plans.reserveCapacity(snapshotLayers.count)
+
+    for layerIdx in snapshotLayers.keys.sorted() {
+      guard let entry = snapshotLayers[layerIdx] else { continue }
+      let seqLen = min(entry.seqLen, maxTokens ?? entry.seqLen)
+      let kvBytes = seqLen * kvTokenBytes(numKVHeads: entry.numKVHeads, headDim: entry.headDim)
+      var kSlot: Int? = nil
+      var vSlot: Int? = nil
+      if kvBytes > 0 {
+        kSlot = segments.count
+        segments.append(BufferDownloadSegment(buffer: entry.kBuffer, offset: 0, byteCount: kvBytes))
+        vSlot = segments.count
+        segments.append(BufferDownloadSegment(buffer: entry.vBuffer, offset: 0, byteCount: kvBytes))
+      }
+
+      var idxSeqLen = 0
+      var idxSlot: Int? = nil
+      if let idxBuf = entry.indexerKBuffer, entry.indexerSeqLen > 0, entry.indexerRowDim > 0 {
+        idxSeqLen = min(entry.indexerSeqLen, maxTokens ?? entry.indexerSeqLen)
+        let idxBytes = idxSeqLen * entry.indexerRowDim * 4
+        if idxBytes > 0 {
+          idxSlot = segments.count
+          segments.append(BufferDownloadSegment(buffer: idxBuf, offset: 0, byteCount: idxBytes))
+        }
+      }
+
+      plans.append(
+        LayerCapturePlan(
+          layerIndex: layerIdx,
+          seqLen: seqLen,
+          numKVHeads: entry.numKVHeads,
+          headDim: entry.headDim,
+          kSlot: kSlot,
+          vSlot: vSlot,
+          idxSeqLen: idxSeqLen,
+          indexerRowDim: entry.indexerRowDim,
+          indexerCompressRatio: entry.indexerCompressRatio,
+          idxSlot: idxSlot
+        )
+      )
+    }
+
+    let blobs = segments.isEmpty ? [] : try backend.downloadBatch(segments)
+    var out: [Int: LayerKVSnapshot] = [:]
+    out.reserveCapacity(plans.count)
+    for plan in plans {
+      out[plan.layerIndex] = LayerKVSnapshot(
+        seqLen: plan.seqLen,
+        numKVHeads: plan.numKVHeads,
+        headDim: plan.headDim,
+        storageDType: storageDType,
+        kRawBytes: plan.kSlot.map { blobs[$0] } ?? Data(),
+        vRawBytes: plan.vSlot.map { blobs[$0] } ?? Data(),
+        indexerSeqLen: plan.idxSeqLen,
+        indexerRowDim: plan.indexerRowDim,
+        indexerCompressRatio: plan.indexerCompressRatio,
+        indexerRawBytes: plan.idxSlot.map { blobs[$0] } ?? Data()
+      )
+    }
+    return out
+  }
+
   // スナップショットの生バイト列から単一層の GPU 常駐 KV・IndexerK・圧縮グループキーを一括復元する。
   // 既存バッファ容量が足りる場合は再利用し、セッション切替時の VRAM 再確保をゼロに抑える。
   public func restoreLayerRaw(layerIndex: Int, snapshot: LayerKVSnapshot) throws -> Bool {
@@ -1200,9 +1347,13 @@ public struct Qwen4Cache: Sendable {
   }
 
   public mutating func syncDeviceStatesToHost() throws {
-    for key in deltaNetStates.keys {
-      if let box = deltaNetDeviceStatesByLayer[key] {
-        if var hostState = deltaNetStates[key] {
+    if !uniqueDeltaNetBoxes.isEmpty {
+      for box in uniqueDeltaNetBoxes {
+        try box.syncAllLayersToHost(into: &deltaNetStates)
+      }
+    } else {
+      for key in deltaNetStates.keys {
+        if let box = deltaNetDeviceStatesByLayer[key], var hostState = deltaNetStates[key] {
           try box.syncLayerToHost(layerIndex: key, into: &hostState)
           deltaNetStates[key] = hostState
         }
@@ -1230,7 +1381,14 @@ public struct Qwen4Cache: Sendable {
     var kvLayers: [Int: LayerKVSnapshot] = [:]
     kvLayers.reserveCapacity(kvCaches.count)
 
-    for layerIdx in kvCaches.keys.sorted() {
+    for devBox in uniqueAttentionKVBoxes {
+      let batched = try devBox.captureAllLayersRaw(maxTokens: processedTokens)
+      for (idx, snap) in batched {
+        kvLayers[idx] = snap
+      }
+    }
+
+    for layerIdx in kvCaches.keys.sorted() where kvLayers[layerIdx] == nil {
       if let devBox = attentionDeviceKVByLayer[layerIdx],
         let rawSnap = try devBox.captureLayerRaw(layerIndex: layerIdx, maxTokens: processedTokens)
       {

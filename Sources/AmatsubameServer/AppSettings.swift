@@ -616,7 +616,39 @@ public final class AppSettingsStore: Sendable {
 
     let dir = configURL.deletingLastPathComponent()
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    try data.write(to: configURL, options: [.atomic])
+    try writeDataAtomicallyResilient(data, to: configURL)
     return sanitized
+  }
+}
+
+// Windows NTFS では直前の書き込み直後に Defender / Indexer が短時間ハンドルを保持し、
+// `.atomic` 置換（MoveFileExW）が一時的に ERROR_SHARING_VIOLATION (Win32 code 32) で失敗することがある。
+// 短時間の指数バックオフ再試行を行い、最終試行でもロック中の場合は直接上書きへフォールバックする。
+internal func writeDataAtomicallyResilient(_ data: Data, to url: URL) throws {
+  let maxAttempts = 5
+  var lastError: (any Error)? = nil
+  for attempt in 0..<maxAttempts {
+    do {
+      try data.write(to: url, options: [.atomic])
+      return
+    } catch {
+      lastError = error
+      #if os(Windows)
+        Thread.sleep(forTimeInterval: Double(attempt + 1) * 0.004)
+      #else
+        break
+      #endif
+    }
+  }
+  #if os(Windows)
+    do {
+      try data.write(to: url, options: [])
+      return
+    } catch {
+      lastError = error
+    }
+  #endif
+  if let lastError {
+    throw lastError
   }
 }

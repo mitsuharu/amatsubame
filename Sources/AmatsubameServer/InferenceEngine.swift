@@ -127,6 +127,8 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
   private let kvPrecision: KVStoragePrecision
   private let kvPageSize: Int
   private let promptCache: Qwen4PromptCache
+  private let assistantTurnTokenCache = AssistantTurnTokenCache()
+  private let visionInputCache = VisionInputCache()
   private let speculativeSettingsProvider: @Sendable () -> (enabled: Bool, draftTokens: Int)
   private var speculativeSession: Qwen4SpeculativeSession?
   private let chatEncoder = Qwen4ChatEncoder()
@@ -198,6 +200,10 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     inferenceLock.lock()
     defer { inferenceLock.unlock() }
     promptCache.invalidate(clearDisk: clearDisk)
+    assistantTurnTokenCache.clear()
+    if clearDisk {
+      visionInputCache.clear()
+    }
     speculativeSession?.invalidate()
   }
 
@@ -207,6 +213,11 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
 
   public func promptCacheStats() -> PromptCacheStats {
     promptCache.stats()
+  }
+
+  public func visionCacheStats() -> (hits: UInt64, misses: UInt64, entryCount: Int, byteCount: Int)
+  {
+    visionInputCache.stats()
   }
 
   public func metricsSnapshot() -> ServerMetricsSnapshot {
@@ -268,29 +279,38 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
   public func validateChatRequest(_ request: ChatCompletionRequest) throws {
     let effort = try Self.validateBaseChatRequest(request)
     let hasImages = request.messages.contains { !$0.imageURLs.isEmpty }
+    var imageCountsByMessage: [[Int]] = Array(repeating: [], count: request.messages.count)
     if hasImages {
-      guard visionEncoder != nil else {
+      guard let visionEncoder else {
         throw ModelError.invalidSamplingParameter(
           "Image input requires a vision encoder (mmproj GGUF). Place mmproj-*.gguf alongside the model or pass --mmproj."
         )
       }
-      for msg in request.messages {
-        for rawURL in msg.imageURLs {
-          guard rawURL.lowercased().hasPrefix("data:") else {
-            throw ModelError.invalidSamplingParameter(
-              "Only base64 data URLs (data:image/...;base64,...) are supported for image_url in local offline mode."
-            )
-          }
-          _ = try ImageDecoder.decodeDataURL(rawURL)
-        }
+      guard visionEncoder.config.projectionDim == model.config.hiddenSize else {
+        throw ModelError.invalidSamplingParameter(
+          "Vision projection dim (\(visionEncoder.config.projectionDim)) does not match model hidden_size (\(model.config.hiddenSize))."
+        )
       }
-    } else if let tokenizer, model.config.maxPositionEmbeddings > 0 {
+      for (msgIdx, msg) in request.messages.enumerated() {
+        var counts: [Int] = []
+        counts.reserveCapacity(msg.imageURLs.count)
+        for rawURL in msg.imageURLs {
+          let estimated = try visionInputCache.validateAndEstimateTokenCount(
+            dataURL: rawURL,
+            config: visionEncoder.config
+          )
+          counts.append(estimated)
+        }
+        imageCountsByMessage[msgIdx] = counts
+      }
+    }
+    if let tokenizer, model.config.maxPositionEmbeddings > 0 {
       let toolsDisabled = (request.toolChoice == .string("none"))
       let activeTools: [OpenAITool] = toolsDisabled ? [] : (request.tools ?? [])
       let toolDefs: [ChatToolDefinition] = activeTools.map { tool in
         ChatToolDefinition(name: tool.function.name, schemaJSON: tool.compactJSONString())
       }
-      let messages: [ChatMessage] = request.messages.map { msg in
+      let messages: [ChatMessage] = request.messages.enumerated().map { idx, msg in
         let role = ChatRole(rawValue: msg.role.lowercased()) ?? .user
         let calls = msg.toolCalls?.map { tc in
           ChatToolCall(id: tc.id, name: tc.function.name, argumentsJSON: tc.function.arguments)
@@ -301,17 +321,21 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
           reasoningContent: msg.reasoningContent,
           toolCalls: calls,
           toolCallId: msg.toolCallId,
-          name: msg.name
+          name: msg.name,
+          imageTokenCounts: imageCountsByMessage[idx]
         )
       }
-      let tokenCount = try chatEncoder.renderTokens(
+      let tokenCount = try chatEncoder.renderTokensWithBoundaries(
         messages: messages,
         tools: toolDefs,
         using: tokenizer,
         addGenerationPrompt: true,
         enableThinking: request.enableThinking,
-        reasoningEffort: effort
-      ).count
+        reasoningEffort: effort,
+        assistantBodyTokensProvider: { [assistantTurnTokenCache] body in
+          assistantTurnTokenCache.lookup(body)
+        }
+      ).tokens.count
       if tokenCount >= model.config.maxPositionEmbeddings {
         throw ModelError.invalidSamplingParameter(
           "Prompt length (\(tokenCount) tokens) reaches or exceeds model max_position_embeddings (\(model.config.maxPositionEmbeddings))."
@@ -354,23 +378,23 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       )
     }
 
-    // 事前デコード: 画像フォーマット不正・非対応 URL はロック取得前に早期エラー化する。
-    var decodedImagesByMessage: [[RGBImage]] = []
+    // 事前準備: 画像フォーマット不正・非対応 URL はロック取得前に早期エラー化し、
+    // すでに ViT 埋め込みが LRU キャッシュされている画像は Base64/PNG デコードもスキップする。
+    var preparedImagesByMessage: [[VisionInputCache.PreparedImage]] = []
+    var needsVisionEncode = false
     if hasImages {
-      decodedImagesByMessage.reserveCapacity(request.messages.count)
+      preparedImagesByMessage.reserveCapacity(request.messages.count)
       for msg in request.messages {
-        var list: [RGBImage] = []
+        var list: [VisionInputCache.PreparedImage] = []
         list.reserveCapacity(msg.imageURLs.count)
         for rawURL in msg.imageURLs {
-          if rawURL.lowercased().hasPrefix("data:") {
-            list.append(try ImageDecoder.decodeDataURL(rawURL))
-          } else {
-            throw ModelError.invalidSamplingParameter(
-              "Only base64 data URLs (data:image/...;base64,...) are supported for image_url in local offline mode."
-            )
+          let prepared = try visionInputCache.prepareForStream(dataURL: rawURL)
+          if case .needsEncode = prepared {
+            needsVisionEncode = true
           }
+          list.append(prepared)
         }
-        decodedImagesByMessage.append(list)
+        preparedImagesByMessage.append(list)
       }
     }
 
@@ -388,7 +412,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
 
     metricsLock.lock()
     isGenerating = true
-    currentPhase = hasImages ? "vision" : "prefill"
+    currentPhase = needsVisionEncode ? "vision" : "prefill"
     activePromptTokens = 0
     activeGeneratedTokens = 0
     liveDecodeTokensPerSec = 0
@@ -402,21 +426,39 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     }
 
     // Vision Encoder が GPU バックエンドを共有する可能性があるため inferenceLock 内で実行する。
-    var encodedImages: [EncodedVisionImage] = []
+    // Turn 2 以降で同一画像が再送された場合は VisionInputCache から即座に再利用し ViT をスキップする。
+    var encodedImages: [(pixelDigest: VisionDigest128, encoded: EncodedVisionImage)] = []
     var imageCountsByMessage: [[Int]] = Array(repeating: [], count: request.messages.count)
     if hasImages, let visionEncoder {
-      for (msgIdx, images) in decodedImagesByMessage.enumerated() {
+      guard visionEncoder.config.projectionDim == model.config.hiddenSize else {
+        throw ModelError.invalidSamplingParameter(
+          "Vision projection dim (\(visionEncoder.config.projectionDim)) does not match model hidden_size (\(model.config.hiddenSize))."
+        )
+      }
+      for (msgIdx, items) in preparedImagesByMessage.enumerated() {
         var counts: [Int] = []
-        counts.reserveCapacity(images.count)
-        for img in images {
-          let encoded = try visionEncoder.encode(image: img)
-          guard visionEncoder.config.projectionDim == model.config.hiddenSize else {
-            throw ModelError.invalidSamplingParameter(
-              "Vision projection dim (\(visionEncoder.config.projectionDim)) does not match model hidden_size (\(model.config.hiddenSize))."
-            )
+        counts.reserveCapacity(items.count)
+        for item in items {
+          switch item {
+          case .cached(let pixelDigest, let encoded):
+            encodedImages.append((pixelDigest, encoded))
+            counts.append(encoded.tokenCount)
+          case .needsEncode(let urlDigest, let pixelDigest, let img):
+            if let raced = visionInputCache.lookupEncodedByPixel(pixelDigest, urlDigest: urlDigest)
+            {
+              encodedImages.append((pixelDigest, raced))
+              counts.append(raced.tokenCount)
+            } else {
+              let encoded = try visionEncoder.encode(image: img)
+              visionInputCache.recordEncoded(
+                urlDigest: urlDigest,
+                pixelDigest: pixelDigest,
+                encoded: encoded
+              )
+              encodedImages.append((pixelDigest, encoded))
+              counts.append(encoded.tokenCount)
+            }
           }
-          encodedImages.append(encoded)
-          counts.append(encoded.tokenCount)
         }
         imageCountsByMessage[msgIdx] = counts
       }
@@ -427,6 +469,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     let preGenerationBoundary: Int?
     let startsInsideThink: Bool
     var visionInjections: [VisionEmbeddingInjection] = []
+    var visionPadRanges: [Range<Int>] = []
     if let tokenizer {
       let messages: [ChatMessage] = request.messages.enumerated().map { idx, msg in
         let role = ChatRole(rawValue: msg.role.lowercased()) ?? .user
@@ -458,7 +501,10 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
         using: tokenizer,
         addGenerationPrompt: true,
         enableThinking: request.enableThinking,
-        reasoningEffort: effort
+        reasoningEffort: effort,
+        assistantBodyTokensProvider: { [assistantTurnTokenCache] body in
+          assistantTurnTokenCache.lookup(body)
+        }
       )
       promptTokens = rendered.tokens
       systemBoundary = rendered.systemBoundary
@@ -469,7 +515,9 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
             "Vision pad range count (\(rendered.visionPadRanges.count)) mismatch with encoded images (\(encodedImages.count))."
           )
         }
-        for (range, encoded) in zip(rendered.visionPadRanges, encodedImages) {
+        visionPadRanges = rendered.visionPadRanges
+        for (range, item) in zip(rendered.visionPadRanges, encodedImages) {
+          let encoded = item.encoded
           guard range.count == encoded.tokenCount else {
             throw ModelError.invalidSamplingParameter(
               "Tokenizer did not encode <|image_pad|> as a single special token (expected \(encoded.tokenCount) tokens, got \(range.count))."
@@ -492,9 +540,11 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       let bytes = Array(joined.utf8)
       var fallbackTokens: [Int] = []
       if !encodedImages.isEmpty {
-        for encoded in encodedImages {
+        for item in encodedImages {
+          let encoded = item.encoded
           let start = fallbackTokens.count
           fallbackTokens.append(contentsOf: repeatElement(0, count: encoded.tokenCount))
+          visionPadRanges.append(start..<(start + encoded.tokenCount))
           visionInjections.append(
             VisionEmbeddingInjection(
               startIndex: start,
@@ -582,40 +632,59 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
 
     let isGreedy = (params.temperature == 0 || params.topK == 1)
     let prefillStart = ProcessInfo.processInfo.systemUptime
-    let hasVisionInjections = !visionInjections.isEmpty
+    // Prompt Cache 照合・保存用のトークン列では、各 `<|image_pad|>` 範囲を画像ピクセルの
+    // 128-bit ダイジェストから導出した負の仮想トークン ID 列へ置換する。
+    // これにより他セッションの Radix/Disk キャッシュを一切消去せず、同一画像のマルチターンでは
+    // KV/GDN/PLE を完全再利用しつつ、同解像度の別画像に対する誤ヒットをゼロにする。
+    var cacheKeyTokens = promptTokens
+    if !visionPadRanges.isEmpty {
+      for (range, item) in zip(visionPadRanges, encodedImages) {
+        for offset in 0..<range.count {
+          cacheKeyTokens[range.lowerBound + offset] =
+            VisionDigest128.virtualVisionCacheTokenId(
+              pixelDigest: item.pixelDigest,
+              tokenOffset: offset
+            )
+        }
+      }
+    }
+
     var cache: Qwen4Cache?
-    let reusedTokens: Int
-    let retainedCheckpoints: [PromptPrefixCheckpoint]
-    let checkpointTargets: [Int]
-    let suffixTokens: [Int]
-    if hasVisionInjections {
-      // 同解像度の別画像は同一の <|image_pad|> トークン列となるため、
-      // テキスト専用 Prompt Cache の誤ヒットを防ぐ目的でキャッシュをバイパス・無効化する。
-      promptCache.invalidate()
-      cache = model.makeCache(kvPrecision: kvPrecision, kvPageSize: kvPageSize)
-      reusedTokens = 0
-      retainedCheckpoints = []
-      checkpointTargets = []
-      suffixTokens = promptTokens
-    } else {
-      let (preparedCache, lookup, kept) = try promptCache.prepare(
-        promptTokens: promptTokens,
-        model: model,
-        kvPrecision: kvPrecision,
-        kvPageSize: kvPageSize
-      )
-      cache = preparedCache
-      reusedTokens = lookup.reusedTokens
-      retainedCheckpoints = kept
-      suffixTokens = Array(promptTokens[reusedTokens...])
-      let explicitBoundaries = preGenerationBoundary.map { [$0] } ?? []
-      checkpointTargets = promptCache.planCheckpointTargets(
-        reusedTokens: reusedTokens,
-        totalPromptTokens: promptTokens.count,
-        pinnedBoundary: systemBoundary,
-        explicitBoundaries: explicitBoundaries
+    let (preparedCache, lookup, kept) = try promptCache.prepare(
+      promptTokens: cacheKeyTokens,
+      model: model,
+      kvPrecision: kvPrecision,
+      kvPageSize: kvPageSize
+    )
+    cache = preparedCache
+    let reusedTokens = lookup.reusedTokens
+    let retainedCheckpoints = kept
+    let suffixTokens = Array(promptTokens[reusedTokens...])
+    let suffixVisionInjections: [VisionEmbeddingInjection] = visionInjections.compactMap { inj in
+      let shiftedStart = inj.startIndex - reusedTokens
+      let shiftedEnd = shiftedStart + inj.tokenCount
+      guard shiftedEnd > 0 && shiftedStart < suffixTokens.count else { return nil }
+      return VisionEmbeddingInjection(
+        startIndex: shiftedStart,
+        tokenCount: inj.tokenCount,
+        embeddings: inj.embeddings
       )
     }
+    let explicitBoundaries = preGenerationBoundary.map { [$0] } ?? []
+    let rawCheckpointTargets = promptCache.planCheckpointTargets(
+      reusedTokens: reusedTokens,
+      totalPromptTokens: promptTokens.count,
+      pinnedBoundary: systemBoundary,
+      explicitBoundaries: explicitBoundaries
+    )
+    let checkpointTargets =
+      visionPadRanges.isEmpty
+      ? rawCheckpointTargets
+      : rawCheckpointTargets.filter { target in
+        !visionPadRanges.contains { range in
+          target > range.lowerBound && target < range.upperBound
+        }
+      }
     let specConfig = speculativeSettingsProvider()
     let activeDraftTokens = min(max(1, specConfig.draftTokens), 16)
     let useSpeculative =
@@ -633,7 +702,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
         checkpointAtAbsoluteTokenCounts: checkpointTargets,
         parameters: params,
         generator: &rng,
-        embeddingInjections: visionInjections
+        embeddingInjections: suffixVisionInjections
       )
       nextToken = specPrefill.firstToken
       capturedPrefillCheckpoints = specPrefill.capturedCheckpoints
@@ -645,7 +714,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
         checkpointAtAbsoluteTokenCounts: checkpointTargets,
         greedyArgmaxOnly: isGreedy,
         samplingParameters: isGreedy ? nil : params,
-        embeddingInjections: visionInjections
+        embeddingInjections: suffixVisionInjections
       )
       capturedPrefillCheckpoints = prefillOut.capturedCheckpoints
       if isGreedy, let greedyToken = prefillOut.greedyTokenId {
@@ -666,7 +735,8 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     }
     let ttftMs = max(0, (ProcessInfo.processInfo.systemUptime - prefillStart) * 1000.0)
     let prefillTPS = ttftMs > 0 ? (Double(suffixTokens.count) / (ttftMs / 1000.0)) : 0
-    var processedTokenHistory = promptTokens
+    var processedTokenHistory = cacheKeyTokens
+    var emittedTokenIds: [Int] = []
     var allCheckpoints = retainedCheckpoints
     for (tokenCount, snapshot) in capturedPrefillCheckpoints {
       allCheckpoints.append(
@@ -677,6 +747,15 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
         )
       )
     }
+
+    let decodeCheckpointStride =
+      (promptCache.config.enabled && promptCache.config.maxCheckpoints > 0)
+      ? promptCache.config.checkpointStride
+      : 0
+    var nextDecodeCheckpointTarget =
+      decodeCheckpointStride > 0
+      ? ((processedTokenHistory.count / decodeCheckpointStride) + 1) * decodeCheckpointStride
+      : Int.max
 
     metricsLock.lock()
     currentPhase = "decode"
@@ -691,6 +770,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
         return false
       }
       completionTokens += 1
+      emittedTokenIds.append(tok)
 
       let piece: String
       if let tokenizer {
@@ -759,6 +839,22 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
               onEmittedToken: consumeToken
             )
             processedTokenHistory.append(contentsOf: stepMetrics.processedTokensAdded)
+            if decodeCheckpointStride > 0
+              && processedTokenHistory.count >= nextDecodeCheckpointTarget
+            {
+              if let snap = try cache?.captureHostSnapshot() {
+                allCheckpoints.append(
+                  PromptPrefixCheckpoint(
+                    tokenCount: processedTokenHistory.count,
+                    snapshot: snap,
+                    isPinned: false
+                  )
+                )
+              }
+              nextDecodeCheckpointTarget =
+                ((processedTokenHistory.count / decodeCheckpointStride) + 1)
+                * decodeCheckpointStride
+            }
             decodeStepCount += stepMetrics.emittedCount
             let nowElapsed = max(0.001, ProcessInfo.processInfo.systemUptime - decodeStart)
             let runningTPS = Double(decodeStepCount) / nowElapsed
@@ -796,6 +892,22 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
               generatedCounts[currentToken, default: 0] += 1
             }
             processedTokenHistory.append(fedToken)
+            if decodeCheckpointStride > 0
+              && processedTokenHistory.count >= nextDecodeCheckpointTarget
+            {
+              if let snap = try cache?.captureHostSnapshot() {
+                allCheckpoints.append(
+                  PromptPrefixCheckpoint(
+                    tokenCount: processedTokenHistory.count,
+                    snapshot: snap,
+                    isPinned: false
+                  )
+                )
+              }
+              nextDecodeCheckpointTarget =
+                ((processedTokenHistory.count / decodeCheckpointStride) + 1)
+                * decodeCheckpointStride
+            }
             decodeStepCount += 1
             let nowElapsed = max(0.001, ProcessInfo.processInfo.systemUptime - decodeStart)
             let runningTPS = Double(decodeStepCount) / nowElapsed
@@ -813,7 +925,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
 
     let finalKVCacheBytes = UInt64(cache?.totalKVCacheBytes ?? 0)
     let finalSparseStats = cache?.totalSparseAttentionStats
-    if !hasVisionInjections, let finalCache = cache {
+    if let finalCache = cache {
       // 推論ステップが例外なく完了（正常終了またはステップ間キャンセル）した場合のみ
       // プレフィックスキャッシュへ安全に返却する。
       promptCache.commit(
@@ -910,6 +1022,30 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
 
     if !cancelled && !collectedToolCalls.isEmpty && finishReason == "stop" {
       finishReason = "tool_calls"
+    }
+
+    // 正常完了ターンの正確な生成トークン ID 列（`<think>` 以降）をキャッシュし、
+    // 次ターンでの BPE 再トークナイズ揺れによる `live_exact` / MTP ライブ引き継ぎ崩壊を防ぐ。
+    if !cancelled,
+      let tokenizer,
+      let preGen = preGenerationBoundary,
+      preGen <= promptTokens.count
+    {
+      let assistantBodyTokens = Array(promptTokens[preGen...]) + emittedTokenIds
+      let chatCalls: [ChatToolCall]? =
+        collectedToolCalls.isEmpty
+        ? nil
+        : collectedToolCalls.map { tc in
+          ChatToolCall(id: tc.id, name: tc.function.name, argumentsJSON: tc.function.arguments)
+        }
+      let expectedBody = chatEncoder.renderAssistantTurnBodyString(
+        content: fullContent,
+        reasoning: fullReasoning.isEmpty ? nil : fullReasoning,
+        toolCalls: chatCalls
+      )
+      if tokenizer.decode(assistantBodyTokens, skipSpecialTokens: false) == expectedBody {
+        assistantTurnTokenCache.store(bodyText: expectedBody, tokenIds: assistantBodyTokens)
+      }
     }
 
     // 初回ターン等でコンパイルされた新規パイプラインをディスクへマージ保存し、
