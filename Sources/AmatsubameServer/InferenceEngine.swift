@@ -1,10 +1,18 @@
 import AmatsubameBackend
+
 import AmatsubameCore
+
 import AmatsubameModel
+
 import AmatsubameTokenizer
-import Foundation
 
 // ストリーミング生成の 1 ステップ分の出力イベント。
+import Foundation
+
+// HTTP ルーターと推論モデルを疎結合にするプロトコル（テストでは Mock で差し替え可能）。
+
+// Qwen4Model + BPETokenizer + Qwen4ChatEncoder を統合する本番チャット推論エンジン。
+// 複数 HTTP 接続からの同時推論要求をロックで直列化し、KV / SSM キャッシュの競合を防ぐ。
 public struct GenerationEvent: Sendable, Equatable {
   public let reasoningDelta: String?
   public let contentDelta: String?
@@ -20,7 +28,6 @@ public struct GenerationEvent: Sendable, Equatable {
     self.toolCallDelta = toolCallDelta
   }
 }
-
 public struct GenerationSummary: Sendable, Equatable {
   public let promptTokens: Int
   public let cachedPromptTokens: Int
@@ -48,8 +55,6 @@ public struct GenerationSummary: Sendable, Equatable {
     self.toolCalls = toolCalls
   }
 }
-
-// HTTP ルーターと推論モデルを疎結合にするプロトコル（テストでは Mock で差し替え可能）。
 public protocol ChatInferenceBackend: Sendable {
   var modelId: String { get }
   var backendDescription: String { get }
@@ -66,7 +71,6 @@ public protocol ChatInferenceBackend: Sendable {
 
   func metricsSnapshot() -> ServerMetricsSnapshot
 }
-
 extension ChatInferenceBackend {
   public var supportsVision: Bool { false }
 
@@ -112,9 +116,6 @@ extension ChatInferenceBackend {
     ServerMetricsSnapshot(model: modelId, backend: backendDescription)
   }
 }
-
-// Qwen4Model + BPETokenizer + Qwen4ChatEncoder を統合する本番チャット推論エンジン。
-// 複数 HTTP 接続からの同時推論要求をロックで直列化し、KV / SSM キャッシュの競合を防ぐ。
 public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
   public let modelId: String
   public let backendDescription: String
@@ -657,6 +658,10 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       kvPageSize: kvPageSize
     )
     cache = preparedCache
+    defer {
+      // 推論途中の例外で commit() へ到達しなかった場合も、退避済み VRAM スロットを確実にプールへ戻す。
+      cache?.discardDeferredCheckpoints()
+    }
     let reusedTokens = lookup.reusedTokens
     let retainedCheckpoints = kept
     let suffixTokens = Array(promptTokens[reusedTokens...])
@@ -700,6 +705,8 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
         reusedTokens: reusedTokens,
         cache: &cache,
         checkpointAtAbsoluteTokenCounts: checkpointTargets,
+        pinnedBoundary: systemBoundary,
+        deferCheckpointMaterialization: true,
         parameters: params,
         generator: &rng,
         embeddingInjections: suffixVisionInjections
@@ -712,6 +719,8 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
         suffixTokens: suffixTokens,
         cache: &cache,
         checkpointAtAbsoluteTokenCounts: checkpointTargets,
+        pinnedBoundary: systemBoundary,
+        deferCheckpointMaterialization: true,
         greedyArgmaxOnly: isGreedy,
         samplingParameters: isGreedy ? nil : params,
         embeddingInjections: suffixVisionInjections
@@ -842,15 +851,10 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
             if decodeCheckpointStride > 0
               && processedTokenHistory.count >= nextDecodeCheckpointTarget
             {
-              if let snap = try cache?.captureHostSnapshot() {
-                allCheckpoints.append(
-                  PromptPrefixCheckpoint(
-                    tokenCount: processedTokenHistory.count,
-                    snapshot: snap,
-                    isPinned: false
-                  )
-                )
-              }
+              try cache?.captureDeferredCheckpoint(
+                tokenCount: processedTokenHistory.count,
+                isPinned: false
+              )
               nextDecodeCheckpointTarget =
                 ((processedTokenHistory.count / decodeCheckpointStride) + 1)
                 * decodeCheckpointStride
@@ -895,15 +899,10 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
             if decodeCheckpointStride > 0
               && processedTokenHistory.count >= nextDecodeCheckpointTarget
             {
-              if let snap = try cache?.captureHostSnapshot() {
-                allCheckpoints.append(
-                  PromptPrefixCheckpoint(
-                    tokenCount: processedTokenHistory.count,
-                    snapshot: snap,
-                    isPinned: false
-                  )
-                )
-              }
+              try cache?.captureDeferredCheckpoint(
+                tokenCount: processedTokenHistory.count,
+                isPinned: false
+              )
               nextDecodeCheckpointTarget =
                 ((processedTokenHistory.count / decodeCheckpointStride) + 1)
                 * decodeCheckpointStride
@@ -923,11 +922,70 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       }
     }
 
+    let decodeElapsed = max(0, ProcessInfo.processInfo.systemUptime - decodeStart)
+    let decodeTPS: Double =
+      (decodeStepCount > 0 && decodeElapsed > 0)
+      ? Double(decodeStepCount) / decodeElapsed
+      : (completionTokens > 0 && ttftMs > 0 ? Double(completionTokens) / (ttftMs / 1000.0) : 0)
+
     let finalKVCacheBytes = UInt64(cache?.totalKVCacheBytes ?? 0)
     let finalSparseStats = cache?.totalSparseAttentionStats
+
+    var flushError: (any Error)? = nil
+    if !cancelled {
+      do {
+        if let tokenizer, !pendingDecodeTokens.isEmpty {
+          let trailing = tokenizer.decode(pendingDecodeTokens, skipSpecialTokens: false)
+          pendingDecodeTokens.removeAll()
+          for chunk in parser.push(trailing) {
+            if let r = chunk.reasoning {
+              fullReasoning += r
+              _ = try onEvent(GenerationEvent(reasoningDelta: r))
+            }
+            if let c = chunk.content {
+              _ = try emitContentChunk(c)
+            }
+          }
+        }
+        for chunk in parser.flush() {
+          if let r = chunk.reasoning {
+            fullReasoning += r
+            _ = try onEvent(GenerationEvent(reasoningDelta: r))
+          }
+          if let c = chunk.content {
+            _ = try emitContentChunk(c)
+          }
+        }
+        if parseToolCalls {
+          for tcChunk in toolParser.flush() {
+            if let c = tcChunk.content {
+              fullContent += c
+              _ = try onEvent(GenerationEvent(contentDelta: c))
+            }
+            if let call = tcChunk.toolCall {
+              let callIndex = collectedToolCalls.count
+              collectedToolCalls.append(call)
+              let delta = OpenAIToolCallDelta(
+                index: callIndex,
+                id: call.id,
+                type: call.type,
+                function: OpenAIFunctionCallDelta(
+                  name: call.function.name,
+                  arguments: call.function.arguments
+                )
+              )
+              _ = try onEvent(GenerationEvent(toolCallDelta: delta))
+            }
+          }
+        }
+      } catch {
+        flushError = error
+      }
+    }
+
     if let finalCache = cache {
-      // 推論ステップが例外なく完了（正常終了またはステップ間キャンセル）した場合のみ
-      // プレフィックスキャッシュへ安全に返却する。
+      // 全 SSE トークンを送出した後に、遅延退避済みチェックポイントとリーフ状態を
+      // 単一バッチで回収してプレフィックスキャッシュへ返却する。
       promptCache.commit(
         cache: finalCache,
         processedTokens: processedTokenHistory,
@@ -937,12 +995,6 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       )
       cache = nil
     }
-
-    let decodeElapsed = max(0, ProcessInfo.processInfo.systemUptime - decodeStart)
-    let decodeTPS: Double =
-      (decodeStepCount > 0 && decodeElapsed > 0)
-      ? Double(decodeStepCount) / decodeElapsed
-      : (completionTokens > 0 && ttftMs > 0 ? Double(completionTokens) / (ttftMs / 1000.0) : 0)
 
     let record = RequestTelemetryRecord(
       model: modelId,
@@ -973,51 +1025,8 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     }
     metricsLock.unlock()
 
-    if !cancelled {
-      if let tokenizer, !pendingDecodeTokens.isEmpty {
-        let trailing = tokenizer.decode(pendingDecodeTokens, skipSpecialTokens: false)
-        pendingDecodeTokens.removeAll()
-        for chunk in parser.push(trailing) {
-          if let r = chunk.reasoning {
-            fullReasoning += r
-            _ = try onEvent(GenerationEvent(reasoningDelta: r))
-          }
-          if let c = chunk.content {
-            _ = try emitContentChunk(c)
-          }
-        }
-      }
-      for chunk in parser.flush() {
-        if let r = chunk.reasoning {
-          fullReasoning += r
-          _ = try onEvent(GenerationEvent(reasoningDelta: r))
-        }
-        if let c = chunk.content {
-          _ = try emitContentChunk(c)
-        }
-      }
-      if parseToolCalls {
-        for tcChunk in toolParser.flush() {
-          if let c = tcChunk.content {
-            fullContent += c
-            _ = try onEvent(GenerationEvent(contentDelta: c))
-          }
-          if let call = tcChunk.toolCall {
-            let callIndex = collectedToolCalls.count
-            collectedToolCalls.append(call)
-            let delta = OpenAIToolCallDelta(
-              index: callIndex,
-              id: call.id,
-              type: call.type,
-              function: OpenAIFunctionCallDelta(
-                name: call.function.name,
-                arguments: call.function.arguments
-              )
-            )
-            _ = try onEvent(GenerationEvent(toolCallDelta: delta))
-          }
-        }
-      }
+    if let flushError {
+      throw flushError
     }
 
     if !cancelled && !collectedToolCalls.isEmpty && finishReason == "stop" {

@@ -306,6 +306,19 @@ Phase 14 完了後の徹底コード監査・公式 GGUF `chat_template`/特殊�
 
 ---
 
+## Phase 16: 実用チャット体感 TTFT・MTP 適応制御 & 2× GPU Prefill 逆転高速化（進行中）
+
+Phase 15 完了後のライブ Studio 動作計測および `AMATSUBAME_GPU_TIMING=1` 詳細プロファイルで特定した **「実チャット体感速度の大きな伸び代（TTFT 内スナップショット転送・思考パート MTP 減速）」** と **「2× GPU 中〜長文 Prefill で `llama.cpp` Vulkan に残る差の主因（単一チャンク 2-GPU 直列遊休・`HyperConnection` 周辺カーネル・細長 `Q8_0` CoopMat 閾値）」** を 4 本の PR で解消するフェーズです。
+
+| 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
+| **16-1** | 完了（PR #143） | **GPU 常駐遅延チェックポイント化による実用チャット TTFT 短縮 & 投機 Prefill 非同期ステージ転送化** | TTFT 区間内および長文 Decode 中の `captureHostSnapshot()` 同期 PCIe 転送（`65.9 MiB`×1〜2 回＋2〜4 フェンス待機）を VRAM 内 GPU-to-GPU コピー（再利用プール付き `captureDeferredCheckpoint`＋MTP 棄却対応 `pruneDeferredCheckpoints`）へ置換し、全 SSE トークン送出完了後の `commit()` でリーフ状態と単一 `downloadBatch` 統合回収。併せて投機 Prefill 中間チャンクの `AsyncStageHandoffBackend` 解放と Vision マルチターン MTP ライブ KV 引き継ぎを実装。2× RTX 5060 Ti `serve` で **MTP `d=2` Text Turn 1 TTFT `672 → 204 ms`（3.29×）・Text Turn 2 `204 → 94 ms`（2.17×）・`768px` Vision Turn 2 `390 → 78 ms`（5.00×!!）、通常モード Text Turn 2 `109 → 78 ms`・Vision Turn 2 `125 → 63 ms`（1.98×）・再試行 `16 ms`** を達成 | `79-deferred-device-checkpoints-ttft.md` | **Neon** |
+| **16-2** | 未着手 | **MTP 投機的デコードの動的ドラフト長制御（Adaptive Draft `K`）** | ドラフト各ステップの Top-1 確信度（早期打ち切り）と直近移動平均受諾率（EMA）から有効ドラフト長 `K ∈ {0..maxK}` を動的制御し、高エントロピーな `<think>` 思考文での非投機割れを防ぎつつコード・定型出力での `100–130 tok/s` ピークを両立 | `80-adaptive-mtp-draft-length.md` | **Neon** |
+| **16-3** | 未着手 | **マルチ GPU 中〜短文 Prefill の動的マイクロチャンク・パイプライン並列化** | `seqLen = 128..512`（`pp256` 等）で単一 `256` チャンクにより 2 枚の GPU が直列遊休（GPU 0 `98 ms` → GPU 1 `74 ms`）するボトルネックに対し、マルチ GPU 構成かつ対象長でマイクロチャンク分割パイプラインを動的適用し 2-GPU 同時稼働率を引き上げる（単 GPU の `256` チャンク効率は維持） | `81-multi-gpu-microchunk-prefill-pipeline.md` | **Neon** |
+| **16-4** | 未着手 | **Prefill 非 MoE カーネル融合（`HyperConnection` CoopMat Epilogue 分割融合・Shared Expert Sigmoid 最適化）& 細長 `Q8_0` CoopMat 解放・総合実機検証** | `HyperConnection` `[260×8192]` 直後の `split_columns_vec4`（`pp256` で `17.9 ms` / 80 発火）を `linear_q8_0_coopmat` / `coopmat32` の 2 出力＋`firstSiluScale` epilogue へ直接融合し、高 `K` 細長 `Q8_0`（`rows = 32..64`）の CoopMat 閾値緩和および Shared Expert `sigmoidScaleRows` 高速化を実装。クリーン実測（[docs/performance.md](performance.md)）と Studio 実機検証を完了 | `82-coopmat-epilogue-fusion-and-narrow-q8.md` | **Neon** |
+
+---
+
 ## Phase X: 次期・将来開発プラン（バックログ）
 
 完了済み Phase 0〜12 と明確に分離し、中長期の拡張候補を領域別に管理するバックログです。
