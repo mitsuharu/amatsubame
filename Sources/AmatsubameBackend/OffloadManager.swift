@@ -38,6 +38,10 @@ public final class OffloadManager: @unchecked Sendable {
   private let alignedSlabStride: Int
   private let slabsPerArena: Int
 
+  // 同一アリーナバッファ内の連続スラブ間隔（256B アライン）。
+  // スラブヒット群をアリーナごとの ExpertMatrix として間接バッチ実行する際に使用する。
+  public var slabStrideBytes: Int { alignedSlabStride }
+
   public init(policy: OffloadPolicy, backend: any ComputeBackend) throws {
     self.policy = policy
     self.backend = backend

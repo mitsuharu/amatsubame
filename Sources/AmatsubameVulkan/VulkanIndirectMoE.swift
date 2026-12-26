@@ -61,13 +61,14 @@ import AmatsubameCore
       // - Q8_0 は linear_q8_0_vec4 が subgroupShuffle 3 ロード＋4 行重み共有を quantize_q8_1 ゼロで
       //   実行できるため、MTP 検証バッチ（rows = 2..4）では dp4a（毎回 quantize_q8_1 + フルバリア）を
       //   使わず rows >= 8 に限定する。
-      // - K-Quant（Q4_K/Q5_K/Q6_K/IQ4_XS）の非間接重み（MTP ドラフト層など）は通常スカラー展開が重いため、
-      //   大出力行列（out >= 2048）では rows >= 1 から dp4a を有効化する。
+      // - K-Quant（Q4_K/Q5_K/Q6_K/IQ4_XS）の非間接重み（MTP ドラフト層 [8192×256]/[2048×4096]、
+      //   単 GPU スラブヒット Expert [512×2048]/[2048×512]、標準 K-Quant チェックポイント等）は
+      //   スカラー展開コストが高いため、outFeatures >= 512 では rows = 1..3 でも dp4a を有効化する。
       if !isIndirect {
         if kernel == .baselineQ80 {
           guard rows >= 8 else { return nil }
-        } else {
-          guard rows >= 4 else { return nil }
+        } else if rows < 4 {
+          guard outFeatures >= 512 else { return nil }
         }
       }
       let minOut = isIndirect ? 512 : 64
@@ -794,6 +795,10 @@ import AmatsubameCore
       device.cooperativeMatrixF16F32Tile16Enabled && device.supportsWave32
     }
 
+    public var supportsOffloadedMoEDecodeBatch: Bool {
+      device.integerDotProduct4x8Enabled && device.supportsWave32
+    }
+
     public func uploadContiguousSegments(
       _ segments: [UnsafeRawBufferPointer],
       to buffer: DeviceBuffer,
@@ -811,7 +816,7 @@ import AmatsubameCore
       accum: TensorView
     ) throws -> Bool {
       let localExperts = assignmentsByLocalExpert.count
-      guard localExperts > 0, localExperts <= 256,
+      guard localExperts > 0, localExperts <= 4096,
         gate.count == localExperts, up.count == localExperts, down.count == localExperts,
         input.dtype == .float32, accum.dtype == .float32,
         input.shape.rank == 2, accum.shape.rank == 2
@@ -1340,6 +1345,306 @@ import AmatsubameCore
         // Wave 5（バリア 4: accumView へ Top-K 重み付き加算）
         try moeReduceWeightedDevice(
           accum: accumView, expertOutputs: out, topkPacked: packed, topK: topK)
+        return accumView
+      } catch {
+        release(accumView.buffer)
+        throw error
+      }
+    }
+
+    public func forwardOffloadedMoEDecode(
+      hiddenStates: TensorView,
+      sharedGateProj: MatrixWeightView,
+      sharedUpProj: MatrixWeightView,
+      sharedDownProj: MatrixWeightView,
+      sharedExpertGate: MatrixWeightView,
+      arenaGroups: [OffloadedArenaMoEGroup]
+    ) throws -> TensorView? {
+      guard hiddenStates.dtype == .float32,
+        hiddenStates.shape.rank == 2,
+        hiddenStates.shape.dimensions[0] == 1,
+        device.supportsWave32
+      else {
+        return nil
+      }
+      let hiddenSize = hiddenStates.shape.dimensions[1]
+      let sharedInter = sharedGateProj.outFeatures
+
+      struct ValidatedGroup {
+        let group: OffloadedArenaMoEGroup
+        let guFmt: String
+        let downFmt: String
+        let count: Int
+        let interSize: Int
+      }
+
+      var validated: [ValidatedGroup] = []
+      validated.reserveCapacity(arenaGroups.count)
+      for group in arenaGroups {
+        let m = group.localExpertIndices.count
+        let gw = group.gate.first
+        let uw = group.up.first
+        let dw = group.down.first
+        guard (1...16).contains(m),
+          group.weights.count == m,
+          gw.inFeatures == hiddenSize,
+          uw.inFeatures == hiddenSize,
+          gw.quantFormat == uw.quantFormat,
+          gw.outFeatures == uw.outFeatures,
+          gw.outFeatures.isMultiple(of: 32),
+          dw.inFeatures == gw.outFeatures,
+          dw.outFeatures == hiddenSize,
+          group.localExpertIndices.allSatisfy({ $0 >= 0 && $0 < group.gate.count }),
+          let guFmt = moeDecodeQ81FormatPrefix(
+            for: gw.quantFormat, inFeatures: gw.inFeatures,
+            byteOffset: gw.byteOffset, expertStride: group.gate.stride),
+          moeDecodeQ81FormatPrefix(
+            for: uw.quantFormat, inFeatures: uw.inFeatures,
+            byteOffset: uw.byteOffset, expertStride: group.up.stride) != nil,
+          let downFmt = moeDecodeQ81FormatPrefix(
+            for: dw.quantFormat, inFeatures: dw.inFeatures,
+            byteOffset: dw.byteOffset, expertStride: group.down.stride)
+        else {
+          return nil
+        }
+        validated.append(
+          ValidatedGroup(
+            group: group,
+            guFmt: guFmt,
+            downFmt: downFmt,
+            count: m,
+            interSize: gw.outFeatures
+          )
+        )
+      }
+
+      // Wave 1: 融合 Shared Gate+Up+SiLU + sharedExpertGate + 単一 quantize_q8_1(hiddenStates)
+      let sGateRaw = try allocateTensor(shape: try TensorShape([1, 1]))
+      defer { release(sGateRaw.buffer) }
+      let sAct = try allocateTensor(shape: try TensorShape([1, sharedInter]))
+      defer { release(sAct.buffer) }
+
+      let useFusedSharedGateUp =
+        sharedGateProj.quantFormat == .ggmlQ80
+        && sharedUpProj.quantFormat == .ggmlQ80
+        && sharedGateProj.inFeatures == hiddenSize
+        && sharedUpProj.inFeatures == hiddenSize
+        && sharedUpProj.outFeatures == sharedInter
+        && hiddenSize.isMultiple(of: 64)
+        && hiddenStates.byteOffset.isMultiple(of: 16)
+        && sharedGateProj.byteOffset.isMultiple(of: 4)
+        && sharedUpProj.byteOffset.isMultiple(of: 4)
+        && sAct.byteOffset.isMultiple(of: 4)
+
+      var sGateFallback: TensorView? = nil
+      var sUpFallback: TensorView? = nil
+      defer {
+        if let g = sGateFallback { release(g.buffer) }
+        if let u = sUpFallback { release(u.buffer) }
+      }
+
+      if useFusedSharedGateUp {
+        struct SharedGateUpPC {
+          let outFeatures, inFeatures, xOffset, gateByteOffset, upByteOffset, yOffset: UInt32
+        }
+        let sguPipe = try pipelines.pipeline(
+          named: "linear_q8_0_gate_up_silu_vec4",
+          bindingCount: 4,
+          pushConstantSize: MemoryLayout<SharedGateUpPC>.size
+        )
+        let (xVk, sgVk, suVk, sActVk) = try device.lookupBuffers(
+          hiddenStates.buffer, sharedGateProj.buffer, sharedUpProj.buffer, sAct.buffer
+        )
+        try sguPipe.dispatch4(
+          xVk, sgVk, suVk, sActVk,
+          pushConstants: SharedGateUpPC(
+            outFeatures: UInt32(sharedInter),
+            inFeatures: UInt32(hiddenSize),
+            xOffset: UInt32(hiddenStates.byteOffset / 4),
+            gateByteOffset: UInt32(sharedGateProj.byteOffset),
+            upByteOffset: UInt32(sharedUpProj.byteOffset),
+            yOffset: UInt32(sAct.byteOffset / 4)
+          ),
+          groupCountX: UInt32((sharedInter + 1) / 2),
+          writeBindingMask: (1 << 3),
+          timingLabel: device.isGPUTimingEnabled
+            ? "linear_q8_0_gate_up_silu_vec4[\(sharedInter)x\(hiddenSize)]" : nil
+        )
+      } else {
+        let sGate = try allocateTensor(shape: try TensorShape([1, sharedInter]))
+        sGateFallback = sGate
+        let sUp = try allocateTensor(shape: try TensorShape([1, sharedInter]))
+        sUpFallback = sUp
+        try linear(input: hiddenStates, weight: sharedGateProj, output: sGate)
+        try linear(input: hiddenStates, weight: sharedUpProj, output: sUp)
+      }
+      try linear(input: hiddenStates, weight: sharedExpertGate, output: sGateRaw)
+
+      var qHiddenOpt: DeviceBuffer? = nil
+      var packedBufs: [DeviceBuffer] = []
+      var qActBufs: [DeviceBuffer] = []
+      defer {
+        if let qh = qHiddenOpt { device.releaseBuffer(qh) }
+        for b in packedBufs { device.releaseBuffer(b) }
+        for b in qActBufs { device.releaseBuffer(b) }
+      }
+
+      if !validated.isEmpty {
+        qHiddenOpt = try quantizeInputQ81(input: hiddenStates, rows: 1, inDim: hiddenSize)
+        packedBufs.reserveCapacity(validated.count)
+        qActBufs.reserveCapacity(validated.count)
+        for v in validated {
+          var words = [UInt32](repeating: 0, count: v.count * 2)
+          for j in 0..<v.count {
+            words[j] = UInt32(v.group.localExpertIndices[j])
+            words[v.count + j] = v.group.weights[j].bitPattern
+          }
+          let pBuf = try device.allocateBuffer(bytes: words.count * 4, usage: .storage)
+          packedBufs.append(pBuf)
+          try words.withUnsafeBytes { try device.upload($0, to: pBuf, offset: 0) }
+          let qaBuf = try device.allocateBuffer(
+            bytes: v.count * (v.interSize / 32) * 40,
+            usage: .storage
+          )
+          qActBufs.append(qaBuf)
+        }
+      }
+
+      // Wave 2: sharedDownProj と全アリーナの Routed Gate+Up 直接 Q8_1 出力を並列実行
+      let sOut = try allocateTensor(shape: hiddenStates.shape)
+      defer { release(sOut.buffer) }
+      if !useFusedSharedGateUp, let sGate = sGateFallback, let sUp = sUpFallback {
+        try siluMul(gate: sGate, up: sUp, output: sAct)
+      }
+      try linear(input: sAct, weight: sharedDownProj, output: sOut)
+
+      if let qHidden = qHiddenOpt {
+        struct GateUpQ81PC {
+          let outFeatures, inFeatures: UInt32
+          let gateByteOffset, gateExpertStride: UInt32
+          let upByteOffset, upExpertStride: UInt32
+        }
+        for (idx, v) in validated.enumerated() {
+          let gw = v.group.gate.first
+          let uw = v.group.up.first
+          let guPipe = try pipelines.pipeline(
+            named: "linear_\(v.guFmt)_moe_gate_up_q81_dp4a",
+            bindingCount: 5,
+            pushConstantSize: MemoryLayout<GateUpQ81PC>.size
+          )
+          let (qhVk, gwVk, qaVk, pkVk, uwVk) = try device.lookupBuffers(
+            qHidden, gw.buffer, qActBufs[idx], packedBufs[idx], uw.buffer
+          )
+          try guPipe.dispatch5(
+            qhVk, gwVk, qaVk, pkVk, uwVk,
+            pushConstants: GateUpQ81PC(
+              outFeatures: UInt32(v.interSize),
+              inFeatures: UInt32(hiddenSize),
+              gateByteOffset: UInt32(gw.byteOffset),
+              gateExpertStride: UInt32(v.group.gate.stride),
+              upByteOffset: UInt32(uw.byteOffset),
+              upExpertStride: UInt32(v.group.up.stride)
+            ),
+            groupCountX: UInt32(v.interSize / 32),
+            groupCountY: 1,
+            groupCountZ: UInt32(v.count),
+            writeBindingMask: (1 << 2)
+          )
+        }
+      }
+
+      // Wave 3: 先頭アリーナグループで Shared Sigmoid Scale + Routed Down + Reduce を 1 ディスパッチ統合
+      let accumView = try allocateTensor(shape: hiddenStates.shape)
+      do {
+        guard !validated.isEmpty,
+          sOut.byteOffset.isMultiple(of: 4),
+          sGateRaw.byteOffset.isMultiple(of: 4),
+          accumView.byteOffset.isMultiple(of: 4)
+        else {
+          try sigmoidScaleRows(src: sOut, rowLogits: sGateRaw, dst: accumView)
+          return accumView
+        }
+
+        let v0 = validated[0]
+        let dw0 = v0.group.down.first
+        struct DownReducePC {
+          let outFeatures, inFeatures, topK: UInt32
+          let wByteOffset, expertStride, inputStride: UInt32
+          let sharedOutOffset, sharedGateOffset, yOffset: UInt32
+        }
+        let downQRowWords0 = (dw0.inFeatures / 32) * 10
+        let downPipe0 = try pipelines.pipeline(
+          named: "linear_\(v0.downFmt)_moe_down_reduce_dp4a",
+          bindingCount: 6,
+          pushConstantSize: MemoryLayout<DownReducePC>.size
+        )
+        let (qaVk0, dwVk0, pkVk0, sOutVk, sGateVk, yVk) = try device.lookupBuffers(
+          qActBufs[0], dw0.buffer, packedBufs[0], sOut.buffer, sGateRaw.buffer, accumView.buffer
+        )
+        try downPipe0.dispatch6(
+          qaVk0, dwVk0, pkVk0, sOutVk, sGateVk, yVk,
+          pushConstants: DownReducePC(
+            outFeatures: UInt32(dw0.outFeatures),
+            inFeatures: UInt32(dw0.inFeatures),
+            topK: UInt32(v0.count),
+            wByteOffset: UInt32(dw0.byteOffset),
+            expertStride: UInt32(v0.group.down.stride),
+            inputStride: UInt32(downQRowWords0),
+            sharedOutOffset: UInt32(sOut.byteOffset / 4),
+            sharedGateOffset: UInt32(sGateRaw.byteOffset / 4),
+            yOffset: UInt32(accumView.byteOffset / 4)
+          ),
+          groupCountX: UInt32((dw0.outFeatures + 1) / 2),
+          writeBindingMask: (1 << 5)
+        )
+
+        // スラブヒットが複数 256 MiB アリーナに跨った場合の追加グループは dp4a_id + moe_reduce_weighted_id でインプレース加算
+        if validated.count > 1 {
+          struct DownIDPC {
+            let rows, outFeatures, inFeatures, x, weight, y, width, stride, inputStride: UInt32
+          }
+          for idx in 1..<validated.count {
+            let v = validated[idx]
+            let dw = v.group.down.first
+            let extraOut = try allocateTensor(shape: try TensorShape([v.count, hiddenSize]))
+            defer { release(extraOut.buffer) }
+            let downGroups = (dw.outFeatures + 3) / 4
+            let downWidth = min(downGroups, 32768)
+            let downQRowWords = (dw.inFeatures / 32) * 10
+            let downPipe = try pipelines.pipeline(
+              named: "linear_\(v.downFmt)_dp4a_id",
+              bindingCount: 4,
+              pushConstantSize: MemoryLayout<DownIDPC>.size
+            )
+            let (qaVk, dwVk, outVk, pkVk) = try device.lookupBuffers(
+              qActBufs[idx], dw.buffer, extraOut.buffer, packedBufs[idx]
+            )
+            try downPipe.dispatch4(
+              qaVk, dwVk, outVk, pkVk,
+              pushConstants: DownIDPC(
+                rows: 1,
+                outFeatures: UInt32(dw.outFeatures),
+                inFeatures: UInt32(dw.inFeatures),
+                x: 0,
+                weight: UInt32(dw.byteOffset),
+                y: UInt32(extraOut.byteOffset / 4),
+                width: UInt32(downWidth),
+                stride: UInt32(v.group.down.stride),
+                inputStride: UInt32(downQRowWords)
+              ),
+              groupCountX: UInt32(downWidth),
+              groupCountY: UInt32((downGroups + downWidth - 1) / downWidth),
+              groupCountZ: UInt32(v.count),
+              writeBindingMask: (1 << 2)
+            )
+            try moeReduceWeightedDevice(
+              accum: accumView,
+              expertOutputs: extraOut,
+              topkPacked: packedBufs[idx],
+              topK: v.count
+            )
+          }
+        }
         return accumView
       } catch {
         release(accumView.buffer)
