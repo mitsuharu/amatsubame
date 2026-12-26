@@ -1,19 +1,43 @@
 import AmatsubameBackend
+
 import AmatsubameCore
-import Foundation
 
 // GPU バックエンド上で GatedDeltaNet の Conv1D 履歴と再帰状態 S（約 2 MB/層）を
 // VRAM 常駐させ、トークン毎の 120 MB PCIe 往復をゼロにする内部ホルダ。
+import Foundation
+
+// GPU バックエンド上で full_attention 層の KV キャッシュと Indexer Key を VRAM 常駐させ、
+// 密アテンション範囲（totalKVLen <= indexerBudget）のトークン毎 PCIe 往復をゼロにするホルダ。
+
+// 投機的デコードの検証バッチ内で各トークン位置の直後に記録する再帰状態スナップショット。
+// KV キャッシュは切り詰め（truncate）で巻き戻せるが、GatedDeltaNet SSM と PLE は不可逆なため
+// トークン単位のスナップショットから正確に復元する。
+
+// 1 つの full_attention 層の KV キャッシュと Lightning Indexer Key の生バイトスナップショット。
+// Radix Tree の異セッション復元およびディスク永続化で共通利用する。
+
+// 全 10 Full Attention 層の KV/Indexer + 全 30 GatedDeltaNet SSM + Layer 1 PLE を
+// 完全に自己完結で保持するスナップショット。
+// 異なるセッション・ブランチ間での切替やサーバー再起動後のディスク復元をビット一致で実現する。
+
+// GPU バックエンド上で Layer 1 PLE の dilated conv1d 履歴を VRAM 常駐させ、
+// 毎トークンのホスト往復・フェンス同期をゼロにするホルダ。
+
+// Qwen4 全体の推論状態キャッシュ（full_attention の KV、linear_attention の SSM、Layer 1 PLE）。
 public final class DeltaNetDeviceStateBox: @unchecked Sendable {
   public struct LayerDeviceState {
     public let convHistory: TensorView
     public let recurrentState: TensorView
   }
 
+  private static let maxPooledDeferredPerLayer = 3
+
   private let backend: any ComputeBackend
   private let lock = NSLock()
   private var states: [Int: LayerDeviceState] = [:]
   private var snapshots: [Int: [LayerDeviceState]] = [:]
+  private var deferredPool: [Int: [LayerDeviceState]] = [:]
+  private var activeDeferred: [Int: [Int: LayerDeviceState]] = [:]
 
   public init(backend: any ComputeBackend) {
     self.backend = backend
@@ -270,10 +294,258 @@ public final class DeltaNetDeviceStateBox: @unchecked Sendable {
     return true
   }
 
+  private func recycleDeferredMap(_ map: [Int: LayerDeviceState]) {
+    guard !map.isEmpty else { return }
+    var toRelease: [LayerDeviceState] = []
+    lock.lock()
+    for (layerIdx, entry) in map {
+      var pool = deferredPool[layerIdx] ?? []
+      if states[layerIdx] != nil && pool.count < Self.maxPooledDeferredPerLayer {
+        pool.append(entry)
+        deferredPool[layerIdx] = pool
+      } else {
+        toRelease.append(entry)
+      }
+    }
+    lock.unlock()
+    for entry in toRelease {
+      backend.release(entry.convHistory.buffer)
+      backend.release(entry.recurrentState.buffer)
+    }
+  }
+
+  // TTFT 区間や Decode ストリーミング中に PCIe 転送・フェンス待機を発生させず、
+  // 再利用プール上の VRAM バッファへ GPU->GPU コピーのみで境界状態を退避する。
+  public func captureDeferredCheckpoint(slotId: Int) throws {
+    lock.lock()
+    let entries = Array(states).sorted { $0.key < $1.key }
+    lock.unlock()
+    guard !entries.isEmpty else { return }
+
+    var capturedForSlot: [Int: LayerDeviceState] = [:]
+    capturedForSlot.reserveCapacity(entries.count)
+    do {
+      for (layerIdx, current) in entries {
+        let target: LayerDeviceState
+        lock.lock()
+        if var pool = deferredPool[layerIdx], !pool.isEmpty {
+          let reused = pool.removeLast()
+          deferredPool[layerIdx] = pool
+          lock.unlock()
+          if reused.convHistory.shape == current.convHistory.shape
+            && reused.recurrentState.shape == current.recurrentState.shape
+          {
+            target = reused
+          } else {
+            backend.release(reused.convHistory.buffer)
+            backend.release(reused.recurrentState.buffer)
+            let histBuf = try backend.allocateTensor(
+              shape: current.convHistory.shape, usage: .state)
+            do {
+              let stateBuf = try backend.allocateTensor(
+                shape: current.recurrentState.shape, usage: .state)
+              target = LayerDeviceState(convHistory: histBuf, recurrentState: stateBuf)
+            } catch {
+              backend.release(histBuf.buffer)
+              throw error
+            }
+          }
+        } else {
+          lock.unlock()
+          let histBuf = try backend.allocateTensor(shape: current.convHistory.shape, usage: .state)
+          do {
+            let stateBuf = try backend.allocateTensor(
+              shape: current.recurrentState.shape, usage: .state)
+            target = LayerDeviceState(convHistory: histBuf, recurrentState: stateBuf)
+          } catch {
+            backend.release(histBuf.buffer)
+            throw error
+          }
+        }
+        capturedForSlot[layerIdx] = target
+        try backend.copyTensorSlice(
+          srcK: current.convHistory,
+          srcV: nil,
+          dstK: target.convHistory.buffer,
+          dstV: nil,
+          dstElementOffset: 0
+        )
+        try backend.copyTensorSlice(
+          srcK: current.recurrentState,
+          srcV: nil,
+          dstK: target.recurrentState.buffer,
+          dstV: nil,
+          dstElementOffset: 0
+        )
+      }
+    } catch {
+      recycleDeferredMap(capturedForSlot)
+      throw error
+    }
+
+    lock.lock()
+    let replaced = activeDeferred.updateValue(capturedForSlot, forKey: slotId)
+    lock.unlock()
+    if let replaced {
+      recycleDeferredMap(replaced)
+    }
+  }
+
+  // 現在状態と遅延退避スロットを単一 downloadBatch で一括回収し、使用済みスロットをプールへ返却する。
+  public func downloadCurrentAndDeferred(
+    includeCurrent: Bool,
+    currentHost: inout [Int: GatedDeltaNetState],
+    deferredSlotIds: [Int],
+    deferredHosts: inout [Int: [Int: GatedDeltaNetState]]
+  ) throws {
+    lock.lock()
+    let currentEntries = includeCurrent ? states : [:]
+    var takenDeferred: [Int: [Int: LayerDeviceState]] = [:]
+    for sid in deferredSlotIds {
+      if let map = activeDeferred.removeValue(forKey: sid) {
+        takenDeferred[sid] = map
+      }
+    }
+    lock.unlock()
+    defer {
+      for map in takenDeferred.values {
+        recycleDeferredMap(map)
+      }
+    }
+
+    struct TargetSlot {
+      let deferredSlotId: Int?
+      let layerIndex: Int
+      let isConvHistory: Bool
+      let elementCount: Int
+    }
+
+    var segments: [BufferDownloadSegment] = []
+    var slots: [TargetSlot] = []
+    let estimatedPairs =
+      currentEntries.count * 2 + takenDeferred.values.reduce(0) { $0 + $1.count * 2 }
+    guard estimatedPairs > 0 else { return }
+    segments.reserveCapacity(estimatedPairs)
+    slots.reserveCapacity(estimatedPairs)
+
+    if includeCurrent {
+      for layerIdx in currentEntries.keys.sorted() {
+        guard let dev = currentEntries[layerIdx], let host = currentHost[layerIdx] else { continue }
+        if host.convHistoryLength > 0 {
+          let count = dev.convHistory.shape.elementCount
+          segments.append(
+            BufferDownloadSegment(
+              buffer: dev.convHistory.buffer,
+              offset: dev.convHistory.byteOffset,
+              byteCount: count * MemoryLayout<Float>.size
+            )
+          )
+          slots.append(
+            TargetSlot(
+              deferredSlotId: nil, layerIndex: layerIdx, isConvHistory: true, elementCount: count))
+        }
+        let recCount = dev.recurrentState.shape.elementCount
+        segments.append(
+          BufferDownloadSegment(
+            buffer: dev.recurrentState.buffer,
+            offset: dev.recurrentState.byteOffset,
+            byteCount: recCount * MemoryLayout<Float>.size
+          )
+        )
+        slots.append(
+          TargetSlot(
+            deferredSlotId: nil, layerIndex: layerIdx, isConvHistory: false, elementCount: recCount)
+        )
+      }
+    }
+
+    for sid in deferredSlotIds {
+      guard let map = takenDeferred[sid] else { continue }
+      for layerIdx in map.keys.sorted() {
+        guard let dev = map[layerIdx],
+          let host = deferredHosts[sid]?[layerIdx] ?? currentHost[layerIdx]
+        else { continue }
+        if host.convHistoryLength > 0 {
+          let count = dev.convHistory.shape.elementCount
+          segments.append(
+            BufferDownloadSegment(
+              buffer: dev.convHistory.buffer,
+              offset: dev.convHistory.byteOffset,
+              byteCount: count * MemoryLayout<Float>.size
+            )
+          )
+          slots.append(
+            TargetSlot(
+              deferredSlotId: sid, layerIndex: layerIdx, isConvHistory: true, elementCount: count))
+        }
+        let recCount = dev.recurrentState.shape.elementCount
+        segments.append(
+          BufferDownloadSegment(
+            buffer: dev.recurrentState.buffer,
+            offset: dev.recurrentState.byteOffset,
+            byteCount: recCount * MemoryLayout<Float>.size
+          )
+        )
+        slots.append(
+          TargetSlot(
+            deferredSlotId: sid, layerIndex: layerIdx, isConvHistory: false, elementCount: recCount)
+        )
+      }
+    }
+
+    guard !segments.isEmpty else { return }
+    let blobs = try backend.downloadBatch(segments)
+    for (slot, blob) in zip(slots, blobs) {
+      var floats = [Float](repeating: 0, count: slot.elementCount)
+      floats.withUnsafeMutableBytes { dst in
+        blob.withUnsafeBytes { src in
+          if src.count == dst.count {
+            dst.copyMemory(from: src)
+          }
+        }
+      }
+      if let sid = slot.deferredSlotId {
+        if slot.isConvHistory {
+          deferredHosts[sid]?[slot.layerIndex]?.convHistory = floats
+        } else {
+          deferredHosts[sid]?[slot.layerIndex]?.recurrentState = floats
+        }
+      } else {
+        if slot.isConvHistory {
+          currentHost[slot.layerIndex]?.convHistory = floats
+        } else {
+          currentHost[slot.layerIndex]?.recurrentState = floats
+        }
+      }
+    }
+  }
+
+  public func discardDeferredCheckpoints(slotIds: [Int]? = nil) {
+    lock.lock()
+    let taken: [[Int: LayerDeviceState]]
+    if let slotIds {
+      taken = slotIds.compactMap { activeDeferred.removeValue(forKey: $0) }
+    } else {
+      taken = Array(activeDeferred.values)
+      activeDeferred.removeAll(keepingCapacity: true)
+    }
+    lock.unlock()
+    for map in taken {
+      recycleDeferredMap(map)
+    }
+  }
+
   public func invalidateLayer(_ layerIndex: Int) {
     lock.lock()
     let removed = states.removeValue(forKey: layerIndex)
     let removedSnaps = snapshots.removeValue(forKey: layerIndex)
+    let removedPool = deferredPool.removeValue(forKey: layerIndex) ?? []
+    var removedActive: [LayerDeviceState] = []
+    for sid in Array(activeDeferred.keys) {
+      if let entry = activeDeferred[sid]?.removeValue(forKey: layerIndex) {
+        removedActive.append(entry)
+      }
+    }
     lock.unlock()
     if let removed {
       backend.release(removed.convHistory.buffer)
@@ -285,28 +557,29 @@ public final class DeltaNetDeviceStateBox: @unchecked Sendable {
         backend.release(snap.recurrentState.buffer)
       }
     }
+    for entry in removedPool + removedActive {
+      backend.release(entry.convHistory.buffer)
+      backend.release(entry.recurrentState.buffer)
+    }
   }
 
   public func clear() {
     lock.lock()
     let all = Array(states.values)
     let allSnaps = snapshots.values.flatMap { $0 }
+    let allPooled = deferredPool.values.flatMap { $0 }
+    let allActive = activeDeferred.values.flatMap { $0.values }
     states.removeAll()
     snapshots.removeAll()
+    deferredPool.removeAll()
+    activeDeferred.removeAll()
     lock.unlock()
-    for entry in all {
+    for entry in all + allSnaps + allPooled + allActive {
       backend.release(entry.convHistory.buffer)
       backend.release(entry.recurrentState.buffer)
     }
-    for snap in allSnaps {
-      backend.release(snap.convHistory.buffer)
-      backend.release(snap.recurrentState.buffer)
-    }
   }
 }
-
-// GPU バックエンド上で full_attention 層の KV キャッシュと Indexer Key を VRAM 常駐させ、
-// 密アテンション範囲（totalKVLen <= indexerBudget）のトークン毎 PCIe 往復をゼロにするホルダ。
 public final class AttentionDeviceKVBox: @unchecked Sendable {
   private struct LayerDeviceKV {
     var kBuffer: DeviceBuffer
@@ -1000,10 +1273,6 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
     }
   }
 }
-
-// 投機的デコードの検証バッチ内で各トークン位置の直後に記録する再帰状態スナップショット。
-// KV キャッシュは切り詰め（truncate）で巻き戻せるが、GatedDeltaNet SSM と PLE は不可逆なため
-// トークン単位のスナップショットから正確に復元する。
 public struct Qwen4StepStateSnapshot: Sendable {
   public var deltaNetStates: [Int: GatedDeltaNetState]
   public var pleStates: [Int: PLEState]
@@ -1027,9 +1296,6 @@ public struct Qwen4StepStateSnapshot: Sendable {
     return gdnBytes + pleBytes
   }
 }
-
-// 1 つの full_attention 層の KV キャッシュと Lightning Indexer Key の生バイトスナップショット。
-// Radix Tree の異セッション復元およびディスク永続化で共通利用する。
 public struct LayerKVSnapshot: Sendable, Equatable {
   public let seqLen: Int
   public let numKVHeads: Int
@@ -1099,10 +1365,6 @@ public struct LayerKVSnapshot: Sendable, Equatable {
     )
   }
 }
-
-// 全 10 Full Attention 層の KV/Indexer + 全 30 GatedDeltaNet SSM + Layer 1 PLE を
-// 完全に自己完結で保持するスナップショット。
-// 異なるセッション・ブランチ間での切替やサーバー再起動後のディスク復元をビット一致で実現する。
 public struct Qwen4FullPrefixSnapshot: Sendable {
   public let tokenCount: Int
   public let kvPrecision: KVStoragePrecision
@@ -1145,14 +1407,15 @@ public struct Qwen4FullPrefixSnapshot: Sendable {
     )
   }
 }
-
-// GPU バックエンド上で Layer 1 PLE の dilated conv1d 履歴を VRAM 常駐させ、
-// 毎トークンのホスト往復・フェンス同期をゼロにするホルダ。
 public final class PLEDeviceStateBox: @unchecked Sendable {
+  private static let maxPooledDeferredPerLayer = 3
+
   private let backend: any ComputeBackend
   private let lock = NSLock()
   private var convHistories: [Int: TensorView] = [:]
   private var snapshots: [Int: [TensorView]] = [:]
+  private var deferredPool: [Int: [TensorView]] = [:]
+  private var activeDeferred: [Int: [Int: TensorView]] = [:]
 
   public init(backend: any ComputeBackend) {
     self.backend = backend
@@ -1274,15 +1537,189 @@ public final class PLEDeviceStateBox: @unchecked Sendable {
     return true
   }
 
+  private func recycleDeferredViews(_ map: [Int: TensorView]) {
+    guard !map.isEmpty else { return }
+    var toRelease: [TensorView] = []
+    lock.lock()
+    for (layerIdx, view) in map {
+      var pool = deferredPool[layerIdx] ?? []
+      if convHistories[layerIdx] != nil && pool.count < Self.maxPooledDeferredPerLayer {
+        pool.append(view)
+        deferredPool[layerIdx] = pool
+      } else {
+        toRelease.append(view)
+      }
+    }
+    lock.unlock()
+    for view in toRelease {
+      backend.release(view.buffer)
+    }
+  }
+
+  public func captureDeferredCheckpoint(slotId: Int) throws {
+    lock.lock()
+    let entries = Array(convHistories).sorted { $0.key < $1.key }
+    lock.unlock()
+    guard !entries.isEmpty else { return }
+
+    var capturedForSlot: [Int: TensorView] = [:]
+    capturedForSlot.reserveCapacity(entries.count)
+    do {
+      for (layerIdx, current) in entries {
+        let target: TensorView
+        lock.lock()
+        if var pool = deferredPool[layerIdx], !pool.isEmpty {
+          let reused = pool.removeLast()
+          deferredPool[layerIdx] = pool
+          lock.unlock()
+          if reused.shape == current.shape {
+            target = reused
+          } else {
+            backend.release(reused.buffer)
+            target = try backend.allocateTensor(shape: current.shape, usage: .state)
+          }
+        } else {
+          lock.unlock()
+          target = try backend.allocateTensor(shape: current.shape, usage: .state)
+        }
+        capturedForSlot[layerIdx] = target
+        try backend.copyTensorSlice(
+          srcK: current,
+          srcV: nil,
+          dstK: target.buffer,
+          dstV: nil,
+          dstElementOffset: 0
+        )
+      }
+    } catch {
+      recycleDeferredViews(capturedForSlot)
+      throw error
+    }
+
+    lock.lock()
+    let replaced = activeDeferred.updateValue(capturedForSlot, forKey: slotId)
+    lock.unlock()
+    if let replaced {
+      recycleDeferredViews(replaced)
+    }
+  }
+
+  public func downloadCurrentAndDeferred(
+    includeCurrent: Bool,
+    currentHost: inout [Int: PLEState],
+    deferredSlotIds: [Int],
+    deferredHosts: inout [Int: [Int: PLEState]]
+  ) throws {
+    lock.lock()
+    let currentEntries = includeCurrent ? convHistories : [:]
+    var takenDeferred: [Int: [Int: TensorView]] = [:]
+    for sid in deferredSlotIds {
+      if let map = activeDeferred.removeValue(forKey: sid) {
+        takenDeferred[sid] = map
+      }
+    }
+    lock.unlock()
+    defer {
+      for map in takenDeferred.values {
+        recycleDeferredViews(map)
+      }
+    }
+
+    struct TargetSlot {
+      let deferredSlotId: Int?
+      let layerIndex: Int
+      let elementCount: Int
+    }
+
+    var segments: [BufferDownloadSegment] = []
+    var slots: [TargetSlot] = []
+    if includeCurrent {
+      for layerIdx in currentEntries.keys.sorted() {
+        guard let dev = currentEntries[layerIdx],
+          let host = currentHost[layerIdx],
+          host.convHistoryLength > 0
+        else { continue }
+        let count = dev.shape.elementCount
+        segments.append(
+          BufferDownloadSegment(
+            buffer: dev.buffer,
+            offset: dev.byteOffset,
+            byteCount: count * MemoryLayout<Float>.size
+          )
+        )
+        slots.append(TargetSlot(deferredSlotId: nil, layerIndex: layerIdx, elementCount: count))
+      }
+    }
+
+    for sid in deferredSlotIds {
+      guard let map = takenDeferred[sid] else { continue }
+      for layerIdx in map.keys.sorted() {
+        guard let dev = map[layerIdx],
+          let host = deferredHosts[sid]?[layerIdx] ?? currentHost[layerIdx],
+          host.convHistoryLength > 0
+        else { continue }
+        let count = dev.shape.elementCount
+        segments.append(
+          BufferDownloadSegment(
+            buffer: dev.buffer,
+            offset: dev.byteOffset,
+            byteCount: count * MemoryLayout<Float>.size
+          )
+        )
+        slots.append(TargetSlot(deferredSlotId: sid, layerIndex: layerIdx, elementCount: count))
+      }
+    }
+
+    guard !segments.isEmpty else { return }
+    let blobs = try backend.downloadBatch(segments)
+    for (slot, blob) in zip(slots, blobs) {
+      var floats = [Float](repeating: 0, count: slot.elementCount)
+      floats.withUnsafeMutableBytes { dst in
+        blob.withUnsafeBytes { src in
+          if src.count == dst.count {
+            dst.copyMemory(from: src)
+          }
+        }
+      }
+      if let sid = slot.deferredSlotId {
+        deferredHosts[sid]?[slot.layerIndex]?.convHistory = floats
+      } else {
+        currentHost[slot.layerIndex]?.convHistory = floats
+      }
+    }
+  }
+
+  public func discardDeferredCheckpoints(slotIds: [Int]? = nil) {
+    lock.lock()
+    let taken: [[Int: TensorView]]
+    if let slotIds {
+      taken = slotIds.compactMap { activeDeferred.removeValue(forKey: $0) }
+    } else {
+      taken = Array(activeDeferred.values)
+      activeDeferred.removeAll(keepingCapacity: true)
+    }
+    lock.unlock()
+    for map in taken {
+      recycleDeferredViews(map)
+    }
+  }
+
   public func invalidateLayer(_ layerIndex: Int) {
     lock.lock()
     let removed = convHistories.removeValue(forKey: layerIndex)
     let removedSnaps = snapshots.removeValue(forKey: layerIndex) ?? []
+    let removedPool = deferredPool.removeValue(forKey: layerIndex) ?? []
+    var removedActive: [TensorView] = []
+    for sid in Array(activeDeferred.keys) {
+      if let view = activeDeferred[sid]?.removeValue(forKey: layerIndex) {
+        removedActive.append(view)
+      }
+    }
     lock.unlock()
     if let removed {
       backend.release(removed.buffer)
     }
-    for snap in removedSnaps {
+    for snap in removedSnaps + removedPool + removedActive {
       backend.release(snap.buffer)
     }
   }
@@ -1291,20 +1728,37 @@ public final class PLEDeviceStateBox: @unchecked Sendable {
     lock.lock()
     let all = Array(convHistories.values)
     let allSnaps = snapshots.values.flatMap { $0 }
+    let allPooled = deferredPool.values.flatMap { $0 }
+    let allActive = activeDeferred.values.flatMap { $0.values }
     convHistories.removeAll()
     snapshots.removeAll()
+    deferredPool.removeAll()
+    activeDeferred.removeAll()
     lock.unlock()
-    for view in all {
+    for view in all + allSnaps + allPooled + allActive {
       backend.release(view.buffer)
-    }
-    for snap in allSnaps {
-      backend.release(snap.buffer)
     }
   }
 }
-
-// Qwen4 全体の推論状態キャッシュ（full_attention の KV、linear_attention の SSM、Layer 1 PLE）。
 public struct Qwen4Cache: Sendable {
+  private struct PendingDeferredCheckpoint: Sendable {
+    let order: Int
+    let slotId: Int
+    let tokenCount: Int
+    let isPinned: Bool
+    let deltaNetBase: [Int: GatedDeltaNetState]
+    let pleBase: [Int: PLEState]
+  }
+
+  private struct MaterializedDeferredCheckpoint: Sendable {
+    let order: Int
+    let tokenCount: Int
+    let snapshot: Qwen4StepStateSnapshot
+    let isPinned: Bool
+  }
+
+  private static let maxInFlightDeviceDeferredCheckpoints = 6
+
   public var kvCaches: [Int: LayerKVCache]
   public var deltaNetStates: [Int: GatedDeltaNetState]
   public var pleStates: [Int: PLEState]
@@ -1314,6 +1768,10 @@ public struct Qwen4Cache: Sendable {
   private let uniqueDeltaNetBoxes: [DeltaNetDeviceStateBox]
   private let uniqueAttentionKVBoxes: [AttentionDeviceKVBox]
   private let uniquePLEBoxes: [PLEDeviceStateBox]
+  private var pendingDeferredCheckpoints: [PendingDeferredCheckpoint] = []
+  private var materializedDeferredBuffer: [MaterializedDeferredCheckpoint] = []
+  private var nextDeferredSlotId: Int = 0
+  private var nextDeferredOrder: Int = 0
   public private(set) var processedTokens: Int
 
   public init(
@@ -1373,11 +1831,197 @@ public struct Qwen4Cache: Sendable {
     return Qwen4StepStateSnapshot(deltaNetStates: deltaNetStates, pleStates: pleStates)
   }
 
+  public var hasDeferredCheckpoints: Bool {
+    !pendingDeferredCheckpoints.isEmpty || !materializedDeferredBuffer.isEmpty
+  }
+
+  // TTFT 区間や Decode ストリーミング中に PCIe 往復とフェンス待機を行わず、
+  // GPU 上の再利用バッファへ不可逆状態（GDN / PLE convHistory）を退避する。
+  // PLE の previousTokens（直近 N-1 トークン ID）は採取時点のホスト値を保持する。
+  public mutating func captureDeferredCheckpoint(tokenCount: Int, isPinned: Bool = false) throws {
+    let order = nextDeferredOrder
+    nextDeferredOrder &+= 1
+
+    if uniqueDeltaNetBoxes.isEmpty && uniquePLEBoxes.isEmpty {
+      materializedDeferredBuffer.append(
+        MaterializedDeferredCheckpoint(
+          order: order,
+          tokenCount: tokenCount,
+          snapshot: Qwen4StepStateSnapshot(deltaNetStates: deltaNetStates, pleStates: pleStates),
+          isPinned: isPinned
+        )
+      )
+      return
+    }
+
+    if pendingDeferredCheckpoints.count >= Self.maxInFlightDeviceDeferredCheckpoints {
+      try flushPendingDeviceDeferredToHost()
+    }
+
+    let slotId = nextDeferredSlotId
+    nextDeferredSlotId &+= 1
+    for box in uniqueDeltaNetBoxes {
+      try box.captureDeferredCheckpoint(slotId: slotId)
+    }
+    for box in uniquePLEBoxes {
+      try box.captureDeferredCheckpoint(slotId: slotId)
+    }
+    pendingDeferredCheckpoints.append(
+      PendingDeferredCheckpoint(
+        order: order,
+        slotId: slotId,
+        tokenCount: tokenCount,
+        isPinned: isPinned,
+        deltaNetBase: deltaNetStates,
+        pleBase: pleStates
+      )
+    )
+  }
+
+  private mutating func flushPendingDeviceDeferredToHost(syncCurrent asCurrent: Bool = false) throws
+  {
+    if pendingDeferredCheckpoints.isEmpty {
+      if asCurrent {
+        try syncDeviceStatesToHost()
+      }
+      return
+    }
+    let pending = pendingDeferredCheckpoints
+    pendingDeferredCheckpoints.removeAll(keepingCapacity: true)
+
+    let slotIds = pending.map(\.slotId)
+    var deferredGDN: [Int: [Int: GatedDeltaNetState]] = [:]
+    var deferredPLE: [Int: [Int: PLEState]] = [:]
+    deferredGDN.reserveCapacity(pending.count)
+    deferredPLE.reserveCapacity(pending.count)
+    for item in pending {
+      deferredGDN[item.slotId] = item.deltaNetBase
+      deferredPLE[item.slotId] = item.pleBase
+    }
+
+    if !uniqueDeltaNetBoxes.isEmpty {
+      for box in uniqueDeltaNetBoxes {
+        try box.downloadCurrentAndDeferred(
+          includeCurrent: asCurrent,
+          currentHost: &deltaNetStates,
+          deferredSlotIds: slotIds,
+          deferredHosts: &deferredGDN
+        )
+      }
+    }
+    if !uniquePLEBoxes.isEmpty {
+      for box in uniquePLEBoxes {
+        try box.downloadCurrentAndDeferred(
+          includeCurrent: asCurrent,
+          currentHost: &pleStates,
+          deferredSlotIds: slotIds,
+          deferredHosts: &deferredPLE
+        )
+      }
+    } else if asCurrent {
+      for key in pleStates.keys {
+        if let box = pleDeviceStatesByLayer[key], var hostState = pleStates[key] {
+          try box.syncLayerToHost(layerIndex: key, into: &hostState)
+          pleStates[key] = hostState
+        }
+      }
+    }
+
+    for item in pending {
+      let gdn = deferredGDN[item.slotId] ?? item.deltaNetBase
+      let ple = deferredPLE[item.slotId] ?? item.pleBase
+      materializedDeferredBuffer.append(
+        MaterializedDeferredCheckpoint(
+          order: item.order,
+          tokenCount: item.tokenCount,
+          snapshot: Qwen4StepStateSnapshot(deltaNetStates: gdn, pleStates: ple),
+          isPinned: item.isPinned
+        )
+      )
+    }
+  }
+
+  public mutating func materializeDeferredCheckpoints() throws
+    -> [(tokenCount: Int, snapshot: Qwen4StepStateSnapshot, isPinned: Bool)]
+  {
+    if !pendingDeferredCheckpoints.isEmpty {
+      try flushPendingDeviceDeferredToHost(syncCurrent: false)
+    }
+    guard !materializedDeferredBuffer.isEmpty else { return [] }
+    let sorted = materializedDeferredBuffer.sorted { $0.order < $1.order }
+    materializedDeferredBuffer.removeAll(keepingCapacity: true)
+    return sorted.map { ($0.tokenCount, $0.snapshot, $0.isPinned) }
+  }
+
+  public mutating func discardDeferredCheckpoints() {
+    pendingDeferredCheckpoints.removeAll(keepingCapacity: true)
+    materializedDeferredBuffer.removeAll(keepingCapacity: true)
+    for box in uniqueDeltaNetBoxes {
+      box.discardDeferredCheckpoints()
+    }
+    for box in uniquePLEBoxes {
+      box.discardDeferredCheckpoints()
+    }
+  }
+
+  private mutating func pruneDeferredCheckpoints(after maxTokenCount: Int) {
+    materializedDeferredBuffer.removeAll { $0.tokenCount > maxTokenCount }
+    guard !pendingDeferredCheckpoints.isEmpty else { return }
+    var droppedSlots: [Int] = []
+    pendingDeferredCheckpoints.removeAll { item in
+      if item.tokenCount > maxTokenCount {
+        droppedSlots.append(item.slotId)
+        return true
+      }
+      return false
+    }
+    if !droppedSlots.isEmpty {
+      for box in uniqueDeltaNetBoxes {
+        box.discardDeferredCheckpoints(slotIds: droppedSlots)
+      }
+      for box in uniquePLEBoxes {
+        box.discardDeferredCheckpoints(slotIds: droppedSlots)
+      }
+    }
+  }
+
+  // 遅延退避された全チェックポイントと末尾フルスナップショットを単一バッチ同期で一括回収する。
+  public mutating func captureFullSnapshotAndDeferredCheckpoints(
+    kvPrecision: KVStoragePrecision
+  ) throws -> (
+    fullSnapshot: Qwen4FullPrefixSnapshot,
+    deferredCheckpoints: [(tokenCount: Int, snapshot: Qwen4StepStateSnapshot, isPinned: Bool)]
+  ) {
+    try flushPendingDeviceDeferredToHost(syncCurrent: true)
+    let deferred = try materializeDeferredCheckpoints()
+    let stepState = Qwen4StepStateSnapshot(deltaNetStates: deltaNetStates, pleStates: pleStates)
+    let kvLayers = try captureAllKVLayersSnapshot(kvPrecision: kvPrecision)
+    let full = Qwen4FullPrefixSnapshot(
+      tokenCount: processedTokens,
+      kvPrecision: kvPrecision,
+      kvLayers: kvLayers,
+      stepState: stepState
+    )
+    return (full, deferred)
+  }
+
   // 全 KV / Indexer / GatedDeltaNet / PLE 状態を自己完結フルスナップショットとして採取する。
   public mutating func captureFullSnapshot(kvPrecision: KVStoragePrecision) throws
     -> Qwen4FullPrefixSnapshot
   {
     let stepState = try captureHostSnapshot()
+    let kvLayers = try captureAllKVLayersSnapshot(kvPrecision: kvPrecision)
+    return Qwen4FullPrefixSnapshot(
+      tokenCount: processedTokens,
+      kvPrecision: kvPrecision,
+      kvLayers: kvLayers,
+      stepState: stepState
+    )
+  }
+
+  private func captureAllKVLayersSnapshot(kvPrecision: KVStoragePrecision) throws
+    -> [Int: LayerKVSnapshot]
+  {
     var kvLayers: [Int: LayerKVSnapshot] = [:]
     kvLayers.reserveCapacity(kvCaches.count)
 
@@ -1451,18 +2095,13 @@ public struct Qwen4Cache: Sendable {
         )
       }
     }
-
-    return Qwen4FullPrefixSnapshot(
-      tokenCount: processedTokens,
-      kvPrecision: kvPrecision,
-      kvLayers: kvLayers,
-      stepState: stepState
-    )
+    return kvLayers
   }
 
   // 自己完結フルスナップショットから KV・Indexer・GDN・PLE の全状態を復元する。
   // 既存 GPU バッファを再利用し、異なるセッション間切替や再起動後の復元を高速かつビット一致で行う。
   public mutating func restoreFromFullSnapshot(_ full: Qwen4FullPrefixSnapshot) throws {
+    discardDeferredCheckpoints()
     for layerIdx in kvCaches.keys.sorted() {
       guard let snap = full.kvLayers[layerIdx] else {
         attentionDeviceKVByLayer[layerIdx]?.clearLayer(layerIndex: layerIdx)
@@ -1568,6 +2207,7 @@ public struct Qwen4Cache: Sendable {
         "Cannot rollback Qwen4Cache from \(processedTokens) to \(newProcessedTokens)."
       )
     }
+    pruneDeferredCheckpoints(after: newProcessedTokens)
     for key in kvCaches.keys {
       if attentionDeviceKVByLayer[key]?.hasLayer(key) == true {
         continue
@@ -1606,6 +2246,7 @@ public struct Qwen4Cache: Sendable {
   }
 
   public mutating func reset() {
+    discardDeferredCheckpoints()
     for key in kvCaches.keys {
       kvCaches[key]?.reset()
     }

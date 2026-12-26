@@ -1,8 +1,24 @@
 import AmatsubameBackend
+
 import AmatsubameCore
-import Foundation
 
 // プレフィックス再利用（Prompt Caching）の検索結果。
+import Foundation
+
+// Prompt Caching の累計ヒット統計とメモリ・ディスク占有量。
+
+// 複数セッション・複数ブランチの共通トークン列を圧縮保持する Radix Tree ノード。
+
+// Qwen4 ハイブリッドモデル（Full Attention KV + 30 層 GatedDeltaNet SSM + Layer 1 PLE）向けの
+// マルチセッション Radix Tree + ディスク永続プレフィックスキャッシュマネージャ。
+//
+// 4 階層ルックアップ設計:
+// 1. live_exact (0 ms): 同一セッション追記ターンで VRAM 上のライブキャッシュをそのまま再利用。
+// 2. checkpoint_rollback (~2 ms): 同一ブランチ内の軽量 GDN+PLE スナップショット＋KV O(1) 切り詰め。
+// 3. radix_ram_hit (~8–15 ms): 別セッション・別ブランチへ切り替わっても Radix Tree の RAM フルスナップショット
+//    （10 層 KV + IndexerK + 30 層 GDN + PLE）から既存 VRAM バッファへ復元して再利用。
+// 4. disk_hit (~30–60 ms): サーバー再起動後や RAM 退避後も `~/.amatsubame/prompt-cache/` の
+//    バイナリスナップショット（FNV-1a チェックサム検証付き）から遅延復元して再利用。
 public struct PromptCacheLookupResult: Sendable, Equatable {
   public enum Mode: String, Sendable, Equatable, Codable {
     case miss
@@ -29,8 +45,6 @@ public struct PromptCacheLookupResult: Sendable, Equatable {
     self.restoreMs = restoreMs
   }
 }
-
-// Prompt Caching の累計ヒット統計とメモリ・ディスク占有量。
 public struct PromptCacheStats: Sendable, Codable, Equatable {
   public var hits: UInt64
   public var misses: UInt64
@@ -93,7 +107,6 @@ public struct PromptCacheStats: Sendable, Codable, Equatable {
     return Double(totalReusedTokens) / Double(totalPromptTokens)
   }
 }
-
 public struct PromptPrefixCheckpoint: Sendable {
   public let tokenCount: Int
   public let snapshot: Qwen4StepStateSnapshot
@@ -105,7 +118,6 @@ public struct PromptPrefixCheckpoint: Sendable {
     self.isPinned = isPinned
   }
 }
-
 public struct Qwen4PromptCacheConfig: Sendable, Equatable {
   public let enabled: Bool
   public let maxCheckpoints: Int
@@ -153,8 +165,6 @@ public struct Qwen4PromptCacheConfig: Sendable, Equatable {
     )
   }
 }
-
-// 複数セッション・複数ブランチの共通トークン列を圧縮保持する Radix Tree ノード。
 private final class RadixPrefixNode {
   var edgeTokens: [Int]
   var children: [Int: RadixPrefixNode] = [:]
@@ -179,17 +189,6 @@ private final class RadixPrefixNode {
     UInt64(fullSnapshot?.estimatedBytes ?? 0)
   }
 }
-
-// Qwen4 ハイブリッドモデル（Full Attention KV + 30 層 GatedDeltaNet SSM + Layer 1 PLE）向けの
-// マルチセッション Radix Tree + ディスク永続プレフィックスキャッシュマネージャ。
-//
-// 4 階層ルックアップ設計:
-// 1. live_exact (0 ms): 同一セッション追記ターンで VRAM 上のライブキャッシュをそのまま再利用。
-// 2. checkpoint_rollback (~2 ms): 同一ブランチ内の軽量 GDN+PLE スナップショット＋KV O(1) 切り詰め。
-// 3. radix_ram_hit (~8–15 ms): 別セッション・別ブランチへ切り替わっても Radix Tree の RAM フルスナップショット
-//    （10 層 KV + IndexerK + 30 層 GDN + PLE）から既存 VRAM バッファへ復元して再利用。
-// 4. disk_hit (~30–60 ms): サーバー再起動後や RAM 退避後も `~/.amatsubame/prompt-cache/` の
-//    バイナリスナップショット（FNV-1a チェックサム検証付き）から遅延復元して再利用。
 public final class Qwen4PromptCache: @unchecked Sendable {
   public let config: Qwen4PromptCacheConfig
 
@@ -533,7 +532,31 @@ public final class Qwen4PromptCache: @unchecked Sendable {
     kvPageSize: Int
   ) {
     guard config.enabled, cache.processedTokens == processedTokens.count else {
+      var discarded = cache
+      discarded.discardDeferredCheckpoints()
       return
+    }
+
+    var mutableCache = cache
+    let shouldPersistRadix =
+      (config.maxRadixRAMBytes > 0 || diskStore != nil)
+      && processedTokens.count >= config.minCheckpointTokens
+
+    var capturedLeafFull: Qwen4FullPrefixSnapshot? = nil
+    var deferredMaterialized:
+      [(tokenCount: Int, snapshot: Qwen4StepStateSnapshot, isPinned: Bool)] =
+        []
+    if shouldPersistRadix {
+      if let combined = try? mutableCache.captureFullSnapshotAndDeferredCheckpoints(
+        kvPrecision: kvPrecision)
+      {
+        capturedLeafFull = combined.fullSnapshot
+        deferredMaterialized = combined.deferredCheckpoints
+      } else {
+        deferredMaterialized = (try? mutableCache.materializeDeferredCheckpoints()) ?? []
+      }
+    } else if mutableCache.hasDeferredCheckpoints {
+      deferredMaterialized = (try? mutableCache.materializeDeferredCheckpoints()) ?? []
     }
 
     var merged: [Int: PromptPrefixCheckpoint] = [:]
@@ -546,6 +569,22 @@ public final class Qwen4PromptCache: @unchecked Sendable {
         )
       } else {
         merged[cp.tokenCount] = cp
+      }
+    }
+    for item in deferredMaterialized
+    where item.tokenCount > 0 && item.tokenCount <= processedTokens.count {
+      if let existing = merged[item.tokenCount] {
+        merged[item.tokenCount] = PromptPrefixCheckpoint(
+          tokenCount: item.tokenCount,
+          snapshot: item.snapshot,
+          isPinned: existing.isPinned || item.isPinned
+        )
+      } else {
+        merged[item.tokenCount] = PromptPrefixCheckpoint(
+          tokenCount: item.tokenCount,
+          snapshot: item.snapshot,
+          isPinned: item.isPinned
+        )
       }
     }
 
@@ -565,17 +604,11 @@ public final class Qwen4PromptCache: @unchecked Sendable {
     let totalBytes = ordered.reduce(UInt64(0)) { $0 + UInt64($1.snapshot.estimatedBytes) }
 
     // マルチセッション Radix Tree / ディスクキャッシュが有効な場合は、
-    // 末尾状態のフルスナップショットを 1 回だけ採取し、pinned / 最新チェックポイントを
+    // 一括回収済みの末尾フルスナップショットから pinned / 最新チェックポイントを
     // O(1) KV スライスで分岐ノードとして登録する（追加 GPU ダウンロードなし）。
-    var mutableCache = cache
     var radixEntriesToInsert: [(tokens: [Int], snapshot: Qwen4FullPrefixSnapshot, isPinned: Bool)] =
       []
-    let shouldPersistRadix =
-      (config.maxRadixRAMBytes > 0 || diskStore != nil)
-      && processedTokens.count >= config.minCheckpointTokens
-    if shouldPersistRadix,
-      let leafFull = try? mutableCache.captureFullSnapshot(kvPrecision: kvPrecision)
-    {
+    if let leafFull = capturedLeafFull {
       // 1. ピン留め（system+tools 終端）ノードを登録（異セッション共有プレフィックスの核）
       for cp in ordered where cp.isPinned && cp.tokenCount < processedTokens.count {
         let prefixTokens = Array(processedTokens[0..<cp.tokenCount])

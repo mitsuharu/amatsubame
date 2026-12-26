@@ -1,8 +1,10 @@
 import AmatsubameBackend
+
 import AmatsubameCore
-import Foundation
 
 // Qwen4Model の順伝播（Prefill・Decode・マルチ GPU パイプライン・Suffix Prefill）。
+import Foundation
+
 extension Qwen4Model {
   public func forward(
     inputIds: [Int],
@@ -207,8 +209,8 @@ extension Qwen4Model {
         var handedOffAsync = false
         // マルチ GPU 連続層境界では Decode・Prefill 双方で非同期ダウンロード＋遅延ステージングアップロードを使い、
         // 前段 GPU の実行中に次段 GPU のコマンド記録を先行実行しつつ、8 MiB 中間ヒープコピーを排除する。
-        // （skipOutputHead && captureFinalHyperHidden のみ末尾提出を行わないため除外する。）
-        if !skipOutputHead || !captureFinalHyperHidden,
+        // （skipOutputHead && captureFinalHyperHidden && !keepHiddenOnDevice のみ末尾提出を行わないため除外する。）
+        if !skipOutputHead || !captureFinalHyperHidden || keepHiddenOnDevice,
           activeAsyncHandoff == nil,
           let srcAsync = owner as? any AsyncStageHandoffBackend,
           let dstAsync = backend as? any AsyncStageHandoffBackend,
@@ -449,6 +451,10 @@ extension Qwen4Model {
       }
       let capturedHyperView: TensorView?
       if captureFinalHyperHidden && keepHiddenOnDevice {
+        if let handoff = activeAsyncHandoff {
+          try handoff.dst.submitDeferredStageNonBlocking()
+          activeAsyncHandoff = nil
+        }
         keepHidden = true
         capturedHyperView = hiddenStates
       } else {
@@ -654,11 +660,15 @@ extension Qwen4Model {
 
   // Prompt Caching 向けのチャンク分割 Prefill。
   // 既存キャッシュ末尾から suffixTokens を 256 トークン単位で投入しつつ、
-  // 指定された絶対トークン位置で GatedDeltaNet SSM / PLE のホストスナップショットを採取する。
+  // 指定された絶対トークン位置で GatedDeltaNet SSM / PLE のスナップショットを採取する。
+  // deferCheckpointMaterialization == true の場合は TTFT 区間での PCIe 転送・フェンス待機をゼロにし、
+  // VRAM 再利用バッファへの退避のみ行って呼び出し完了後（commit 時）に一括回収する。
   public func forwardPrefillSuffix(
     suffixTokens: [Int],
     cache: inout Qwen4Cache?,
     checkpointAtAbsoluteTokenCounts: [Int] = [],
+    pinnedBoundary: Int? = nil,
+    deferCheckpointMaterialization: Bool = false,
     greedyArgmaxOnly: Bool = false,
     samplingParameters: SamplingParameters? = nil,
     prefillChunkSize: Int? = nil,
@@ -724,8 +734,11 @@ extension Qwen4Model {
         embeddingInjections: chunkInjections
       )
       if captureAfterChunk, cache != nil {
-        let snap = try cache!.captureHostSnapshot()
-        captured.append((tokenCount: baseProcessed + end, snapshot: snap))
+        let absPos = baseProcessed + end
+        try cache!.captureDeferredCheckpoint(
+          tokenCount: absPos,
+          isPinned: pinnedBoundary == absPos
+        )
       }
       if isLast {
         lastLogits = detailed.logits
@@ -733,6 +746,13 @@ extension Qwen4Model {
         lastTopK = detailed.topKResults.first
       }
       offset = end
+    }
+
+    if !deferCheckpointMaterialization, cache != nil, cache!.hasDeferredCheckpoints {
+      let materialized = try cache!.materializeDeferredCheckpoints()
+      for item in materialized {
+        captured.append((tokenCount: item.tokenCount, snapshot: item.snapshot))
+      }
     }
 
     return PrefillSuffixOutput(

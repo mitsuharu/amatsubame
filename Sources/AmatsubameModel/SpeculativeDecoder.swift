@@ -1,7 +1,24 @@
 import AmatsubameBackend
+
 import AmatsubameCore
+
 import Foundation
 
+// 投機的デコードの検証カーネル（Greedy 完全一致検証 + Leviathan et al. 棄却サンプリング）。
+
+// 投機的デコードのドラフター抽象。
+// Qwen4MTPDrafter（公式 mtp.* 層）や NGramPromptDrafter（重み不要フォールバック）を差し替えられる。
+
+// Qwen4 公式 MTP モジュール（mtp.*）を用いて 2〜3 トークンを自己回帰的に先読みするドラフター。
+
+// mtp.* 重みが省略されたチェックポイント向けの軽量 N-gram フォールバックドラフター。
+// プロンプト・生成履歴内の最長一致サフィックスから次トークン列を O(N) で先読みする。
+
+// MARK: - ストリーミングサーバー（InferenceEngine）向け MTP 投機的デコードセッション
+
+// サーバー（Qwen4ChatEngine）の inferenceLock 配下で管理する MTP 投機的ストリーミング状態。
+// GPU 常駐の 1 行隠れ状態（32 KB）と MTP KV キャッシュをマルチターン間で維持し、
+// Greedy（argmaxRows）と確率的サンプリング（GPU topKRows + 疎 Leviathan 棄却サンプリング）の双方に対応する。
 public struct SpeculativeConfig: Sendable, Equatable {
   public let draftTokens: Int
 
@@ -17,7 +34,6 @@ public struct SpeculativeConfig: Sendable, Equatable {
     }
   }
 }
-
 public struct SpeculativeMetrics: Sendable, Equatable {
   public let totalGeneratedTokens: Int
   public let verifySteps: Int
@@ -49,7 +65,6 @@ public struct SpeculativeMetrics: Sendable, Equatable {
     return Double(totalGeneratedTokens) / Double(verifySteps)
   }
 }
-
 public struct DraftStep: Sendable {
   public let tokenId: Int
   // 確率的サンプリング（temperature > 0）時の棄却サンプリングに使うドラフト確率分布 q(x)。
@@ -68,7 +83,6 @@ public struct DraftStep: Sendable {
     self.sparseDraftProbabilities = sparseDraftProbabilities
   }
 }
-
 public struct SpeculativeVerificationResult: Sendable, Equatable {
   public let emittedTokens: [Int]
   public let acceptedDraftCount: Int
@@ -78,8 +92,6 @@ public struct SpeculativeVerificationResult: Sendable, Equatable {
     self.acceptedDraftCount = acceptedDraftCount
   }
 }
-
-// 投機的デコードの検証カーネル（Greedy 完全一致検証 + Leviathan et al. 棄却サンプリング）。
 public enum SpeculativeVerifier {
   public static func verify(
     draftSteps: [DraftStep],
@@ -380,9 +392,6 @@ public enum SpeculativeVerifier {
     return lastNonZero
   }
 }
-
-// 投機的デコードのドラフター抽象。
-// Qwen4MTPDrafter（公式 mtp.* 層）や NGramPromptDrafter（重み不要フォールバック）を差し替えられる。
 public protocol SpeculativeDrafter: Sendable {
   var name: String { get }
 
@@ -412,8 +421,6 @@ public protocol SpeculativeDrafter: Sendable {
     model: Qwen4Model
   ) throws
 }
-
-// Qwen4 公式 MTP モジュール（mtp.*）を用いて 2〜3 トークンを自己回帰的に先読みするドラフター。
 public struct Qwen4MTPDrafter: SpeculativeDrafter {
   public let name: String = "Qwen4MTP"
   private let mtp: Qwen4MTPModule
@@ -716,9 +723,6 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
     committedCacheLength = cache?.processedTokens ?? 0
   }
 }
-
-// mtp.* 重みが省略されたチェックポイント向けの軽量 N-gram フォールバックドラフター。
-// プロンプト・生成履歴内の最長一致サフィックスから次トークン列を O(N) で先読みする。
 public struct NGramPromptDrafter: SpeculativeDrafter {
   public let name: String = "NGramPromptFallback"
   public let maxNGram: Int
@@ -785,9 +789,6 @@ public struct NGramPromptDrafter: SpeculativeDrafter {
     model: Qwen4Model
   ) throws {}
 }
-
-// MARK: - ストリーミングサーバー（InferenceEngine）向け MTP 投機的デコードセッション
-
 public struct SpeculativePrefillResult: Sendable {
   public let firstToken: Int
   public let capturedCheckpoints: [(tokenCount: Int, snapshot: Qwen4StepStateSnapshot)]
@@ -800,7 +801,6 @@ public struct SpeculativePrefillResult: Sendable {
     self.capturedCheckpoints = capturedCheckpoints
   }
 }
-
 public struct SpeculativeStepMetrics: Sendable {
   public let draftedCount: Int
   public let acceptedCount: Int
@@ -822,10 +822,6 @@ public struct SpeculativeStepMetrics: Sendable {
     self.stoppedEarly = stoppedEarly
   }
 }
-
-// サーバー（Qwen4ChatEngine）の inferenceLock 配下で管理する MTP 投機的ストリーミング状態。
-// GPU 常駐の 1 行隠れ状態（32 KB）と MTP KV キャッシュをマルチターン間で維持し、
-// Greedy（argmaxRows）と確率的サンプリング（GPU topKRows + 疎 Leviathan 棄却サンプリング）の双方に対応する。
 public final class Qwen4SpeculativeSession: @unchecked Sendable {
   private let model: Qwen4Model
   private var drafter: Qwen4MTPDrafter
@@ -867,6 +863,8 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
     reusedTokens: Int,
     cache: inout Qwen4Cache?,
     checkpointAtAbsoluteTokenCounts: [Int] = [],
+    pinnedBoundary: Int? = nil,
+    deferCheckpointMaterialization: Bool = false,
     parameters: SamplingParameters,
     generator: inout SeededGenerator,
     prefillChunkSize: Int? = nil,
@@ -905,7 +903,9 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
         )
       } else {
         invalidate()
-        isFullContextSynced = (reusedTokens == 0 && embeddingInjections.isEmpty)
+        // Vision Turn 1（reusedTokens == 0）でも全 40 層通過後の finalHyperHiddenView で
+        // MTP KV を全域ウォームアップするため、続くテキスト追質問（Turn 2+）でライブ MTP KV を引き継げる。
+        isFullContextSynced = (reusedTokens == 0)
       }
 
       let resolvedChunk = prefillChunkSize ?? model.recommendedPrefillChunkSize
@@ -964,8 +964,12 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
           throw ModelError.invalidCacheState(
             "Missing finalHyperHiddenView from speculative prefill.")
         }
-        if captureAfterChunk, let snapshot = try cache?.captureHostSnapshot() {
-          captured.append((tokenCount: baseProcessed + end, snapshot: snapshot))
+        if captureAfterChunk, cache != nil {
+          let absPos = baseProcessed + end
+          try cache!.captureDeferredCheckpoint(
+            tokenCount: absPos,
+            isPinned: pinnedBoundary == absPos
+          )
         }
 
         if !isLast {
@@ -1037,6 +1041,13 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
           parameters: parameters,
           generator: &generator
         )
+      }
+
+      if !deferCheckpointMaterialization, cache != nil, cache!.hasDeferredCheckpoints {
+        let materialized = try cache!.materializeDeferredCheckpoints()
+        for item in materialized {
+          captured.append((tokenCount: item.tokenCount, snapshot: item.snapshot))
+        }
       }
 
       currentToken = firstToken
