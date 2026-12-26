@@ -1,8 +1,9 @@
 #version 450
 
 // GatedDeltaNet 向け Depthwise Causal Conv1D + SiLU + 履歴インプレース更新カーネル。
-// 1 スレッド = 1 チャネル c を担当し、CPU 往復なしで全 seqLen ステップの畳み込みと
-// convHistory[convDim, histLen] の更新を完結させる。
+// - 通常版: 1 スレッド = 1 チャネル c を担当し、全 seqLen ステップの畳み込みと convHistory 更新を完結。
+// - -DCAPTURE_SNAPSHOTS (causal_conv1d_silu_snap): MTP 検証バッチ（seqLen = 2..4）の各ステップ t = 0..seqLen-2
+//   終了時点の convHistory をレジスタから直接 snap0..2 へ書き出し、180+ 回の個別ステップ/コピー発火を排除する。
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InputBuf {
@@ -17,6 +18,17 @@ layout(set = 0, binding = 2) buffer HistoryBuf {
 layout(set = 0, binding = 3) writeonly buffer OutputBuf {
   float yData[];
 };
+#ifdef CAPTURE_SNAPSHOTS
+layout(set = 0, binding = 4) writeonly buffer Snap0Buf {
+  float snap0Data[];
+};
+layout(set = 0, binding = 5) writeonly buffer Snap1Buf {
+  float snap1Data[];
+};
+layout(set = 0, binding = 6) writeonly buffer Snap2Buf {
+  float snap2Data[];
+};
+#endif
 
 layout(push_constant) uniform PushConstants {
   uint seqLen;
@@ -37,6 +49,60 @@ void main() {
   uint wBase = c * pc.kernelSize;
   uint hBase = c * pc.histLen;
 
+#ifdef CAPTURE_SNAPSHOTS
+  float curHist[16];
+  for (uint i = 0u; i < pc.histLen; ++i) {
+    curHist[i] = histData[hBase + i];
+  }
+
+  for (uint t = 0u; t < pc.seqLen; ++t) {
+    float xCur = xData[pc.xOffset + t * pc.convDim + c];
+    float acc = 0.0;
+    for (uint k = 0u; k < pc.kernelSize; ++k) {
+      int rel = int(k) - int(pc.kernelSize - 1u);
+      float val = 0.0;
+      if (rel == 0) {
+        val = xCur;
+      } else {
+        int histIdx = int(pc.histLen) + rel;
+        if (histIdx >= 0) {
+          val = curHist[uint(histIdx)];
+        }
+      }
+      acc += val * wData[wBase + k];
+    }
+    yData[pc.yOffset + t * pc.convDim + c] = acc / (1.0 + exp(-acc));
+
+    if (pc.histLen > 0u) {
+      for (uint i = 0u; i + 1u < pc.histLen; ++i) {
+        curHist[i] = curHist[i + 1u];
+      }
+      curHist[pc.histLen - 1u] = xCur;
+    }
+
+    if (t + 1u < pc.seqLen && pc.histLen > 0u) {
+      if (t == 0u) {
+        for (uint i = 0u; i < pc.histLen; ++i) {
+          snap0Data[hBase + i] = curHist[i];
+        }
+      } else if (t == 1u) {
+        for (uint i = 0u; i < pc.histLen; ++i) {
+          snap1Data[hBase + i] = curHist[i];
+        }
+      } else if (t == 2u) {
+        for (uint i = 0u; i < pc.histLen; ++i) {
+          snap2Data[hBase + i] = curHist[i];
+        }
+      }
+    }
+  }
+
+  if (pc.updateHistory != 0u && pc.histLen > 0u) {
+    for (uint i = 0u; i < pc.histLen; ++i) {
+      histData[hBase + i] = curHist[i];
+    }
+  }
+#else
   // 直近 histLen 個（最大 16）をレジスタへ退避してから出力・更新を行う。
   float prevHist[16];
   for (uint i = 0u; i < pc.histLen; ++i) {
@@ -76,4 +142,5 @@ void main() {
       }
     }
   }
+#endif
 }

@@ -1,6 +1,6 @@
 #version 450
 
-// 二項要素演算（op=0: Add, op=1: Mul, op=2: SiLU(a) * b, op=3: a + b * alpha）。
+// 二項要素演算（op=0: Add, op=1: Mul, op=2: SiLU(a) * b, op=3: a + b * alpha, op=4: a * sigmoid(b)）。
 // - -DVEC4_IO: 16B アライン済み vec4 SSBO で真の 128-bit コアレス読込・書込を行う。
 // - 既定: 任意長・任意アラインメント対応のストライド 1 コアレス読込・書込。
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -29,7 +29,7 @@ layout(set = 0, binding = 2) writeonly buffer OutputBuf {
 
 layout(push_constant) uniform PushConstants {
   uint count;
-  uint op; // 0 = add, 1 = mul, 2 = siluMul, 3 = addScaled
+  uint op; // 0 = add, 1 = mul, 2 = siluMul, 3 = addScaled, 4 = sigmoidMul (a * sigmoid(b))
   uint aOffset;
   uint bOffset;
   uint yOffset;
@@ -51,8 +51,10 @@ void main() {
     r = a * b;
   } else if (pc.op == 2u) {
     r = (a / (vec4(1.0) + exp(-a))) * b;
-  } else {
+  } else if (pc.op == 3u) {
     r = a + b * pc.alpha;
+  } else {
+    r = a / (vec4(1.0) + exp(-b));
   }
   yData4[(pc.yOffset >> 2u) + vIdx] = r;
 #else
@@ -69,8 +71,10 @@ void main() {
     r = a * b;
   } else if (pc.op == 2u) {
     r = (a / (1.0 + exp(-a))) * b;
-  } else {
+  } else if (pc.op == 3u) {
     r = a + b * pc.alpha;
+  } else {
+    r = a / (1.0 + exp(-b));
   }
   yData[pc.yOffset + idx] = r;
 #endif

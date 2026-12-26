@@ -61,12 +61,13 @@ import Foundation
 
       // FP32 は float 単位(/4)、FP16 は f16 単位(/2)、Q8_0 は uint32 単位(/4) オフセット。
       let kvOffsetDivisor = kvIsF16 ? 2 : 4
-      // 長コンテキスト Decode（seqLen == 1, validKeyCount >= 512）では 1 Q ヘッド=1 WG だと
-      // 全 SM を使い切れないため、KV 軸を最大 32 分割する 2 段階 Split-K FlashDecoding を使用する。
-      // subgroupSize == 32（NVIDIA / AMD RDNA Wave32）限定で有効化し、非 Wave32 環境（Lavapipe 等）は
+      // 中〜長コンテキスト Decode（seqLen == 1, validKeyCount >= 128）では 1 Q ヘッド=1 WG（計 16 WG）だと
+      // 全 SM（例: 36 SM）を使い切れず KV 8 回重複読込で落ち込む（pp256/tg64 の谷）ため、
+      // KV 軸を並列分割しつつ GQA-8 共有 SMEM で KV 読込を 1/8 に削減する 2 段階 Split-K FlashDecoding を使用する。
+      // subgroupSize == 32（NVIDIA / AMD RDNA Wave32 / Intel Arc）限定で有効化し、非 Wave32 環境（Lavapipe 等）は
       // 共有メモリ版の汎用 gqa_attention へ安全にフォールバックする。
       let validKeyCount = min(pastLen + 1, totalKVLen)
-      if seqLen == 1, validKeyCount >= 512,
+      if seqLen == 1, validKeyCount >= 128,
         device.supportsWave32,
         headDim <= 256, headDim.isMultiple(of: 2),
         k.byteOffset.isMultiple(of: 4), v.byteOffset.isMultiple(of: 4)
@@ -79,10 +80,15 @@ import Foundation
           && q.byteOffset.isMultiple(of: 16)
           && k.byteOffset.isMultiple(of: 16)
           && v.byteOffset.isMultiple(of: 16)
-        let numSplits =
-          useGQA8SplitK
-          ? min(32, max(8, validKeyCount / 64))
-          : min(32, max(4, validKeyCount / 128))
+        let numSplits: Int
+        if useGQA8SplitK {
+          numSplits =
+            validKeyCount >= 512
+            ? min(32, max(8, validKeyCount / 64))
+            : max(4, (validKeyCount + 31) / 32)
+        } else {
+          numSplits = min(32, max(4, (validKeyCount + 63) / 64))
+        }
         let partialOutBuf = try persistentScratchBuffer(
           .splitKPartialOut,
           minBytes: numQHeads * numSplits * headDim * 4

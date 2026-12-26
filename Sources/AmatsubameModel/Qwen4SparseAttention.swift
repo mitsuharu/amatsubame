@@ -639,7 +639,7 @@ public struct Qwen4SparseAttention: Sendable {
     }
     defer { backend.release(attn3DView.buffer) }
 
-    // 7. Sigmoid 出力ゲート乗算 -> o_proj（gateRawView は GPU 上に常駐済み）
+    // 7. Sigmoid 出力ゲート乗算（attn * sigmoid(gateRaw) を 1 ディスパッチ融合）-> o_proj
     let attnView = try TensorView(
       buffer: attn3DView.buffer,
       shape: flatShape,
@@ -647,13 +647,9 @@ public struct Qwen4SparseAttention: Sendable {
       byteOffset: attn3DView.byteOffset
     )
 
-    let gateSigView = try backend.allocateTensor(shape: flatShape)
-    defer { backend.release(gateSigView.buffer) }
-    try backend.sigmoid(input: gateRawView, output: gateSigView)
-
     let gatedView = try backend.allocateTensor(shape: flatShape)
     defer { backend.release(gatedView.buffer) }
-    try backend.elementwiseMul(lhs: attnView, rhs: gateSigView, output: gatedView)
+    try backend.sigmoidMul(lhs: attnView, gate: gateRawView, output: gatedView)
 
     let outputView = try backend.allocateTensor(shape: try TensorShape([seqLen, hiddenSize]))
     try backend.linear(input: gatedView, weight: oProj, output: outputView)

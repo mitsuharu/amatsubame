@@ -120,7 +120,7 @@ public final class EngramHostLoader: @unchecked Sendable {
     self.totalTableBytes = runningBytes
   }
 
-  // 指定した 1 行だけをホスト RAM / mmap からスライス読み出しして FP32 展開する（ゼロ VRAM）。
+  // 指定した 1 行だけをホスト RAM / mmap からスライス読み出しして FP32 展開する（ゼロ VRAM・ヒープ確保ゼロ）。
   public func gatherRow(rowId: Int, into output: inout [Float], offset: Int) throws {
     guard rowId >= 0, rowId < totalRows else {
       throw WeightsError.invalidEngramRow(rowId: rowId, totalRows: totalRows)
@@ -138,26 +138,27 @@ public final class EngramHostLoader: @unchecked Sendable {
     let localRow = rowId - shard.startRow
     let rowByteStart = localRow * shard.rowByteLength
     let rowByteEnd = rowByteStart + shard.rowByteLength
+    let dim = headDim
 
-    let decoded = try weightStore.withTensorBytes(for: shard.tensorName) { raw -> [Float] in
-      guard rowByteEnd <= raw.count else {
-        throw WeightsError.invalidTensorBounds(
-          tensor: shard.tensorName,
-          start: rowByteStart,
-          end: rowByteEnd,
-          fileSize: raw.count
+    try output.withUnsafeMutableBufferPointer { dstBuf in
+      guard let dstBase = dstBuf.baseAddress else { return }
+      try weightStore.withTensorBytes(for: shard.tensorName) { raw in
+        guard rowByteEnd <= raw.count else {
+          throw WeightsError.invalidTensorBounds(
+            tensor: shard.tensorName,
+            start: rowByteStart,
+            end: rowByteEnd,
+            fileSize: raw.count
+          )
+        }
+        let slice = UnsafeRawBufferPointer(rebasing: raw[rowByteStart..<rowByteEnd])
+        try GGMLDequantizer.dequantizeRow(
+          bytes: slice,
+          elementCount: dim,
+          format: shard.quantFormat,
+          into: dstBase + offset
         )
       }
-      let slice = UnsafeRawBufferPointer(rebasing: raw[rowByteStart..<rowByteEnd])
-      return try GGMLDequantizer.dequantizeRow(
-        bytes: slice,
-        elementCount: headDim,
-        format: shard.quantFormat
-      )
-    }
-
-    for d in 0..<headDim {
-      output[offset + d] = decoded[d]
     }
 
     statsLock.lock()
@@ -166,12 +167,120 @@ public final class EngramHostLoader: @unchecked Sendable {
     statsLock.unlock()
   }
 
+  // 全トークン・全ヘッド分の行 ID 列をヒープ確保ゼロ・単一ロック（単一シャード時は CPUWorkerPool 並列）で一括収集する。
+  public func gatherRowsBatch(_ rowIds: [Int], into output: inout [Float]) throws {
+    let count = rowIds.count
+    if count == 0 { return }
+    guard output.count >= count * headDim else {
+      throw WeightsError.invalidTensorBounds(
+        tensor: "engram_output",
+        start: 0,
+        end: count * headDim,
+        fileSize: output.count
+      )
+    }
+    for rowId in rowIds {
+      guard rowId >= 0, rowId < totalRows else {
+        throw WeightsError.invalidEngramRow(rowId: rowId, totalRows: totalRows)
+      }
+    }
+
+    if shards.count == 1 {
+      let shard = shards[0]
+      let rowBytes = shard.rowByteLength
+      let fmt = shard.quantFormat
+      let dim = headDim
+      let maxNeededEnd = (shard.rowCount) * rowBytes
+      try output.withUnsafeMutableBufferPointer { dstBuf in
+        guard let dstBase = dstBuf.baseAddress else { return }
+        try weightStore.withTensorBytes(for: shard.tensorName) { raw in
+          guard maxNeededEnd <= raw.count else {
+            throw WeightsError.invalidTensorBounds(
+              tensor: shard.tensorName,
+              start: 0,
+              end: maxNeededEnd,
+              fileSize: raw.count
+            )
+          }
+          guard let rawBase = raw.baseAddress else { return }
+          let dstAddr = Int(bitPattern: dstBase)
+          let srcAddr = Int(bitPattern: rawBase)
+          if count >= 64 {
+            CPUWorkerPool.shared.parallelForRange(count: count, minChunkPerThread: 32) {
+              start, end in
+              let outPtr = UnsafeMutablePointer<Float>(bitPattern: dstAddr)!
+              let inPtr = UnsafeRawPointer(bitPattern: srcAddr)!
+              for idx in start..<end {
+                let r = rowIds[idx] - shard.startRow
+                let slice = UnsafeRawBufferPointer(start: inPtr + r * rowBytes, count: rowBytes)
+                try? GGMLDequantizer.dequantizeRow(
+                  bytes: slice,
+                  elementCount: dim,
+                  format: fmt,
+                  into: outPtr + idx * dim
+                )
+              }
+            }
+          } else {
+            for idx in 0..<count {
+              let r = rowIds[idx] - shard.startRow
+              let slice = UnsafeRawBufferPointer(start: rawBase + r * rowBytes, count: rowBytes)
+              try GGMLDequantizer.dequantizeRow(
+                bytes: slice,
+                elementCount: dim,
+                format: fmt,
+                into: dstBase + idx * dim
+              )
+            }
+          }
+        }
+      }
+      statsLock.lock()
+      rowsGathered += UInt64(count)
+      bytesReadFromHost += UInt64(count * rowBytes)
+      statsLock.unlock()
+      return
+    }
+
+    let dim = headDim
+    var totalBytesRead: UInt64 = 0
+    try output.withUnsafeMutableBufferPointer { dstBuf in
+      guard let dstBase = dstBuf.baseAddress else { return }
+      for (idx, rowId) in rowIds.enumerated() {
+        let shard = findShard(for: rowId)
+        let localRow = rowId - shard.startRow
+        let rowByteStart = localRow * shard.rowByteLength
+        let rowByteEnd = rowByteStart + shard.rowByteLength
+        try weightStore.withTensorBytes(for: shard.tensorName) { raw in
+          guard rowByteEnd <= raw.count else {
+            throw WeightsError.invalidTensorBounds(
+              tensor: shard.tensorName,
+              start: rowByteStart,
+              end: rowByteEnd,
+              fileSize: raw.count
+            )
+          }
+          let slice = UnsafeRawBufferPointer(rebasing: raw[rowByteStart..<rowByteEnd])
+          try GGMLDequantizer.dequantizeRow(
+            bytes: slice,
+            elementCount: dim,
+            format: shard.quantFormat,
+            into: dstBase + idx * dim
+          )
+        }
+        totalBytesRead += UInt64(shard.rowByteLength)
+      }
+    }
+    statsLock.lock()
+    rowsGathered += UInt64(count)
+    bytesReadFromHost += totalBytesRead
+    statsLock.unlock()
+  }
+
   // 1 トークン分（例: 16 ヘッド = 16 行）をまとめてホストから収集する。
   public func gatherRows(_ rowIds: [Int]) throws -> [Float] {
     var output = [Float](repeating: 0, count: rowIds.count * headDim)
-    for (idx, rowId) in rowIds.enumerated() {
-      try gatherRow(rowId: rowId, into: &output, offset: idx * headDim)
-    }
+    try gatherRowsBatch(rowIds, into: &output)
     return output
   }
 

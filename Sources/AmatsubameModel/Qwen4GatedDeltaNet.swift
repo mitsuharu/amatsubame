@@ -31,7 +31,9 @@ public struct Qwen4GatedDeltaNet: Sendable {
   public let inProjZ: MatrixWeightView
   public let inProjA: MatrixWeightView
   public let inProjB: MatrixWeightView
-  // GGUF 結合重み（attn_qkv_gate [convDim+valueDim, H], ssm_beta_alpha [2*VHeads, H]）を追加 VRAM ゼロで共有。
+  // GGUF / Safetensors 結合重み（qkvz [convDim+valueDim, H], ba [2*VHeads, H]、および両者が同一形式時の
+  // 完全結合 qkvzba [convDim+valueDim+2*VHeads, H]）を追加 VRAM ゼロで共有する。
+  private let inProjQKVZBAFused: MatrixWeightView?
   private let inProjQKVZFused: MatrixWeightView?
   private let inProjBAFused: MatrixWeightView?
   public let conv1dWeight: [Float]
@@ -67,113 +69,194 @@ public struct Qwen4GatedDeltaNet: Sendable {
     let prefix = "\(layerBase).linear_attn"
 
     let fusedQKVZKey = "\(layerBase).gguf.attn_qkv_gate.weight"
-    if store.metadata(for: fusedQKVZKey) != nil {
-      let fused = try WeightLoader.loadMatrix(
-        named: fusedQKVZKey,
-        outFeatures: convDim + valueDim,
+    let fusedBAKey = "\(layerBase).gguf.ssm_beta_alpha.weight"
+
+    if store.metadata(for: fusedQKVZKey) != nil,
+      store.metadata(for: fusedBAKey) != nil,
+      let allPacked = try WeightLoader.tryLoadConcatenatedMatrices(
+        specs: [
+          (fusedQKVZKey, convDim + valueDim),
+          (fusedBAKey, numVHeads * 2),
+        ],
         inFeatures: hiddenSize,
         from: store,
         onto: backend
       )
-      let rowBytes = try fused.quantFormat.byteCount(forElementCount: hiddenSize)
-      self.inProjQKVZFused = fused
+    {
+      let rowBytes = try allPacked.fused.quantFormat.byteCount(forElementCount: hiddenSize)
+      self.inProjQKVZBAFused = allPacked.fused
+      self.inProjQKVZFused = allPacked.slices[0]
+      self.inProjBAFused = allPacked.slices[1]
       self.inProjQKV = try MatrixWeightView(
-        buffer: fused.buffer,
+        buffer: allPacked.fused.buffer,
         outFeatures: convDim,
         inFeatures: hiddenSize,
-        quantFormat: fused.quantFormat,
-        byteOffset: fused.byteOffset
+        quantFormat: allPacked.fused.quantFormat,
+        byteOffset: allPacked.slices[0].byteOffset
       )
       self.inProjZ = try MatrixWeightView(
-        buffer: fused.buffer,
+        buffer: allPacked.fused.buffer,
         outFeatures: valueDim,
         inFeatures: hiddenSize,
-        quantFormat: fused.quantFormat,
-        byteOffset: fused.byteOffset + convDim * rowBytes
+        quantFormat: allPacked.fused.quantFormat,
+        byteOffset: allPacked.slices[0].byteOffset + convDim * rowBytes
       )
-    } else if let packed = try WeightLoader.tryLoadConcatenatedMatrices(
-      specs: [
-        ("\(prefix).in_proj_qkv.weight", convDim),
-        ("\(prefix).in_proj_z.weight", valueDim),
-      ],
-      inFeatures: hiddenSize,
-      from: store,
-      onto: backend
-    ) {
-      self.inProjQKVZFused = packed.fused
-      self.inProjQKV = packed.slices[0]
-      self.inProjZ = packed.slices[1]
-    } else {
-      self.inProjQKVZFused = nil
-      self.inProjQKV = try WeightLoader.loadMatrix(
-        named: "\(prefix).in_proj_qkv.weight",
-        outFeatures: convDim,
-        inFeatures: hiddenSize,
-        from: store,
-        onto: backend
-      )
-      self.inProjZ = try WeightLoader.loadMatrix(
-        named: "\(prefix).in_proj_z.weight",
-        outFeatures: valueDim,
-        inFeatures: hiddenSize,
-        from: store,
-        onto: backend
-      )
-    }
-
-    let fusedBAKey = "\(layerBase).gguf.ssm_beta_alpha.weight"
-    if store.metadata(for: fusedBAKey) != nil {
-      let fused = try WeightLoader.loadMatrix(
-        named: fusedBAKey,
-        outFeatures: numVHeads * 2,
-        inFeatures: hiddenSize,
-        from: store,
-        onto: backend
-      )
-      let rowBytes = try fused.quantFormat.byteCount(forElementCount: hiddenSize)
-      self.inProjBAFused = fused
       self.inProjB = try MatrixWeightView(
-        buffer: fused.buffer,
+        buffer: allPacked.fused.buffer,
         outFeatures: numVHeads,
         inFeatures: hiddenSize,
-        quantFormat: fused.quantFormat,
-        byteOffset: fused.byteOffset
+        quantFormat: allPacked.fused.quantFormat,
+        byteOffset: allPacked.slices[1].byteOffset
       )
       self.inProjA = try MatrixWeightView(
-        buffer: fused.buffer,
+        buffer: allPacked.fused.buffer,
         outFeatures: numVHeads,
         inFeatures: hiddenSize,
-        quantFormat: fused.quantFormat,
-        byteOffset: fused.byteOffset + numVHeads * rowBytes
+        quantFormat: allPacked.fused.quantFormat,
+        byteOffset: allPacked.slices[1].byteOffset + numVHeads * rowBytes
       )
-    } else if let packedBA = try WeightLoader.tryLoadConcatenatedMatrices(
-      specs: [
-        ("\(prefix).in_proj_b.weight", numVHeads),
-        ("\(prefix).in_proj_a.weight", numVHeads),
-      ],
-      inFeatures: hiddenSize,
-      from: store,
-      onto: backend
-    ) {
-      self.inProjBAFused = packedBA.fused
-      self.inProjB = packedBA.slices[0]
-      self.inProjA = packedBA.slices[1]
+    } else if store.metadata(for: fusedQKVZKey) == nil,
+      store.metadata(for: fusedBAKey) == nil,
+      let allPacked = try WeightLoader.tryLoadConcatenatedMatrices(
+        specs: [
+          ("\(prefix).in_proj_qkv.weight", convDim),
+          ("\(prefix).in_proj_z.weight", valueDim),
+          ("\(prefix).in_proj_b.weight", numVHeads),
+          ("\(prefix).in_proj_a.weight", numVHeads),
+        ],
+        inFeatures: hiddenSize,
+        from: store,
+        onto: backend
+      )
+    {
+      self.inProjQKVZBAFused = allPacked.fused
+      self.inProjQKV = allPacked.slices[0]
+      self.inProjZ = allPacked.slices[1]
+      self.inProjB = allPacked.slices[2]
+      self.inProjA = allPacked.slices[3]
+      self.inProjQKVZFused = try MatrixWeightView(
+        buffer: allPacked.fused.buffer,
+        outFeatures: convDim + valueDim,
+        inFeatures: hiddenSize,
+        quantFormat: allPacked.fused.quantFormat,
+        byteOffset: allPacked.slices[0].byteOffset
+      )
+      self.inProjBAFused = try MatrixWeightView(
+        buffer: allPacked.fused.buffer,
+        outFeatures: numVHeads * 2,
+        inFeatures: hiddenSize,
+        quantFormat: allPacked.fused.quantFormat,
+        byteOffset: allPacked.slices[2].byteOffset
+      )
     } else {
-      self.inProjBAFused = nil
-      self.inProjA = try WeightLoader.loadMatrix(
-        named: "\(prefix).in_proj_a.weight",
-        outFeatures: numVHeads,
+      self.inProjQKVZBAFused = nil
+      if store.metadata(for: fusedQKVZKey) != nil {
+        let fused = try WeightLoader.loadMatrix(
+          named: fusedQKVZKey,
+          outFeatures: convDim + valueDim,
+          inFeatures: hiddenSize,
+          from: store,
+          onto: backend
+        )
+        let rowBytes = try fused.quantFormat.byteCount(forElementCount: hiddenSize)
+        self.inProjQKVZFused = fused
+        self.inProjQKV = try MatrixWeightView(
+          buffer: fused.buffer,
+          outFeatures: convDim,
+          inFeatures: hiddenSize,
+          quantFormat: fused.quantFormat,
+          byteOffset: fused.byteOffset
+        )
+        self.inProjZ = try MatrixWeightView(
+          buffer: fused.buffer,
+          outFeatures: valueDim,
+          inFeatures: hiddenSize,
+          quantFormat: fused.quantFormat,
+          byteOffset: fused.byteOffset + convDim * rowBytes
+        )
+      } else if let packed = try WeightLoader.tryLoadConcatenatedMatrices(
+        specs: [
+          ("\(prefix).in_proj_qkv.weight", convDim),
+          ("\(prefix).in_proj_z.weight", valueDim),
+        ],
         inFeatures: hiddenSize,
         from: store,
         onto: backend
-      )
-      self.inProjB = try WeightLoader.loadMatrix(
-        named: "\(prefix).in_proj_b.weight",
-        outFeatures: numVHeads,
+      ) {
+        self.inProjQKVZFused = packed.fused
+        self.inProjQKV = packed.slices[0]
+        self.inProjZ = packed.slices[1]
+      } else {
+        self.inProjQKVZFused = nil
+        self.inProjQKV = try WeightLoader.loadMatrix(
+          named: "\(prefix).in_proj_qkv.weight",
+          outFeatures: convDim,
+          inFeatures: hiddenSize,
+          from: store,
+          onto: backend
+        )
+        self.inProjZ = try WeightLoader.loadMatrix(
+          named: "\(prefix).in_proj_z.weight",
+          outFeatures: valueDim,
+          inFeatures: hiddenSize,
+          from: store,
+          onto: backend
+        )
+      }
+
+      if store.metadata(for: fusedBAKey) != nil {
+        let fused = try WeightLoader.loadMatrix(
+          named: fusedBAKey,
+          outFeatures: numVHeads * 2,
+          inFeatures: hiddenSize,
+          from: store,
+          onto: backend
+        )
+        let rowBytes = try fused.quantFormat.byteCount(forElementCount: hiddenSize)
+        self.inProjBAFused = fused
+        self.inProjB = try MatrixWeightView(
+          buffer: fused.buffer,
+          outFeatures: numVHeads,
+          inFeatures: hiddenSize,
+          quantFormat: fused.quantFormat,
+          byteOffset: fused.byteOffset
+        )
+        self.inProjA = try MatrixWeightView(
+          buffer: fused.buffer,
+          outFeatures: numVHeads,
+          inFeatures: hiddenSize,
+          quantFormat: fused.quantFormat,
+          byteOffset: fused.byteOffset + numVHeads * rowBytes
+        )
+      } else if let packedBA = try WeightLoader.tryLoadConcatenatedMatrices(
+        specs: [
+          ("\(prefix).in_proj_b.weight", numVHeads),
+          ("\(prefix).in_proj_a.weight", numVHeads),
+        ],
         inFeatures: hiddenSize,
         from: store,
         onto: backend
-      )
+      ) {
+        self.inProjBAFused = packedBA.fused
+        self.inProjB = packedBA.slices[0]
+        self.inProjA = packedBA.slices[1]
+      } else {
+        self.inProjBAFused = nil
+        self.inProjA = try WeightLoader.loadMatrix(
+          named: "\(prefix).in_proj_a.weight",
+          outFeatures: numVHeads,
+          inFeatures: hiddenSize,
+          from: store,
+          onto: backend
+        )
+        self.inProjB = try WeightLoader.loadMatrix(
+          named: "\(prefix).in_proj_b.weight",
+          outFeatures: numVHeads,
+          inFeatures: hiddenSize,
+          from: store,
+          onto: backend
+        )
+      }
     }
 
     let convKey = "\(prefix).conv1d.weight"
@@ -293,112 +376,155 @@ public struct Qwen4GatedDeltaNet: Sendable {
     //    Prefill はゼロコピーの分離 CoopMat（[8192x2048] + [4096x2048]）で直接書き出す。
     let qkvView: TensorView
     let zView: TensorView
-    let fusedQKVZOut: TensorView?
-    if let fusedQKVZ = inProjQKVZFused, seqLen <= 16 {
-      let combined = try backend.allocateTensor(
-        shape: try TensorShape([seqLen, convDim + valueDim]))
-      try backend.linear(input: hiddenStates, weight: fusedQKVZ, output: combined)
-      if seqLen == 1 {
-        fusedQKVZOut = combined
-        qkvView = try TensorView(
-          buffer: combined.buffer,
-          shape: try TensorShape([1, convDim]),
-          dtype: .float32,
-          byteOffset: combined.byteOffset
-        )
-        zView = try TensorView(
-          buffer: combined.buffer,
-          shape: try TensorShape([1, valueDim]),
-          dtype: .float32,
-          byteOffset: combined.byteOffset + convDim * 4
-        )
-      } else {
-        defer { backend.release(combined.buffer) }
-        fusedQKVZOut = nil
-        let qv = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
-        do {
-          let zv = try backend.allocateTensor(shape: try TensorShape([seqLen, valueDim]))
-          do {
-            try backend.splitLastDim(input: combined, firstCols: convDim, first: qv, second: zv)
-            qkvView = qv
-            zView = zv
-          } catch {
-            backend.release(zv.buffer)
-            throw error
-          }
-        } catch {
-          backend.release(qv.buffer)
-          throw error
-        }
-      }
-    } else {
-      fusedQKVZOut = nil
-      qkvView = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
-      try backend.linear(input: hiddenStates, weight: inProjQKV, output: qkvView)
-      zView = try backend.allocateTensor(shape: try TensorShape([seqLen, valueDim]))
-      try backend.linear(input: hiddenStates, weight: inProjZ, output: zView)
-    }
-    defer {
-      if let fusedQKVZOut {
-        backend.release(fusedQKVZOut.buffer)
-      } else {
-        backend.release(qkvView.buffer)
-        backend.release(zView.buffer)
-      }
-    }
-
     let aView: TensorView
     let bView: TensorView
+    let fusedAllOut: TensorView?
+    let fusedQKVZOut: TensorView?
     let fusedBAOut: TensorView?
-    if let fusedBA = inProjBAFused {
-      let combined = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads * 2]))
-      try backend.linear(input: hiddenStates, weight: fusedBA, output: combined)
-      if seqLen == 1 {
-        fusedBAOut = combined
-        bView = try TensorView(
-          buffer: combined.buffer,
-          shape: try TensorShape([1, numVHeads]),
-          dtype: .float32,
-          byteOffset: combined.byteOffset
-        )
-        aView = try TensorView(
-          buffer: combined.buffer,
-          shape: try TensorShape([1, numVHeads]),
-          dtype: .float32,
-          byteOffset: combined.byteOffset + numVHeads * 4
-        )
-      } else {
-        defer { backend.release(combined.buffer) }
-        fusedBAOut = nil
-        let bv = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads]))
-        do {
-          let av = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads]))
+
+    if seqLen == 1, let fusedAll = inProjQKVZBAFused {
+      // Decode（seqLen == 1）かつ全 4 射影が同一量子化形式の場合は単一 linear [12352x2048] で一括計算し、
+      // 極小 1-WG [64x2048] カーネル 30 回/tok の発火とバリアを完全に排除する。
+      let combined = try backend.allocateTensor(
+        shape: try TensorShape([1, convDim + valueDim + numVHeads * 2])
+      )
+      try backend.linear(input: hiddenStates, weight: fusedAll, output: combined)
+      fusedAllOut = combined
+      fusedQKVZOut = nil
+      fusedBAOut = nil
+      qkvView = try TensorView(
+        buffer: combined.buffer,
+        shape: try TensorShape([1, convDim]),
+        dtype: .float32,
+        byteOffset: combined.byteOffset
+      )
+      zView = try TensorView(
+        buffer: combined.buffer,
+        shape: try TensorShape([1, valueDim]),
+        dtype: .float32,
+        byteOffset: combined.byteOffset + convDim * 4
+      )
+      let baOffset = combined.byteOffset + (convDim + valueDim) * 4
+      bView = try TensorView(
+        buffer: combined.buffer,
+        shape: try TensorShape([1, numVHeads]),
+        dtype: .float32,
+        byteOffset: baOffset
+      )
+      aView = try TensorView(
+        buffer: combined.buffer,
+        shape: try TensorShape([1, numVHeads]),
+        dtype: .float32,
+        byteOffset: baOffset + numVHeads * 4
+      )
+    } else {
+      fusedAllOut = nil
+      if let fusedQKVZ = inProjQKVZFused, seqLen <= 16 {
+        let combined = try backend.allocateTensor(
+          shape: try TensorShape([seqLen, convDim + valueDim]))
+        try backend.linear(input: hiddenStates, weight: fusedQKVZ, output: combined)
+        if seqLen == 1 {
+          fusedQKVZOut = combined
+          qkvView = try TensorView(
+            buffer: combined.buffer,
+            shape: try TensorShape([1, convDim]),
+            dtype: .float32,
+            byteOffset: combined.byteOffset
+          )
+          zView = try TensorView(
+            buffer: combined.buffer,
+            shape: try TensorShape([1, valueDim]),
+            dtype: .float32,
+            byteOffset: combined.byteOffset + convDim * 4
+          )
+        } else {
+          defer { backend.release(combined.buffer) }
+          fusedQKVZOut = nil
+          let qv = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
           do {
-            try backend.splitLastDim(input: combined, firstCols: numVHeads, first: bv, second: av)
-            bView = bv
-            aView = av
+            let zv = try backend.allocateTensor(shape: try TensorShape([seqLen, valueDim]))
+            do {
+              try backend.splitLastDim(input: combined, firstCols: convDim, first: qv, second: zv)
+              qkvView = qv
+              zView = zv
+            } catch {
+              backend.release(zv.buffer)
+              throw error
+            }
           } catch {
-            backend.release(av.buffer)
+            backend.release(qv.buffer)
             throw error
           }
-        } catch {
-          backend.release(bv.buffer)
-          throw error
         }
+      } else {
+        fusedQKVZOut = nil
+        qkvView = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
+        try backend.linear(input: hiddenStates, weight: inProjQKV, output: qkvView)
+        zView = try backend.allocateTensor(shape: try TensorShape([seqLen, valueDim]))
+        try backend.linear(input: hiddenStates, weight: inProjZ, output: zView)
       }
-    } else {
-      fusedBAOut = nil
-      aView = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads]))
-      try backend.linear(input: hiddenStates, weight: inProjA, output: aView)
-      bView = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads]))
-      try backend.linear(input: hiddenStates, weight: inProjB, output: bView)
+
+      if let fusedBA = inProjBAFused {
+        let combined = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads * 2]))
+        try backend.linear(input: hiddenStates, weight: fusedBA, output: combined)
+        if seqLen == 1 {
+          fusedBAOut = combined
+          bView = try TensorView(
+            buffer: combined.buffer,
+            shape: try TensorShape([1, numVHeads]),
+            dtype: .float32,
+            byteOffset: combined.byteOffset
+          )
+          aView = try TensorView(
+            buffer: combined.buffer,
+            shape: try TensorShape([1, numVHeads]),
+            dtype: .float32,
+            byteOffset: combined.byteOffset + numVHeads * 4
+          )
+        } else {
+          defer { backend.release(combined.buffer) }
+          fusedBAOut = nil
+          let bv = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads]))
+          do {
+            let av = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads]))
+            do {
+              try backend.splitLastDim(
+                input: combined, firstCols: numVHeads, first: bv, second: av)
+              bView = bv
+              aView = av
+            } catch {
+              backend.release(av.buffer)
+              throw error
+            }
+          } catch {
+            backend.release(bv.buffer)
+            throw error
+          }
+        }
+      } else {
+        fusedBAOut = nil
+        aView = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads]))
+        try backend.linear(input: hiddenStates, weight: inProjA, output: aView)
+        bView = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads]))
+        try backend.linear(input: hiddenStates, weight: inProjB, output: bView)
+      }
     }
     defer {
-      if let fusedBAOut {
-        backend.release(fusedBAOut.buffer)
+      if let fusedAllOut {
+        backend.release(fusedAllOut.buffer)
       } else {
-        backend.release(aView.buffer)
-        backend.release(bView.buffer)
+        if let fusedQKVZOut {
+          backend.release(fusedQKVZOut.buffer)
+        } else {
+          backend.release(qkvView.buffer)
+          backend.release(zView.buffer)
+        }
+        if let fusedBAOut {
+          backend.release(fusedBAOut.buffer)
+        } else {
+          backend.release(aView.buffer)
+          backend.release(bView.buffer)
+        }
       }
     }
 
@@ -439,38 +565,25 @@ public struct Qwen4GatedDeltaNet: Sendable {
         coreView = allocatedCore
       } else {
         // 投機的デコード検証バッチ GPU 常駐経路:
-        // Conv1D は 96 KiB の履歴スナップショットのみを 128-bit コピーで保存し、
-        // 2 MiB の再帰状態 S は 1 ディスパッチの gatedDeltaNetRecurrenceWithSnapshots で
-        // レジスタ常駐実行しながら中間スナップショットへ直接書き出す（kv_cache_append コピーを完全排除）。
+        // Conv1D（causal_conv1d_silu_snap）および 2 MiB 再帰状態 S（gated_deltanet_step_snap）の双方を
+        // 各 1 ディスパッチでレジスタ常駐実行しながら中間スナップショットへ直接書き出す（層あたり最大 6 発火削減）。
         let allocatedCore = try backend.allocateTensor(shape: normShape)
         let allConvOut = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
         defer { backend.release(allConvOut.buffer) }
 
-        let qkvRowShape = try TensorShape([1, convDim])
-        let qkvRowBytes = convDim * 4
         do {
-          for t in 0..<seqLen {
-            let stepQKV = try TensorView(
-              buffer: qkvView.buffer, shape: qkvRowShape, dtype: .float32,
-              byteOffset: qkvView.byteOffset + t * qkvRowBytes)
-            let stepConv = try TensorView(
-              buffer: allConvOut.buffer, shape: qkvRowShape, dtype: .float32,
-              byteOffset: allConvOut.byteOffset + t * qkvRowBytes)
-            try backend.causalConv1DSiLU(
-              input: stepQKV,
-              weight: conv1dWeightView,
-              history: devState.convHistory,
-              kernelSize: convKernelDim,
-              updateHistory: true,
-              output: stepConv
-            )
-            if t + 1 < seqLen {
-              try deviceStateBox.captureConvHistorySnapshot(layerIndex: layerIndex, slotIndex: t)
-            }
-          }
-          let snapStates = try deviceStateBox.ensureSnapshotBuffers(
+          let snapEntries = try deviceStateBox.ensureSnapshotBuffers(
             layerIndex: layerIndex, count: max(0, seqLen - 1)
-          ).map(\.recurrentState)
+          )
+          try backend.causalConv1DSiLUWithSnapshots(
+            input: qkvView,
+            weight: conv1dWeightView,
+            history: devState.convHistory,
+            snapshotHistories: snapEntries.map(\.convHistory),
+            kernelSize: convKernelDim,
+            updateHistory: true,
+            output: allConvOut
+          )
           try backend.gatedDeltaNetRecurrenceWithSnapshots(
             convOut: allConvOut,
             rawA: aView,
@@ -483,7 +596,7 @@ public struct Qwen4GatedDeltaNet: Sendable {
             headVDim: headVDim,
             tiledKeyHeads: usesTiledKeyHeads,
             state: devState.recurrentState,
-            snapshotStates: snapStates,
+            snapshotStates: snapEntries.map(\.recurrentState),
             output: allocatedCore
           )
         } catch {
@@ -650,10 +763,7 @@ public struct Qwen4GatedDeltaNet: Sendable {
         groupSize: nil,
         output: normedView
       )
-      let zActView = try backend.allocateTensor(shape: normShape)
-      defer { backend.release(zActView.buffer) }
-      try backend.sigmoid(input: zReshaped, output: zActView)
-      try backend.elementwiseMul(lhs: normedView, rhs: zActView, output: gatedView)
+      try backend.sigmoidMul(lhs: normedView, gate: zReshaped, output: gatedView)
     } else {
       // RMSNorm(core) * SiLU(z) を 1 パス融合（層あたり 1 ディスパッチ・1 バリア・中間バッファを削減）
       try backend.rmsNormSiLUMul(

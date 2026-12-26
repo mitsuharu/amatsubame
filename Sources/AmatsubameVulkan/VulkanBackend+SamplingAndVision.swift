@@ -663,6 +663,22 @@ import Foundation
       first: TensorView,
       second: TensorView
     ) throws {
+      try splitLastDim(
+        input: input,
+        firstCols: firstCols,
+        firstSiluScale: 0.0,
+        first: first,
+        second: second
+      )
+    }
+
+    public func splitLastDim(
+      input: TensorView,
+      firstCols: Int,
+      firstSiluScale: Float,
+      first: TensorView,
+      second: TensorView
+    ) throws {
       try requireFloat32(input, operation: "splitLastDim.input")
       try requireFloat32(first, operation: "splitLastDim.first")
       try requireFloat32(second, operation: "splitLastDim.second")
@@ -698,6 +714,7 @@ import Foundation
         let srcOffset: UInt32
         let dstAOffset: UInt32
         let dstBOffset: UInt32
+        let firstSiluScale: Float
       }
       if firstCols.isMultiple(of: 4),
         secondCols.isMultiple(of: 4),
@@ -723,7 +740,8 @@ import Foundation
             secondCols: UInt32(second4),
             srcOffset: UInt32(input.byteOffset / 16),
             dstAOffset: UInt32(first.byteOffset / 16),
-            dstBOffset: UInt32(second.byteOffset / 16)
+            dstBOffset: UInt32(second.byteOffset / 16),
+            firstSiluScale: firstSiluScale
           ),
           groupCountX: UInt32((totalCols4 + 255) / 256),
           groupCountY: UInt32(rows),
@@ -748,7 +766,8 @@ import Foundation
           secondCols: UInt32(secondCols),
           srcOffset: UInt32(input.byteOffset / 4),
           dstAOffset: UInt32(first.byteOffset / 4),
-          dstBOffset: UInt32(second.byteOffset / 4)
+          dstBOffset: UInt32(second.byteOffset / 4),
+          firstSiluScale: firstSiluScale
         ),
         groupCountX: UInt32((total + 255) / 256),
         writeBindingMask: (1 << 1) | (1 << 2),

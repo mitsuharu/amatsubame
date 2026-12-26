@@ -128,10 +128,18 @@ public struct Qwen4ForwardOutput: Sendable {
 }
 
 // トークン埋め込みテーブル。
-// 非量子化重み（Safetensors 等）はバックエンドへ常駐させ、
-// 量子化 GGUF（Q5_K / Q8_0 等）はホスト mmap から O(1) で必要行だけデクォンタイズして VRAM を節約する。
+// - 非量子化重み（Safetensors 等）はバックエンドへ常駐させる。
+// - 量子化 GGUF（Q5_K / Q8_0 等）は、全層 GPU 常駐構成（2× 16 GB 等で空き VRAM が十分ある場合）では
+//   量子化のまま GPU へ常駐させてホストデクォンタイズと PCIe 転送をゼロにし、
+//   単 GPU ハイブリッドオフロード構成ではスラブ VRAM を削らないようホスト mmap からヒープ確保ゼロで並列展開する。
 public enum TokenEmbeddingTable: Sendable {
   case deviceTensor(TensorView)
+  case deviceQuantized(
+    primaryBackendId: ObjectIdentifier,
+    primary: MatrixWeightView,
+    secondaryBackendId: ObjectIdentifier?,
+    secondary: MatrixWeightView?
+  )
   case hostQuantized(
     store: any WeightStore,
     tensorName: String,
@@ -140,6 +148,15 @@ public enum TokenEmbeddingTable: Sendable {
     format: QuantFormat,
     rowByteSize: Int
   )
+
+  internal static func supportsDeviceQuantizedLookup(_ format: QuantFormat) -> Bool {
+    switch format {
+    case .ggmlQ80, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlIQ4NL, .ggmlIQ4XS:
+      return true
+    case .none, .affineQ4, .fp8Block128:
+      return false
+    }
+  }
 
   public func lookup(
     tokenIds: [Int],
@@ -160,6 +177,25 @@ public enum TokenEmbeddingTable: Sendable {
       } else {
         try backend.embeddingLookup(table: table, tokenIds: tokenIds, output: output)
       }
+    case .deviceQuantized(let primaryId, let primary, let secondaryId, let secondary):
+      let targetId = ObjectIdentifier(backend as AnyObject)
+      if targetId == primaryId {
+        try backend.quantizedEmbeddingLookup(table: primary, tokenIds: tokenIds, output: output)
+      } else if let secondaryId, let secondary, targetId == secondaryId {
+        try backend.quantizedEmbeddingLookup(table: secondary, tokenIds: tokenIds, output: output)
+      } else if let sourceBackend,
+        ObjectIdentifier(sourceBackend as AnyObject) == primaryId
+      {
+        let temp = try sourceBackend.allocateTensor(shape: output.shape)
+        defer { sourceBackend.release(temp.buffer) }
+        try sourceBackend.quantizedEmbeddingLookup(table: primary, tokenIds: tokenIds, output: temp)
+        let host = try sourceBackend.downloadFloat32(temp)
+        try host.withUnsafeBytes { raw in
+          try backend.upload(raw, to: output.buffer, offset: output.byteOffset)
+        }
+      } else {
+        try backend.quantizedEmbeddingLookup(table: primary, tokenIds: tokenIds, output: output)
+      }
     case .hostQuantized(
       let store,
       let tensorName,
@@ -168,26 +204,55 @@ public enum TokenEmbeddingTable: Sendable {
       let format,
       let rowByteSize
     ):
-      var gathered = [Float](repeating: 0, count: tokenIds.count * hiddenSize)
-      try store.withTensorBytes(for: tensorName) { raw in
-        for (idx, tokenId) in tokenIds.enumerated() {
-          guard tokenId >= 0 && tokenId < vocabSize else {
-            throw ModelError.invalidInputShape(
-              component: "TokenEmbeddingTable.lookup",
-              expected: "0..<\(vocabSize)",
-              actual: "tokenId=\(tokenId)"
-            )
-          }
-          let byteStart = tokenId * rowByteSize
-          let rowRaw = UnsafeRawBufferPointer(rebasing: raw[byteStart..<(byteStart + rowByteSize)])
-          let rowFloats = try GGMLDequantizer.dequantizeRow(
-            bytes: rowRaw,
-            elementCount: hiddenSize,
-            format: format
+      for tokenId in tokenIds {
+        guard tokenId >= 0 && tokenId < vocabSize else {
+          throw ModelError.invalidInputShape(
+            component: "TokenEmbeddingTable.lookup",
+            expected: "0..<\(vocabSize)",
+            actual: "tokenId=\(tokenId)"
           )
-          let dstBase = idx * hiddenSize
-          for d in 0..<hiddenSize {
-            gathered[dstBase + d] = rowFloats[d]
+        }
+      }
+      let count = tokenIds.count
+      if count == 0 { return }
+      var gathered = [Float](repeating: 0, count: count * hiddenSize)
+      try gathered.withUnsafeMutableBufferPointer { dstBuf in
+        guard let dstBase = dstBuf.baseAddress else { return }
+        try store.withTensorBytes(for: tensorName) { raw in
+          guard let rawBase = raw.baseAddress else { return }
+          let dstAddr = Int(bitPattern: dstBase)
+          let srcAddr = Int(bitPattern: rawBase)
+          if count >= 16 {
+            CPUWorkerPool.shared.parallelForRange(count: count, minChunkPerThread: 8) {
+              start, end in
+              let outPtr = UnsafeMutablePointer<Float>(bitPattern: dstAddr)!
+              let inPtr = UnsafeRawPointer(bitPattern: srcAddr)!
+              for idx in start..<end {
+                let slice = UnsafeRawBufferPointer(
+                  start: inPtr + tokenIds[idx] * rowByteSize,
+                  count: rowByteSize
+                )
+                try? GGMLDequantizer.dequantizeRow(
+                  bytes: slice,
+                  elementCount: hiddenSize,
+                  format: format,
+                  into: outPtr + idx * hiddenSize
+                )
+              }
+            }
+          } else {
+            for idx in 0..<count {
+              let slice = UnsafeRawBufferPointer(
+                start: rawBase + tokenIds[idx] * rowByteSize,
+                count: rowByteSize
+              )
+              try GGMLDequantizer.dequantizeRow(
+                bytes: slice,
+                elementCount: hiddenSize,
+                format: format,
+                into: dstBase + idx * hiddenSize
+              )
+            }
           }
         }
       }
@@ -246,6 +311,13 @@ public struct Qwen4Model: Sendable {
     self.config = config
     self.backend = backend
 
+    let outputBackend =
+      (config.numHiddenLayers > 0
+        ? (layerBackends[config.numHiddenLayers - 1] ?? backend) : backend)
+    let outputBackendId = ObjectIdentifier(outputBackend as AnyObject)
+    let primaryBackendId = ObjectIdentifier(backend as AnyObject)
+    let hasMTPWeights = config.mtp != nil && Qwen4MTPModule.hasWeights(in: store)
+
     let embedKey = "model.language_model.embed_tokens.weight"
     guard let embedMeta = store.metadata(for: embedKey) else {
       throw ModelError.missingTensor(embedKey)
@@ -265,6 +337,45 @@ public struct Qwen4Model: Sendable {
           from: store,
           onto: backend
         )
+      )
+    } else if moeOffloadContext == nil,
+      TokenEmbeddingTable.supportsDeviceQuantizedLookup(embedMeta.quantFormat),
+      backend.capabilities.vramBytes >= 8 * 1024 * 1024 * 1024,
+      embedMeta.byteLength <= 1024 * 1024 * 1024,
+      let primaryEmbed = try? WeightLoader.loadMatrix(
+        named: embedKey,
+        outFeatures: config.vocabSize,
+        inFeatures: config.hiddenSize,
+        from: store,
+        onto: backend
+      )
+    {
+      // 全層 GPU 常駐（2× 16 GB 等）では量子化 embed_tokens を GPU 0（＋MTP 利用時は出力 GPU）へ常駐させ、
+      // Prefill・MTP 検証毎のホスト側デクォンタイズとステージング転送を完全に排除する。
+      let secondaryEmbed: MatrixWeightView?
+      let secondaryId: ObjectIdentifier?
+      if hasMTPWeights,
+        outputBackendId != primaryBackendId,
+        outputBackend.capabilities.vramBytes >= 8 * 1024 * 1024 * 1024,
+        let dup = try? WeightLoader.loadMatrix(
+          named: embedKey,
+          outFeatures: config.vocabSize,
+          inFeatures: config.hiddenSize,
+          from: store,
+          onto: outputBackend
+        )
+      {
+        secondaryEmbed = dup
+        secondaryId = outputBackendId
+      } else {
+        secondaryEmbed = nil
+        secondaryId = nil
+      }
+      self.embedTokens = .deviceQuantized(
+        primaryBackendId: primaryBackendId,
+        primary: primaryEmbed,
+        secondaryBackendId: secondaryId,
+        secondary: secondaryEmbed
       )
     } else {
       let rowByteSize = try embedMeta.quantFormat.byteCount(forElementCount: config.hiddenSize)
@@ -296,12 +407,6 @@ public struct Qwen4Model: Sendable {
       layerIndicesByBackend[oid, default: []].append(layerIndex)
     }
 
-    let outputBackend =
-      (config.numHiddenLayers > 0
-        ? (layerBackends[config.numHiddenLayers - 1] ?? backend) : backend)
-    let outputBackendId = ObjectIdentifier(outputBackend as AnyObject)
-    let primaryBackendId = ObjectIdentifier(backend as AnyObject)
-
     let loadedLayers: [Qwen4DecoderLayer]
     let loadedFinalMixer: HyperConnection
     let loadedLMHead: MatrixWeightView
@@ -325,7 +430,6 @@ public struct Qwen4Model: Sendable {
       let state = ParallelLoadState(layerCount: config.numHiddenLayers)
       let group = DispatchGroup()
       let queue = DispatchQueue.global(qos: .userInitiated)
-      let hasMTPWeights = config.mtp != nil && Qwen4MTPModule.hasWeights(in: store)
 
       for oid in distinctBackendOrder {
         guard let owner = backendById[oid], let indices = layerIndicesByBackend[oid] else {

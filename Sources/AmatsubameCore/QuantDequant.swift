@@ -12,6 +12,22 @@ public enum GGMLDequantizer {
     elementCount: Int,
     format: QuantFormat
   ) throws -> [Float] {
+    var output = [Float](repeating: 0, count: elementCount)
+    if elementCount == 0 { return output }
+    try output.withUnsafeMutableBufferPointer { buf in
+      guard let ptr = buf.baseAddress else { return }
+      try dequantizeRow(bytes: bytes, elementCount: elementCount, format: format, into: ptr)
+    }
+    return output
+  }
+
+  // 呼び出し側確保済みバッファへヒープ確保ゼロで直接デクォンタイズする高速経路（並列 PLE / Token Embedding gather 用）。
+  public static func dequantizeRow(
+    bytes: UnsafeRawBufferPointer,
+    elementCount: Int,
+    format: QuantFormat,
+    into out: UnsafeMutablePointer<Float>
+  ) throws {
     let expectedBytes = try format.byteCount(forElementCount: elementCount)
     guard bytes.count >= expectedBytes else {
       throw AmatsubameError.invalidQuantizedSize(
@@ -21,28 +37,26 @@ public enum GGMLDequantizer {
       )
     }
 
-    var output = [Float](repeating: 0, count: elementCount)
     switch format {
     case .none(let dtype):
-      try dequantizeUnquantized(bytes: bytes, dtype: dtype, count: elementCount, into: &output)
+      try dequantizeUnquantized(bytes: bytes, dtype: dtype, count: elementCount, into: out)
     case .ggmlQ80:
-      dequantizeQ80(bytes: bytes, count: elementCount, into: &output)
+      dequantizeQ80(bytes: bytes, count: elementCount, into: out)
     case .ggmlQ4K:
-      dequantizeQ4K(bytes: bytes, count: elementCount, into: &output)
+      dequantizeQ4K(bytes: bytes, count: elementCount, into: out)
     case .ggmlQ5K:
-      dequantizeQ5K(bytes: bytes, count: elementCount, into: &output)
+      dequantizeQ5K(bytes: bytes, count: elementCount, into: out)
     case .ggmlQ6K:
-      dequantizeQ6K(bytes: bytes, count: elementCount, into: &output)
+      dequantizeQ6K(bytes: bytes, count: elementCount, into: out)
     case .ggmlIQ4NL:
-      dequantizeIQ4NL(bytes: bytes, count: elementCount, into: &output)
+      dequantizeIQ4NL(bytes: bytes, count: elementCount, into: out)
     case .affineQ4(let groupSize):
-      dequantizeAffineQ4(bytes: bytes, count: elementCount, groupSize: groupSize, into: &output)
+      dequantizeAffineQ4(bytes: bytes, count: elementCount, groupSize: groupSize, into: out)
     case .fp8Block128:
-      dequantizeFP8E4M3(bytes: bytes, count: elementCount, into: &output)
+      dequantizeFP8E4M3(bytes: bytes, count: elementCount, into: out)
     case .ggmlIQ4XS:
-      dequantizeIQ4XS(bytes: bytes, count: elementCount, into: &output)
+      dequantizeIQ4XS(bytes: bytes, count: elementCount, into: out)
     }
-    return output
   }
 
   // MARK: - テスト・パッキング用エンコーダ（Q8_0 / IQ4_NL）
@@ -175,7 +189,7 @@ public enum GGMLDequantizer {
     bytes: UnsafeRawBufferPointer,
     dtype: DType,
     count: Int,
-    into out: inout [Float]
+    into out: UnsafeMutablePointer<Float>
   ) throws {
     switch dtype {
     case .float32:
@@ -198,7 +212,7 @@ public enum GGMLDequantizer {
   private static func dequantizeQ80(
     bytes: UnsafeRawBufferPointer,
     count: Int,
-    into out: inout [Float]
+    into out: UnsafeMutablePointer<Float>
   ) {
     let blockCount = count / 32
     for b in 0..<blockCount {
@@ -215,7 +229,7 @@ public enum GGMLDequantizer {
   private static func dequantizeQ4K(
     bytes: UnsafeRawBufferPointer,
     count: Int,
-    into out: inout [Float]
+    into out: UnsafeMutablePointer<Float>
   ) {
     let blockCount = count / 256
     for b in 0..<blockCount {
@@ -250,7 +264,7 @@ public enum GGMLDequantizer {
   private static func dequantizeQ5K(
     bytes: UnsafeRawBufferPointer,
     count: Int,
-    into out: inout [Float]
+    into out: UnsafeMutablePointer<Float>
   ) {
     let blockCount = count / 256
     for b in 0..<blockCount {
@@ -294,7 +308,7 @@ public enum GGMLDequantizer {
   private static func dequantizeQ6K(
     bytes: UnsafeRawBufferPointer,
     count: Int,
-    into out: inout [Float]
+    into out: UnsafeMutablePointer<Float>
   ) {
     let blockCount = count / 256
     for b in 0..<blockCount {
@@ -338,7 +352,7 @@ public enum GGMLDequantizer {
   private static func dequantizeIQ4NL(
     bytes: UnsafeRawBufferPointer,
     count: Int,
-    into out: inout [Float]
+    into out: UnsafeMutablePointer<Float>
   ) {
     let blockCount = count / 32
     for b in 0..<blockCount {
@@ -357,7 +371,7 @@ public enum GGMLDequantizer {
     bytes: UnsafeRawBufferPointer,
     count: Int,
     groupSize: Int,
-    into out: inout [Float]
+    into out: UnsafeMutablePointer<Float>
   ) {
     let blockBytes = (groupSize / 2) + 4
     let blockCount = count / groupSize
@@ -378,7 +392,7 @@ public enum GGMLDequantizer {
   private static func dequantizeIQ4XS(
     bytes: UnsafeRawBufferPointer,
     count: Int,
-    into out: inout [Float]
+    into out: UnsafeMutablePointer<Float>
   ) {
     // GGML block_iq4_xs: 256 要素 = 136 バイト
     // [d: f16 (2B), scales_h: u16 (2B), scales_l: u8[4] (4B), qs: u8[128] (128B)]
@@ -410,7 +424,7 @@ public enum GGMLDequantizer {
   private static func dequantizeFP8E4M3(
     bytes: UnsafeRawBufferPointer,
     count: Int,
-    into out: inout [Float]
+    into out: UnsafeMutablePointer<Float>
   ) {
     for i in 0..<count {
       let v = FP8E4M3Bits(bitPattern: bytes[i]).floatValue

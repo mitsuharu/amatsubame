@@ -205,6 +205,7 @@ public struct HyperConnection: Sendable {
     let injectRaw: TensorView?
     let fusedOutBuf: TensorView?
     let ownsSeparateDown: Bool
+    var downAlreadyActivated = false
     if let fusedWeight = downInjectFusedWeight {
       let combined = try backend.allocateTensor(
         shape: try TensorShape([seqLen, hcLowrank + hcCount])
@@ -235,11 +236,18 @@ public struct HyperConnection: Sendable {
           let iRaw = try backend.allocateTensor(
             shape: try TensorShape([seqLen, hcCount]))
           do {
+            // 列分割と同時に first 側へ scaledSilu(x / hcCount) を融合適用し、
+            // 後段 hyperConnectionUpSigmoidMulMean での一時バッファ確保と 80 回の単項カーネル発火を省く。
             try backend.splitLastDim(
-              input: combined, firstCols: hcLowrank, first: dRaw, second: iRaw
+              input: combined,
+              firstCols: hcLowrank,
+              firstSiluScale: invHcCount,
+              first: dRaw,
+              second: iRaw
             )
             downRaw = dRaw
             injectRaw = iRaw
+            downAlreadyActivated = true
           } catch {
             backend.release(iRaw.buffer)
             throw error
@@ -305,7 +313,7 @@ public struct HyperConnection: Sendable {
       do {
         try backend.hyperConnectionUpSigmoidMulMean(
           downInput: downRaw,
-          downScale: invHcCount,
+          downScale: downAlreadyActivated ? 0.0 : invHcCount,
           upWeight: inputMixWeightUp,
           normed: normed,
           hcCount: hcCount,

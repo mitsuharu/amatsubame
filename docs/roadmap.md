@@ -287,9 +287,9 @@ Phase 13 完了後の全体コード監査および 2× RTX 5060 Ti 実機（CLI
 
 ---
 
-## Phase 15: 実機プロンプト検証・GPU プロファイル監査で見つかった改善・高速化の全面実装（進行中）
+## Phase 15: 実機プロンプト検証・GPU プロファイル監査で見つかった改善・高速化の全面実装（完了・PR #138〜#142）
 
-Phase 14 完了後の徹底コード監査・公式 GGUF `chat_template`/特殊トークン突合・2×/1× RTX 5060 Ti 実機 Studio マルチプロンプト検証および `AMATSUBAME_GPU_TIMING=1` 計測で特定した **残存バグ・プロンプト/キャッシュ課題・カーネル高速化余地** を 5 本の PR で解消・回収するフェーズです。
+Phase 14 完了後の徹底コード監査・公式 GGUF `chat_template`/特殊トークン突合・2×/1× RTX 5060 Ti 実機 Studio マルチプロンプト検証および `AMATSUBAME_GPU_TIMING=1` 計測で特定した **残存バグ・プロンプト/キャッシュ課題・カーネル高速化余地** を 5 本の PR で全面解消・回収したフェーズです。
 
 | 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
@@ -297,7 +297,12 @@ Phase 14 完了後の徹底コード監査・公式 GGUF `chat_template`/特殊�
 | **15-2** | 完了（PR #139） | **チャットテンプレート・トークナイザ特殊トークン整合・SSE 事前検証＆エラー伝播・`seed`/`maxSeqLen` 修正** | `Qwen4ChatEncoder` の `<tool_call>`/`</tool_call>` `allowSpecial: true` 分離＆アシスタント `<think>...</think>` 常時出力、`AmatsubameCLI.loadTokenizer` `tiktoken.model` 特殊トークン欠落＆`ByteLevelBPE` 特殊タグ登録修正、`seed == nil` 時のランダムシード生成、`maxPositionEmbeddings` 上限検証＆クランプ、SSE 開始前リクエスト検証拡充＋ストリーム途中エラーフレーム配信＆Studio 空バブル保存防止 | `76-phase15-prompt-cache-and-kernel-polish.md` | **Neon** |
 | **15-3** | 完了（PR #140） | **実用マルチターン Prompt Cache 高速化（BPE 再トークナイズ揺れ解消・長文 Decode チェックポイント・Vision 埋め込み＆KV 再利用・`downloadBatch` 同期集約）** | `AssistantTurnTokenCache`＋`EncodeSegment.pretokenizedIds` による生成 ID 列保持（BPE 再トークナイズ揺れ完全解消）、長文 Decode ストライドチェックポイント採取、`VisionInputCache`＋128-bit 負 `Int32` 仮想画像ハッシュキー（Vision 時の他セッション Radix/Disk 消去撤廃・別画像誤ヒット 0）、`VulkanDevice.downloadBatch` によるスナップショット同期 `61–91 → 2–4 回` 集約。2× RTX 5060 Ti Studio 実測で **Text Turn 2 TTFT `1,110 → 109.0 ms`（10.2×）・`768×768` Vision Turn 2 TTFT `781.0 → 125.0 ms`（6.25×）** を達成 | `76-phase15-prompt-cache-and-kernel-polish.md` | **Neon** |
 | **15-4** | 完了（PR #141） | **K-Quant `rows=1..3` `dp4a` 解放 ＆ 単 GPU ハイブリッドオフロード間接スラブ MoE 高速化** | `dp4aLinearKernelName` の `!isIndirect` K-Quant `rows = 1..3`（`outFeatures >= 512`）解放、`OffloadManager` 256 MiB アリーナ単位の間接スラブバッチ MoE（Decode `forwardOffloadedMoEDecode`: 融合 Shared `linear_q8_0_gate_up_silu_vec4`＋単一 `quantize_q8_1`＋`moe_gate_up_q81_dp4a`＋`moe_down_reduce_dp4a`、Prefill `dispatchResidentArenaPrefillBatches`: `forwardStreamedMoEMiniBatch` CoopMat・`gather`/`quantize_q8_1`/`scatter` 撤廃）、オフロード層 Router 先行による GPU Shared+Slab と CPU AVX2 の完全重複を実装。1× RTX 5060 Ti 16 GB で **`pp64` `292.4 → 516.6 tok/s`（+76.7%, `llama.cpp` 比 9.08×）・`pp256` `541.6 → 903.8 tok/s`（+66.9%, 5.39×）・`pp2048` `587.8 → 976.3 tok/s`（+66.1%, 2.86×）・`tg64` `52.41 → 57.02 tok/s`（121.2%, `q8`: `57.32`）・`tg16 @ d=2048` `46.48 → 50.40 tok/s`（140.8%）**、12 GB 相当でも **`pp64` +50.4%・`pp256` +37.0%・`pp2048` `471.5 → 668.4 tok/s`（+41.8%）・`tg64` `42.70 tok/s`（+6.4%）** を達成 | `77-single-gpu-slab-moe-and-kquant-dp4a.md` | **Neon** |
-| **15-5** | 未着手 | **2× GPU 短〜中文 Prefill・中距離 Split-K・MTP Conv1D/GPU Embedding・GDN/Attention 融合最適化 ＆ 総合実機検証** | `HyperConnection` `split_columns` 吸収／高速化、`d=128..511` 中距離 Decode 向け Split-K 閾値最適化、Layer 0 直後の早期 `kickPendingWork()`＋並列ゼロ確保 PLE N-gram gather、Dense K-Quant CoopMat、MTP `causal_conv1d_silu_snap`・GPU 常駐 `embed_tokens` lookup・GDN `inProjQKVZ+BA` 結合・Full Attention 出力 Sigmoid ゲート融合、2×/1× RTX 5060 Ti 実測＆Studio ライブ検証 | `78-prefill-mtp-and-attention-fusions.md` | **Neon** |
+| **15-5** | 完了（PR #142） | **2× GPU 短〜中文 Prefill・中距離 Split-K・MTP Conv1D/GPU Embedding・GDN/Attention 融合最適化 ＆ 総合実機検証** | 中距離 Decode（`validKeyCount >= 128`）への GQA-8 Split-K 拡大、`HyperConnection` `split_columns_vec4` への `scaledSilu` 融合（-80 発火/chunk、1 行 1 WG レイアウトを A/B 採用）、Full Attention / GDN `sigmoidMul` 融合、MTP `causal_conv1d_silu_snap`（-180 発火/verify）、GDN `inProjQKVZ+BA` 結合、全 6 GGML 量子化形式 GPU 常駐 `quantizedEmbeddingLookup`（＋単 GPU ホスト並列ゼロ確保展開）、単一チャンク短文早期 `kickPendingWork()`＋ゼロ確保並列 `EngramHostLoader.gatherRowsBatch` を実装。2× RTX 5060 Ti で **`pp64` `524.6 → 623.2 tok/s`（+18.8%）・中距離 `tg64 @ d=256` `64.25 → 85.68 tok/s`（+33.4%・中距離の谷を解消）・`pp256` `1,262.2`・`pp2048` `1,980.7`・`MTP d=3` `130.83 tok/s`（`q8`: `129.32`）**、1× 16 GB で **`pp64` `555.1 tok/s`（9.76×）・`d256` Decode `50.77 tok/s`（+14.3%）** を達成し、Studio マルチターン Text / Vision ライブ検証（JS エラー 0）を完了 | `78-prefill-mtp-and-attention-fusions.md` | **Neon** |
+
+> **マイルストーン 10 達成（Phase 15 全 5 項目完了 — プロンプト精度・マルチモーダルキャッシュ・単機/2× GPU カーネル総仕上げ）**:
+> - **プロンプト整合・安全性**: 公式 `chat_template` `<tool_call>` 特殊トークン整合・`tiktoken.model` 特殊トークン復元・SSE 事前検証＆途中エラー伝播・Wave32 Subgroup 全網羅・`VkPipelineCache` 世代管理 `dirty` 保護を完了。
+> - **実用マルチターン & Vision Prompt Cache**: 生成 ID キャッシュによる BPE 再トークナイズ揺れ完全解消・128-bit 仮想画像ハッシュ＆`VisionInputCache`・`downloadBatch` 同期集約により、2× GPU Studio 実測で **Text Turn 2 TTFT `1,110 → 109 ms`（10.2×）・`768px` Vision Turn 2 TTFT `781 → 125 ms`（6.25×）** を達成。
+> - **単 GPU / 2× GPU 推論速度の全面底上げ**: 1× RTX 5060 Ti 16 GB で **`pp64` `555.1`（`llama.cpp` 比 9.76×）・`pp256` `903.8`（5.39×）・`pp2048` `976.3`（2.86×）・`tg64` `57.32`（121.8%）**、2× RTX 5060 Ti で **`pp64` `623.2`（+18.8%）・中距離 `tg64 @ d=256` `85.68`（+33.4%）・`pp2048` `1,980.7`・`MTP d=3` `130.83 tok/s`** を達成。
 
 ---
 
