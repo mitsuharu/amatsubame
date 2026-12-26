@@ -123,6 +123,8 @@ public struct Qwen4ChatEncoder: Sendable {
   public static let imEnd = "<|im_end|>"
   public static let thinkOpen = "<think>"
   public static let thinkClose = "</think>"
+  public static let toolCallOpen = "<tool_call>"
+  public static let toolCallClose = "</tool_call>"
   public static let visionStart = "<|vision_start|>"
   public static let visionEnd = "<|vision_end|>"
   public static let imagePad = "<|image_pad|>"
@@ -408,15 +410,20 @@ public struct Qwen4ChatEncoder: Sendable {
   public func renderToolCalls(_ toolCalls: [ChatToolCall]) -> String {
     var out = ""
     for call in toolCalls {
-      out += "<tool_call>\n<function=\(call.name)>\n"
-      if let pairs = parseJSONObjectPairs(call.argumentsJSON) {
-        for (key, valueText) in pairs {
-          out += "<parameter=\(key)>\n\(valueText)\n</parameter>\n"
-        }
-      }
-      out += "</function>\n</tool_call>"
+      out += Self.toolCallOpen + renderToolCallInnerBody(call) + Self.toolCallClose
     }
     return out
+  }
+
+  private func renderToolCallInnerBody(_ call: ChatToolCall) -> String {
+    var inner = "\n<function=\(call.name)>\n"
+    if let pairs = parseJSONObjectPairs(call.argumentsJSON) {
+      for (key, valueText) in pairs {
+        inner += "<parameter=\(key)>\n\(valueText)\n</parameter>\n"
+      }
+    }
+    inner += "</function>\n"
+    return inner
   }
 
   // 公式 Qwen4 テンプレートと同様、連続する role=="tool" 応答群を直前 assistant の
@@ -602,23 +609,38 @@ public struct Qwen4ChatEncoder: Sendable {
     toolCalls: [ChatToolCall]?,
     thinkingOff: Bool
   ) {
+    _ = thinkingOff
     segments.append(
       EncodeSegment(text: "\(Self.imStart)assistant\n", allowSpecial: true, tag: "assistant")
     )
+    // 公式 Qwen4 chat_template（`<think> + reasoning + </think> + content`）に合わせ、
+    // 外部クライアントが reasoning_content を省略した場合も常に空の `<think></think>` を維持する。
+    segments.append(EncodeSegment(text: Self.thinkOpen, allowSpecial: true, tag: "think"))
     if let reasoning, !reasoning.isEmpty {
-      segments.append(EncodeSegment(text: Self.thinkOpen, allowSpecial: true, tag: "think"))
       segments.append(EncodeSegment(text: reasoning, allowSpecial: false, tag: "think"))
-      segments.append(EncodeSegment(text: Self.thinkClose, allowSpecial: true, tag: "think"))
-    } else if thinkingOff {
-      segments.append(EncodeSegment(text: Self.thinkOpen, allowSpecial: true, tag: "think"))
-      segments.append(EncodeSegment(text: Self.thinkClose, allowSpecial: true, tag: "think"))
     }
+    segments.append(EncodeSegment(text: Self.thinkClose, allowSpecial: true, tag: "think"))
     if !content.isEmpty {
       segments.append(EncodeSegment(text: content, allowSpecial: false, tag: "assistant"))
     }
     if let toolCalls, !toolCalls.isEmpty {
-      let rendered = renderToolCalls(toolCalls)
-      segments.append(EncodeSegment(text: rendered, allowSpecial: false, tag: "tool_calls"))
+      // `<tool_call>` / `</tool_call>` は Qwen4 の制御特殊トークン（ID 248058 / 248059）として
+      // allowSpecial = true で分離し、内側の関数名・引数データのみ allowSpecial = false で注入防御する。
+      for call in toolCalls {
+        segments.append(
+          EncodeSegment(text: Self.toolCallOpen, allowSpecial: true, tag: "tool_calls")
+        )
+        segments.append(
+          EncodeSegment(
+            text: renderToolCallInnerBody(call),
+            allowSpecial: false,
+            tag: "tool_calls"
+          )
+        )
+        segments.append(
+          EncodeSegment(text: Self.toolCallClose, allowSpecial: true, tag: "tool_calls")
+        )
+      }
     }
     segments.append(
       EncodeSegment(text: "\(Self.imEnd)\n", allowSpecial: true, tag: "assistant")

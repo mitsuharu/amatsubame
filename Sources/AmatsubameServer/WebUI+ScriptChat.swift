@@ -1036,6 +1036,9 @@ extension WebUI {
                   const data = line.slice(6).trim();
                   if (data === "[DONE]") continue;
                   const parsed = JSON.parse(data);
+                  if (parsed && parsed.error && parsed.error.message) {
+                    throw new Error(parsed.error.message);
+                  }
                   const delta = parsed.choices && parsed.choices[0] && parsed.choices[0].delta;
                   if (!delta) continue;
                   if (delta.reasoning_content) {

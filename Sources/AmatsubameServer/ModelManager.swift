@@ -293,6 +293,22 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
     return activeBackend != nil
   }
 
+  public var supportsVision: Bool {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return activeBackend?.supportsVision ?? false
+  }
+
+  public func validateChatRequest(_ request: ChatCompletionRequest) throws {
+    stateLock.lock()
+    let backend = activeBackend
+    stateLock.unlock()
+    guard let backend else {
+      throw ModelSessionError.noModelLoaded
+    }
+    try backend.validateChatRequest(request)
+  }
+
   public func streamChatCompletion(
     request: ChatCompletionRequest,
     onEvent: (GenerationEvent) throws -> Bool

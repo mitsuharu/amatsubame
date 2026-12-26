@@ -55,6 +55,9 @@ public protocol ChatInferenceBackend: Sendable {
   var backendDescription: String { get }
   var supportsVision: Bool { get }
 
+  // SSE 200 ヘッダ送出前に入力メッセージ・推論パラメータ・Vision 可否・コンテキスト上限を事前検証する。
+  func validateChatRequest(_ request: ChatCompletionRequest) throws
+
   // onEvent が false を返した場合はクライアント切断・キャンセルとして即座に生成を打ち切る。
   func streamChatCompletion(
     request: ChatCompletionRequest,
@@ -66,6 +69,44 @@ public protocol ChatInferenceBackend: Sendable {
 
 extension ChatInferenceBackend {
   public var supportsVision: Bool { false }
+
+  public func validateChatRequest(_ request: ChatCompletionRequest) throws {
+    _ = try Self.validateBaseChatRequest(request)
+  }
+
+  @discardableResult
+  internal static func validateBaseChatRequest(
+    _ request: ChatCompletionRequest
+  ) throws -> ReasoningEffort? {
+    guard !request.messages.isEmpty else {
+      throw ModelError.invalidSamplingParameter("messages must not be empty.")
+    }
+    let effort = try request.reasoningEffort.map { raw -> ReasoningEffort in
+      let lowered = raw.lowercased()
+      if lowered == "medium" {
+        return .high
+      }
+      guard let parsed = ReasoningEffort(rawValue: lowered) else {
+        throw ModelError.invalidSamplingParameter("Invalid reasoning_effort '\(raw)'.")
+      }
+      return parsed
+    }
+    _ = try Qwen4ChatEncoder().resolveReasoningEffort(
+      enableThinking: request.enableThinking,
+      reasoningEffort: effort
+    )
+    try SamplingParameters(
+      temperature: request.temperature ?? 0.0,
+      topK: request.topK ?? 20,
+      topP: request.topP ?? 0.95,
+      minP: request.minP ?? 0.0,
+      presencePenalty: request.presencePenalty ?? 0.0,
+      frequencyPenalty: request.frequencyPenalty ?? 0.0,
+      repetitionPenalty: request.repetitionPenalty ?? 1.0,
+      seed: request.seed ?? 42
+    ).validate()
+    return effort
+  }
 
   public func metricsSnapshot() -> ServerMetricsSnapshot {
     ServerMetricsSnapshot(model: modelId, backend: backendDescription)
@@ -224,25 +265,66 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     )
   }
 
+  public func validateChatRequest(_ request: ChatCompletionRequest) throws {
+    let effort = try Self.validateBaseChatRequest(request)
+    let hasImages = request.messages.contains { !$0.imageURLs.isEmpty }
+    if hasImages {
+      guard visionEncoder != nil else {
+        throw ModelError.invalidSamplingParameter(
+          "Image input requires a vision encoder (mmproj GGUF). Place mmproj-*.gguf alongside the model or pass --mmproj."
+        )
+      }
+      for msg in request.messages {
+        for rawURL in msg.imageURLs {
+          guard rawURL.lowercased().hasPrefix("data:") else {
+            throw ModelError.invalidSamplingParameter(
+              "Only base64 data URLs (data:image/...;base64,...) are supported for image_url in local offline mode."
+            )
+          }
+          _ = try ImageDecoder.decodeDataURL(rawURL)
+        }
+      }
+    } else if let tokenizer, model.config.maxPositionEmbeddings > 0 {
+      let toolsDisabled = (request.toolChoice == .string("none"))
+      let activeTools: [OpenAITool] = toolsDisabled ? [] : (request.tools ?? [])
+      let toolDefs: [ChatToolDefinition] = activeTools.map { tool in
+        ChatToolDefinition(name: tool.function.name, schemaJSON: tool.compactJSONString())
+      }
+      let messages: [ChatMessage] = request.messages.map { msg in
+        let role = ChatRole(rawValue: msg.role.lowercased()) ?? .user
+        let calls = msg.toolCalls?.map { tc in
+          ChatToolCall(id: tc.id, name: tc.function.name, argumentsJSON: tc.function.arguments)
+        }
+        return ChatMessage(
+          role: role,
+          content: msg.content,
+          reasoningContent: msg.reasoningContent,
+          toolCalls: calls,
+          toolCallId: msg.toolCallId,
+          name: msg.name
+        )
+      }
+      let tokenCount = try chatEncoder.renderTokens(
+        messages: messages,
+        tools: toolDefs,
+        using: tokenizer,
+        addGenerationPrompt: true,
+        enableThinking: request.enableThinking,
+        reasoningEffort: effort
+      ).count
+      if tokenCount >= model.config.maxPositionEmbeddings {
+        throw ModelError.invalidSamplingParameter(
+          "Prompt length (\(tokenCount) tokens) reaches or exceeds model max_position_embeddings (\(model.config.maxPositionEmbeddings))."
+        )
+      }
+    }
+  }
+
   public func streamChatCompletion(
     request: ChatCompletionRequest,
     onEvent: (GenerationEvent) throws -> Bool
   ) throws -> GenerationSummary {
-    guard !request.messages.isEmpty else {
-      throw ModelError.invalidSamplingParameter("messages must not be empty.")
-    }
-
-    let effort = try request.reasoningEffort.map { raw -> ReasoningEffort in
-      let lowered = raw.lowercased()
-      if lowered == "medium" {
-        // OpenAI SDK / DeepSeek Harness が送る "medium" は Qwen4 の "high" へ互換マップする。
-        return .high
-      }
-      guard let parsed = ReasoningEffort(rawValue: lowered) else {
-        throw ModelError.invalidSamplingParameter("Invalid reasoning_effort '\(raw)'.")
-      }
-      return parsed
-    }
+    let effort = try Self.validateBaseChatRequest(request)
 
     let toolsDisabled = (request.toolChoice == .string("none"))
     let activeTools: [OpenAITool] = toolsDisabled ? [] : (request.tools ?? [])
@@ -250,7 +332,9 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       ChatToolDefinition(name: tool.function.name, schemaJSON: tool.compactJSONString())
     }
 
-    let maxNewTokens = max(1, request.resolvedMaxTokens ?? 256)
+    let requestedMaxNewTokens = max(1, request.resolvedMaxTokens ?? 256)
+    // seed 未指定時はリクエストごとに非決定論シードを生成し、Studio「再生成」等で自然なバリエーションを得る。
+    let resolvedSeed = request.seed ?? UInt64.random(in: 1...UInt64.max)
     let params = SamplingParameters(
       temperature: request.temperature ?? 0.0,
       topK: request.topK ?? 20,
@@ -259,7 +343,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       presencePenalty: request.presencePenalty ?? 0.0,
       frequencyPenalty: request.frequencyPenalty ?? 0.0,
       repetitionPenalty: request.repetitionPenalty ?? 1.0,
-      seed: request.seed ?? 42
+      seed: resolvedSeed
     )
     try params.validate()
 
@@ -438,6 +522,17 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       preGenerationBoundary =
         (encodedImages.isEmpty && promptTokens.count > 1) ? promptTokens.count - 1 : nil
     }
+
+    let maxContext = model.config.maxPositionEmbeddings
+    if maxContext > 0 && promptTokens.count >= maxContext {
+      throw ModelError.invalidSamplingParameter(
+        "Prompt length (\(promptTokens.count) tokens) reaches or exceeds model max_position_embeddings (\(maxContext))."
+      )
+    }
+    let maxNewTokens =
+      maxContext > 0
+      ? min(requestedMaxNewTokens, max(1, maxContext - promptTokens.count))
+      : requestedMaxNewTokens
 
     var rng = SeededGenerator(seed: params.seed)
     var parser = ReasoningContentParser(startsInsideThink: startsInsideThink)
