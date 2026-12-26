@@ -227,7 +227,7 @@ import Foundation
       // linear_q8_0_vec4 経路へフォールバックする方が実測で高速。
       if seqLen == 1,
         upWeight.quantFormat == .ggmlQ80,
-        device.capabilities.subgroupSize == 32,
+        device.supportsWave32,
         inDim >= 64,
         inDim.isMultiple(of: 64),
         upWeight.byteOffset.isMultiple(of: 4),

@@ -287,6 +287,20 @@ Phase 13 完了後の全体コード監査および 2× RTX 5060 Ti 実機（CLI
 
 ---
 
+## Phase 15: 実機プロンプト検証・GPU プロファイル監査で見つかった改善・高速化の全面実装（進行中）
+
+Phase 14 完了後の徹底コード監査・公式 GGUF `chat_template`/特殊トークン突合・2×/1× RTX 5060 Ti 実機 Studio マルチプロンプト検証および `AMATSUBAME_GPU_TIMING=1` 計測で特定した **残存バグ・プロンプト/キャッシュ課題・カーネル高速化余地** を 5 本の PR で解消・回収するフェーズです。
+
+| 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
+| **15-1** | 進行中 | **残存バグ・基盤安全性修正（KV フォールバック `clearLayer`・Wave32 Subgroup 網羅＆RDNA ゲート・パイプラインキャッシュ `dirty` 保護・`model_profiles` 統合・`--gpus` 番号指定）** | `AttentionDeviceKVBox.clearLayer` の完全解放＋単層 `truncateLayer` 化、`requiresSubgroupSize32` の全 Subgroup/CoopMat シェーダー網羅＋`VulkanDevice.supportsWave32` 導入、`VulkanPipelineCache.saveToDisk` の世代管理 `dirty` 保護＆CLI 終了時フラッシュ、`AppSettings.normalizeModelProfiles` の大文字小文字／分割シャード親フォルダ統合、同フォルダ複数単体 GGUF 混在保護、`--gpus 0` 番号指定＋選択 GPU 基準 Vision VRAM 判定 | `76-phase15-prompt-cache-and-kernel-polish.md` | **Neon** |
+| **15-2** | 未着手 | **チャットテンプレート・トークナイザ特殊トークン整合・SSE 事前検証＆エラー伝播・`seed`/`maxSeqLen` 修正** | `Qwen4ChatEncoder` の `<tool_call>`/`</tool_call>` `allowSpecial: true` 分離＆アシスタント `<think>...</think>` 常時出力、`AmatsubameCLI.loadTokenizer` `tiktoken.model` 特殊トークン欠落＆`ByteLevelBPE` 特殊タグ登録修正、`seed == nil` 時のランダムシード生成、`maxPositionEmbeddings` 上限検証＆クランプ、SSE 開始前リクエスト検証拡充＋ストリーム途中エラーフレーム配信＆Studio 空バブル保存防止 | `76-phase15-prompt-cache-and-kernel-polish.md` | **Neon** |
+| **15-3** | 未着手 | **実用マルチターン Prompt Cache 高速化（BPE 再トークナイズ揺れ解消・長文 Decode チェックポイント・Vision 埋め込み＆KV 再利用）** | 直前ターンのアシスタント生成トークン ID 列記憶による BPE 再トークナイズ揺れ（`\n`+`\n` vs `\n\n` 等）完全解消、長文 Decode 中のストライドチェックポイント採取、Vision リクエスト時の他セッション Radix/Disk 消去撤廃、画像 SHA-256 `EncodedVisionImage` LRU キャッシュ＋仮想画像ハッシュキーによるマルチターン Vision TTFT 大幅短縮 | `76-phase15-prompt-cache-and-kernel-polish.md` | **Neon** |
+| **15-4** | 未着手 | **K-Quant `rows=1..3` `dp4a` 解放 ＆ 単 GPU ハイブリッドオフロード間接スラブ MoE 高速化** | `dp4aLinearKernelName` の `!isIndirect` `rows = 1..3` 封印解除（2× GPU MTP ドラフト `Q5_K`・単 GPU スラブヒット Expert・標準 `Q4_K_M` 即効高速化）、単 GPU オフロード層の Shared Expert 融合＋VRAM スラブヒット Expert 間接バッチ実行・`Q8_1` 共有によるディスパッチ＆同期削減 | `77-single-gpu-slab-moe-and-kquant-dp4a.md` | **Neon** |
+| **15-5** | 未着手 | **2× GPU 短〜中文 Prefill・中距離 Split-K・MTP Conv1D/GPU Embedding・GDN/Attention 融合最適化 ＆ 総合実機検証** | `HyperConnection` `split_columns` 吸収／高速化、`d=128..511` 中距離 Decode 向け Split-K 閾値最適化、Layer 0 直後の早期 `kickPendingWork()`＋並列ゼロ確保 PLE N-gram gather、Dense K-Quant CoopMat、MTP `causal_conv1d_silu_snap`・GPU 常駐 `embed_tokens` lookup・GDN `inProjQKVZ+BA` 結合・Full Attention 出力 Sigmoid ゲート融合、2×/1× RTX 5060 Ti 実測＆Studio ライブ検証 | `78-prefill-mtp-and-attention-fusions.md` | **Neon** |
+
+---
+
 ## Phase X: 次期・将来開発プラン（バックログ）
 
 完了済み Phase 0〜12 と明確に分離し、中長期の拡張候補を領域別に管理するバックログです。

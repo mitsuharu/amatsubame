@@ -78,6 +78,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     public let cooperativeMatrixF16F32Tile16Enabled: Bool
     public let integerDotProduct4x8Enabled: Bool
     public let supportsRequiredSubgroupSize32: Bool
+    /// ネイティブ Wave32 または Vulkan 1.3 `requiredSubgroupSize = 32` により Wave32 カーネルを実行可能か。
+    public var supportsWave32: Bool {
+      capabilities.subgroupSize == 32 || supportsRequiredSubgroupSize32
+    }
     public let pushDescriptorEnabled: Bool
     internal let cmdPushDescriptorSetKHR: PFN_vkCmdPushDescriptorSetKHR?
     internal let timestampPeriodNs: Double
@@ -287,17 +291,18 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       let hasDedicatedTransfer =
         dedicatedTransfer != nil && effectiveTransferFamily != computeFamily
 
+      let supportsReqSubgroup32 = Self.supportsRequiredSubgroupSize32(
+        physicalDevice: selected.physicalDevice,
+        info: selected.info
+      )
       let coopQuery = Self.queryCooperativeMatrixF16F32Tiles(
         instance: createdInstance,
         physicalDevice: selected.physicalDevice,
-        info: selected.info
+        info: selected.info,
+        supportsRequiredSubgroupSize32: supportsReqSubgroup32
       )
       let supportsCoopMatTile16 = coopQuery.tile16Enabled
       let supportsIntDot4x8 = Self.supportsIntegerDotProduct4x8(
-        physicalDevice: selected.physicalDevice,
-        info: selected.info
-      )
-      let supportsReqSubgroup32 = Self.supportsRequiredSubgroupSize32(
         physicalDevice: selected.physicalDevice,
         info: selected.info
       )
@@ -564,6 +569,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     public let cooperativeMatrixF16F32Tile16Enabled = false
     public let integerDotProduct4x8Enabled = false
     public let supportsRequiredSubgroupSize32 = false
+    public var supportsWave32: Bool { false }
     public let pushDescriptorEnabled = false
 
     public init(

@@ -316,7 +316,7 @@ import Foundation
         && (input.byteOffset & 15) == 0
         && (output.byteOffset & 15) == 0
       let useWarpPath =
-        device.capabilities.subgroupSize == 32
+        device.supportsWave32
         && effectiveGroupSize == 128
         && useVec4Aligned
 
@@ -636,7 +636,7 @@ import Foundation
           inDim.isMultiple(of: 64),
           weight.byteOffset.isMultiple(of: 4),
           input.byteOffset.isMultiple(of: 16),
-          device.capabilities.subgroupSize == 32
+          device.supportsWave32
         {
           // 小 outFeatures（例: [260x8192]・[512x2048]）では 2 列/WG・8 ワープ経路で入力 x を 2 倍再利用しつつ
           // SM ワープ占有率を最適化する。rows == 2..4（MTP 検証バッチ）では重み 1 回読込の _r4 経路を使用する。
@@ -706,7 +706,7 @@ import Foundation
           inDim.isMultiple(of: 64),
           weight.byteOffset.isMultiple(of: 4),
           input.byteOffset.isMultiple(of: 16),
-          device.capabilities.subgroupSize == 32
+          device.supportsWave32
         {
           // outFeatures = 1024..4096（例: [2048x4096]）では 8 出力列/WG（256 WG）の 2 列/ワープ経路で
           // RTX 5060 Ti（36 SM × 12 WG = 432 WG/wave）の端数ウェーブを解消し、入力 x 再利用と 2 列並列ロードを行う。

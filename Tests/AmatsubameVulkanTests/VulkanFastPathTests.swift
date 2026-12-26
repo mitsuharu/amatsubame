@@ -2,9 +2,9 @@ import AmatsubameBackend
 import AmatsubameCPU
 import AmatsubameCore
 import AmatsubameModel
-import AmatsubameVulkan
 import Foundation
 import Testing
+@testable import AmatsubameVulkan
 
 private func isVulkanFastPathEnabled() -> Bool {
   ProcessInfo.processInfo.environment["AMATSUBAME_RUN_VULKAN_TESTS"] == "1"
@@ -3219,6 +3219,39 @@ struct VulkanFastPathTests {
           )
         }
       }
+    }
+
+    @Test("VulkanPipelineCache.requiresSubgroupSize32 covers all Wave32 & CoopMat shaders")
+    func testRequiresSubgroupSize32Coverage() {
+      let wave32Shaders = [
+        "linear_q8_0_vec1_2col_vec4",
+        "linear_q8_0_vec1_2col_vec4_r4",
+        "linear_q8_0_gate_up_silu_vec4",
+        "hc_up_sigmoid_mul_mean_q8_0",
+        "hc_up_sigmoid_mul_mean_q8_0_4warp",
+        "indexer_score_groups_vec4",
+        "indexer_select_groups",
+        "linear_q4_k_moe_gate_up_q81_dp4a",
+        "linear_q5_k_moe_down_reduce_dp4a",
+        "linear_q4_k_moe_coopmat32",
+        "linear_q8_0_coopmat",
+        "linear_f16_coopmat",
+        "vision_bidirectional_attn_coopmat",
+        "gqa_attention_gqa8_q8",
+        "gqa_attention_splitk_gqa8_stage1_q8",
+        "attn_qkv_split_norm_rope",
+        "gated_deltanet_step_snap",
+        "topk_rows_stage1",
+        "quantize_q8_1",
+      ]
+      for name in wave32Shaders {
+        #expect(
+          VulkanPipelineCache.requiresSubgroupSize32(named: name),
+          "Expected requiresSubgroupSize32 == true for \(name)"
+        )
+      }
+      #expect(!VulkanPipelineCache.requiresSubgroupSize32(named: "elementwise_binary_vec4"))
+      #expect(!VulkanPipelineCache.requiresSubgroupSize32(named: "split_columns_vec4"))
     }
   #endif
 }

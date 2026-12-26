@@ -67,7 +67,7 @@ import Foundation
       // 共有メモリ版の汎用 gqa_attention へ安全にフォールバックする。
       let validKeyCount = min(pastLen + 1, totalKVLen)
       if seqLen == 1, validKeyCount >= 512,
-        device.capabilities.subgroupSize == 32,
+        device.supportsWave32,
         headDim <= 256, headDim.isMultiple(of: 2),
         k.byteOffset.isMultiple(of: 4), v.byteOffset.isMultiple(of: 4)
       {
@@ -187,7 +187,7 @@ import Foundation
       let useGQA8 =
         (kvIsF16 || kvIsQ8)
         && seqLen >= 4
-        && device.capabilities.subgroupSize == 32
+        && device.supportsWave32
         && headDim == 256
         && numKVHeads > 0
         && numQHeads == numKVHeads * 8
@@ -352,7 +352,7 @@ import Foundation
         let kOffset: UInt32
       }
       let useVec4Score =
-        device.capabilities.subgroupSize == 32
+        device.supportsWave32
         && idxHeadDim == 128
         && idxNumKVHeads == 1
         && idxNumHeads <= 8
@@ -431,7 +431,7 @@ import Foundation
         min(groupBudget, completeGroups) * compressRatio
         + (validTokens - completeGroups * compressRatio)
       if seqLen == 1, totalSelected >= 512,
-        device.capabilities.subgroupSize == 32,
+        device.supportsWave32,
         headDim <= 256, headDim.isMultiple(of: 2),
         k.byteOffset.isMultiple(of: 4), v.byteOffset.isMultiple(of: 4)
       {
@@ -555,7 +555,7 @@ import Foundation
       let useSparseGQA8 =
         (kvIsF16 || kvIsQ8)
         && seqLen >= 4
-        && device.capabilities.subgroupSize == 32
+        && device.supportsWave32
         && headDim == 256
         && numKVHeads > 0
         && numQHeads == numKVHeads * 8

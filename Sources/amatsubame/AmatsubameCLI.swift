@@ -311,6 +311,7 @@ struct AmatsubameCLI {
       reserveVisionMMProjPath: mmprojPath,
       shouldDiscoverVision: !imagePaths.isEmpty
     )
+    defer { loaded.model.flushPipelineCachesToDisk() }
     let config = loaded.config
     let model = loaded.model
     let dirURL = URL(fileURLWithPath: path)
@@ -616,6 +617,7 @@ struct AmatsubameCLI {
       loadDurationMs: loadMs,
       offloadManager: loaded.offloadManager
     )
+    loaded.model.flushPipelineCachesToDisk()
 
     if jsonOutput {
       let encoder = JSONEncoder()
@@ -1365,7 +1367,10 @@ struct AmatsubameCLI {
     let explicit = studioSettings?.gpuUUIDs
     if studioSettings != nil, backendName != "cpu" {
       let devices = SystemTelemetryCollector.shared.sample(minIntervalSec: 0).gpus
-      let primaryVRAM = devices.compactMap(\.vramTotalBytes).max() ?? 0
+      let selectedDevices = GPUPlacement.filterSelectedDevices(devices, selected: explicit)
+      let maxSelectedVRAM = selectedDevices.compactMap(\.vramTotalBytes).max() ?? 0
+      let primaryVRAM =
+        effectiveBudgetBytes.map { min(maxSelectedVRAM, $0) } ?? maxSelectedVRAM
       let canFitVisionOnGPU =
         rawVisionReserve > 0 && primaryVRAM >= (8 * 1024 * 1024 * 1024)
         && primaryVRAM > rawVisionReserve &+ (4 * 1024 * 1024 * 1024)

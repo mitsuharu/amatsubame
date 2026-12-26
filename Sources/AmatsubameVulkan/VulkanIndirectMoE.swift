@@ -139,7 +139,7 @@ import AmatsubameCore
       expertStride: Int
     ) -> String? {
       guard device.cooperativeMatrixF16F32Tile16Enabled,
-        device.capabilities.subgroupSize == 32,
+        device.supportsWave32,
         inFeatures >= 256, inFeatures.isMultiple(of: 256)
       else { return nil }
       switch format {
@@ -791,7 +791,7 @@ import AmatsubameCore
     }
 
     public var supportsFastMoEStreaming: Bool {
-      device.cooperativeMatrixF16F32Tile16Enabled && device.capabilities.subgroupSize == 32
+      device.cooperativeMatrixF16F32Tile16Enabled && device.supportsWave32
     }
 
     public func uploadContiguousSegments(
@@ -974,7 +974,7 @@ import AmatsubameCore
       expertStride: Int
     ) -> String? {
       guard device.integerDotProduct4x8Enabled,
-        device.capabilities.subgroupSize == 32,
+        device.supportsWave32,
         inFeatures >= 256, inFeatures.isMultiple(of: 256)
       else { return nil }
       switch format {
@@ -1149,7 +1149,7 @@ import AmatsubameCore
       defer { release(sAct.buffer) }
 
       let useFusedSharedGateUp =
-        device.capabilities.subgroupSize == 32
+        device.supportsWave32
         && sharedGateProj.quantFormat == .ggmlQ80
         && sharedUpProj.quantFormat == .ggmlQ80
         && sharedGateProj.inFeatures == hiddenSize
@@ -1262,7 +1262,7 @@ import AmatsubameCore
       // moe_reduce_weighted_id を完全撤廃し、2 列並列先発行でメモリ遅延を隠蔽する。
       let accumView = try allocateTensor(shape: hiddenStates.shape)
       do {
-        if device.capabilities.subgroupSize == 32,
+        if device.supportsWave32,
           sOut.byteOffset.isMultiple(of: 4),
           sGateRaw.byteOffset.isMultiple(of: 4),
           accumView.byteOffset.isMultiple(of: 4)

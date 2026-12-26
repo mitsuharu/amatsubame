@@ -218,7 +218,10 @@ public final class GGUFWeightStore: WeightStore {
         return !entry.lastPathComponent.lowercased().contains("mmproj")
       }.sorted { $0.lastPathComponent < $1.lastPathComponent }
       // ディレクトリ内の分割シャードに欠損がある場合は重み読み込み前に即座に検出する。
+      // また同一フォルダに無関係な複数モデル（例: Q4_K_M.gguf と Q8_0.gguf）が混在している場合も誤結合を防ぐ。
       var checkedPrefixes: Set<String> = []
+      var distinctMainGroups: [String] = []
+      var visitedGroupFiles: Set<String> = []
       for shard in shards {
         let inspection = inspectSplitShards(for: shard)
         if inspection.expectedTotal > 1 {
@@ -233,6 +236,23 @@ public final class GGUFWeightStore: WeightStore {
             }
           }
         }
+        let lowName = shard.lastPathComponent.lowercased()
+        let isAuxiliaryPLE = lowName.contains("engram") || lowName.hasPrefix("ple")
+        let stdPath = shard.standardizedFileURL.path
+        if !isAuxiliaryPLE && !visitedGroupFiles.contains(stdPath) {
+          for member in inspection.resolved {
+            visitedGroupFiles.insert(member.standardizedFileURL.path)
+          }
+          distinctMainGroups.append((inspection.resolved.first ?? shard).lastPathComponent)
+        }
+      }
+      if distinctMainGroups.count > 1 {
+        let joined = distinctMainGroups.joined(separator: ", ")
+        throw WeightsError.invalidGGUFFile(
+          path: url.path,
+          reason:
+            "Directory contains multiple distinct GGUF models (\(joined)); specify the target .gguf file path."
+        )
       }
       urls.append(contentsOf: shards)
     }

@@ -594,13 +594,36 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
     }
   }
 
+  // 指定層の GPU 常駐 KV・Indexer バッファを完全に解放・削除し、ホスト KV フォールバック時に
+  // `hasLayer` が false・`seqLen(for:)` が nil を返す一貫した状態へ戻す。
   public func clearLayer(layerIndex: Int) {
+    lock.lock()
+    let removed = layers.removeValue(forKey: layerIndex)
+    lock.unlock()
+    guard let entry = removed else { return }
+    backend.release(entry.kBuffer)
+    backend.release(entry.vBuffer)
+    if let idxBuf = entry.indexerKBuffer {
+      backend.release(idxBuf)
+    }
+    if let grpBuf = entry.indexerGroupKBuffer {
+      backend.release(grpBuf)
+    }
+  }
+
+  // 指定層のみ確保済み VRAM バッファを温存したまま系列長を切り詰める（他層には影響させない）。
+  public func truncateLayer(layerIndex: Int, to newSeqLen: Int) {
+    let clamped = max(0, newSeqLen)
     lock.lock()
     defer { lock.unlock() }
     if var entry = layers[layerIndex] {
-      entry.seqLen = 0
-      entry.indexerSeqLen = 0
-      entry.indexerCompleteGroups = 0
+      entry.seqLen = min(entry.seqLen, clamped)
+      entry.indexerSeqLen = min(entry.indexerSeqLen, clamped)
+      if entry.indexerCompressRatio > 0 {
+        entry.indexerCompleteGroups = entry.indexerSeqLen / entry.indexerCompressRatio
+      } else {
+        entry.indexerCompleteGroups = 0
+      }
       layers[layerIndex] = entry
     }
   }
@@ -680,7 +703,7 @@ public final class AttentionDeviceKVBox: @unchecked Sendable {
     }
 
     if snapshot.seqLen == 0 {
-      truncateAll(to: 0)
+      truncateLayer(layerIndex: layerIndex, to: 0)
       return true
     }
 
