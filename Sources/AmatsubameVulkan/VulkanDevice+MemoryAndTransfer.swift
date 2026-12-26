@@ -803,6 +803,126 @@ import Foundation
       }
     }
 
+    // 複数の DEVICE_LOCAL バッファ区間を最大 64 MiB チャンク単位で単一ステージングバッファへパックし、
+    // 1 チャンクあたり 1 回の vkQueueSubmit + vkWaitForFences でまとめてホスト Data へ回収する。
+    // Prompt Cache スナップショット採取時の 60〜90 回の個別 WDDM フェンス往復を 1〜2 回へ集約する。
+    public func downloadBatch(_ segments: [BufferDownloadSegment]) throws -> [Data] {
+      if segments.isEmpty { return [] }
+
+      struct ResolvedSegment {
+        let index: Int
+        let alloc: BufferAllocation
+        let offset: Int
+        let byteCount: Int
+      }
+
+      var resolved: [ResolvedSegment] = []
+      resolved.reserveCapacity(segments.count)
+      for (idx, seg) in segments.enumerated() {
+        let alloc = try lookupAllocation(for: seg.buffer)
+        let (end, overflow) = seg.offset.addingReportingOverflow(seg.byteCount)
+        guard seg.offset >= 0, seg.byteCount >= 0, !overflow, end <= alloc.logicalByteCount else {
+          throw VulkanError.outOfBoundsAccess(
+            offset: seg.offset,
+            length: seg.byteCount,
+            capacity: alloc.logicalByteCount
+          )
+        }
+        resolved.append(
+          ResolvedSegment(
+            index: idx,
+            alloc: alloc,
+            offset: seg.offset,
+            byteCount: seg.byteCount
+          )
+        )
+      }
+
+      var outputs = segments.map { Data(count: max(0, $0.byteCount)) }
+      let maxChunkBytes = 64 * 1024 * 1024
+      var deviceItems: [ResolvedSegment] = []
+      deviceItems.reserveCapacity(resolved.count)
+
+      for item in resolved where item.byteCount > 0 {
+        if item.alloc.isHostVisible {
+          try outputs[item.index].withUnsafeMutableBytes { raw in
+            try download(from: segments[item.index].buffer, offset: item.offset, into: raw)
+          }
+        } else {
+          deviceItems.append(item)
+        }
+      }
+
+      var cursor = 0
+      while cursor < deviceItems.count {
+        var chunkEnd = cursor
+        var chunkStagingBytes = 0
+        var chunkRawBytes = 0
+        while chunkEnd < deviceItems.count {
+          let nextItem = deviceItems[chunkEnd]
+          let aligned = (nextItem.byteCount + 15) & ~15
+          if chunkEnd > cursor && chunkStagingBytes + aligned > maxChunkBytes {
+            break
+          }
+          chunkStagingBytes += aligned
+          chunkRawBytes += nextItem.byteCount
+          chunkEnd += 1
+        }
+
+        let transferStart = profiling ? BackendProfileCounters.seconds : 0
+        queueLock.lock()
+        do {
+          try ensureDownloadStagingLocked(minCapacity: chunkStagingBytes)
+          guard let dstBuf = downloadStagingBuffer, let mappedPtr = downloadStagingPtr else {
+            throw VulkanError.invalidDispatch(reason: "Download staging buffer unavailable.")
+          }
+          try ensureBatchOpenLocked()
+          if batchCommandCount > 0 {
+            insertFullPipelineBarrier(cmd: batchCommandBuffer, includeTransfer: true)
+            dirtyReadBuffers.removeAll(keepingCapacity: true)
+            dirtyWriteBuffers.removeAll(keepingCapacity: true)
+            hasPendingTransferWrite = false
+          }
+
+          var dstOffsets: [Int] = []
+          dstOffsets.reserveCapacity(chunkEnd - cursor)
+          var runningOffset = 0
+          for i in cursor..<chunkEnd {
+            let item = deviceItems[i]
+            dstOffsets.append(runningOffset)
+            var region = VkBufferCopy(
+              srcOffset: VkDeviceSize(item.offset),
+              dstOffset: VkDeviceSize(runningOffset),
+              size: VkDeviceSize(item.byteCount)
+            )
+            vkCmdCopyBuffer(batchCommandBuffer, item.alloc.buffer, dstBuf, 1, &region)
+            batchCommandCount += 1
+            runningOffset += (item.byteCount + 15) & ~15
+          }
+
+          try flushBatchLocked()
+
+          for (localIdx, i) in (cursor..<chunkEnd).enumerated() {
+            let item = deviceItems[i]
+            let srcStart = mappedPtr.advanced(by: dstOffsets[localIdx])
+            outputs[item.index].withUnsafeMutableBytes { dst in
+              dst.copyMemory(from: UnsafeRawBufferPointer(start: srcStart, count: item.byteCount))
+            }
+          }
+          queueLock.unlock()
+        } catch {
+          queueLock.unlock()
+          throw error
+        }
+        if profiling {
+          recordTransfer(transferStart, download: chunkRawBytes)
+        }
+        cursor = chunkEnd
+      }
+
+      return outputs
+    }
+
     // MARK: - 内部ヘルパ（PR #16 以降の Compute パイプラインでも共有）
 
     internal func lookupAllocation(for buffer: DeviceBuffer) throws -> BufferAllocation {

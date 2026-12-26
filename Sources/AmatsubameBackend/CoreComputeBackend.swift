@@ -21,6 +21,18 @@ public struct BackendProfileCounters: Sendable, Equatable {
   public init() {}
 }
 
+public struct BufferDownloadSegment: Sendable {
+  public let buffer: DeviceBuffer
+  public let offset: Int
+  public let byteCount: Int
+
+  public init(buffer: DeviceBuffer, offset: Int, byteCount: Int) {
+    self.buffer = buffer
+    self.offset = offset
+    self.byteCount = byteCount
+  }
+}
+
 // 第 1 層（最小基本演算プロトコル）:
 // 将来の MetalBackend や第 2 モデルアーキテクチャを立ち上げる際に必須となる
 // メモリ管理・転送・基本テンソル演算の 14 プリミティブのみを定義する。
@@ -40,6 +52,7 @@ public protocol CoreComputeBackend: Sendable {
     offset: Int,
     into dest: UnsafeMutableRawBufferPointer
   ) throws
+  func downloadBatch(_ segments: [BufferDownloadSegment]) throws -> [Data]
 
   // 未送信の GPU コマンドバッチをフェンス待ちせずに非同期送信する（CPU 側処理との並列実行用）。
   func kickPendingWork() throws
@@ -137,5 +150,17 @@ extension CoreComputeBackend {
       try download(from: view.buffer, offset: view.byteOffset, into: dest)
     }
     return result
+  }
+
+  public func downloadBatch(_ segments: [BufferDownloadSegment]) throws -> [Data] {
+    try segments.map { seg in
+      var data = Data(count: max(0, seg.byteCount))
+      if seg.byteCount > 0 {
+        try data.withUnsafeMutableBytes { raw in
+          try download(from: seg.buffer, offset: seg.offset, into: raw)
+        }
+      }
+      return data
+    }
   }
 }

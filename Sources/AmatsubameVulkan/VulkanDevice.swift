@@ -623,6 +623,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
     }
 
+    public func downloadBatch(_ segments: [BufferDownloadSegment]) throws -> [Data] {
+      throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
     public func kickPendingWork() throws {
       throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
     }

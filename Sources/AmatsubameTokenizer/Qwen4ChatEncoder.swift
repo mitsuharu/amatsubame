@@ -93,17 +93,26 @@ public struct ChatMessage: Sendable, Hashable, Codable {
 
 // 公式 encoding_qwen4.py の EncodeSegment と同じ IR。
 // 制御トークンは allowSpecial = true、ユーザー等の本文データは allowSpecial = false に分離する。
+// pretokenizedIds が指定されている場合は再 BPE トークナイズを行わず生成時の正確な ID 列をそのまま採用する。
 public struct EncodeSegment: Sendable, Hashable {
   public let text: String
   public let allowSpecial: Bool
   public let tag: String
   public let repeatCount: Int
+  public let pretokenizedIds: [Int]?
 
-  public init(text: String, allowSpecial: Bool, tag: String = "", repeatCount: Int = 1) {
+  public init(
+    text: String,
+    allowSpecial: Bool,
+    tag: String = "",
+    repeatCount: Int = 1,
+    pretokenizedIds: [Int]? = nil
+  ) {
     self.text = text
     self.allowSpecial = allowSpecial
     self.tag = tag
     self.repeatCount = max(1, repeatCount)
+    self.pretokenizedIds = pretokenizedIds
   }
 }
 
@@ -159,7 +168,8 @@ public struct Qwen4ChatEncoder: Sendable {
     addGenerationPrompt: Bool = true,
     enableThinking: Bool? = nil,
     reasoningEffort: ReasoningEffort? = nil,
-    preserveThinking: Bool = true
+    preserveThinking: Bool = true,
+    assistantBodyTokensProvider: ((String) -> [Int]?)? = nil
   ) throws -> [EncodeSegment] {
     let effort = try resolveReasoningEffort(
       enableThinking: enableThinking,
@@ -218,7 +228,8 @@ public struct Qwen4ChatEncoder: Sendable {
           content: message.content,
           reasoning: reasoning,
           toolCalls: message.toolCalls,
-          thinkingOff: effort == .off
+          thinkingOff: effort == .off,
+          assistantBodyTokensProvider: assistantBodyTokensProvider
         )
       }
     }
@@ -285,7 +296,8 @@ public struct Qwen4ChatEncoder: Sendable {
     addGenerationPrompt: Bool = true,
     enableThinking: Bool? = nil,
     reasoningEffort: ReasoningEffort? = nil,
-    preserveThinking: Bool = true
+    preserveThinking: Bool = true,
+    assistantBodyTokensProvider: ((String) -> [Int]?)? = nil
   ) throws -> RenderedPromptTokens {
     let segments = try encodeSegments(
       messages: messages,
@@ -293,7 +305,8 @@ public struct Qwen4ChatEncoder: Sendable {
       addGenerationPrompt: addGenerationPrompt,
       enableThinking: enableThinking,
       reasoningEffort: reasoningEffort,
-      preserveThinking: preserveThinking
+      preserveThinking: preserveThinking,
+      assistantBodyTokensProvider: assistantBodyTokensProvider
     )
     var ids: [Int] = []
     var systemBoundary: Int? = nil
@@ -305,10 +318,15 @@ public struct Qwen4ChatEncoder: Sendable {
         systemBoundary = ids.count
       }
       let segStart = ids.count
-      let segTokens = tokenizer.tokenizeSegment(
-        segment.text,
-        allowSpecial: segment.allowSpecial
-      )
+      let segTokens: [Int]
+      if let pretokenized = segment.pretokenizedIds {
+        segTokens = pretokenized
+      } else {
+        segTokens = tokenizer.tokenizeSegment(
+          segment.text,
+          allowSpecial: segment.allowSpecial
+        )
+      }
       if segment.repeatCount == 1 {
         ids.append(contentsOf: segTokens)
       } else {
@@ -602,17 +620,60 @@ public struct Qwen4ChatEncoder: Sendable {
     )
   }
 
+  // `<|im_start|>assistant\n` 直後から `<|im_end|>\n` 直前までのアシスタント本体文字列を構築する。
+  // 生成時の正確なトークン ID 列キャッシュ（BPE 再トークナイズ揺れ防止）の照合キーとして使用する。
+  public func renderAssistantTurnBodyString(
+    content: String,
+    reasoning: String?,
+    toolCalls: [ChatToolCall]? = nil
+  ) -> String {
+    var out = Self.thinkOpen
+    if let reasoning, !reasoning.isEmpty {
+      out += reasoning
+    }
+    out += Self.thinkClose
+    if !content.isEmpty {
+      out += content
+    }
+    if let toolCalls, !toolCalls.isEmpty {
+      out += renderToolCalls(toolCalls)
+    }
+    return out
+  }
+
   private func appendAssistantTurn(
     to segments: inout [EncodeSegment],
     content: String,
     reasoning: String?,
     toolCalls: [ChatToolCall]?,
-    thinkingOff: Bool
+    thinkingOff: Bool,
+    assistantBodyTokensProvider: ((String) -> [Int]?)? = nil
   ) {
     _ = thinkingOff
     segments.append(
       EncodeSegment(text: "\(Self.imStart)assistant\n", allowSpecial: true, tag: "assistant")
     )
+    if let provider = assistantBodyTokensProvider {
+      let expectedBody = renderAssistantTurnBodyString(
+        content: content,
+        reasoning: reasoning,
+        toolCalls: toolCalls
+      )
+      if let cachedTokens = provider(expectedBody) {
+        segments.append(
+          EncodeSegment(
+            text: expectedBody,
+            allowSpecial: false,
+            tag: "assistant",
+            pretokenizedIds: cachedTokens
+          )
+        )
+        segments.append(
+          EncodeSegment(text: "\(Self.imEnd)\n", allowSpecial: true, tag: "assistant")
+        )
+        return
+      }
+    }
     // 公式 Qwen4 chat_template（`<think> + reasoning + </think> + content`）に合わせ、
     // 外部クライアントが reasoning_content を省略した場合も常に空の `<think></think>` を維持する。
     segments.append(EncodeSegment(text: Self.thinkOpen, allowSpecial: true, tag: "think"))
