@@ -278,7 +278,8 @@ import Foundation
     internal static func queryCooperativeMatrixF16F32Tiles(
       instance: VkInstance,
       physicalDevice: VkPhysicalDevice,
-      info: VulkanPhysicalDeviceInfo
+      info: VulkanPhysicalDeviceInfo,
+      supportsRequiredSubgroupSize32: Bool = false
     ) -> (tile16Enabled: Bool, tiles: [String]) {
       guard info.capabilities.supportsCooperativeMatrix,
         info.capabilities.supportsFloat16
@@ -324,7 +325,8 @@ import Foundation
           }
         }
       }
-      let tile16Enabled = has16 && info.capabilities.subgroupSize == 32
+      let hasWave32 = info.capabilities.subgroupSize == 32 || supportsRequiredSubgroupSize32
+      let tile16Enabled = has16 && hasWave32
       return (tile16Enabled, uniqueTiles.sorted())
     }
 

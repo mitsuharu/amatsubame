@@ -81,9 +81,10 @@ struct Phase14CoreCorrectnessTests {
     #expect(restored)
     #expect(box.seqLen(for: 3) == 4)
 
-    // clearLayer が該当層の GPU KV を確実に 0 に戻すこと。
+    // clearLayer が該当層の GPU KV エントリ自体を解放・削除すること。
     box.clearLayer(layerIndex: 3)
-    #expect(box.seqLen(for: 3) == 0)
+    #expect(!box.hasLayer(3))
+    #expect(box.seqLen(for: 3) == nil)
   }
 
   @Test("restoreFromFullSnapshot clears stale device KV when falling back to host KV")
@@ -131,8 +132,67 @@ struct Phase14CoreCorrectnessTests {
       stepState: Qwen4StepStateSnapshot()
     )
     try cache.restoreFromFullSnapshot(fullSnap)
-    #expect(devBox.seqLen(for: fullLayer) == 0)
+    #expect(!devBox.hasLayer(fullLayer))
+    #expect(devBox.seqLen(for: fullLayer) == nil)
     #expect(cache.kvCaches[fullLayer]?.seqLen == 2)
+
+    // 同一 AttentionDeviceKVBox 上の別レイヤーが存在する場合、seqLen == 0 の単層復元が他層を巻き込まないこと。
+    let siblingLayer = 7
+    #expect(try devBox.restoreLayerRaw(layerIndex: siblingLayer, snapshot: staleSnap))
+    #expect(devBox.seqLen(for: siblingLayer) == 6)
+    let zeroSnap = LayerKVSnapshot(
+      seqLen: 0,
+      numKVHeads: numKV,
+      headDim: hd,
+      storageDType: .int8,
+      kRawBytes: Data(),
+      vRawBytes: Data()
+    )
+    #expect(try devBox.restoreLayerRaw(layerIndex: fullLayer, snapshot: zeroSnap))
+    #expect(devBox.seqLen(for: siblingLayer) == 6)
+
+    // Tiny Qwen4 実モデルで、stale GPU KV を持つキャッシュへホスト FP32 フルスナップショットを
+    // フォールバック復元した後の次トークン model.forward が純ホストキャッシュと完全一致すること。
+    let (tinyModel, _) = try loadTinyModel()
+    var pureHostCache: Qwen4Cache? = tinyModel.makeCache(kvPrecision: .float32)
+    _ = try tinyModel.forward(inputIds: [1, 2, 3], cache: &pureHostCache)
+    let capturedFullOpt = try pureHostCache?.captureFullSnapshot(kvPrecision: .float32)
+    let capturedFull = try #require(capturedFullOpt)
+    let expectedNextLogits = try tinyModel.forward(inputIds: [4], cache: &pureHostCache)
+
+    // attentionDeviceKVBox (.int8) を装着したキャッシュを作り、stale エントリを入れた上で
+    // .float32 の capturedFull を復元（精度不一致によりホスト KV フォールバック経路を通る）。
+    let baseCache = tinyModel.makeCache(kvPrecision: .float32)
+    let mockDevBox = AttentionDeviceKVBox(backend: tinyModel.backend, storageDType: .int8)
+    for layerIdx in baseCache.kvCaches.keys {
+      let dummyBytes = Data(
+        repeating: 0,
+        count: 5 * tinyModel.config.numKeyValueHeads
+          * Q8KVBlockLayout.headRowBytes(headDim: tinyModel.config.headDim)
+      )
+      _ = try mockDevBox.restoreLayerRaw(
+        layerIndex: layerIdx,
+        snapshot: LayerKVSnapshot(
+          seqLen: 5,
+          numKVHeads: tinyModel.config.numKeyValueHeads,
+          headDim: tinyModel.config.headDim,
+          storageDType: .int8,
+          kRawBytes: dummyBytes,
+          vRawBytes: dummyBytes
+        )
+      )
+    }
+    var fallbackCache: Qwen4Cache? = Qwen4Cache(
+      kvCaches: baseCache.kvCaches,
+      deltaNetStates: baseCache.deltaNetStates,
+      pleStates: baseCache.pleStates,
+      attentionDeviceKV: mockDevBox
+    )
+    try fallbackCache?.restoreFromFullSnapshot(capturedFull)
+    let actualNextLogits = try tinyModel.forward(inputIds: [4], cache: &fallbackCache)
+    #expect(actualNextLogits.count == expectedNextLogits.count)
+    let maxDiff = zip(actualNextLogits, expectedNextLogits).map { abs($0 - $1) }.max() ?? 0
+    #expect(maxDiff < 1e-5)
   }
 
   @Test("WeightLoader.loadTensorAsFloat32 converts BF16 and FP16 norm vectors to Float32")

@@ -670,18 +670,37 @@ import Foundation
     private let vkPipelineCache: VkPipelineCache?
     private let cacheFileURL: URL?
     private var dirty: Bool = false
+    private var dirtyGeneration: UInt64 = 0
     internal let loadedInitialBytes: Int
 
-    // Wave32（gl_SubgroupSize == 32）を前提とするシェーダーへ Vulkan 1.3 requiredSubgroupSize=32 を指定し、
-    // Intel Arc 等の可変 Subgroup ドライバで SIMD16 が選択される誤計算を防ぐ。
+    // Wave32（gl_SubgroupSize == 32）を前提または高速経路とするシェーダーへ Vulkan 1.3
+    // requiredSubgroupSize=32 を指定し、Intel Arc 等の可変 Subgroup ドライバでの SIMD16 誤選択や
+    // AMD RDNA（既定 Wave64・Wave32 対応）でのフォールバックを防ぐ（全対象が local_size % 32 == 0）。
     internal static func requiresSubgroupSize32(named name: String) -> Bool {
-      name.hasPrefix("gqa_attention_gqa8")
-        || name.hasPrefix("gqa_attention_splitk")
-        || name.hasPrefix("gqa_attention_sparse_gqa8")
-        || name.hasPrefix("gqa_attention_sparse_splitk")
-        || name.hasPrefix("rmsnorm_warp")
-        || name.hasPrefix("linear_q8_0_vec4")
-        || name.hasPrefix("linear_q8_0_2col")
+      if name.contains("_coopmat")
+        || name.contains("_moe_gate_up_q81_dp4a")
+        || name.contains("_moe_down_reduce_dp4a")
+      {
+        return true
+      }
+      return name.hasPrefix("gqa_attention")
+        || name.hasPrefix("attn_qkv_split_norm_rope")
+        || name.hasPrefix("gated_deltanet_step")
+        || name.hasPrefix("gdn_rmsnorm_silu_mul")
+        || name.hasPrefix("hc_stream_inject_rmsnorm")
+        || name.hasPrefix("hc_up_sigmoid_mul_mean_q8_0")
+        || name.hasPrefix("indexer_score_groups_vec4")
+        || name.hasPrefix("indexer_select_groups")
+        || name.hasPrefix("rmsnorm")
+        || name.hasPrefix("quantize_q8_")
+        || name.hasPrefix("topk_rows_stage")
+        || name.hasPrefix("vision_bidirectional_attn")
+        || name.hasPrefix("linear_q8_0")
+        || name.hasPrefix("linear_q4_k")
+        || name.hasPrefix("linear_q5_k")
+        || name.hasPrefix("linear_q6_k")
+        || name.hasPrefix("linear_iq4_xs")
+        || name.hasPrefix("linear_f32")
     }
 
     init(device: VulkanDevice, cacheDirectory: URL? = nil) {
@@ -773,9 +792,7 @@ import Foundation
       }
       lock.lock()
       let shouldWrite = dirty || !FileManager.default.fileExists(atPath: url.path)
-      if shouldWrite {
-        dirty = false
-      }
+      let savedGeneration = dirtyGeneration
       lock.unlock()
       guard shouldWrite else { return 0 }
 
@@ -825,9 +842,15 @@ import Foundation
       do {
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         try blob.write(to: url, options: .atomic)
+        lock.lock()
+        if dirtyGeneration == savedGeneration {
+          dirty = false
+        }
+        lock.unlock()
         Self.cleanupStaleTempFiles(in: dir)
         return blob.count
       } catch {
+        // 一時ロック等でアトミック置換に失敗した場合は dirty を維持して次回フラッシュで再試行する。
         return 0
       }
     }
@@ -908,6 +931,7 @@ import Foundation
       }
       cache[name] = created
       dirty = true
+      dirtyGeneration &+= 1
       lock.unlock()
       return created
     }

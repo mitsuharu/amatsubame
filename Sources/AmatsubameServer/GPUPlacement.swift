@@ -37,8 +37,8 @@ public struct GPUPlacement: Sendable {
   public let primaryBudget: UInt64
   public let secondaryLayers: [(gpu: GPUHardwareMetrics, layers: Range<Int>)]
 
-  // CLI の `--gpus` 指定（`all` / `auto` またはカンマ区切り UUID）を正規化する。
-  // `nvidia-smi -L` の `GPU-...` 形式をそのまま貼り付けられるよう接頭辞を除去する。
+  // CLI の `--gpus` 指定（`all` / `auto` またはカンマ区切り UUID・0 始まり GPU インデックス）を正規化する。
+  // `nvidia-smi -L` の `GPU-...` 形式および `--gpus 0` / `--gpus 0,1` の両方を受け付ける。
   public static func parseSelectionFlag(_ raw: String) throws -> [String]? {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else {
@@ -69,6 +69,39 @@ public struct GPUPlacement: Sendable {
       )
     }
     return result
+  }
+
+  /// `--gpus` 指定（UUID または 0 始まり GPU 番号）に一致するデバイスを抽出する。
+  public static func filterSelectedDevices(
+    _ devices: [GPUHardwareMetrics],
+    selected: [String]?
+  ) -> [GPUHardwareMetrics] {
+    guard let selected else {
+      return devices.filter { $0.uuid != nil }
+    }
+    let allowed = Set(
+      selected.map { token -> String in
+        let low = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return low.hasPrefix("gpu-") ? String(low.dropFirst(4)) : low
+      }
+    )
+    return devices.enumerated().compactMap { listIdx, gpu in
+      guard let rawUUID = gpu.uuid else { return nil }
+      let cleanUUID =
+        rawUUID.lowercased().hasPrefix("gpu-")
+        ? String(rawUUID.dropFirst(4)).lowercased()
+        : rawUUID.lowercased()
+      if allowed.contains(cleanUUID) || allowed.contains(rawUUID.lowercased()) {
+        return gpu
+      }
+      if allowed.contains(String(listIdx)) {
+        return gpu
+      }
+      if let hwIdx = gpu.index, allowed.contains(String(hwIdx)) {
+        return gpu
+      }
+      return nil
+    }
   }
 
   public init?(
@@ -116,7 +149,6 @@ public struct GPUPlacement: Sendable {
     explicitOffloadSlabs: Int? = nil,
     extraHeadBytes: UInt64 = 0
   ) {
-    let allowed = selected.map { Set($0) }
     func freeVRAM(_ gpu: GPUHardwareMetrics) -> UInt64 {
       let total = gpu.vramTotalBytes ?? 0
       let rawFree = total - min(total, gpu.vramUsedBytes ?? 0)
@@ -125,10 +157,9 @@ public struct GPUPlacement: Sendable {
       }
       return rawFree
     }
-    let candidates = devices.filter { gpu in
-      guard let id = gpu.uuid else { return false }
-      return allowed?.contains(id) ?? true
-    }.sorted { freeVRAM($0) > freeVRAM($1) }
+    let candidates = Self.filterSelectedDevices(devices, selected: selected).sorted {
+      freeVRAM($0) > freeVRAM($1)
+    }
     guard let first = candidates.first else { return nil }
     primary = first
     let count = max(0, layerCount)

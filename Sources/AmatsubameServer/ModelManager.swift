@@ -259,7 +259,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
       self.loader = nil
     }
     self.activeBackend = initialBackend
-    self.loadedModelPath = initialModelPath
+    self.loadedModelPath = initialModelPath.map(Self.canonicalProfilePath(for:))
     self.status = initialBackend == nil ? "idle" : "ready"
     self.activeEngineSettings = settingsStore.current().engine
     self.serverHost = serverHost
@@ -382,11 +382,16 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
       throw ModelSessionError.modelNotFound(expandedPath)
     }
 
-    let canonicalModelPath = AppSettings.normalizePathKey(
+    let canonicalModelPath = Self.canonicalProfilePath(for: expandedPath)
+    let exactNormalizedPath = AppSettings.normalizePathKey(
       URL(fileURLWithPath: expandedPath).standardizedFileURL.path
     )
     let currentSettings = settingsStore.current()
-    let savedProfile = currentSettings.modelProfiles[canonicalModelPath]
+    let savedProfile = Self.lookupSavedProfile(
+      canonicalKey: canonicalModelPath,
+      exactKey: exactNormalizedPath,
+      in: currentSettings.modelProfiles
+    )
     let resolvedSettings = request.engine ?? savedProfile?.engine ?? currentSettings.engine
     let resolvedMMProjPath = request.mmprojPath ?? savedProfile?.mmprojPath
     // 不正な選択のために稼働中のモデルを破棄しない。
@@ -433,7 +438,7 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
         let newBackend = try loader(normalizedReq, resolvedSettings, progressCallback)
         self.stateLock.lock()
         self.activeBackend = newBackend
-        self.loadedModelPath = expandedPath
+        self.loadedModelPath = canonicalModelPath
         self.status = "ready"
         self.loadingMessage = nil
         self.loadingProgress = nil
@@ -444,12 +449,20 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
         _ = try? self.settingsStore.mutate { updated in
           updated.engine = resolvedSettings
           updated.lastLoadedModelPath = canonicalModelPath
-          let priorPreset = updated.modelProfiles[canonicalModelPath]?.samplingPresetId
+          let priorPreset =
+            Self.lookupSavedProfile(
+              canonicalKey: canonicalModelPath,
+              exactKey: exactNormalizedPath,
+              in: updated.modelProfiles
+            )?.samplingPresetId
           updated.modelProfiles[canonicalModelPath] = ModelProfileSettings(
             engine: resolvedSettings,
             mmprojPath: resolvedMMProjPath,
             samplingPresetId: priorPreset
           )
+          if exactNormalizedPath != canonicalModelPath {
+            updated.modelProfiles.removeValue(forKey: exactNormalizedPath)
+          }
         }
       } catch {
         self.stateLock.lock()
@@ -472,6 +485,77 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
   }
 
   // MARK: - ローカルモデル探索
+
+  // 専用サブフォルダ内の分割シャード指定（`.../UD-Q4_K_M/Model-00001-of-00002.gguf`）を
+  // Studio モデルカードと一致する親ディレクトリパスへ正規化する（同フォルダに複数モデルがある場合はファイルパスを維持）。
+  public static func canonicalProfilePath(for rawPath: String) -> String {
+    let url = URL(fileURLWithPath: (rawPath as NSString).expandingTildeInPath).standardizedFileURL
+    let normalized = AppSettings.normalizePathKey(url.path)
+    guard AppSettings.isSplitShardGGUFPath(normalized) else {
+      return normalized
+    }
+    let parentURL = url.deletingLastPathComponent().standardizedFileURL
+    if countDistinctMainGGUFGroups(in: parentURL) == 1 {
+      return AppSettings.normalizePathKey(parentURL.path)
+    }
+    return normalized
+  }
+
+  private static func countDistinctMainGGUFGroups(in dirURL: URL) -> Int {
+    guard
+      let entries = try? FileManager.default.contentsOfDirectory(
+        at: dirURL,
+        includingPropertiesForKeys: nil
+      )
+    else { return 0 }
+    let mainFiles = entries.filter { entry in
+      let ext = entry.pathExtension.lowercased()
+      guard ext == "gguf" || ext == "gguf_file" else { return false }
+      let low = entry.lastPathComponent.lowercased()
+      return !low.contains("mmproj") && !low.contains("engram") && !low.hasPrefix("ple")
+    }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+    guard !mainFiles.isEmpty else { return 0 }
+    var visited: Set<String> = []
+    var groups = 0
+    for file in mainFiles {
+      let key = file.standardizedFileURL.path
+      if visited.contains(key) { continue }
+      let resolved = GGUFWeightStore.inspectSplitShards(for: file).resolved
+      for member in resolved {
+        visited.insert(member.standardizedFileURL.path)
+      }
+      groups += 1
+    }
+    return groups
+  }
+
+  private static func lookupSavedProfile(
+    canonicalKey: String,
+    exactKey: String,
+    in profiles: [String: ModelProfileSettings]
+  ) -> ModelProfileSettings? {
+    var candidates: [ModelProfileSettings] = []
+    var keysToCheck = [canonicalKey, exactKey]
+    if AppSettings.isSplitShardGGUFPath(exactKey) {
+      let parent = AppSettings.normalizePathKey(
+        URL(fileURLWithPath: exactKey).deletingLastPathComponent().path
+      )
+      if !parent.isEmpty { keysToCheck.append(parent) }
+    }
+    for target in keysToCheck {
+      if let direct = profiles[target] {
+        candidates.append(direct)
+        continue
+      }
+      #if os(Windows)
+        let low = target.lowercased()
+        for (k, v) in profiles where k.lowercased() == low {
+          candidates.append(v)
+        }
+      #endif
+    }
+    return candidates.max(by: { $0.updatedAt < $1.updatedAt })
+  }
 
   // 分割シャードファイル指定（`*-00001-of-00002.gguf`）から見やすいモデル表示名を得る。
   public static func displayModelName(for path: String) -> String {
@@ -606,11 +690,27 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
         }
       }
 
-      if !ggufFiles.isEmpty && depth > 0 {
-        let mainGGUFs = ggufFiles.filter {
-          !$0.lastPathComponent.lowercased().contains("mmproj")
-        }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-        if mainGGUFs.isEmpty { return }
+      let mainGGUFs = ggufFiles.filter {
+        !$0.lastPathComponent.lowercased().contains("mmproj")
+      }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+      let singleGroupInSubdir: Bool = {
+        guard depth > 0, !mainGGUFs.isEmpty else { return false }
+        var visited: Set<String> = []
+        var groups = 0
+        for file in mainGGUFs {
+          let low = file.lastPathComponent.lowercased()
+          if low.contains("engram") || low.hasPrefix("ple") { continue }
+          let p = file.standardizedFileURL.path
+          if visited.contains(p) { continue }
+          for member in GGUFWeightStore.inspectSplitShards(for: file).resolved {
+            visited.insert(member.standardizedFileURL.path)
+          }
+          groups += 1
+        }
+        return groups <= 1
+      }()
+
+      if singleGroupInSubdir {
         let total = mainGGUFs.reduce(UInt64(0)) { acc, file in
           acc + Self.fileSize(at: file)
         }
@@ -645,8 +745,8 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
           )
         )
         return
-      } else if !ggufFiles.isEmpty && depth == 0 {
-        // ルートモデルディレクトリ直下に置かれた GGUF ファイル（分割シャードは 1 エントリへ統合、mmproj は除外）
+      } else if !mainGGUFs.isEmpty {
+        // ルート直下または同一サブフォルダ内に複数の独立 GGUF モデルが混在する場合（分割シャードはモデル単位で統合）
         var visitedSplitFiles: Set<String> = []
         for file in ggufFiles.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
           if file.lastPathComponent.lowercased().contains("mmproj") { continue }

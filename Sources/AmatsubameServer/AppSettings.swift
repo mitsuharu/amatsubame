@@ -357,27 +357,116 @@ public struct AppSettings: Sendable, Codable, Equatable {
     return normalized
   }
 
-  // `\` / `/` の表記揺れで二重登録された model_profiles を最新 updatedAt 優先で自動統合する。
-  // 新しい側に samplingPresetId / mmprojPath が欠落している場合は古い側から引き継ぐ。
+  // 分割 GGUF シャードファイル名（例: `*-00001-of-00002.gguf`）かどうかを判定する。
+  public static func isSplitShardGGUFPath(_ path: String) -> Bool {
+    let url = URL(fileURLWithPath: path)
+    let ext = url.pathExtension.lowercased()
+    guard ext == "gguf" || ext == "gguf_file" else { return false }
+    let stem = url.deletingPathExtension().lastPathComponent
+    guard let ofRange = stem.range(of: "-of-", options: .backwards) else { return false }
+    let totalStr = stem[ofRange.upperBound...]
+    let beforeOf = stem[..<ofRange.lowerBound]
+    guard let idxDash = beforeOf.lastIndex(of: "-") else { return false }
+    let idxStr = beforeOf[beforeOf.index(after: idxDash)...]
+    return idxStr.count >= 4 && totalStr.count >= 4
+      && idxStr.allSatisfy(\.isNumber) && totalStr.allSatisfy(\.isNumber)
+      && idxDash > beforeOf.startIndex
+  }
+
+  private static func mergeTwoProfiles(
+    _ a: ModelProfileSettings,
+    _ b: ModelProfileSettings
+  ) -> ModelProfileSettings {
+    let newer = a.updatedAt >= b.updatedAt ? a : b
+    let older = a.updatedAt >= b.updatedAt ? b : a
+    return ModelProfileSettings(
+      engine: newer.engine,
+      mmprojPath: newer.mmprojPath ?? older.mmprojPath,
+      samplingPresetId: newer.samplingPresetId ?? older.samplingPresetId,
+      updatedAt: max(newer.updatedAt, older.updatedAt)
+    )
+  }
+
+  // `\` / `/` の表記揺れ・Windows 大文字小文字差・同一モデルの親ディレクトリ vs 分割シャード指定で
+  // 二重登録された model_profiles を最新 updatedAt 優先で自動統合する。
   public static func normalizeModelProfiles(
     _ profiles: [String: ModelProfileSettings]
   ) -> [String: ModelProfileSettings] {
-    var merged: [String: ModelProfileSettings] = [:]
+    var byLookupKey: [String: (canonicalKey: String, profile: ModelProfileSettings)] = [:]
     for (rawKey, profile) in profiles {
       let key = normalizePathKey(rawKey)
       guard !key.isEmpty else { continue }
-      if let existing = merged[key] {
-        let newer = profile.updatedAt >= existing.updatedAt ? profile : existing
-        let older = profile.updatedAt >= existing.updatedAt ? existing : profile
-        merged[key] = ModelProfileSettings(
-          engine: newer.engine,
-          mmprojPath: newer.mmprojPath ?? older.mmprojPath,
-          samplingPresetId: newer.samplingPresetId ?? older.samplingPresetId,
-          updatedAt: max(newer.updatedAt, older.updatedAt)
-        )
+      #if os(Windows)
+        let lookup = key.lowercased()
+      #else
+        let lookup = key
+      #endif
+      if let existing = byLookupKey[lookup] {
+        let preferredKey =
+          profile.updatedAt >= existing.profile.updatedAt ? key : existing.canonicalKey
+        byLookupKey[lookup] = (preferredKey, mergeTwoProfiles(profile, existing.profile))
       } else {
-        merged[key] = profile
+        byLookupKey[lookup] = (key, profile)
       }
+    }
+
+    // 同一親ディレクトリ配下に 1 組だけの分割シャードキーと親ディレクトリキーが並存する場合は
+    // Studio モデルカードと一致する親ディレクトリキーへ統合する。
+    struct ShardCandidate {
+      let lookup: String
+      let parentCanonical: String
+      let parentLookup: String
+      let stemPrefix: String
+    }
+    var shardCandidates: [ShardCandidate] = []
+    for (lookup, item) in byLookupKey where isSplitShardGGUFPath(item.canonicalKey) {
+      let url = URL(fileURLWithPath: item.canonicalKey)
+      let parentCanonical = normalizePathKey(url.deletingLastPathComponent().path)
+      guard !parentCanonical.isEmpty, parentCanonical != item.canonicalKey else { continue }
+      #if os(Windows)
+        let parentLookup = parentCanonical.lowercased()
+      #else
+        let parentLookup = parentCanonical
+      #endif
+      let stem = url.deletingPathExtension().lastPathComponent
+      let prefix: String
+      if let ofRange = stem.range(of: "-of-", options: .backwards),
+        let dash = stem[..<ofRange.lowerBound].lastIndex(of: "-")
+      {
+        prefix = String(stem[..<dash]).lowercased()
+      } else {
+        prefix = stem.lowercased()
+      }
+      shardCandidates.append(
+        ShardCandidate(
+          lookup: lookup,
+          parentCanonical: parentCanonical,
+          parentLookup: parentLookup,
+          stemPrefix: prefix
+        )
+      )
+    }
+
+    var prefixesByParent: [String: Set<String>] = [:]
+    for cand in shardCandidates {
+      prefixesByParent[cand.parentLookup, default: []].insert(cand.stemPrefix)
+    }
+
+    for cand in shardCandidates {
+      guard prefixesByParent[cand.parentLookup]?.count == 1,
+        let parentEntry = byLookupKey[cand.parentLookup],
+        let shardEntry = byLookupKey[cand.lookup]
+      else { continue }
+      byLookupKey[cand.parentLookup] = (
+        parentEntry.canonicalKey,
+        mergeTwoProfiles(parentEntry.profile, shardEntry.profile)
+      )
+      byLookupKey.removeValue(forKey: cand.lookup)
+    }
+
+    var merged: [String: ModelProfileSettings] = [:]
+    for (_, item) in byLookupKey {
+      merged[item.canonicalKey] = item.profile
     }
     return merged
   }
