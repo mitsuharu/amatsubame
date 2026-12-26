@@ -1,7 +1,5 @@
 import AmatsubameBackend
-
 import AmatsubameCore
-
 // Qwen4Model のトークン生成（Greedy / GPU Top-K サンプリング / MTP 投機的デコード）。
 import Foundation
 
@@ -25,7 +23,8 @@ extension Qwen4Model {
           captureStepSnapshots: false,
           lastTokenOnly: true,
           greedyArgmaxOnly: false,
-          skipOutputHead: !isLast
+          skipOutputHead: !isLast,
+          hasInFlightPreviousChunk: offset > 0
         )
         if isLast {
           return detailed.logits
@@ -64,7 +63,8 @@ extension Qwen4Model {
           captureStepSnapshots: false,
           lastTokenOnly: true,
           greedyArgmaxOnly: isLast,
-          skipOutputHead: !isLast
+          skipOutputHead: !isLast,
+          hasInFlightPreviousChunk: offset > 0
         )
         if isLast {
           guard let tokenId = detailed.greedyTokenIds.first else {
@@ -125,7 +125,8 @@ extension Qwen4Model {
           topKRequest: (isLast && !isGreedy) ? parameters : nil,
           penaltyConfig: isLast ? penaltyCfg : nil,
           penaltyTokenCounts: isLast ? penaltyTokenCounts : [:],
-          skipOutputHead: !isLast
+          skipOutputHead: !isLast,
+          hasInFlightPreviousChunk: offset > 0
         )
         if isLast {
           if isGreedy, let tokenId = detailed.greedyTokenIds.first {
@@ -320,7 +321,8 @@ extension Qwen4Model {
           lastTokenOnly: true,
           greedyArgmaxOnly: isLast && isGreedy,
           topKRequest: (isLast && !isGreedy) ? parameters : nil,
-          skipOutputHead: !isLast
+          skipOutputHead: !isLast,
+          hasInFlightPreviousChunk: offset > 0
         )
         guard let chunkHiddenView = chunkOut.finalHyperHiddenView else {
           throw ModelError.invalidCacheState("Missing finalHyperHiddenView from prefill.")

@@ -366,6 +366,9 @@ public protocol ComputeBackend: CoreComputeBackend {
     headDim: Int,
     scale: Float
   ) throws
+
+  // 指定範囲をデバイス上でゼロ初期化する（VulkanBackend は vkCmdFillBuffer で PCIe 転送ゼロ実行）。
+  func clearBuffer(_ buffer: DeviceBuffer, offset: Int, byteCount: Int) throws
 }
 
 // 連続層マルチ GPU で、前段 GPU の実行完了を待つ間に次段 GPU のコマンドバッファを先行記録するための

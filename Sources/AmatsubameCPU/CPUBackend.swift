@@ -106,6 +106,26 @@ public final class CPUBackend: ComputeBackend, @unchecked Sendable {
     lock.unlock()
   }
 
+  public func clearBuffer(_ buffer: DeviceBuffer, offset: Int, byteCount: Int) throws {
+    let box = try resolveBox(for: buffer)
+    let (end, overflow) = offset.addingReportingOverflow(byteCount)
+    guard offset >= 0, byteCount >= 0, !overflow, end <= buffer.byteCount else {
+      throw BackendError.outOfBoundsAccess(
+        offset: offset,
+        length: byteCount,
+        capacity: buffer.byteCount
+      )
+    }
+    guard byteCount > 0 else { return }
+    lock.lock()
+    box.bytes.withUnsafeMutableBytes { dst in
+      if let base = dst.baseAddress {
+        memset(base.advanced(by: offset), 0, byteCount)
+      }
+    }
+    lock.unlock()
+  }
+
   // MARK: - 基本演算プリミティブ
 
   public func rmsNorm(

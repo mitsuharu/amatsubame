@@ -300,6 +300,90 @@ import Foundation
       downloadStagingCapacity = target
     }
 
+    // ステージングバッファや PCIe 転送を介さず、デバイス上で指定バイト範囲をゼロ初期化する。
+    // 新規 Qwen4Cache（30 層 GDN 再帰状態 62.8 MiB 等）の初回 Prefill で 32 MiB ステージング溢れと
+    // 中間フェンス停止（flushBatchLocked）が発生するのを完全に防ぐ。
+    public func clearBuffer(
+      _ buffer: DeviceBuffer,
+      offset: Int,
+      byteCount: Int
+    ) throws {
+      let alloc = try lookupAllocation(for: buffer)
+      let (end, overflow) = offset.addingReportingOverflow(byteCount)
+      guard offset >= 0, byteCount >= 0, !overflow, end <= alloc.logicalByteCount else {
+        throw VulkanError.outOfBoundsAccess(
+          offset: offset,
+          length: byteCount,
+          capacity: alloc.logicalByteCount
+        )
+      }
+      if byteCount == 0 { return }
+
+      if alloc.isHostVisible {
+        queueLock.lock()
+        defer { queueLock.unlock() }
+        if batchActive || hasAnyInFlight {
+          try flushBatchLocked()
+        }
+        try mapAndZero(memory: alloc.memory, offset: offset, byteCount: byteCount)
+        return
+      }
+
+      // vkCmdFillBuffer は dstOffset・size とも 4 バイト境界必須（VUID-00025 / VUID-00028）のため、
+      // 非アライン端数（最大前後 1〜3 バイト）のみ通常 upload で埋め、本体を vkCmdFillBuffer で一括ゼロ化する。
+      let alignedStart = min(end, (offset + 3) & ~3)
+      let alignedEnd = max(alignedStart, end & ~3)
+      let prefixCount = alignedStart - offset
+      let alignedCount = alignedEnd - alignedStart
+      let suffixCount = end - alignedEnd
+
+      if prefixCount > 0 {
+        let zeroPrefix = [UInt8](repeating: 0, count: prefixCount)
+        try zeroPrefix.withUnsafeBytes { try upload($0, to: buffer, offset: offset) }
+      }
+
+      if alignedCount > 0 {
+        queueLock.lock()
+        do {
+          if batchCommandCount >= maxBatchCommands {
+            try flushBatchLocked()
+          }
+          try ensureBatchOpenLocked()
+          let dstKey = UInt(bitPattern: alloc.buffer)
+          if dirtyWriteBuffers.contains(dstKey) || dirtyReadBuffers.contains(dstKey)
+            || slotTouchedBuffers[activeBatchSlot].contains(dstKey)
+          {
+            insertFullPipelineBarrier(cmd: batchCommandBuffer, includeTransfer: true)
+            dirtyReadBuffers.removeAll(keepingCapacity: true)
+            dirtyWriteBuffers.removeAll(keepingCapacity: true)
+            hasPendingTransferWrite = false
+          }
+          vkCmdFillBuffer(
+            batchCommandBuffer,
+            alloc.buffer,
+            VkDeviceSize(alignedStart),
+            VkDeviceSize(alignedCount),
+            0
+          )
+          if !dirtyWriteBuffers.contains(dstKey) {
+            dirtyWriteBuffers.append(dstKey)
+          }
+          hasPendingTransferWrite = true
+          slotTouchedBuffers[activeBatchSlot].insert(dstKey)
+          batchCommandCount += 1
+          queueLock.unlock()
+        } catch {
+          queueLock.unlock()
+          throw error
+        }
+      }
+
+      if suffixCount > 0 {
+        let zeroSuffix = [UInt8](repeating: 0, count: suffixCount)
+        try zeroSuffix.withUnsafeBytes { try upload($0, to: buffer, offset: alignedEnd) }
+      }
+    }
+
     public func upload(
       _ data: UnsafeRawBufferPointer,
       to buffer: DeviceBuffer,
@@ -1215,6 +1299,27 @@ import Foundation
         UnsafeMutableRawBufferPointer(start: ptr, count: data.count)
           .copyMemory(from: UnsafeRawBufferPointer(start: srcBase, count: data.count))
       }
+      vkUnmapMemory(device, memory)
+    }
+
+    internal func mapAndZero(
+      memory: VkDeviceMemory,
+      offset: Int,
+      byteCount: Int
+    ) throws {
+      var mapped: UnsafeMutableRawPointer?
+      let mapRes = vkMapMemory(
+        device,
+        memory,
+        VkDeviceSize(offset),
+        VkDeviceSize(byteCount),
+        0,
+        &mapped
+      )
+      guard mapRes == VK_SUCCESS, let ptr = mapped else {
+        throw VulkanError.vkCallFailed(function: "vkMapMemory", code: mapRes.rawValue)
+      }
+      memset(ptr, 0, byteCount)
       vkUnmapMemory(device, memory)
     }
 
