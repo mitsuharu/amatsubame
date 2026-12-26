@@ -256,7 +256,6 @@ public struct Qwen4PLELayer: Sendable {
       try deviceStateBox.syncLayerToHost(layerIndex: layerIndex, into: &localState)
     }
     let initialPreviousTokens = localState.previousTokens
-    let initialConvHistory = localState.convHistory
     var lookupState: PLEState? = localState
     let embedValues = try lookupNGramEmbeddings(inputIds: inputIds, state: &lookupState)
     if let updated = lookupState {
@@ -389,6 +388,7 @@ public struct Qwen4PLELayer: Sendable {
     }
 
     // 2. ホスト参照経路（CPUBackend または投機的デコードのステップ別スナップショット採取時）
+    let initialConvHistory = localState.convHistory
     deviceStateBox?.invalidateLayer(layerIndex)
     let kVals = try backend.downloadFloat32(keyNormed)
     let qVals = try backend.downloadFloat32(queryNormed)

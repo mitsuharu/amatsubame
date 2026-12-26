@@ -323,4 +323,115 @@ struct VulkanDeviceTests {
       ])
     }
   }
+
+  @Test(
+    "clearBuffer が PCIe アップロード 0 B でゼロ初期化・非4Bアライン区間クリア・Compute 前後ハザード同期・細長高K Q8_0 CoopMat32 数値一致を満たす",
+    .enabled(if: isVulkanTestEnabled())
+  )
+  func clearBufferZeroUploadHazardSyncAndNarrowHighKQ80Parity() throws {
+    let gpu = try VulkanBackend(enableValidation: true, enableProfiling: true)
+    let before = gpu.readProfileCounters()
+
+    // 1. allocateZeroedTensor が hostUploadBytes を一切増やさずゼロ埋めされたテンソルを返すこと
+    let zeroView = try gpu.allocateZeroedTensor(shape: TensorShape([64]), usage: .state)
+    defer { gpu.release(zeroView.buffer) }
+    let afterAlloc = gpu.readProfileCounters()
+    if !gpu.device.capabilities.deviceName.lowercased().contains("llvmpipe") {
+      #expect(afterAlloc.hostUploadBytes == before.hostUploadBytes)
+    }
+    let zeroVals = try gpu.downloadFloat32(zeroView)
+    #expect(zeroVals.count == 64)
+    #expect(zeroVals.allSatisfy { $0 == 0 })
+
+    // 2. Compute 書き込み直後の同一バッチ内 clearBuffer（WAW）→ Compute 読み出し（RAW）ハザード同期と非4Bアライン部分クリア
+    let src = try gpu.uploadFloat32([2, 4, 6, 8, 10, 12], shape: TensorShape([6]))
+    let work = try gpu.allocateTensor(shape: TensorShape([6]))
+    let dst = try gpu.allocateTensor(shape: TensorShape([6]))
+    defer {
+      gpu.release(src.buffer)
+      gpu.release(work.buffer)
+      gpu.release(dst.buffer)
+    }
+    try gpu.elementwiseScale(input: src, scale: 3.0, output: work)
+    try gpu.clearBuffer(work.buffer, offset: 8, byteCount: 8)  // index 2, 3 をゼロ化
+    try gpu.elementwiseScale(input: work, scale: 0.5, output: dst)
+    #expect(try gpu.downloadFloat32(dst) == [3, 6, 0, 0, 15, 18])
+
+    let byteBuf = try gpu.allocate(bytes: 20, usage: .storage)
+    defer { gpu.release(byteBuf) }
+    let pattern = (0..<20).map { UInt8(0xA0 + $0) }
+    try pattern.withUnsafeBytes { try gpu.upload($0, to: byteBuf, offset: 0) }
+    try gpu.clearBuffer(byteBuf, offset: 3, byteCount: 11)  // [3..<14] の非4Bアライン区間
+    var readBack = [UInt8](repeating: 0, count: 20)
+    try readBack.withUnsafeMutableBytes { try gpu.download(from: byteBuf, offset: 0, into: $0) }
+    for idx in 0..<20 {
+      if (3..<14).contains(idx) {
+        #expect(readBack[idx] == 0)
+      } else {
+        #expect(readBack[idx] == pattern[idx])
+      }
+    }
+    #expect(throws: (any Error).self) {
+      try gpu.clearBuffer(byteBuf, offset: 16, byteCount: 8)
+    }
+
+    // 3. 高 K 細長 Q8_0 形状（[64 x 2048] @ rows=128 -> tileCount32=8 / rows=256 -> tileCount32=16 CoopMat32）の数値一致検証
+    let rows = 256
+    let outFeatures = 64
+    let inFeatures = 2048
+    let blocksPerRow = inFeatures / 32
+    let totalBlocks = outFeatures * blocksPerRow
+    var q8Bytes = [UInt8](repeating: 0, count: totalBlocks * 34)
+    let scaleBits = Float16Bits(0.015625).bitPattern.littleEndian
+    for blk in 0..<totalBlocks {
+      let base = blk * 34
+      q8Bytes[base] = UInt8(truncatingIfNeeded: scaleBits)
+      q8Bytes[base + 1] = UInt8(truncatingIfNeeded: scaleBits >> 8)
+      for j in 0..<32 {
+        let q = Int8(((blk * 13 + j * 7) % 31) - 15)
+        q8Bytes[base + 2 + j] = UInt8(bitPattern: q)
+      }
+    }
+    let xVals: [Float] = (0..<(rows * inFeatures)).map { Float((($0 * 17) % 29) - 14) * 0.05 }
+    let xShape = try TensorShape([rows, inFeatures])
+    let yShape = try TensorShape([rows, outFeatures])
+
+    let gX = try gpu.uploadFloat32(xVals, shape: xShape)
+    let gW = try gpu.allocate(bytes: q8Bytes.count, usage: .weights)
+    let gY = try gpu.allocateTensor(shape: yShape)
+    defer {
+      gpu.release(gX.buffer)
+      gpu.release(gW)
+      gpu.release(gY.buffer)
+    }
+    try q8Bytes.withUnsafeBytes { try gpu.upload($0, to: gW, offset: 0) }
+    let gWeightView = try MatrixWeightView(
+      buffer: gW,
+      outFeatures: outFeatures,
+      inFeatures: inFeatures,
+      quantFormat: .ggmlQ80
+    )
+    try gpu.linear(input: gX, weight: gWeightView, output: gY)
+    let gpuOut = try gpu.downloadFloat32(gY)
+
+    // Q8_0 を期待値展開して参照内積と比較
+    for r in stride(from: 0, to: rows, by: 15) {
+      for c in stride(from: 0, to: outFeatures, by: 13) {
+        var ref: Float = 0
+        let wRowBase = c * blocksPerRow
+        let xRowBase = r * inFeatures
+        for b in 0..<blocksPerRow {
+          let bOff = (wRowBase + b) * 34
+          let d = Float16Bits(
+            bitPattern: UInt16(q8Bytes[bOff]) | (UInt16(q8Bytes[bOff + 1]) << 8)
+          ).floatValue
+          for j in 0..<32 {
+            let q = Float(Int8(bitPattern: q8Bytes[bOff + 2 + j]))
+            ref += xVals[xRowBase + b * 32 + j] * (d * q)
+          }
+        }
+        #expect(abs(gpuOut[r * outFeatures + c] - ref) < 5e-2)
+      }
+    }
+  }
 }

@@ -1,7 +1,5 @@
 import AmatsubameBackend
-
 import AmatsubameCore
-
 // Qwen4Model の順伝播（Prefill・Decode・マルチ GPU パイプライン・Suffix Prefill）。
 import Foundation
 
@@ -75,8 +73,9 @@ extension Qwen4Model {
   public static let defaultPrefillChunkSize: Int = 256
 
   /// 既定の Prefill チャンクサイズ（256 トークン）。
-  /// 2× RTX 5060 Ti 実測で 512 チャンク比 L2 キャッシュ（32 MiB）ヒット率と
-  /// 2 段パイプライン並列重複率（バブル 11% vs 20%）がともに優れるため 256 を既定とする。
+  /// 2× RTX 5060 Ti 実測で 512 チャンク比（L2 32 MiB ヒット率・パイプラインバブル 11% vs 20%）および
+  /// 128 マイクロチャンク比（256 エキスパート疎 MoE で seq=128 時点から全 256 エキスパートが活性化し
+  /// 分割すると GDDR7 重み転送量が倍増する）のいずれに対しても 256 が最速となるため既定とする。
   public var recommendedPrefillChunkSize: Int {
     Self.defaultPrefillChunkSize
   }
@@ -94,6 +93,7 @@ extension Qwen4Model {
     penaltyTokenCounts: [Int: Int] = [:],
     penaltyRowAddedTokens: [Int] = [],
     skipOutputHead: Bool = false,
+    hasInFlightPreviousChunk: Bool = false,
     embeddingInjections: [VisionEmbeddingInjection] = []
   ) throws -> ForwardDetailedDeviceOutput {
     guard !inputIds.isEmpty else {
@@ -260,10 +260,9 @@ extension Qwen4Model {
           backend.release(n.buffer)
           precomputedNormed = nil
         }
-        if !skipOutputHead && idx > 0 && seqLen > 4 && seqLen <= 128 {
-          // 単一チャンク短文 Prefill（pp64 等）では Layer 0 の GPU コマンドを先行投入して PLE gather と重複させる。
-          // 256 チャンク分割の長文 Prefill では 2 スロットコマンドリングを消費して次チャンクとの
-          // マルチ GPU パイプライン重複を阻害しないよう単一コマンドバッファ記録を維持する。
+        if !hasInFlightPreviousChunk && !skipOutputHead && idx > 0 && seqLen > 4 {
+          // 前チャンクが飛行中でない単一チャンク Prefill では Layer 0 の GPU コマンドを先行投入し、
+          // Layer 1 のホスト PLE gather および後続層の CPU コマンド記録と重複させる。
           try backend.kickPendingWork()
         }
         let s = profile ? BackendProfileCounters.seconds : 0.0
@@ -731,6 +730,7 @@ extension Qwen4Model {
         greedyArgmaxOnly: isLast && greedyArgmaxOnly,
         topKRequest: isLast ? samplingParameters : nil,
         skipOutputHead: !isLast,
+        hasInFlightPreviousChunk: offset > 0,
         embeddingInjections: chunkInjections
       )
       if captureAfterChunk, cache != nil {

@@ -1760,4 +1760,46 @@ extension ComputeBackend {
     }
     return result
   }
+
+  public func clearBuffer(_ buffer: DeviceBuffer, offset: Int, byteCount: Int) throws {
+    let (end, overflow) = offset.addingReportingOverflow(byteCount)
+    guard offset >= 0, byteCount >= 0, !overflow, end <= buffer.byteCount else {
+      throw BackendError.outOfBoundsAccess(
+        offset: offset,
+        length: byteCount,
+        capacity: buffer.byteCount
+      )
+    }
+    if byteCount == 0 { return }
+    let chunkSize = min(byteCount, 64 * 1024)
+    let zeros = [UInt8](repeating: 0, count: chunkSize)
+    try zeros.withUnsafeBytes { zeroRaw in
+      var cursor = 0
+      while cursor < byteCount {
+        let n = min(chunkSize, byteCount - cursor)
+        try upload(
+          UnsafeRawBufferPointer(rebasing: zeroRaw[0..<n]),
+          to: buffer,
+          offset: offset + cursor
+        )
+        cursor += n
+      }
+    }
+  }
+
+  public func allocateZeroedTensor(
+    shape: TensorShape,
+    dtype: DType = .float32,
+    usage: BufferUsage = .storage
+  ) throws -> TensorView {
+    let bytes = try shape.byteCount(dtype: dtype)
+    let buffer = try allocate(bytes: bytes, usage: usage)
+    do {
+      try clearBuffer(buffer, offset: 0, byteCount: bytes)
+      return try TensorView(buffer: buffer, shape: shape, dtype: dtype)
+    } catch {
+      release(buffer)
+      throw error
+    }
+  }
 }

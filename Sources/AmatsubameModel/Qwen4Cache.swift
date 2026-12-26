@@ -1,7 +1,5 @@
 import AmatsubameBackend
-
 import AmatsubameCore
-
 // GPU バックエンド上で GatedDeltaNet の Conv1D 履歴と再帰状態 S（約 2 MB/層）を
 // VRAM 常駐させ、トークン毎の 120 MB PCIe 往復をゼロにする内部ホルダ。
 import Foundation
@@ -65,15 +63,22 @@ public final class DeltaNetDeviceStateBox: @unchecked Sendable {
     lock.unlock()
 
     let histShape = try TensorShape([initial.convDim, max(initial.convHistoryLength, 1)])
-    let histData =
-      initial.convHistoryLength > 0
-      ? initial.convHistory
-      : [Float](repeating: 0, count: initial.convDim)
-    let convHistView = try backend.uploadFloat32(histData, shape: histShape)
+    let convHistView: TensorView
+    if initial.convHistoryLength == 0 || initial.isConvHistoryZero {
+      convHistView = try backend.allocateZeroedTensor(shape: histShape, usage: .state)
+    } else {
+      convHistView = try backend.uploadFloat32(
+        initial.convHistory, shape: histShape, usage: .state)
+    }
     let stateShape = try TensorShape([initial.numVHeads, initial.headKDim, initial.headVDim])
     let stateView: TensorView
     do {
-      stateView = try backend.uploadFloat32(initial.recurrentState, shape: stateShape)
+      if initial.isRecurrentStateZero {
+        stateView = try backend.allocateZeroedTensor(shape: stateShape, usage: .state)
+      } else {
+        stateView = try backend.uploadFloat32(
+          initial.recurrentState, shape: stateShape, usage: .state)
+      }
     } catch {
       backend.release(convHistView.buffer)
       throw error
@@ -273,22 +278,40 @@ public final class DeltaNetDeviceStateBox: @unchecked Sendable {
     lock.unlock()
     for (layerIdx, current) in entries {
       guard let host = hostStates[layerIdx] else { return false }
-      let histData =
-        host.convHistoryLength > 0
-        ? host.convHistory
-        : [Float](repeating: 0, count: host.convDim)
-      guard histData.count == current.convHistory.shape.elementCount,
-        host.recurrentState.count == current.recurrentState.shape.elementCount
+      let expectedHistCount =
+        host.convHistoryLength > 0 ? host.convHistoryElementCount : host.convDim
+      guard expectedHistCount == current.convHistory.shape.elementCount,
+        host.recurrentElementCount == current.recurrentState.shape.elementCount
       else {
         return false
       }
-      try histData.withUnsafeBytes { raw in
-        try backend.upload(
-          raw, to: current.convHistory.buffer, offset: current.convHistory.byteOffset)
+      if host.convHistoryLength == 0 || host.isConvHistoryZero {
+        try backend.clearBuffer(
+          current.convHistory.buffer,
+          offset: current.convHistory.byteOffset,
+          byteCount: expectedHistCount * MemoryLayout<Float>.size
+        )
+      } else {
+        let histData = host.convHistory
+        guard histData.count == expectedHistCount else { return false }
+        try histData.withUnsafeBytes { raw in
+          try backend.upload(
+            raw, to: current.convHistory.buffer, offset: current.convHistory.byteOffset)
+        }
       }
-      try host.recurrentState.withUnsafeBytes { raw in
-        try backend.upload(
-          raw, to: current.recurrentState.buffer, offset: current.recurrentState.byteOffset)
+      if host.isRecurrentStateZero {
+        try backend.clearBuffer(
+          current.recurrentState.buffer,
+          offset: current.recurrentState.byteOffset,
+          byteCount: host.recurrentElementCount * MemoryLayout<Float>.size
+        )
+      } else {
+        let recData = host.recurrentState
+        guard recData.count == host.recurrentElementCount else { return false }
+        try recData.withUnsafeBytes { raw in
+          try backend.upload(
+            raw, to: current.recurrentState.buffer, offset: current.recurrentState.byteOffset)
+        }
       }
     }
     return true
@@ -1287,11 +1310,11 @@ public struct Qwen4StepStateSnapshot: Sendable {
 
   public var estimatedBytes: Int {
     let gdnBytes = deltaNetStates.values.reduce(0) { acc, st in
-      acc + (st.convHistory.count + st.recurrentState.count) * MemoryLayout<Float>.stride
+      acc + (st.convHistoryElementCount + st.recurrentElementCount) * MemoryLayout<Float>.stride
     }
     let pleBytes = pleStates.values.reduce(0) { acc, st in
       acc + st.previousTokens.count * MemoryLayout<Int>.stride
-        + st.convHistory.count * MemoryLayout<Float>.stride
+        + st.convHistoryElementCount * MemoryLayout<Float>.stride
     }
     return gdnBytes + pleBytes
   }
@@ -1435,11 +1458,12 @@ public final class PLEDeviceStateBox: @unchecked Sendable {
 
     let histLen = max(1, initial.convHistoryLength)
     let shape = try TensorShape([initial.hcWidth, histLen])
-    let data =
-      initial.convHistoryLength > 0
-      ? initial.convHistory
-      : [Float](repeating: 0, count: initial.hcWidth)
-    let uploaded = try backend.uploadFloat32(data, shape: shape)
+    let uploaded: TensorView
+    if initial.convHistoryLength == 0 || initial.isConvHistoryZero {
+      uploaded = try backend.allocateZeroedTensor(shape: shape, usage: .state)
+    } else {
+      uploaded = try backend.uploadFloat32(initial.convHistory, shape: shape, usage: .state)
+    }
 
     lock.lock()
     if let existing = convHistories[layerIndex] {
@@ -1525,13 +1549,20 @@ public final class PLEDeviceStateBox: @unchecked Sendable {
     lock.unlock()
     for (layerIdx, current) in entries {
       guard let host = hostStates[layerIdx] else { return false }
-      let data =
-        host.convHistoryLength > 0
-        ? host.convHistory
-        : [Float](repeating: 0, count: host.hcWidth)
-      guard data.count == current.shape.elementCount else { return false }
-      try data.withUnsafeBytes { raw in
-        try backend.upload(raw, to: current.buffer, offset: current.byteOffset)
+      let expectedCount = host.convHistoryLength > 0 ? host.convHistoryElementCount : host.hcWidth
+      guard expectedCount == current.shape.elementCount else { return false }
+      if host.convHistoryLength == 0 || host.isConvHistoryZero {
+        try backend.clearBuffer(
+          current.buffer,
+          offset: current.byteOffset,
+          byteCount: expectedCount * MemoryLayout<Float>.size
+        )
+      } else {
+        let data = host.convHistory
+        guard data.count == expectedCount else { return false }
+        try data.withUnsafeBytes { raw in
+          try backend.upload(raw, to: current.buffer, offset: current.byteOffset)
+        }
       }
     }
     return true

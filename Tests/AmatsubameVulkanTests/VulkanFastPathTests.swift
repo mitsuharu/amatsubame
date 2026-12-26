@@ -4,6 +4,7 @@ import AmatsubameCore
 import AmatsubameModel
 import Foundation
 import Testing
+
 @testable import AmatsubameVulkan
 
 private func isVulkanFastPathEnabled() -> Bool {
@@ -87,12 +88,33 @@ struct VulkanFastPathTests {
         byteOffset: 34
       ) == .cooperativeMatrixQ80
     )
-    // Q8_0 低占有率形状 (tileCount32 < 32) -> Baseline Q8_0 経路（dp4a へ委譲）
+    // Q8_0 rows >= 128 かつ高 K 細長形状 (inFeatures >= 2048 かつ tileCount32 >= 16: GDN inProjBA [64x2048] @ rows=256 等)
+    // -> 2 MiB 入力への quantize_q8_1 起動オーバーヘッドを排除するため 32x32 CoopMat 経路を選択
+    #expect(
+      try rtxDispatcher.selectLinearKernel(
+        rows: 256,
+        outFeatures: 64,
+        inFeatures: 2048,
+        format: .ggmlQ80,
+        byteOffset: 0
+      ) == .cooperativeMatrixQ80Tile32
+    )
+    // Q8_0 rows < 128 の低占有率形状 (rows=64, [260x8192] -> 18 WG < 32) -> SM 半減を避け 1,040 WG の dp4a へ委譲
     #expect(
       try rtxDispatcher.selectLinearKernel(
         rows: 64,
-        outFeatures: 256,
+        outFeatures: 260,
         inFeatures: 8192,
+        format: .ggmlQ80,
+        byteOffset: 0
+      ) == .baselineQ80
+    )
+    // Q8_0 低 K かつ低占有率形状 (inFeatures < 2048 かつ tileCount32 < 32) -> Baseline Q8_0 経路（dp4a へ委譲）
+    #expect(
+      try rtxDispatcher.selectLinearKernel(
+        rows: 128,
+        outFeatures: 64,
+        inFeatures: 1024,
         format: .ggmlQ80,
         byteOffset: 0
       ) == .baselineQ80

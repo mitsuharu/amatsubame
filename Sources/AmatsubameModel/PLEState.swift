@@ -7,8 +7,39 @@ public struct PLEState: Sendable {
 
   // 直近 ngramSize - 1 トークン（初期値は eosTokenId 埋め）
   public var previousTokens: [Int]
+  private var _convHistory: [Float]?
+
+  public var convHistoryElementCount: Int {
+    hcWidth * convHistoryLength
+  }
+
+  public var isConvHistoryZero: Bool {
+    _convHistory == nil
+  }
+
   // 形状: [hcWidth, (convKernelSize - 1) * dilation]
-  public var convHistory: [Float]
+  public var convHistory: [Float] {
+    get {
+      if let existing = _convHistory {
+        return existing
+      }
+      let count = hcWidth * convHistoryLength
+      return count > 0 ? [Float](repeating: 0, count: count) : []
+    }
+    set {
+      _convHistory = newValue
+    }
+    _modify {
+      if _convHistory == nil {
+        let count = hcWidth * convHistoryLength
+        _convHistory = count > 0 ? [Float](repeating: 0, count: count) : []
+      }
+      var tmp = _convHistory!
+      _convHistory = nil
+      defer { _convHistory = tmp }
+      yield &tmp
+    }
+  }
 
   public init(
     ngramSize: Int,
@@ -25,15 +56,13 @@ public struct PLEState: Sendable {
     self.hcWidth = hcWidth
     self.convHistoryLength = histLen
     self.previousTokens = [Int](repeating: eosTokenId, count: ctxLen)
-    self.convHistory = [Float](repeating: 0, count: hcWidth * histLen)
+    self._convHistory = nil
   }
 
   public mutating func reset() {
     for i in 0..<previousTokens.count {
       previousTokens[i] = eosTokenId
     }
-    for i in 0..<convHistory.count {
-      convHistory[i] = 0
-    }
+    _convHistory = nil
   }
 }

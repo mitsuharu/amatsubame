@@ -262,6 +262,10 @@ import Foundation
       try device.kickPendingWork()
     }
 
+    public func clearBuffer(_ buffer: DeviceBuffer, offset: Int, byteCount: Int) throws {
+      try device.clearBuffer(buffer, offset: offset, byteCount: byteCount)
+    }
+
     // MARK: - 基本演算プリミティブ（すべて SPIR-V Compute Shader で実行）
 
     public func rmsNorm(

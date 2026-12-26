@@ -121,7 +121,11 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
           return .cooperativeMatrixQ80
         }
         let tileCount32 = ((rows + 31) / 32) * ((outFeatures + 31) / 32)
-        if tileCount32 >= 32 {
+        // rows >= 128 かつ inFeatures >= 2048 の細長射影（例: GDN inProjBA [64x2048] @ rows=256 [16 WG]）では
+        // 重み（136 KiB）に対して入力 [rows x inFeatures]（2 MiB）の quantize_q8_1 コストが 15 倍大きく支配的なため
+        // tileCount32 >= 16 で Tensor Core 32x32 経路へ切り替える。一方 rows < 128（例: pp64 の [260x8192] = 18 WG）は
+        // 36 SM 環境で半数の SM が遊休してメモリ帯域が半減するため 1,040 WG の dp4a 経路を維持する。
+        if tileCount32 >= 32 || (rows >= 128 && tileCount32 >= 16 && inFeatures >= 2048) {
           return .cooperativeMatrixQ80Tile32
         }
       }
