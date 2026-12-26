@@ -357,20 +357,48 @@ public struct AppSettings: Sendable, Codable, Equatable {
     return normalized
   }
 
-  // 分割 GGUF シャードファイル名（例: `*-00001-of-00002.gguf`）かどうかを判定する。
+  // 分割 GGUF シャードファイル名（例: `*-00001-of-00002.gguf`）かどうかを純文字列操作で判定する。
+  // Linux 上でも Windows 形式パス（`C:/...`）を相対 URL 化せず一貫して扱えるようにする。
   public static func isSplitShardGGUFPath(_ path: String) -> Bool {
-    let url = URL(fileURLWithPath: path)
-    let ext = url.pathExtension.lowercased()
-    guard ext == "gguf" || ext == "gguf_file" else { return false }
-    let stem = url.deletingPathExtension().lastPathComponent
-    guard let ofRange = stem.range(of: "-of-", options: .backwards) else { return false }
+    splitShardStemPrefix(of: path) != nil
+  }
+
+  public static func parentPathKey(of rawPath: String) -> String? {
+    let normalized = normalizePathKey(rawPath)
+    guard let slash = normalized.lastIndex(of: "/") else { return nil }
+    if slash == normalized.startIndex {
+      return normalized.count > 1 ? "/" : nil
+    }
+    let prefix = String(normalized[..<slash])
+    // Windows ドライブ直下 ("C:") は "C:/" として返す。
+    if prefix.count == 2, prefix.last == ":" {
+      return prefix + "/"
+    }
+    return normalizePathKey(prefix)
+  }
+
+  private static func splitShardStemPrefix(of rawPath: String) -> String? {
+    let normalized = normalizePathKey(rawPath)
+    let fileName: Substring
+    if let slash = normalized.lastIndex(of: "/") {
+      fileName = normalized[normalized.index(after: slash)...]
+    } else {
+      fileName = normalized[...]
+    }
+    guard let dot = fileName.lastIndex(of: ".") else { return nil }
+    let ext = fileName[fileName.index(after: dot)...].lowercased()
+    guard ext == "gguf" || ext == "gguf_file" else { return nil }
+    let stem = fileName[..<dot]
+    guard let ofRange = stem.range(of: "-of-", options: .backwards) else { return nil }
     let totalStr = stem[ofRange.upperBound...]
     let beforeOf = stem[..<ofRange.lowerBound]
-    guard let idxDash = beforeOf.lastIndex(of: "-") else { return false }
+    guard let idxDash = beforeOf.lastIndex(of: "-") else { return nil }
     let idxStr = beforeOf[beforeOf.index(after: idxDash)...]
-    return idxStr.count >= 4 && totalStr.count >= 4
-      && idxStr.allSatisfy(\.isNumber) && totalStr.allSatisfy(\.isNumber)
-      && idxDash > beforeOf.startIndex
+    guard idxStr.count >= 4, totalStr.count >= 4,
+      idxStr.allSatisfy(\.isNumber), totalStr.allSatisfy(\.isNumber),
+      idxDash > beforeOf.startIndex
+    else { return nil }
+    return String(beforeOf[..<idxDash]).lowercased()
   }
 
   private static func mergeTwoProfiles(
@@ -419,24 +447,16 @@ public struct AppSettings: Sendable, Codable, Equatable {
       let stemPrefix: String
     }
     var shardCandidates: [ShardCandidate] = []
-    for (lookup, item) in byLookupKey where isSplitShardGGUFPath(item.canonicalKey) {
-      let url = URL(fileURLWithPath: item.canonicalKey)
-      let parentCanonical = normalizePathKey(url.deletingLastPathComponent().path)
-      guard !parentCanonical.isEmpty, parentCanonical != item.canonicalKey else { continue }
+    for (lookup, item) in byLookupKey {
+      guard let prefix = splitShardStemPrefix(of: item.canonicalKey),
+        let parentCanonical = parentPathKey(of: item.canonicalKey),
+        !parentCanonical.isEmpty, parentCanonical != item.canonicalKey
+      else { continue }
       #if os(Windows)
         let parentLookup = parentCanonical.lowercased()
       #else
         let parentLookup = parentCanonical
       #endif
-      let stem = url.deletingPathExtension().lastPathComponent
-      let prefix: String
-      if let ofRange = stem.range(of: "-of-", options: .backwards),
-        let dash = stem[..<ofRange.lowerBound].lastIndex(of: "-")
-      {
-        prefix = String(stem[..<dash]).lowercased()
-      } else {
-        prefix = stem.lowercased()
-      }
       shardCandidates.append(
         ShardCandidate(
           lookup: lookup,

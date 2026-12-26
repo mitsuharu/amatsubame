@@ -83,6 +83,16 @@ struct Phase15SafetyAndConfigTests {
     #expect(merged[dirKey]?.engine.speculative == true)
     #expect(merged[dirKey]?.mmprojPath == "C:/models/mmproj-F16.gguf")
     #expect(merged[dirKey]?.samplingPresetId == "builtin:fast")
+
+    // Linux POSIX パスでも同一の統合が行われること。
+    let posixDir = "/home/user/models/UD-Q4_K_M"
+    let posixShard = "/home/user/models/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+    let mergedPosix = AppSettings.normalizeModelProfiles([
+      posixDir: olderDir,
+      posixShard: newerShard,
+    ])
+    #expect(mergedPosix.count == 1)
+    #expect(mergedPosix[posixDir]?.engine.kvPrecision == "q8")
   }
 
   @Test(

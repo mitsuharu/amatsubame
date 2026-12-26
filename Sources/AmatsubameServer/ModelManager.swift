@@ -536,11 +536,11 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
   ) -> ModelProfileSettings? {
     var candidates: [ModelProfileSettings] = []
     var keysToCheck = [canonicalKey, exactKey]
-    if AppSettings.isSplitShardGGUFPath(exactKey) {
-      let parent = AppSettings.normalizePathKey(
-        URL(fileURLWithPath: exactKey).deletingLastPathComponent().path
-      )
-      if !parent.isEmpty { keysToCheck.append(parent) }
+    if AppSettings.isSplitShardGGUFPath(exactKey),
+      let parent = AppSettings.parentPathKey(of: exactKey),
+      !parent.isEmpty
+    {
+      keysToCheck.append(parent)
     }
     for target in keysToCheck {
       if let direct = profiles[target] {
