@@ -1608,17 +1608,54 @@ struct AmatsubameCLI {
     }
   }
 
+  private struct TokenizerConfigAddedTokens: Decodable {
+    struct Entry: Decodable {
+      let content: String
+      let special: Bool?
+    }
+    let addedTokensDecoder: [String: Entry]?
+
+    enum CodingKeys: String, CodingKey {
+      case addedTokensDecoder = "added_tokens_decoder"
+    }
+  }
+
+  private static func loadSpecialTokensFromConfig(in dirURL: URL) -> [String: Int] {
+    let cfgURL = dirURL.appendingPathComponent("tokenizer_config.json")
+    guard let data = try? Data(contentsOf: cfgURL),
+      let decoded = try? JSONDecoder().decode(TokenizerConfigAddedTokens.self, from: data),
+      let table = decoded.addedTokensDecoder
+    else {
+      return [:]
+    }
+    var specials: [String: Int] = [:]
+    for (rawId, entry) in table {
+      guard let id = Int(rawId) else { continue }
+      let text = entry.content
+      let isControlTag =
+        text.count >= 3 && text.hasPrefix("<") && text.hasSuffix(">")
+        && !text.contains(where: \.isWhitespace)
+      if entry.special == true || isControlTag {
+        specials[text] = id
+      }
+    }
+    return specials
+  }
+
   private static func loadTokenizer(
     from dirURL: URL,
     ggufStore: GGUFWeightStore? = nil
   ) throws -> BPETokenizer {
-    let tiktokenURL = dirURL.appendingPathComponent("tiktoken.model")
-    if FileManager.default.fileExists(atPath: tiktokenURL.path) {
-      return try BPETokenizer.loadTiktoken(contentsOf: tiktokenURL)
-    }
+    // added_tokens（特殊トークン ID 定義）を内包する tokenizer.json を優先し、
+    // tiktoken.model のみ存在する場合は tokenizer_config.json から特殊トークンを補完する。
     let jsonURL = dirURL.appendingPathComponent("tokenizer.json")
     if FileManager.default.fileExists(atPath: jsonURL.path) {
       return try BPETokenizer.loadHuggingFaceJSON(data: try Data(contentsOf: jsonURL))
+    }
+    let tiktokenURL = dirURL.appendingPathComponent("tiktoken.model")
+    if FileManager.default.fileExists(atPath: tiktokenURL.path) {
+      let specials = loadSpecialTokensFromConfig(in: dirURL)
+      return try BPETokenizer.loadTiktoken(contentsOf: tiktokenURL, specialTokens: specials)
     }
     if let ggufStore,
       let tokens = ggufStore.metadata["tokenizer.ggml.tokens"]?.stringArrayValue,
@@ -1628,7 +1665,7 @@ struct AmatsubameCLI {
       return try BPETokenizer.loadGGUF(tokens: tokens, tokenTypes: types)
     }
     throw TokenizerError.invalidTokenizerJSON(
-      "Neither tiktoken.model, tokenizer.json, nor GGUF embedded tokenizer found in '\(dirURL.path)'."
+      "Neither tokenizer.json, tiktoken.model, nor GGUF embedded tokenizer found in '\(dirURL.path)'."
     )
   }
 

@@ -44,19 +44,19 @@ extension OpenAIRouter {
       return
     }
 
-    // SSE 200 ヘッダを送出する前にサンプリング・ペナルティパラメータを検証し、
-    // 不正値時は空ストリームではなく HTTP 400 JSON エラーを確実に返す。
+    // SSE 200 ヘッダを送出する前にサンプリング・思考制御・Vision 可否・コンテキスト上限を検証し、
+    // 不正値時は空ストリームではなく HTTP 400 / 503 JSON エラーを確実に返す。
     do {
-      try SamplingParameters(
-        temperature: chatReq.temperature ?? 0.0,
-        topK: chatReq.topK ?? 20,
-        topP: chatReq.topP ?? 0.95,
-        minP: chatReq.minP ?? 0.0,
-        presencePenalty: chatReq.presencePenalty ?? 0.0,
-        frequencyPenalty: chatReq.frequencyPenalty ?? 0.0,
-        repetitionPenalty: chatReq.repetitionPenalty ?? 1.0,
-        seed: chatReq.seed ?? 42
-      ).validate()
+      try engine.validateChatRequest(chatReq)
+    } catch let err as ModelSessionError {
+      _ = writeChunk(
+        errorResponse(
+          statusCode: 503,
+          statusText: "Service Unavailable",
+          message: "\(err)"
+        ).serialize()
+      )
+      return
     } catch {
       _ = writeChunk(
         errorResponse(
@@ -163,7 +163,24 @@ extension OpenAIRouter {
         }
         recordChatLog(statusCode: 200, summary: summary)
       } catch {
-        // SSE ヘッダ送信後のエラーはストリーム終端として安全に閉じる。
+        // SSE ヘッダ送出後に発生した実行時エラーはクライアントが検知できるよう error フレームを送ってから閉じる。
+        struct SSEStreamErrorPayload: Encodable {
+          struct Detail: Encodable {
+            let message: String
+            let type: String
+          }
+          let error: Detail
+        }
+        if let errJSON = try? JSONEncoder().encode(
+          SSEStreamErrorPayload(
+            error: .init(message: "\(error)", type: "server_error")
+          )
+        ) {
+          var frame = Data("data: ".utf8)
+          frame.append(errJSON)
+          frame.append(Data("\n\n".utf8))
+          _ = writeChunk(frame)
+        }
         _ = writeChunk(SSEFormatter.doneFrame)
         recordChatLog(statusCode: 500, summary: nil, error: "\(error)")
       }
@@ -333,18 +350,18 @@ extension OpenAIRouter {
       return
     }
 
-    // /v1/responses でも SSE 200 送出前にサンプリング・ペナルティパラメータを検証する。
+    // /v1/responses でも SSE 200 送出前にサンプリング・思考制御・Vision・コンテキスト上限を検証する。
     do {
-      try SamplingParameters(
-        temperature: chatReq.temperature ?? 0.0,
-        topK: chatReq.topK ?? 20,
-        topP: chatReq.topP ?? 0.95,
-        minP: chatReq.minP ?? 0.0,
-        presencePenalty: chatReq.presencePenalty ?? 0.0,
-        frequencyPenalty: chatReq.frequencyPenalty ?? 0.0,
-        repetitionPenalty: chatReq.repetitionPenalty ?? 1.0,
-        seed: chatReq.seed ?? 42
-      ).validate()
+      try engine.validateChatRequest(chatReq)
+    } catch let err as ModelSessionError {
+      _ = writeChunk(
+        errorResponse(
+          statusCode: 503,
+          statusText: "Service Unavailable",
+          message: "\(err)"
+        ).serialize()
+      )
+      return
     } catch {
       _ = writeChunk(
         errorResponse(

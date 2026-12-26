@@ -180,8 +180,14 @@ public final class BPETokenizer: SegmentTokenizer, @unchecked Sendable {
     }
 
     var specials: [String: Int] = [:]
-    for added in decoded.addedTokens ?? [] where added.special == true {
+    var specialIds: Set<Int> = []
+    for added in decoded.addedTokens ?? []
+    where added.special == true || Self.isControlLikeTagToken(added.content) {
       specials[added.content] = added.id
+      specialIds.insert(added.id)
+    }
+    if !specialIds.isEmpty {
+      ranks = ranks.filter { !specialIds.contains($0.value) }
     }
 
     return try BPETokenizer(
@@ -189,6 +195,12 @@ public final class BPETokenizer: SegmentTokenizer, @unchecked Sendable {
       specialTokens: specials,
       preTokenizationPattern: preTokenizationPattern
     )
+  }
+
+  // 前分割正規表現で `<` と `>` に分断される `<think>` / `<tool_call>` / `<|...|>` 等の特殊タグ判定。
+  private static func isControlLikeTagToken(_ text: String) -> Bool {
+    guard text.count >= 3, text.hasPrefix("<"), text.hasSuffix(">") else { return false }
+    return !text.contains(where: \.isWhitespace)
   }
 
   // MARK: - GGUF 埋め込み BPE ローダー（tokenizer.ggml.tokens / token_type）
@@ -206,10 +218,11 @@ public final class BPETokenizer: SegmentTokenizer, @unchecked Sendable {
     for (id, tokenStr) in tokens.enumerated() {
       let kind: Int64 =
         (tokenTypes != nil && id < tokenTypes!.count) ? tokenTypes![id] : 1
-      // GGUF LLAMA_TOKEN_TYPE_CONTROL = 3、または予約特殊タグ（<|...|>）は特殊トークンとして登録する。
+      // GGUF LLAMA_TOKEN_TYPE_CONTROL = 3、または USER_DEFINED = 4 の `<...>` 特殊タグは
+      // 前分割正規表現によるリテラル分割を防ぐため特殊トークンとして登録する。
       let isSpecial =
         kind == 3
-        || (kind == 4 && tokenStr.hasPrefix("<|") && tokenStr.hasSuffix("|>"))
+        || (kind == 4 && Self.isControlLikeTagToken(tokenStr))
       if isSpecial {
         specials[tokenStr] = id
         continue
@@ -230,7 +243,7 @@ public final class BPETokenizer: SegmentTokenizer, @unchecked Sendable {
         if ranks[bytes] == nil {
           ranks[bytes] = id
         }
-      } else if tokenStr.hasPrefix("<") && tokenStr.hasSuffix(">") {
+      } else if Self.isControlLikeTagToken(tokenStr) {
         specials[tokenStr] = id
       }
     }
