@@ -2,8 +2,6 @@ import AmatsubameBackend
 
 import AmatsubameCore
 
-import Foundation
-
 // 投機的デコードの検証カーネル（Greedy 完全一致検証 + Leviathan et al. 棄却サンプリング）。
 
 // 投機的デコードのドラフター抽象。
@@ -19,11 +17,24 @@ import Foundation
 // サーバー（Qwen4ChatEngine）の inferenceLock 配下で管理する MTP 投機的ストリーミング状態。
 // GPU 常駐の 1 行隠れ状態（32 KB）と MTP KV キャッシュをマルチターン間で維持し、
 // Greedy（argmaxRows）と確率的サンプリング（GPU topKRows + 疎 Leviathan 棄却サンプリング）の双方に対応する。
+import Foundation
+
+// ドラフト深度ごとの条件付き受諾率 EMA と実測ステップコスト比 C(K) から
+// 期待スループット E(K) / C(K) を最大化する有効ドラフト長 K ∈ {0..maxK} を動的選択する制御器。
+
 public struct SpeculativeConfig: Sendable, Equatable {
   public let draftTokens: Int
+  public let adaptiveDraft: Bool
+  public let minimumContinueConfidence: Float
 
-  public init(draftTokens: Int = 3) {
+  public init(
+    draftTokens: Int = 3,
+    adaptiveDraft: Bool = false,
+    minimumContinueConfidence: Float = 0.35
+  ) {
     self.draftTokens = draftTokens
+    self.adaptiveDraft = adaptiveDraft
+    self.minimumContinueConfidence = minimumContinueConfidence
   }
 
   public func validate() throws {
@@ -31,6 +42,140 @@ public struct SpeculativeConfig: Sendable, Equatable {
       throw ModelError.invalidSamplingParameter(
         "Speculative draftTokens must be in 1...16, got \(draftTokens)."
       )
+    }
+    guard minimumContinueConfidence >= 0.0 && minimumContinueConfidence <= 1.0 else {
+      throw ModelError.invalidSamplingParameter(
+        "Speculative minimumContinueConfidence must be in 0.0...1.0, got \(minimumContinueConfidence)."
+      )
+    }
+  }
+}
+public struct AdaptiveDraftController: Sendable, Equatable {
+  private static let defaultInitialPriors: [Float] = [0.84, 0.78, 0.74, 0.68]
+  private static let wakeupPriors: [Float] = [0.86, 0.80, 0.75, 0.68]
+
+  public let smoothingFactor: Float
+  public let probeInterval: Int
+  public let baseVerifyOverhead: Float
+  public let perDraftStepCost: Float
+  public let wakeupTokenIds: Set<Int>
+
+  public private(set) var conditionalAcceptanceEMA: [Float]
+  public private(set) var stepsBelowMax: Int = 0
+
+  public init(
+    smoothingFactor: Float = 0.30,
+    probeInterval: Int = 4,
+    baseVerifyOverhead: Float = 1.13,
+    perDraftStepCost: Float = 0.33,
+    wakeupTokenIds: Set<Int> = []
+  ) {
+    self.smoothingFactor = min(max(smoothingFactor, 0.05), 0.95)
+    self.probeInterval = max(1, probeInterval)
+    self.baseVerifyOverhead = max(1.0, baseVerifyOverhead)
+    self.perDraftStepCost = max(0.05, perDraftStepCost)
+    self.wakeupTokenIds = wakeupTokenIds
+    self.conditionalAcceptanceEMA = Self.makePriorArray(
+      count: 16,
+      template: Self.defaultInitialPriors
+    )
+  }
+
+  private static func makePriorArray(count: Int, template: [Float]) -> [Float] {
+    let n = max(4, count)
+    return (0..<n).map { idx in
+      idx < template.count ? template[idx] : (template.last ?? 0.55)
+    }
+  }
+
+  private mutating func ensureCapacity(_ count: Int) {
+    guard count > conditionalAcceptanceEMA.count else { return }
+    let tail = Self.defaultInitialPriors.last ?? 0.55
+    conditionalAcceptanceEMA.append(
+      contentsOf: repeatElement(tail, count: count - conditionalAcceptanceEMA.count)
+    )
+  }
+
+  public mutating func reset() {
+    conditionalAcceptanceEMA = Self.makePriorArray(
+      count: max(16, conditionalAcceptanceEMA.count),
+      template: Self.defaultInitialPriors
+    )
+    stepsBelowMax = 0
+  }
+
+  public mutating func resetForStructuredWakeup() {
+    conditionalAcceptanceEMA = Self.makePriorArray(
+      count: max(16, conditionalAcceptanceEMA.count),
+      template: Self.wakeupPriors
+    )
+    stepsBelowMax = 0
+  }
+
+  public mutating func selectDraftCount(maxDraftTokens: Int, currentToken: Int? = nil) -> Int {
+    guard maxDraftTokens > 0 else { return 0 }
+    let cap = min(maxDraftTokens, 16)
+    ensureCapacity(cap)
+
+    if let tok = currentToken, wakeupTokenIds.contains(tok) {
+      resetForStructuredWakeup()
+    }
+
+    // K = 0（純粋 1 トークン Decode + GPU 1 裏 MTP KV 同期）を基準スコア 1.0 とし、
+    // E(K) / C(K) が最大となる K* を選択する（同値時は大きい K を優先）。
+    var bestK = 0
+    var bestScore: Float = 1.0
+    var expectedTokens: Float = 1.0
+    var reachProb: Float = 1.0
+
+    for k in 1...cap {
+      reachProb *= conditionalAcceptanceEMA[k - 1]
+      expectedTokens += reachProb
+      let cost = baseVerifyOverhead + perDraftStepCost * Float(k)
+      let score = expectedTokens / cost
+      if score >= bestScore {
+        bestScore = score
+        bestK = k
+      }
+    }
+
+    if bestK < cap {
+      stepsBelowMax += 1
+      if stepsBelowMax >= probeInterval {
+        stepsBelowMax = 0
+        return min(cap, bestK + 1)
+      }
+    } else {
+      stepsBelowMax = 0
+    }
+    return bestK
+  }
+
+  public mutating func recordOutcome(
+    requestedCount: Int,
+    draftedCount k: Int,
+    acceptedCount a: Int
+  ) {
+    guard k > 0 else { return }
+    ensureCapacity(max(k, requestedCount) + 1)
+    let clampedA = max(0, min(a, k))
+    let beta = smoothingFactor
+
+    for d in 0..<clampedA {
+      conditionalAcceptanceEMA[d] = (1.0 - beta) * conditionalAcceptanceEMA[d] + beta
+    }
+    if clampedA < k {
+      conditionalAcceptanceEMA[clampedA] = (1.0 - beta) * conditionalAcceptanceEMA[clampedA]
+      // 棄却発生時は未到達の深い段の古い高スコアを中立値 (0.50) 側へ緩やかに減衰させる。
+      if clampedA + 1 < conditionalAcceptanceEMA.count {
+        for d in (clampedA + 1)..<conditionalAcceptanceEMA.count {
+          conditionalAcceptanceEMA[d] = 0.90 * conditionalAcceptanceEMA[d] + 0.10 * 0.50
+        }
+      }
+    } else if k == requestedCount && k < conditionalAcceptanceEMA.count {
+      // 要求した全ドラフトが完全受諾された場合、次段を即座に試せるよう損益分岐点以上の事前値へ引き上げる。
+      conditionalAcceptanceEMA[k] = max(conditionalAcceptanceEMA[k], 0.76)
+      stepsBelowMax = 0
     }
   }
 }
@@ -606,6 +751,7 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
     parameters: SamplingParameters,
     generator: inout SeededGenerator,
     penaltyTokenCounts: [Int: Int] = [:],
+    minimumContinueConfidence: Float? = nil,
     model: Qwen4Model
   ) throws -> [DraftStep] {
     guard count > 0 else { return [] }
@@ -615,6 +761,8 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
     steps.reserveCapacity(count)
 
     let isGreedy = parameters.temperature == 0 || parameters.topK == 1
+    let continueThreshold: Float? =
+      if let c = minimumContinueConfidence, c > 0 { c } else { nil }
     let penaltyCfg = parameters.logitPenaltyConfig
     var runningCounts = penaltyCfg.isActive ? penaltyTokenCounts : [:]
     var token = currentToken
@@ -627,6 +775,8 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
     }
 
     for stepIdx in 0..<count {
+      let hasNextDraft = (stepIdx + 1 < count)
+      let wantGreedyConf = isGreedy && hasNextDraft && continueThreshold != nil
       let out = try mtp.forwardDevice(
         hyperHiddenView: curView,
         nextTokenIds: [token],
@@ -637,10 +787,11 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
         embedBackend: model.backend,
         skipLogits: false,
         greedyArgmax: isGreedy,
+        extractGreedyConfidence: wantGreedyConf,
         topKRequest: isGreedy ? nil : parameters,
         penaltyConfig: penaltyCfg.isActive ? penaltyCfg : nil,
         penaltyTokenCounts: runningCounts,
-        captureFinalHyperHidden: stepIdx + 1 < count
+        captureFinalHyperHidden: hasNextDraft
       )
       if let old = ownedView {
         model.outputBackend.release(old.buffer)
@@ -654,10 +805,14 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
       let nextTok: Int
       let denseProbs: [Float]?
       let sparseProbs: [(id: Int, prob: Float)]?
+      var stepTop1Confidence: Float? = nil
       if isGreedy {
         nextTok = out.greedyTokenIds[0]
         denseProbs = nil
         sparseProbs = nil
+        if let topK = out.topKResults.first, !topK.logits.isEmpty, topK.sumExp > 0 {
+          stepTop1Confidence = min(1.0, expf(topK.logits[0] - topK.maxScaled) / topK.sumExp)
+        }
       } else if let topK = out.topKResults.first {
         nextTok = try TokenSampler.sample(
           topKResult: topK,
@@ -669,15 +824,22 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
           topKResult: topK,
           parameters: parameters
         )
+        if !topK.logits.isEmpty, topK.sumExp > 0 {
+          let invTemp: Float = parameters.temperature > 0 ? (1.0 / parameters.temperature) : 1.0
+          stepTop1Confidence = min(
+            1.0, expf(topK.logits[0] * invTemp - topK.maxScaled) / topK.sumExp)
+        }
       } else {
         nextTok = try TokenSampler.sample(
           logits: out.logits,
           parameters: parameters,
           generator: &generator
         )
-        denseProbs = try TokenSampler.filteredDistribution(
+        let probs = try TokenSampler.filteredDistribution(
           logits: out.logits, parameters: parameters)
+        denseProbs = probs
         sparseProbs = nil
+        stepTop1Confidence = probs.max()
       }
       steps.append(
         DraftStep(
@@ -686,6 +848,13 @@ public struct Qwen4MTPDrafter: SpeculativeDrafter {
           sparseDraftProbabilities: sparseProbs
         )
       )
+      if hasNextDraft,
+        let threshold = continueThreshold,
+        let conf = stepTop1Confidence,
+        conf < threshold
+      {
+        break
+      }
       if penaltyCfg.isActive {
         runningCounts[nextTok, default: 0] += 1
       }
@@ -825,13 +994,18 @@ public struct SpeculativeStepMetrics: Sendable {
 public final class Qwen4SpeculativeSession: @unchecked Sendable {
   private let model: Qwen4Model
   private var drafter: Qwen4MTPDrafter
+  private var adaptiveController: AdaptiveDraftController
   private var currentHyperView: TensorView?
   private var currentToken: Int = 0
   private var isFullContextSynced: Bool = false
   private var trackedTokens: [Int] = []
   private var generatedTokenCounts: [Int: Int] = [:]
 
-  public init?(model: Qwen4Model, kvPrecision: KVStoragePrecision = .float32) {
+  public init?(
+    model: Qwen4Model,
+    kvPrecision: KVStoragePrecision = .float32,
+    wakeupTokenIds: Set<Int> = []
+  ) {
     guard let mtp = model.mtp else { return nil }
     self.model = model
     self.drafter = Qwen4MTPDrafter(
@@ -839,6 +1013,7 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
       backend: model.outputBackend,
       kvPrecision: kvPrecision
     )
+    self.adaptiveController = AdaptiveDraftController(wakeupTokenIds: wakeupTokenIds)
   }
 
   deinit {
@@ -849,6 +1024,7 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
 
   public func invalidate() {
     drafter.reset()
+    adaptiveController.reset()
     if let v = currentHyperView {
       model.outputBackend.release(v.buffer)
       currentHyperView = nil
@@ -1051,6 +1227,7 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
       }
 
       currentToken = firstToken
+      adaptiveController.reset()
       generatedTokenCounts.removeAll(keepingCapacity: true)
       if parameters.logitPenaltyConfig.isActive {
         generatedTokenCounts[firstToken, default: 0] += 1
@@ -1068,6 +1245,8 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
     draftTokens: Int,
     maxAdditionalTokens: Int,
     parameters: SamplingParameters,
+    adaptiveDraft: Bool = false,
+    minimumContinueConfidence: Float = 0.35,
     generator: inout SeededGenerator,
     draftGenerator: inout SeededGenerator,
     onEmittedToken: (Int) throws -> Bool
@@ -1078,7 +1257,14 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
     let hcWidth = model.config.hyperConnectionWidth
     let vocabSize = model.config.vocabSize
     let isGreedy = parameters.temperature == 0 || parameters.topK == 1
-    let draftCount = min(max(0, draftTokens), max(0, maxAdditionalTokens - 1))
+    let maxAllowedDraft = min(max(0, draftTokens), max(0, maxAdditionalTokens - 1))
+    let draftCount =
+      adaptiveDraft
+      ? adaptiveController.selectDraftCount(
+        maxDraftTokens: maxAllowedDraft,
+        currentToken: currentToken
+      )
+      : maxAllowedDraft
 
     return try model.withInferenceScope {
       do {
@@ -1092,6 +1278,7 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
             parameters: parameters,
             generator: &draftGenerator,
             penaltyTokenCounts: generatedTokenCounts,
+            minimumContinueConfidence: adaptiveDraft ? minimumContinueConfidence : nil,
             model: model
           )
         } else {
@@ -1099,6 +1286,21 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
         }
 
         let k = draftSteps.count
+        var syncedZeroDraftBeforeTarget = false
+        if k == 0 && isFullContextSynced {
+          // K = 0（低受諾時の単発 Decode 高速経路）では、GPU 0 が前半層を実行する前に
+          // GPU 1 上で 1 トークンの MTP KV 同期（lm_head スキップ・~0.35 ms）を先行投入して完全に隠蔽する。
+          try drafter.warmUpChunkDevice(
+            chunkHiddenView: curHyper,
+            nextTokenIds: [currentToken],
+            model: model
+          )
+          if (model.backend as AnyObject) !== (model.outputBackend as AnyObject) {
+            try model.outputBackend.kickPendingWork()
+          }
+          syncedZeroDraftBeforeTarget = true
+        }
+
         var verifyBatch: [Int] = []
         verifyBatch.reserveCapacity(k + 1)
         verifyBatch.append(currentToken)
@@ -1150,6 +1352,14 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
           )
         }
 
+        if adaptiveDraft && k > 0 {
+          adaptiveController.recordOutcome(
+            requestedCount: draftCount,
+            draftedCount: k,
+            acceptedCount: verdict.acceptedDraftCount
+          )
+        }
+
         var emittedCount = 0
         var stopIdx: Int? = nil
         for (idx, tok) in verdict.emittedTokens.enumerated() {
@@ -1192,7 +1402,7 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
         )
 
         if k == 0 {
-          if isFullContextSynced {
+          if isFullContextSynced && !syncedZeroDraftBeforeTarget {
             try drafter.warmUpChunkDevice(
               chunkHiddenView: curHyper,
               nextTokenIds: [currentToken],

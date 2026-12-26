@@ -4,15 +4,15 @@ import AmatsubameCore
 
 import AmatsubameModel
 
-import AmatsubameTokenizer
-
 // ストリーミング生成の 1 ステップ分の出力イベント。
-import Foundation
+import AmatsubameTokenizer
 
 // HTTP ルーターと推論モデルを疎結合にするプロトコル（テストでは Mock で差し替え可能）。
 
 // Qwen4Model + BPETokenizer + Qwen4ChatEncoder を統合する本番チャット推論エンジン。
 // 複数 HTTP 接続からの同時推論要求をロックで直列化し、KV / SSM キャッシュの競合を防ぐ。
+import Foundation
+
 public struct GenerationEvent: Sendable, Equatable {
   public let reasoningDelta: String?
   public let contentDelta: String?
@@ -178,9 +178,17 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     let staticDraftTokens = min(max(1, draftTokens), 16)
     self.speculativeSettingsProvider =
       speculativeSettingsProvider ?? { (staticSpeculative, staticDraftTokens) }
+    var wakeupIds: Set<Int> = []
+    if let thinkCloseId = tokenizer?.specialTokens[Qwen4ChatEncoder.thinkClose] {
+      wakeupIds.insert(thinkCloseId)
+    }
     self.speculativeSession =
       model.hasMTP
-      ? Qwen4SpeculativeSession(model: model, kvPrecision: kvPrecision)
+      ? Qwen4SpeculativeSession(
+        model: model,
+        kvPrecision: kvPrecision,
+        wakeupTokenIds: wakeupIds
+      )
       : nil
     let resolvedCacheConfig: Qwen4PromptCacheConfig
     if promptCacheConfig.modelFingerprint.isEmpty {
@@ -843,6 +851,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
               draftTokens: activeDraftTokens,
               maxAdditionalTokens: remaining,
               parameters: params,
+              adaptiveDraft: true,
               generator: &rng,
               draftGenerator: &draftRng,
               onEmittedToken: consumeToken

@@ -1,9 +1,16 @@
 import AmatsubameBackend
+
 import AmatsubameCore
-import AmatsubameWeights
 
 // MTP（Multi-Token Prediction）ドラフター層専用の KV キャッシュ。
 // 投機的デコードでドラフトが棄却されたときは truncate(to:) で正確に巻き戻す。
+import AmatsubameWeights
+
+// Qwen4 公式 MTP 層（mtp.layers.0.*: full_attention + Sparse MoE + Hyper-Connections）。
+
+// Qwen4 公式 MTP（Multi-Token Prediction）モジュール。
+// Safetensors 形式（fc_embedding + fc_hidden 分離）および
+// GGUF 形式（blk.40.nextn.eh_proj 融合 [H, 2H]）の双方に対応する。
 public struct Qwen4MTPCache: Sendable {
   public var kvCaches: [Int: LayerKVCache]
   public let attentionDeviceKV: AttentionDeviceKVBox?
@@ -46,7 +53,6 @@ public struct Qwen4MTPCache: Sendable {
     processedTokens = 0
   }
 }
-
 public struct MTPForwardOutput: Sendable {
   public let logits: [Float]
   public let finalHyperHidden: [Float]
@@ -56,8 +62,6 @@ public struct MTPForwardOutput: Sendable {
     self.finalHyperHidden = finalHyperHidden
   }
 }
-
-// Qwen4 公式 MTP 層（mtp.layers.0.*: full_attention + Sparse MoE + Hyper-Connections）。
 public struct Qwen4MTPLayer: Sendable {
   public let layerIndex: Int
   public let attnHyperConnection: HyperConnection
@@ -109,10 +113,6 @@ public struct Qwen4MTPLayer: Sendable {
     )
   }
 }
-
-// Qwen4 公式 MTP（Multi-Token Prediction）モジュール。
-// Safetensors 形式（fc_embedding + fc_hidden 分離）および
-// GGUF 形式（blk.40.nextn.eh_proj 融合 [H, 2H]）の双方に対応する。
 public struct Qwen4MTPModule: Sendable {
   public enum InputProjection: Sendable {
     case split(fcEmbedding: MatrixWeightView, fcHidden: MatrixWeightView)
@@ -318,6 +318,7 @@ public struct Qwen4MTPModule: Sendable {
     embedBackend: (any ComputeBackend)? = nil,
     skipLogits: Bool = false,
     greedyArgmax: Bool = false,
+    extractGreedyConfidence: Bool = false,
     topKRequest: SamplingParameters? = nil,
     penaltyConfig: LogitPenaltyConfig? = nil,
     penaltyTokenCounts: [Int: Int] = [:],
@@ -530,6 +531,17 @@ public struct Qwen4MTPModule: Sendable {
     }
 
     if greedyArgmax {
+      if extractGreedyConfidence {
+        let rows = try backend.topKRows(logits: logitsView, k: 1, temperature: 1.0)
+        let tokenIds = rows.map { $0.tokenIds.first ?? 0 }
+        if captureFinalHyperHidden {
+          keepHiddenStates = true
+          return DeviceForwardOutput(
+            logits: [], greedyTokenIds: tokenIds, topKResults: rows, finalHyperView: hiddenStates)
+        }
+        return DeviceForwardOutput(
+          logits: [], greedyTokenIds: tokenIds, topKResults: rows, finalHyperView: nil)
+      }
       let tokenIds = try backend.argmaxRows(logits: logitsView)
       if captureFinalHyperHidden {
         keepHiddenStates = true

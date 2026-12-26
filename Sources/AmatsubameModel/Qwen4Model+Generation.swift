@@ -1,8 +1,10 @@
 import AmatsubameBackend
+
 import AmatsubameCore
-import Foundation
 
 // Qwen4Model のトークン生成（Greedy / GPU Top-K サンプリング / MTP 投機的デコード）。
+import Foundation
+
 extension Qwen4Model {
   public func forwardLastTokenLogits(
     inputIds: [Int],
@@ -423,9 +425,18 @@ extension Qwen4Model {
         )
       }
 
+      var adaptiveController = AdaptiveDraftController()
+
       while generated.count < maxNewTokens {
         let remaining = maxNewTokens - generated.count
-        let draftCount = min(speculativeConfig.draftTokens, max(0, remaining - 1))
+        let maxAllowedDraft = min(speculativeConfig.draftTokens, max(0, remaining - 1))
+        let draftCount =
+          speculativeConfig.adaptiveDraft
+          ? adaptiveController.selectDraftCount(
+            maxDraftTokens: maxAllowedDraft,
+            currentToken: currentToken
+          )
+          : maxAllowedDraft
 
         let draftSteps: [DraftStep]
         if draftCount > 0 {
@@ -436,6 +447,8 @@ extension Qwen4Model {
             parameters: parameters,
             generator: &draftGenerator,
             penaltyTokenCounts: generatedCounts,
+            minimumContinueConfidence: speculativeConfig.adaptiveDraft
+              ? speculativeConfig.minimumContinueConfidence : nil,
             model: self
           )
         } else {
@@ -443,6 +456,17 @@ extension Qwen4Model {
         }
 
         let k = draftSteps.count
+        if k == 0 && remaining > 1 {
+          try mtpDrafter.warmUpChunkDevice(
+            chunkHiddenView: currentHyperSlice,
+            nextTokenIds: [currentToken],
+            model: self
+          )
+          if (backend as AnyObject) !== (outputBackend as AnyObject) {
+            try outputBackend.kickPendingWork()
+          }
+        }
+
         var verifyBatch: [Int] = []
         verifyBatch.reserveCapacity(k + 1)
         verifyBatch.append(currentToken)
@@ -500,6 +524,14 @@ extension Qwen4Model {
           )
         }
 
+        if speculativeConfig.adaptiveDraft && k > 0 {
+          adaptiveController.recordOutcome(
+            requestedCount: draftCount,
+            draftedCount: k,
+            acceptedCount: verdict.acceptedDraftCount
+          )
+        }
+
         verifySteps += 1
         totalDrafted += k
         totalAccepted += verdict.acceptedDraftCount
@@ -514,23 +546,25 @@ extension Qwen4Model {
         }
 
         let rowShape = try TensorShape([1, hcWidth])
-        let bonusHiddenView: TensorView? =
-          (acceptedOffset == k && k > 0)
-          ? try TensorView(
-            buffer: batchHyperView.buffer,
-            shape: rowShape,
-            dtype: .float32,
-            byteOffset: batchHyperView.byteOffset + (k - 1) * hcWidth * 4
+        if k > 0 {
+          let bonusHiddenView: TensorView? =
+            (acceptedOffset == k)
+            ? try TensorView(
+              buffer: batchHyperView.buffer,
+              shape: rowShape,
+              dtype: .float32,
+              byteOffset: batchHyperView.byteOffset + (k - 1) * hcWidth * 4
+            )
+            : nil
+          let bonusToken: Int? = (acceptedOffset == k) ? draftSteps[k - 1].tokenId : nil
+          try mtpDrafter.commitAcceptedDevice(
+            acceptedCount: acceptedOffset,
+            draftedCount: k,
+            finalAcceptedHiddenView: bonusHiddenView,
+            finalAcceptedToken: bonusToken,
+            model: self
           )
-          : nil
-        let bonusToken: Int? = (acceptedOffset == k && k > 0) ? draftSteps[k - 1].tokenId : nil
-        try mtpDrafter.commitAcceptedDevice(
-          acceptedCount: acceptedOffset,
-          draftedCount: k,
-          finalAcceptedHiddenView: bonusHiddenView,
-          finalAcceptedToken: bonusToken,
-          model: self
-        )
+        }
 
         var hitStop = false
         for tok in verdict.emittedTokens {
