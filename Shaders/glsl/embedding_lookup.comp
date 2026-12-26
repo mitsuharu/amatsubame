@@ -1,10 +1,12 @@
 #version 450
 
-// トークン埋め込み参照（F32 / BF16 / F16 テーブル対応）。
+// トークン埋め込み参照（非量子化 F32 / BF16 / F16 および量子化 GGUF Q8_0 / Q4_K / Q5_K / Q6_K / IQ4_NL / IQ4_XS 対応）。
+// VRAM に余裕がある構成（2x 16 GB 等）で token_embd.weight を量子化のままデバイス常駐させ、
+// Prefill / Decode / MTP のホスト側デクォンタイズと PCIe アップロードを完全にゼロ化する。
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer TableBuf {
-  uint tableU32[];
+  uint wU32[];
 };
 layout(set = 0, binding = 1) readonly buffer TokenIdsBuf {
   int tokenIds[];
@@ -17,23 +19,111 @@ layout(push_constant) uniform PushConstants {
   uint seqLen;
   uint dim;
   uint tableByteOffset;
+  uint rowByteStride;
   uint yOffset;
-  uint dtypeMode; // 0 = F32, 1 = BF16, 2 = F16
+  uint dtypeMode; // 0=F32, 1=BF16, 2=F16, 3=Q8_0, 4=Q4_K, 5=Q5_K, 6=Q6_K, 7=IQ4_NL, 8=IQ4_XS
 } pc;
 
-float loadTableElem(uint elemIdx) {
+#include "common/kquant_unpack.glsl"
+
+const int kvalues_iq4nl[16] = int[16](
+  -127, -104, -83, -65, -49, -35, -22, -10,
+  1, 13, 25, 38, 53, 69, 89, 113
+);
+
+float loadRowElem(uint rowByteBase, uint d) {
   if (pc.dtypeMode == 0u) {
-    uint idx = (pc.tableByteOffset >> 2u) + elemIdx;
-    return uintBitsToFloat(tableU32[idx]);
+    uint byteIdx = rowByteBase + d * 4u;
+    return uintBitsToFloat(wU32[byteIdx >> 2u]);
   }
-  uint byteIdx = pc.tableByteOffset + elemIdx * 2u;
-  uint word = tableU32[byteIdx >> 2u];
-  uint shift = (byteIdx & 2u) * 8u;
-  uint bits16 = (word >> shift) & 0xFFFFu;
   if (pc.dtypeMode == 1u) {
+    uint bits16 = readU16LE(rowByteBase + d * 2u);
     return uintBitsToFloat(bits16 << 16u);
   }
-  return unpackHalf2x16(bits16).x;
+  if (pc.dtypeMode == 2u) {
+    uint bits16 = readU16LE(rowByteBase + d * 2u);
+    return unpackHalf2x16(bits16).x;
+  }
+  if (pc.dtypeMode == 3u) {
+    uint blk = d >> 5u;
+    uint inBlk = d & 31u;
+    uint base = rowByteBase + blk * 34u;
+    float dScale = unpackHalf2x16(readU16LE(base)).x;
+    return dScale * readI8(base + 2u + inBlk);
+  }
+  if (pc.dtypeMode == 4u) {
+    uint sb = d >> 8u;
+    uint inSb = d & 255u;
+    uint base = rowByteBase + sb * 144u;
+    float dScale = unpackHalf2x16(readU16LE(base)).x;
+    float dMin = unpackHalf2x16(readU16LE(base + 2u)).x;
+    uint subPair = inSb >> 6u;
+    uint isHi = (inSb >> 5u) & 1u;
+    uint l = inSb & 31u;
+    uint sc, mRaw;
+    getScaleMinK4(subPair * 2u + isHi, base + 4u, sc, mRaw);
+    uint qByte = readU8(base + 16u + subPair * 32u + l);
+    uint q = (isHi == 0u) ? (qByte & 0x0Fu) : (qByte >> 4u);
+    return dScale * float(sc) * float(q) - dMin * float(mRaw);
+  }
+  if (pc.dtypeMode == 5u) {
+    uint sb = d >> 8u;
+    uint inSb = d & 255u;
+    uint base = rowByteBase + sb * 176u;
+    float dScale = unpackHalf2x16(readU16LE(base)).x;
+    float dMin = unpackHalf2x16(readU16LE(base + 2u)).x;
+    uint subPair = inSb >> 6u;
+    uint isHi = (inSb >> 5u) & 1u;
+    uint l = inSb & 31u;
+    uint subIdx = subPair * 2u + isHi;
+    uint sc, mRaw;
+    getScaleMinK4(subIdx, base + 4u, sc, mRaw);
+    uint qhByte = readU8(base + 16u + l);
+    uint qlByte = readU8(base + 48u + subPair * 32u + l);
+    uint low = (isHi == 0u) ? (qlByte & 0x0Fu) : (qlByte >> 4u);
+    uint high = ((qhByte & (1u << subIdx)) != 0u) ? 16u : 0u;
+    return dScale * float(sc) * float(low + high) - dMin * float(mRaw);
+  }
+  if (pc.dtypeMode == 6u) {
+    uint sb = d >> 8u;
+    uint inSb = d & 255u;
+    uint base = rowByteBase + sb * 210u;
+    float dScale = unpackHalf2x16(readU16LE(base + 208u)).x;
+    uint halfIdx = inSb >> 7u;
+    uint quarter = (inSb >> 5u) & 3u;
+    uint l = inSb & 31u;
+    uint qlBase = base + halfIdx * 64u;
+    uint qhBase = base + 128u + halfIdx * 32u;
+    uint scBase = base + 192u + halfIdx * 8u;
+    uint qlByte = readU8(qlBase + l + ((quarter & 1u) * 32u));
+    uint qlNib = ((quarter & 2u) == 0u) ? (qlByte & 0x0Fu) : (qlByte >> 4u);
+    uint qhBits = (readU8(qhBase + l) >> (quarter * 2u)) & 3u;
+    int q = int(qlNib | (qhBits << 4u)) - 32;
+    float sc = readI8(scBase + (l >> 4u) + quarter * 2u);
+    return dScale * sc * float(q);
+  }
+  if (pc.dtypeMode == 7u) {
+    uint blk = d >> 5u;
+    uint inBlk = d & 31u;
+    uint base = rowByteBase + blk * 18u;
+    float dScale = unpackHalf2x16(readU16LE(base)).x;
+    uint packed = readU8(base + 2u + (inBlk & 15u));
+    uint nib = (inBlk < 16u) ? (packed & 0x0Fu) : (packed >> 4u);
+    return dScale * float(kvalues_iq4nl[nib]);
+  }
+  uint sb = d >> 8u;
+  uint inSb = d & 255u;
+  uint base = rowByteBase + sb * 136u;
+  float dScale = unpackHalf2x16(readU16LE(base)).x;
+  uint scalesH = readU16LE(base + 2u);
+  uint ib = inSb >> 5u;
+  uint inSub = inSb & 31u;
+  uint lowNib = (readU8(base + 4u + (ib >> 1u)) >> (4u * (ib & 1u))) & 0x0Fu;
+  uint highBits = ((scalesH >> (2u * ib)) & 3u) << 4u;
+  float dl = dScale * float(int(lowNib | highBits) - 32);
+  uint packed = readU8(base + 8u + ib * 16u + (inSub & 15u));
+  uint nib = (inSub < 16u) ? (packed & 0x0Fu) : (packed >> 4u);
+  return dl * float(kvalues_iq4nl[nib]);
 }
 
 void main() {
@@ -43,5 +133,6 @@ void main() {
     return;
   }
   uint tokenId = uint(tokenIds[row]);
-  yData[pc.yOffset + row * pc.dim + d] = loadTableElem(tokenId * pc.dim + d);
+  uint rowByteBase = pc.tableByteOffset + tokenId * pc.rowByteStride;
+  yData[pc.yOffset + row * pc.dim + d] = loadRowElem(rowByteBase, d);
 }

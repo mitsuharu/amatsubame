@@ -258,6 +258,12 @@ extension Qwen4Model {
           backend.release(n.buffer)
           precomputedNormed = nil
         }
+        if !skipOutputHead && idx > 0 && seqLen > 4 && seqLen <= 128 {
+          // 単一チャンク短文 Prefill（pp64 等）では Layer 0 の GPU コマンドを先行投入して PLE gather と重複させる。
+          // 256 チャンク分割の長文 Prefill では 2 スロットコマンドリングを消費して次チャンクとの
+          // マルチ GPU パイプライン重複を阻害しないよう単一コマンドバッファ記録を維持する。
+          try backend.kickPendingWork()
+        }
         let s = profile ? BackendProfileCounters.seconds : 0.0
         var pleState = cache?.pleStates[layer.layerIndex]
         var pleCheckpoints: [PLEState]? = captureStepSnapshots ? [] : nil

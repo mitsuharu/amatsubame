@@ -37,6 +37,29 @@ extension ComputeBackend {
     }
   }
 
+  public func sigmoidMul(
+    lhs: TensorView,
+    gate: TensorView,
+    output: TensorView
+  ) throws {
+    let a = try downloadFloat32(lhs)
+    let g = try downloadFloat32(gate)
+    guard a.count == g.count else {
+      throw BackendError.shapeMismatch(
+        operation: "sigmoidMul",
+        expected: "\(lhs.shape)",
+        actual: "\(gate.shape)"
+      )
+    }
+    var out = [Float](repeating: 0, count: a.count)
+    for i in 0..<a.count {
+      out[i] = a[i] / (1.0 + expf(-g[i]))
+    }
+    try out.withUnsafeBytes { raw in
+      try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
+
   public func splitQGate(
     qGate: TensorView,
     headDim: Int,
@@ -373,6 +396,64 @@ extension ComputeBackend {
     }
     try out.withUnsafeBytes { raw in
       try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
+
+  public func causalConv1DSiLUWithSnapshots(
+    input: TensorView,
+    weight: TensorView,
+    history: TensorView,
+    snapshotHistories: [TensorView],
+    kernelSize: Int,
+    updateHistory: Bool,
+    output: TensorView
+  ) throws {
+    let seqLen = input.shape.dimensions[0]
+    let convDim = input.shape.dimensions[1]
+    if seqLen == 0 || convDim == 0 { return }
+    if seqLen == 1 || snapshotHistories.isEmpty {
+      try causalConv1DSiLU(
+        input: input,
+        weight: weight,
+        history: history,
+        kernelSize: kernelSize,
+        updateHistory: updateHistory,
+        output: output
+      )
+      return
+    }
+    let rowShape = try TensorShape([1, convDim])
+    let rowBytes = convDim * 4
+    for t in 0..<seqLen {
+      let stepIn = try TensorView(
+        buffer: input.buffer,
+        shape: rowShape,
+        dtype: .float32,
+        byteOffset: input.byteOffset + t * rowBytes
+      )
+      let stepOut = try TensorView(
+        buffer: output.buffer,
+        shape: rowShape,
+        dtype: .float32,
+        byteOffset: output.byteOffset + t * rowBytes
+      )
+      try causalConv1DSiLU(
+        input: stepIn,
+        weight: weight,
+        history: history,
+        kernelSize: kernelSize,
+        updateHistory: updateHistory,
+        output: stepOut
+      )
+      if updateHistory && t < snapshotHistories.count {
+        try copyTensorSlice(
+          srcK: history,
+          srcV: nil,
+          dstK: snapshotHistories[t].buffer,
+          dstV: nil,
+          dstElementOffset: 0
+        )
+      }
     }
   }
 
@@ -1114,6 +1195,22 @@ extension ComputeBackend {
     first: TensorView,
     second: TensorView
   ) throws {
+    try splitLastDim(
+      input: input,
+      firstCols: firstCols,
+      firstSiluScale: 0.0,
+      first: first,
+      second: second
+    )
+  }
+
+  public func splitLastDim(
+    input: TensorView,
+    firstCols: Int,
+    firstSiluScale: Float,
+    first: TensorView,
+    second: TensorView
+  ) throws {
     guard input.shape.rank == 2 else {
       throw BackendError.shapeMismatch(
         operation: "splitLastDim",
@@ -1142,11 +1239,62 @@ extension ComputeBackend {
       let sBase = r * totalCols
       let aBase = r * firstCols
       let bBase = r * secondCols
-      for c in 0..<firstCols { dstA[aBase + c] = src[sBase + c] }
+      if firstSiluScale != 0.0 {
+        for c in 0..<firstCols {
+          let s = src[sBase + c] * firstSiluScale
+          dstA[aBase + c] = s / (1.0 + expf(-s))
+        }
+      } else {
+        for c in 0..<firstCols { dstA[aBase + c] = src[sBase + c] }
+      }
       for c in 0..<secondCols { dstB[bBase + c] = src[sBase + firstCols + c] }
     }
     try dstA.withUnsafeBytes { try upload($0, to: first.buffer, offset: first.byteOffset) }
     try dstB.withUnsafeBytes { try upload($0, to: second.buffer, offset: second.byteOffset) }
+  }
+
+  public func quantizedEmbeddingLookup(
+    table: MatrixWeightView,
+    tokenIds: [Int],
+    output: TensorView
+  ) throws {
+    let vocabSize = table.outFeatures
+    let dim = table.inFeatures
+    guard output.dtype == .float32, output.shape.dimensions == [tokenIds.count, dim] else {
+      throw BackendError.shapeMismatch(
+        operation: "quantizedEmbeddingLookup",
+        expected: "[\(tokenIds.count), \(dim)] float32",
+        actual: "\(output.shape) \(output.dtype)"
+      )
+    }
+    if tokenIds.isEmpty || dim == 0 { return }
+    let rowBytes = try table.quantFormat.byteCount(forElementCount: dim)
+    var rawRow = [UInt8](repeating: 0, count: rowBytes)
+    var out = [Float](repeating: 0, count: tokenIds.count * dim)
+    try out.withUnsafeMutableBufferPointer { outBuf in
+      guard let outBase = outBuf.baseAddress else { return }
+      for (idx, tokenId) in tokenIds.enumerated() {
+        guard tokenId >= 0, tokenId < vocabSize else {
+          throw BackendError.tokenIndexOutOfRange(tokenId: tokenId, vocabSize: vocabSize)
+        }
+        try rawRow.withUnsafeMutableBytes { dst in
+          try download(
+            from: table.buffer,
+            offset: table.byteOffset + tokenId * rowBytes,
+            into: dst
+          )
+        }
+        try rawRow.withUnsafeBytes { src in
+          try GGMLDequantizer.dequantizeRow(
+            bytes: src,
+            elementCount: dim,
+            format: table.quantFormat,
+            into: outBase + idx * dim
+          )
+        }
+      }
+    }
+    try out.withUnsafeBytes { try upload($0, to: output.buffer, offset: output.byteOffset) }
   }
 
   public func fusedAttnQKVSplitNormRoPE(

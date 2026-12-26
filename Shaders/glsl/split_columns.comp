@@ -2,8 +2,8 @@
 
 // 2D テンソル [rows, firstCols + secondCols] を最終次元で 2 つの連続テンソル
 // [rows, firstCols] と [rows, secondCols] へ分割コピーする軽量カーネル。
-// HyperConnection の結合重み（[260, 8192] = down 256 + inject 4）を seqLen >= 2 でも
-// 1 回の線形射影で計算した後に極小コピー（4 KiB）で分離するために使用する。
+// firstSiluScale != 0.0 の場合は first 出力に対して scaledSilu(x * firstSiluScale) を同時融合し、
+// HyperConnection.mix（seqLen >= 2）での追加バッファ確保と scaledSilu ディスパッチを省略する。
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer SrcBuf {
@@ -23,6 +23,7 @@ layout(push_constant) uniform PushConstants {
   uint srcOffset;
   uint dstAOffset;
   uint dstBOffset;
+  float firstSiluScale;
 } pc;
 
 void main() {
@@ -36,6 +37,10 @@ void main() {
   uint col = idx - row * totalCols;
   float v = srcData[pc.srcOffset + idx];
   if (col < pc.firstCols) {
+    if (pc.firstSiluScale != 0.0) {
+      float s = v * pc.firstSiluScale;
+      v = s / (1.0 + exp(-s));
+    }
     dstAData[pc.dstAOffset + row * pc.firstCols + col] = v;
   } else {
     dstBData[pc.dstBOffset + row * pc.secondCols + (col - pc.firstCols)] = v;

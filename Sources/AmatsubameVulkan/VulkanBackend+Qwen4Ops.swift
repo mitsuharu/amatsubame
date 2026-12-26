@@ -829,6 +829,115 @@ import Foundation
       )
     }
 
+    public func causalConv1DSiLUWithSnapshots(
+      input: TensorView,
+      weight: TensorView,
+      history: TensorView,
+      snapshotHistories: [TensorView],
+      kernelSize: Int,
+      updateHistory: Bool,
+      output: TensorView
+    ) throws {
+      try requireFloat32(input, operation: "causalConv1DSiLUWithSnapshots.input")
+      try requireFloat32(weight, operation: "causalConv1DSiLUWithSnapshots.weight")
+      try requireFloat32(history, operation: "causalConv1DSiLUWithSnapshots.history")
+      try requireFloat32(output, operation: "causalConv1DSiLUWithSnapshots.output")
+      let seqLen = input.shape.dimensions[0]
+      let convDim = input.shape.dimensions[1]
+      let histLen = max(0, kernelSize - 1)
+      if seqLen == 0 || convDim == 0 { return }
+
+      // MTP 検証バッチ（seqLen = 2..4）では 1 ディスパッチで全ステップの畳み込みと
+      // 中間 convHistory スナップショット書き出しを完結させ、層あたり最大 6 ディスパッチとバリアを削減する。
+      guard (2...4).contains(seqLen),
+        updateHistory,
+        snapshotHistories.count == seqLen - 1,
+        histLen > 0,
+        histLen <= 16
+      else {
+        let rowShape = try TensorShape([1, convDim])
+        let rowBytes = convDim * 4
+        for t in 0..<seqLen {
+          let stepIn = try TensorView(
+            buffer: input.buffer, shape: rowShape, dtype: .float32,
+            byteOffset: input.byteOffset + t * rowBytes)
+          let stepOut = try TensorView(
+            buffer: output.buffer, shape: rowShape, dtype: .float32,
+            byteOffset: output.byteOffset + t * rowBytes)
+          try causalConv1DSiLU(
+            input: stepIn,
+            weight: weight,
+            history: history,
+            kernelSize: kernelSize,
+            updateHistory: updateHistory,
+            output: stepOut
+          )
+          if updateHistory && t < snapshotHistories.count {
+            try copyTensorSlice(
+              srcK: history,
+              srcV: nil,
+              dstK: snapshotHistories[t].buffer,
+              dstV: nil,
+              dstElementOffset: 0
+            )
+          }
+        }
+        return
+      }
+
+      let xAlloc = try device.lookupAllocation(for: input.buffer)
+      let wAlloc = try device.lookupAllocation(for: weight.buffer)
+      let hAlloc = try device.lookupAllocation(for: history.buffer)
+      let yAlloc = try device.lookupAllocation(for: output.buffer)
+      let s0Alloc = try device.lookupAllocation(for: snapshotHistories[0].buffer)
+      let s1Alloc =
+        snapshotHistories.count > 1
+        ? try device.lookupAllocation(for: snapshotHistories[1].buffer) : s0Alloc
+      let s2Alloc =
+        snapshotHistories.count > 2
+        ? try device.lookupAllocation(for: snapshotHistories[2].buffer) : s0Alloc
+
+      struct Conv1DSnapPC {
+        let seqLen: UInt32
+        let convDim: UInt32
+        let kernelSize: UInt32
+        let histLen: UInt32
+        let updateHistory: UInt32
+        let xOffset: UInt32
+        let yOffset: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "causal_conv1d_silu_snap",
+        bindingCount: 7,
+        pushConstantSize: MemoryLayout<Conv1DSnapPC>.size
+      )
+      var writeMask: UInt32 = (1 << 2) | (1 << 3) | (1 << 4)
+      if snapshotHistories.count > 1 { writeMask |= (1 << 5) }
+      if snapshotHistories.count > 2 { writeMask |= (1 << 6) }
+      try pipe.dispatch(
+        buffers: [
+          xAlloc.buffer,
+          wAlloc.buffer,
+          hAlloc.buffer,
+          yAlloc.buffer,
+          s0Alloc.buffer,
+          s1Alloc.buffer,
+          s2Alloc.buffer,
+        ],
+        pushConstants: Conv1DSnapPC(
+          seqLen: UInt32(seqLen),
+          convDim: UInt32(convDim),
+          kernelSize: UInt32(kernelSize),
+          histLen: UInt32(histLen),
+          updateHistory: 1,
+          xOffset: UInt32(input.byteOffset / 4),
+          yOffset: UInt32(output.byteOffset / 4)
+        ),
+        groupCountX: UInt32((convDim + 255) / 256),
+        writeBindingMask: writeMask
+      )
+    }
+
     public func splitQGate(
       qGate: TensorView,
       headDim: Int,

@@ -150,7 +150,7 @@ public struct Qwen4PLELayer: Sendable {
     )
   }
 
-  // N-gram ハッシュ計算と RAM/mmap からのスパース行 gather を行う（テストでも単体検証可能）。
+  // N-gram ハッシュ計算と RAM/mmap からのスパース行一括並列 gather を行う（テストでも単体検証可能）。
   public func lookupNGramEmbeddings(
     inputIds: [Int],
     state: inout PLEState?
@@ -164,7 +164,7 @@ public struct Qwen4PLELayer: Sendable {
       localState.previousTokens = Array(history.suffix(ctxLen))
     }
 
-    // 公式 _shift_right_ignore_eos と同一のセグメント境界リセット処理
+    // 公式 _shift_right_ignore_eos と同一のセグメント境界リセット処理（2 次元 [[Int]] 確保を省きフラット計算）
     let histCount = history.count
     var lastEOSBefore = [Int](repeating: -1, count: histCount)
     var currentLastEOS = -1
@@ -175,55 +175,39 @@ public struct Qwen4PLELayer: Sendable {
       }
     }
 
-    var shifted: [[Int]] = []
-    shifted.reserveCapacity(ngramSize)
-    for shift in 0..<ngramSize {
-      if shift == 0 {
-        shifted.append(history)
-      } else {
-        var row = [Int](repeating: eosTokenId, count: histCount)
-        for i in 0..<histCount {
-          let segmentStart = lastEOSBefore[i] + 1
-          let posInSeg = i - segmentStart
-          let srcPos = i - shift
-          if posInSeg >= shift && srcPos >= 0 {
-            row[i] = history[srcPos]
-          }
-        }
-        shifted.append(row)
-      }
-    }
-
-    var output = [Float](repeating: 0, count: seqLen * pleEmbedDim)
-
+    var rowIds = [Int](repeating: 0, count: seqLen * ngramHeads)
     for t in 0..<seqLen {
       let histIndex = ctxLen + t
-      let tokenOutBase = t * pleEmbedDim
+      let segmentStart = lastEOSBefore[histIndex] + 1
+      let posInSeg = histIndex - segmentStart
+      let rowOutBase = t * ngramHeads
+
+      // shift == 0 は常に history[histIndex]
+      var runningMixed =
+        UInt64(bitPattern: Int64(history[histIndex]))
+        &* UInt64(bitPattern: layerMultipliers[0])
 
       for ngram in 2...ngramSize {
-        let startHead = (ngram - 2) * headsPerNgram
-        // GGUF / PyTorch 双方でオーバーフロー時に符号ビットへ影響しないよう符号なし 64bit で混合・剰余を計算する。
-        var mixed =
-          UInt64(bitPattern: Int64(shifted[0][histIndex]))
-          &* UInt64(bitPattern: layerMultipliers[0])
-        for pos in 1..<ngram {
-          mixed ^=
-            UInt64(bitPattern: Int64(shifted[pos][histIndex]))
-            &* UInt64(bitPattern: layerMultipliers[pos])
-        }
+        let shift = ngram - 1
+        let shiftedTok =
+          (posInSeg >= shift && histIndex >= shift) ? history[histIndex - shift] : eosTokenId
+        runningMixed ^=
+          UInt64(bitPattern: Int64(shiftedTok))
+          &* UInt64(bitPattern: layerMultipliers[shift])
 
+        let startHead = (ngram - 2) * headsPerNgram
         for headOffset in 0..<headsPerNgram {
           let headIdx = startHead + headOffset
           let vocabSize = UInt64(bitPattern: ngramHeadsVocabSizes[headIdx])
           let baseOffset = ngramHeadsOffsets[headIdx]
-          let remainder = Int64(bitPattern: mixed % vocabSize)
-          let rowId = Int(remainder + baseOffset)
-
-          let dstBase = tokenOutBase + headIdx * headDimPerNgram
-          try engramLoader.gatherRow(rowId: rowId, into: &output, offset: dstBase)
+          let remainder = Int64(bitPattern: runningMixed % vocabSize)
+          rowIds[rowOutBase + headIdx] = Int(remainder + baseOffset)
         }
       }
     }
+
+    var output = [Float](repeating: 0, count: seqLen * pleEmbedDim)
+    try engramLoader.gatherRowsBatch(rowIds, into: &output)
 
     if state != nil {
       state = localState

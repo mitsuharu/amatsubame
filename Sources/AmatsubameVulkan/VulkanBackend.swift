@@ -895,6 +895,10 @@ import Foundation
       try dispatchBinary(lhs: gate, rhs: up, output: output, op: 2, name: "siluMul")
     }
 
+    public func sigmoidMul(lhs: TensorView, gate: TensorView, output: TensorView) throws {
+      try dispatchBinary(lhs: lhs, rhs: gate, output: output, op: 4, name: "sigmoidMul")
+    }
+
     public func softmax(input: TensorView, output: TensorView) throws {
       try requireMatchingFloat32(input, output, operation: "softmax")
       guard !input.shape.dimensions.isEmpty else {
@@ -970,6 +974,13 @@ import Foundation
       }
 
       let mode = try dtypeMode(table.dtype, operation: "embeddingLookup.table")
+      let elemBytes: Int
+      switch table.dtype {
+      case .float32: elemBytes = 4
+      case .bfloat16, .float16: elemBytes = 2
+      default:
+        throw BackendError.unsupportedDType(operation: "embeddingLookup.table", dtype: table.dtype)
+      }
       // .storage を使用してバッファプールと永続ステージングリングを経由し、バッチ途中フラッシュと vkAllocateMemory を防ぐ。
       let idsBuf = try allocate(bytes: ids32.count * MemoryLayout<Int32>.stride, usage: .storage)
       defer { release(idsBuf) }
@@ -985,6 +996,7 @@ import Foundation
         let seqLen: UInt32
         let dim: UInt32
         let tableByteOffset: UInt32
+        let rowByteStride: UInt32
         let yOffset: UInt32
         let dtypeMode: UInt32
       }
@@ -997,6 +1009,7 @@ import Foundation
         seqLen: UInt32(tokenIds.count),
         dim: UInt32(dim),
         tableByteOffset: UInt32(table.byteOffset),
+        rowByteStride: UInt32(dim * elemBytes),
         yOffset: UInt32(output.byteOffset / 4),
         dtypeMode: mode
       )
@@ -1005,7 +1018,120 @@ import Foundation
         buffers: [tAlloc.buffer, iAlloc.buffer, yAlloc.buffer],
         pushConstants: pc,
         groupCountX: groupsX,
-        groupCountY: UInt32(tokenIds.count)
+        groupCountY: UInt32(tokenIds.count),
+        writeBindingMask: (1 << 2)
+      )
+    }
+
+    public func quantizedEmbeddingLookup(
+      table: MatrixWeightView,
+      tokenIds: [Int],
+      output: TensorView
+    ) throws {
+      try requireFloat32(output, operation: "quantizedEmbeddingLookup.output")
+      let vocabSize = table.outFeatures
+      let dim = table.inFeatures
+      guard output.shape.dimensions == [tokenIds.count, dim], output.byteOffset.isMultiple(of: 4)
+      else {
+        throw BackendError.shapeMismatch(
+          operation: "quantizedEmbeddingLookup.output",
+          expected: "[\(tokenIds.count), \(dim)] 4B-aligned",
+          actual: "\(output.shape) off=\(output.byteOffset)"
+        )
+      }
+      if tokenIds.isEmpty || dim == 0 { return }
+
+      let mode: UInt32?
+      switch table.quantFormat {
+      case .none(.float32): mode = 0
+      case .none(.bfloat16): mode = 1
+      case .none(.float16): mode = 2
+      case .ggmlQ80: mode = 3
+      case .ggmlQ4K: mode = 4
+      case .ggmlQ5K: mode = 5
+      case .ggmlQ6K: mode = 6
+      case .ggmlIQ4NL: mode = 7
+      case .ggmlIQ4XS: mode = 8
+      case .none, .affineQ4, .fp8Block128: mode = nil
+      }
+
+      guard let resolvedMode = mode else {
+        // 未対応量子化形式はデフォルト参照経路へ安全にフォールバックする。
+        let rowBytes = try table.quantFormat.byteCount(forElementCount: dim)
+        var rawRow = [UInt8](repeating: 0, count: rowBytes)
+        var out = [Float](repeating: 0, count: tokenIds.count * dim)
+        try out.withUnsafeMutableBufferPointer { outBuf in
+          guard let outBase = outBuf.baseAddress else { return }
+          for (idx, tokenId) in tokenIds.enumerated() {
+            guard tokenId >= 0, tokenId < vocabSize else {
+              throw BackendError.tokenIndexOutOfRange(tokenId: tokenId, vocabSize: vocabSize)
+            }
+            try rawRow.withUnsafeMutableBytes { dst in
+              try download(
+                from: table.buffer,
+                offset: table.byteOffset + tokenId * rowBytes,
+                into: dst
+              )
+            }
+            try rawRow.withUnsafeBytes { src in
+              try GGMLDequantizer.dequantizeRow(
+                bytes: src,
+                elementCount: dim,
+                format: table.quantFormat,
+                into: outBase + idx * dim
+              )
+            }
+          }
+        }
+        try out.withUnsafeBytes { try upload($0, to: output.buffer, offset: output.byteOffset) }
+        return
+      }
+
+      var ids32: [Int32] = []
+      ids32.reserveCapacity(tokenIds.count)
+      for id in tokenIds {
+        guard id >= 0, id < vocabSize else {
+          throw BackendError.tokenIndexOutOfRange(tokenId: id, vocabSize: vocabSize)
+        }
+        ids32.append(Int32(id))
+      }
+
+      let rowBytes = try table.quantFormat.byteCount(forElementCount: dim)
+      let idsBuf = try allocate(bytes: ids32.count * MemoryLayout<Int32>.stride, usage: .storage)
+      defer { release(idsBuf) }
+      try ids32.withUnsafeBytes { raw in
+        try upload(raw, to: idsBuf, offset: 0)
+      }
+
+      let (tBuf, iBuf, yBuf) = try device.lookupBuffers(table.buffer, idsBuf, output.buffer)
+      struct EmbedPC {
+        let seqLen: UInt32
+        let dim: UInt32
+        let tableByteOffset: UInt32
+        let rowByteStride: UInt32
+        let yOffset: UInt32
+        let dtypeMode: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "embedding_lookup",
+        bindingCount: 3,
+        pushConstantSize: MemoryLayout<EmbedPC>.size
+      )
+      try pipe.dispatch3(
+        tBuf,
+        iBuf,
+        yBuf,
+        pushConstants: EmbedPC(
+          seqLen: UInt32(tokenIds.count),
+          dim: UInt32(dim),
+          tableByteOffset: UInt32(table.byteOffset),
+          rowByteStride: UInt32(rowBytes),
+          yOffset: UInt32(output.byteOffset / 4),
+          dtypeMode: resolvedMode
+        ),
+        groupCountX: UInt32((dim + 255) / 256),
+        groupCountY: UInt32(tokenIds.count),
+        writeBindingMask: (1 << 2)
       )
     }
 

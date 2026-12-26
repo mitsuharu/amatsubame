@@ -3,7 +3,8 @@
 // 2D テンソル [rows, firstCols + secondCols] を最終次元で 2 つの連続テンソル
 // [rows, firstCols] と [rows, secondCols] へ 128-bit vec4 転送で分割コピーする高速カーネル。
 // firstCols / secondCols / 各オフセットが 4 要素（16 バイト）境界に揃う場合に使用し、
-// 2D グリッド (col4, row) によりスレッド毎の整数除算を排除する。
+// firstSiluScale != 0.0 の場合は first 出力に scaledSilu(v * firstSiluScale) をインプレース融合して
+// 後続の単項カーネル発火・バリア・一時バッファ確保を排除する。
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer SrcBuf {
@@ -23,6 +24,7 @@ layout(push_constant) uniform PushConstants {
   uint srcOffset4;
   uint dstAOffset4;
   uint dstBOffset4;
+  float firstSiluScale;
 } pc;
 
 void main() {
@@ -34,6 +36,10 @@ void main() {
   }
   vec4 v = srcData[pc.srcOffset4 + row * totalCols4 + col4];
   if (col4 < pc.firstCols4) {
+    if (pc.firstSiluScale != 0.0) {
+      vec4 s = v * pc.firstSiluScale;
+      v = s / (vec4(1.0) + exp(-s));
+    }
     dstAData[pc.dstAOffset4 + row * pc.firstCols4 + col4] = v;
   } else {
     dstBData[pc.dstBOffset4 + row * pc.secondCols4 + (col4 - pc.firstCols4)] = v;

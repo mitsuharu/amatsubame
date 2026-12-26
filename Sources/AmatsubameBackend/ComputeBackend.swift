@@ -48,10 +48,24 @@ public protocol ComputeBackend: CoreComputeBackend {
     scale: Float,
     output: TensorView
   ) throws
+  func sigmoidMul(
+    lhs: TensorView,
+    gate: TensorView,
+    output: TensorView
+  ) throws
   func causalConv1DSiLU(
     input: TensorView,
     weight: TensorView,
     history: TensorView,
+    kernelSize: Int,
+    updateHistory: Bool,
+    output: TensorView
+  ) throws
+  func causalConv1DSiLUWithSnapshots(
+    input: TensorView,
+    weight: TensorView,
+    history: TensorView,
+    snapshotHistories: [TensorView],
     kernelSize: Int,
     updateHistory: Bool,
     output: TensorView
@@ -283,6 +297,20 @@ public protocol ComputeBackend: CoreComputeBackend {
     firstCols: Int,
     first: TensorView,
     second: TensorView
+  ) throws
+
+  func splitLastDim(
+    input: TensorView,
+    firstCols: Int,
+    firstSiluScale: Float,
+    first: TensorView,
+    second: TensorView
+  ) throws
+
+  func quantizedEmbeddingLookup(
+    table: MatrixWeightView,
+    tokenIds: [Int],
+    output: TensorView
   ) throws
 
   func fusedAttnQKVSplitNormRoPE(
