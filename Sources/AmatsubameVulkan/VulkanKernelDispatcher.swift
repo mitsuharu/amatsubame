@@ -16,6 +16,7 @@ public enum SelectedLinearKernel: String, Sendable, Hashable, CaseIterable {
   case cooperativeMatrixF16 = "linear_f16_coopmat"
   case cooperativeMatrixF32 = "linear_f32_coopmat"
   case cooperativeMatrixQ80 = "linear_q8_0_coopmat"
+  case cooperativeMatrixQ80Tile64x32 = "linear_q8_0_coopmat32_m64"
   case cooperativeMatrixQ80Tile32 = "linear_q8_0_coopmat32"
   case cooperativeMatrixBF16 = "linear_bf16_coopmat"
   // Tier 2: FP8 E4M3 128x128 ブロック量子化カーネル
@@ -44,10 +45,11 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
     case .cooperativeMatrixF16: return 8
     case .cooperativeMatrixF32: return 9
     case .cooperativeMatrixQ80: return 10
-    case .cooperativeMatrixQ80Tile32: return 11
-    case .cooperativeMatrixBF16: return 12
-    case .fp8Block128: return 13
-    case .nativeFP4Reserved: return 14
+    case .cooperativeMatrixQ80Tile64x32: return 11
+    case .cooperativeMatrixQ80Tile32: return 12
+    case .cooperativeMatrixBF16: return 13
+    case .fp8Block128: return 14
+    case .nativeFP4Reserved: return 15
     }
   }
 
@@ -107,8 +109,10 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
     case .ggmlQ80:
       // Prefill GEMM（rows >= 16）では quantize_q8_1 + dp4a を回避し、
       // Q8_0 ブロックを共有メモリ上で FP16 展開して Tensor Core へ流す方が高スループットかつ高精度。
-      // 64x64 タイルで 32 WG 以上確保できる大行列は 64x64 経路、それ以外の細長・中規模形状
-      // （例: hc_down_inject [260x8192]・shared_expert [512x2048]）は 32x32 経路で SM 占有率を確保する。
+      // 36〜46 SM 環境でレイテンシ隠蔽に必要な 2 ウェーブ（64 WG）を基準に 3 段階タイルを切り替える:
+      // 1) 64x64 >= 64 WG: 64x64 経路（最大演算密度）
+      // 2) 64x32 >= 64 WG: 64x32 経路（pp64 [2048x4096] や pp256 [512x2048] の 32 WG 遊休を解消しつつ TILE_M=64 重み再利用維持）
+      // 3) それ以外（pp256 [260x8192] = 72 WG 等）: 32x32 経路で 2 ウェーブ占有率を確保
       if cooperativeMatrixTile16Enabled,
         rows >= 16,
         outFeatures >= 64,
@@ -117,8 +121,12 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
         byteOffset % 2 == 0
       {
         let tileCount64 = ((rows + 63) / 64) * ((outFeatures + 63) / 64)
-        if tileCount64 >= 32 {
+        if tileCount64 >= 64 {
           return .cooperativeMatrixQ80
+        }
+        let tileCount64x32 = ((rows + 63) / 64) * ((outFeatures + 31) / 32)
+        if tileCount64x32 >= 64 {
+          return .cooperativeMatrixQ80Tile64x32
         }
         let tileCount32 = ((rows + 31) / 32) * ((outFeatures + 31) / 32)
         // rows >= 128 かつ inFeatures >= 2048 の細長射影（例: GDN inProjBA [64x2048] @ rows=256 [16 WG]）では

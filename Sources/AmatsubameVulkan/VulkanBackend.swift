@@ -399,13 +399,20 @@ import Foundation
 
       let (xBuf, wBuf, yBuf) = try device.lookupBuffers(input.buffer, weight.buffer, output.buffer)
 
-      let selectedKernel = try dispatcher.selectLinearKernel(
+      var selectedKernel = try dispatcher.selectLinearKernel(
         rows: rows,
         outFeatures: outFeatures,
         inFeatures: inDim,
         format: weight.quantFormat,
         byteOffset: weight.byteOffset
       )
+      if (selectedKernel == .cooperativeMatrixQ80
+        || selectedKernel == .cooperativeMatrixQ80Tile64x32
+        || selectedKernel == .cooperativeMatrixQ80Tile32)
+        && !input.byteOffset.isMultiple(of: 16)
+      {
+        selectedKernel = .baselineQ80
+      }
 
       // 巨大語彙（lm_head 248,320 等）でも maxComputeWorkGroupCount.x (65535 下限) を超えない 2D 展開。
       let outColStride = min(outFeatures, 32768)
@@ -514,7 +521,8 @@ import Foundation
             ? "\(selectedKernel.rawValue)[\(outFeatures)x\(inDim)]" : nil
         )
 
-      case .cooperativeMatrixQ80, .cooperativeMatrixQ80Tile32, .cooperativeMatrixBF16:
+      case .cooperativeMatrixQ80, .cooperativeMatrixQ80Tile64x32, .cooperativeMatrixQ80Tile32,
+        .cooperativeMatrixBF16:
         struct CoopMatBytePC {
           let rows: UInt32
           let outFeatures: UInt32
@@ -536,14 +544,17 @@ import Foundation
           wByteOffset: UInt32(weight.byteOffset),
           yOffset: UInt32(output.byteOffset / 4)
         )
-        let tileDim = (selectedKernel == .cooperativeMatrixQ80Tile32) ? 32 : 64
+        let tileColDim =
+          (selectedKernel == .cooperativeMatrixQ80Tile32
+            || selectedKernel == .cooperativeMatrixQ80Tile64x32) ? 32 : 64
+        let tileRowDim = (selectedKernel == .cooperativeMatrixQ80Tile32) ? 32 : 64
         try pipe.dispatch3(
           xBuf,
           wBuf,
           yBuf,
           pushConstants: pc,
-          groupCountX: UInt32((outFeatures + tileDim - 1) / tileDim),
-          groupCountY: UInt32((rows + tileDim - 1) / tileDim),
+          groupCountX: UInt32((outFeatures + tileColDim - 1) / tileColDim),
+          groupCountY: UInt32((rows + tileRowDim - 1) / tileRowDim),
           groupCountZ: 1,
           timingLabel: device.isGPUTimingEnabled
             ? "\(selectedKernel.rawValue)[\(outFeatures)x\(inDim)]" : nil

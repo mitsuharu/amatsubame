@@ -401,16 +401,13 @@ public struct Qwen4SparseMoE: Sendable {
 
       let sAct = try backend.allocateTensor(shape: sharedInterShape)
       defer { backend.release(sAct.buffer) }
-      let sOut = try backend.allocateTensor(shape: hiddenStates.shape)
-      defer { backend.release(sOut.buffer) }
-
       try backend.siluMul(gate: sGate, up: sUp, output: sAct)
-      try backend.linear(input: sAct, weight: sharedDownProj, output: sOut)
 
       let accumView = try backend.allocateTensor(shape: hiddenStates.shape)
-      try backend.sigmoidScaleRows(src: sOut, rowLogits: sGateRaw, dst: accumView)
-
       do {
+        try backend.linear(input: sAct, weight: sharedDownProj, output: accumView)
+        try backend.sigmoidScaleRows(src: accumView, rowLogits: sGateRaw, dst: accumView)
+
         // 長大プロンプトでも中間バッファ（[chunk * topK, hiddenSize]）の VRAM を抑えつつ、
         // 512 トークンチャンク時は 1 パスで 16 行/Expert の CoopMat32 グルーピングを完結させる。
         let maxChunkTokens = max(1, min(512, 65535 / kCount))
@@ -523,14 +520,16 @@ public struct Qwen4SparseMoE: Sendable {
 
     let sAct = try backend.allocateTensor(shape: sharedInterShape)
     defer { backend.release(sAct.buffer) }
-    let sOut = try backend.allocateTensor(shape: hiddenStates.shape)
-    defer { backend.release(sOut.buffer) }
-
     try backend.siluMul(gate: sGate, up: sUp, output: sAct)
-    try backend.linear(input: sAct, weight: sharedDownProj, output: sOut)
 
     let accumView = try backend.allocateTensor(shape: hiddenStates.shape)
-    try backend.sigmoidScaleRows(src: sOut, rowLogits: sGateRaw, dst: accumView)
+    do {
+      try backend.linear(input: sAct, weight: sharedDownProj, output: accumView)
+      try backend.sigmoidScaleRows(src: accumView, rowLogits: sGateRaw, dst: accumView)
+    } catch {
+      backend.release(accumView.buffer)
+      throw error
+    }
 
     // 2A. Decode 高速経路（seqLen == 1）:
     //     全 Top-K エキスパートをウェーブ並列実行（全 gate+up -> 全 siluMul -> 全 down -> 合算）し、

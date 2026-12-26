@@ -278,11 +278,11 @@ import Foundation
       if let qp = timestampQueryPool, !label.isEmpty,
         slotTimingEntries[activeBatchSlot].count * 2 + 2 <= Self.queriesPerSlot
       {
-        insertFullPipelineBarrier(cmd: cmd)
+        insertFullPipelineBarrier(cmd: cmd, includeTransfer: true)
         let qStart = UInt32(
           activeBatchSlot * Self.queriesPerSlot + slotTimingEntries[activeBatchSlot].count * 2)
         let qEnd = qStart + 1
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, qStart)
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, qStart)
         slotTimingEntries[activeBatchSlot].append((label, qStart, qEnd))
         timingQueryEnd = qEnd
       }
@@ -327,7 +327,7 @@ import Foundation
       vkCmdDispatch(cmd, groupCountX, groupCountY, groupCountZ)
 
       if let qp = timestampQueryPool, let qEnd = timingQueryEnd {
-        insertFullPipelineBarrier(cmd: cmd)
+        insertFullPipelineBarrier(cmd: cmd, includeTransfer: true)
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, qEnd)
       }
 
@@ -394,11 +394,11 @@ import Foundation
       if let qp = timestampQueryPool, !label.isEmpty,
         slotTimingEntries[activeBatchSlot].count * 2 + 2 <= Self.queriesPerSlot
       {
-        insertFullPipelineBarrier(cmd: batchCommandBuffer)
+        insertFullPipelineBarrier(cmd: batchCommandBuffer, includeTransfer: true)
         let qStart = UInt32(
           activeBatchSlot * Self.queriesPerSlot + slotTimingEntries[activeBatchSlot].count * 2)
         let qEnd = qStart + 1
-        vkCmdWriteTimestamp(batchCommandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, qStart)
+        vkCmdWriteTimestamp(batchCommandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, qStart)
         slotTimingEntries[activeBatchSlot].append((label, qStart, qEnd))
         timingQueryEnd = qEnd
       }
@@ -406,7 +406,7 @@ import Foundation
       try record(batchCommandBuffer, activeBatchSlot, slotEpochs[activeBatchSlot], flushCallback)
 
       if let qp = timestampQueryPool, let qEnd = timingQueryEnd {
-        insertFullPipelineBarrier(cmd: batchCommandBuffer)
+        insertFullPipelineBarrier(cmd: batchCommandBuffer, includeTransfer: true)
         vkCmdWriteTimestamp(batchCommandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, qEnd)
       }
 
