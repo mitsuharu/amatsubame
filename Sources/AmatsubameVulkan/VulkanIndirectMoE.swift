@@ -96,6 +96,21 @@ import AmatsubameCore
       case .baselineIQ4XS:
         guard inFeatures % 256 == 0, byteOffset % 4 == 0, expertStride % 4 == 0 else { return nil }
         return "linear_iq4_xs_dp4a"
+      case .baselineIQ2XXS:
+        guard inFeatures % 256 == 0 else { return nil }
+        return "linear_iq2_xxs_dp4a"
+      case .baselineIQ2XS:
+        guard inFeatures % 256 == 0 else { return nil }
+        return "linear_iq2_xs_dp4a"
+      case .baselineIQ2S:
+        guard inFeatures % 256 == 0 else { return nil }
+        return "linear_iq2_s_dp4a"
+      case .baselineIQ3XXS:
+        guard inFeatures % 256 == 0 else { return nil }
+        return "linear_iq3_xxs_dp4a"
+      case .baselineIQ3S:
+        guard inFeatures % 256 == 0 else { return nil }
+        return "linear_iq3_s_dp4a"
       default:
         return nil
       }
@@ -167,8 +182,27 @@ import AmatsubameCore
       case .ggmlIQ4XS:
         guard byteOffset.isMultiple(of: 4), expertStride.isMultiple(of: 4) else { return nil }
         return "linear_iq4_xs_moe"
+      case .ggmlIQ2XXS:
+        return "linear_iq2_xxs_moe"
+      case .ggmlIQ2XS:
+        return "linear_iq2_xs_moe"
+      case .ggmlIQ2S:
+        return "linear_iq2_s_moe"
+      case .ggmlIQ3XXS:
+        return "linear_iq3_xxs_moe"
+      case .ggmlIQ3S:
+        return "linear_iq3_s_moe"
       default:
         return nil
+      }
+    }
+
+    private static func usesIQGridBuffer(_ format: QuantFormat) -> Bool {
+      switch format {
+      case .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S:
+        return true
+      default:
+        return false
       }
     }
 
@@ -348,17 +382,31 @@ import AmatsubameCore
           xOffset: UInt32(input.byteOffset / 4), wByteOffset: UInt32(w.byteOffset),
           yOffset: UInt32(output.byteOffset / 4), expertStride: UInt32(matrix.stride),
           inputFlags: flags)
-        let pipe = try pipelines.pipeline(
-          named: coopBase + (useTile32 ? "_coopmat32" : "_coopmat"), bindingCount: 4,
-          pushConstantSize: MemoryLayout<CoopPC>.size)
         let (inVk, wVk, outVk, tilesVk) = try device.lookupBuffers(
           input.buffer, w.buffer, output.buffer, tilesBuf)
-        try pipe.dispatch4(
-          inVk, wVk, outVk, tilesVk, pushConstants: pc,
-          groupCountX: UInt32((w.outFeatures + 63) / 64),
-          groupCountY: 1,
-          groupCountZ: UInt32(maxTiles),
-          writeBindingMask: 4)
+        let coopName = coopBase + (useTile32 ? "_coopmat32" : "_coopmat")
+        if Self.usesIQGridBuffer(w.quantFormat) {
+          let iqGridVk = try device.iqGridVkBuffer()
+          let pipe = try pipelines.pipeline(
+            named: coopName, bindingCount: 5,
+            pushConstantSize: MemoryLayout<CoopPC>.size)
+          try pipe.dispatch5(
+            inVk, wVk, outVk, tilesVk, iqGridVk, pushConstants: pc,
+            groupCountX: UInt32((w.outFeatures + 63) / 64),
+            groupCountY: 1,
+            groupCountZ: UInt32(maxTiles),
+            writeBindingMask: 4)
+        } else {
+          let pipe = try pipelines.pipeline(
+            named: coopName, bindingCount: 4,
+            pushConstantSize: MemoryLayout<CoopPC>.size)
+          try pipe.dispatch4(
+            inVk, wVk, outVk, tilesVk, pushConstants: pc,
+            groupCountX: UInt32((w.outFeatures + 63) / 64),
+            groupCountY: 1,
+            groupCountZ: UInt32(maxTiles),
+            writeBindingMask: 4)
+        }
         dispatcher.recordDispatch(kernel)
         return
       }
@@ -391,24 +439,45 @@ import AmatsubameCore
           let (tilesBuf, maxTiles) = try groupMoETiles(
             topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: matrix.count)
           defer { device.releaseBuffer(tilesBuf) }
-          let pipe = try pipelines.pipeline(
-            named: dp4aBase + "_grouped_id", bindingCount: 4,
-            pushConstantSize: MemoryLayout<PC>.size)
           let (qVk, wVk, outVk, tilesVk) = try device.lookupBuffers(
             qBuf, w.buffer, output.buffer, tilesBuf)
-          try pipe.dispatch4(
-            qVk, wVk, outVk, tilesVk, pushConstants: pc, groupCountX: UInt32(width),
-            groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(maxTiles),
-            writeBindingMask: 4)
+          if kernel.usesIQGridBuffer {
+            let iqGridVk = try device.iqGridVkBuffer()
+            let pipe = try pipelines.pipeline(
+              named: dp4aBase + "_grouped_id", bindingCount: 5,
+              pushConstantSize: MemoryLayout<PC>.size)
+            try pipe.dispatch5(
+              qVk, wVk, outVk, tilesVk, iqGridVk, pushConstants: pc, groupCountX: UInt32(width),
+              groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(maxTiles),
+              writeBindingMask: 4)
+          } else {
+            let pipe = try pipelines.pipeline(
+              named: dp4aBase + "_grouped_id", bindingCount: 4,
+              pushConstantSize: MemoryLayout<PC>.size)
+            try pipe.dispatch4(
+              qVk, wVk, outVk, tilesVk, pushConstants: pc, groupCountX: UInt32(width),
+              groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(maxTiles),
+              writeBindingMask: 4)
+          }
         } else {
-          let pipe = try pipelines.pipeline(
-            named: dp4aBase + "_id", bindingCount: 4, pushConstantSize: MemoryLayout<PC>.size)
           let (qVk, wVk, outVk, pkVk) = try device.lookupBuffers(
             qBuf, w.buffer, output.buffer, topkPacked)
-          try pipe.dispatch4(
-            qVk, wVk, outVk, pkVk, pushConstants: pc, groupCountX: UInt32(width),
-            groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
-            writeBindingMask: 4)
+          if kernel.usesIQGridBuffer {
+            let iqGridVk = try device.iqGridVkBuffer()
+            let pipe = try pipelines.pipeline(
+              named: dp4aBase + "_id", bindingCount: 5, pushConstantSize: MemoryLayout<PC>.size)
+            try pipe.dispatch5(
+              qVk, wVk, outVk, pkVk, iqGridVk, pushConstants: pc, groupCountX: UInt32(width),
+              groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
+              writeBindingMask: 4)
+          } else {
+            let pipe = try pipelines.pipeline(
+              named: dp4aBase + "_id", bindingCount: 4, pushConstantSize: MemoryLayout<PC>.size)
+            try pipe.dispatch4(
+              qVk, wVk, outVk, pkVk, pushConstants: pc, groupCountX: UInt32(width),
+              groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
+              writeBindingMask: 4)
+          }
         }
         dispatcher.recordDispatch(kernel)
         return
@@ -433,14 +502,24 @@ import AmatsubameCore
         y: UInt32(output.byteOffset / 4),
         width: UInt32(width), stride: UInt32(matrix.stride / unit),
         inputStride: packedStride)
-      let pipe = try pipelines.pipeline(
-        named: kernel.rawValue + "_id", bindingCount: 4, pushConstantSize: MemoryLayout<PC>.size)
       let (inVk, wVk, outVk, pkVk) = try device.lookupBuffers(
         input.buffer, w.buffer, output.buffer, topkPacked)
-      try pipe.dispatch4(
-        inVk, wVk, outVk, pkVk, pushConstants: pc, groupCountX: UInt32(width),
-        groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
-        writeBindingMask: 4)
+      if kernel.usesIQGridBuffer {
+        let iqGridVk = try device.iqGridVkBuffer()
+        let pipe = try pipelines.pipeline(
+          named: kernel.rawValue + "_id", bindingCount: 5, pushConstantSize: MemoryLayout<PC>.size)
+        try pipe.dispatch5(
+          inVk, wVk, outVk, pkVk, iqGridVk, pushConstants: pc, groupCountX: UInt32(width),
+          groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
+          writeBindingMask: 4)
+      } else {
+        let pipe = try pipelines.pipeline(
+          named: kernel.rawValue + "_id", bindingCount: 4, pushConstantSize: MemoryLayout<PC>.size)
+        try pipe.dispatch4(
+          inVk, wVk, outVk, pkVk, pushConstants: pc, groupCountX: UInt32(width),
+          groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
+          writeBindingMask: 4)
+      }
       dispatcher.recordDispatch(kernel)
     }
 
@@ -498,18 +577,31 @@ import AmatsubameCore
           yOffset: UInt32(output.byteOffset / 4), expertStride: UInt32(gate.stride),
           inputFlags: UInt32(topK),
           upByteOffset: UInt32(uw.byteOffset), upExpertStride: UInt32(up.stride))
-        let pipe = try pipelines.pipeline(
-          named: coopBase + (useTile32 ? "_gate_up_coopmat32" : "_gate_up_coopmat"),
-          bindingCount: 5,
-          pushConstantSize: MemoryLayout<CoopFusedPC>.size)
         let (inVk, gwVk, outVk, tilesVk, uwVk) = try device.lookupBuffers(
           input.buffer, gw.buffer, output.buffer, tilesBuf, uw.buffer)
-        try pipe.dispatch5(
-          inVk, gwVk, outVk, tilesVk, uwVk, pushConstants: pc,
-          groupCountX: UInt32((gw.outFeatures + 63) / 64),
-          groupCountY: 1,
-          groupCountZ: UInt32(maxTiles),
-          writeBindingMask: 4)
+        let coopName = coopBase + (useTile32 ? "_gate_up_coopmat32" : "_gate_up_coopmat")
+        if Self.usesIQGridBuffer(gw.quantFormat) {
+          let iqGridVk = try device.iqGridVkBuffer()
+          let pipe = try pipelines.pipeline(
+            named: coopName, bindingCount: 6,
+            pushConstantSize: MemoryLayout<CoopFusedPC>.size)
+          try pipe.dispatch6(
+            inVk, gwVk, outVk, tilesVk, uwVk, iqGridVk, pushConstants: pc,
+            groupCountX: UInt32((gw.outFeatures + 63) / 64),
+            groupCountY: 1,
+            groupCountZ: UInt32(maxTiles),
+            writeBindingMask: 4)
+        } else {
+          let pipe = try pipelines.pipeline(
+            named: coopName, bindingCount: 5,
+            pushConstantSize: MemoryLayout<CoopFusedPC>.size)
+          try pipe.dispatch5(
+            inVk, gwVk, outVk, tilesVk, uwVk, pushConstants: pc,
+            groupCountX: UInt32((gw.outFeatures + 63) / 64),
+            groupCountY: 1,
+            groupCountZ: UInt32(maxTiles),
+            writeBindingMask: 4)
+        }
         dispatcher.recordDispatch(gKernel)
         return
       }
@@ -541,25 +633,49 @@ import AmatsubameCore
           let (tilesBuf, maxTiles) = try groupMoETiles(
             topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: gate.count)
           defer { device.releaseBuffer(tilesBuf) }
-          let pipe = try pipelines.pipeline(
-            named: dp4aBase + "_gate_up_grouped_id", bindingCount: 5,
-            pushConstantSize: MemoryLayout<FusedPC>.size)
           let (qVk, gwVk, outVk, tilesVk, uwVk) = try device.lookupBuffers(
             qBuf, gw.buffer, output.buffer, tilesBuf, uw.buffer)
-          try pipe.dispatch5(
-            qVk, gwVk, outVk, tilesVk, uwVk, pushConstants: pc, groupCountX: UInt32(width),
-            groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(maxTiles),
-            writeBindingMask: 4)
+          if gKernel.usesIQGridBuffer {
+            let iqGridVk = try device.iqGridVkBuffer()
+            let pipe = try pipelines.pipeline(
+              named: dp4aBase + "_gate_up_grouped_id", bindingCount: 6,
+              pushConstantSize: MemoryLayout<FusedPC>.size)
+            try pipe.dispatch6(
+              qVk, gwVk, outVk, tilesVk, uwVk, iqGridVk, pushConstants: pc,
+              groupCountX: UInt32(width),
+              groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(maxTiles),
+              writeBindingMask: 4)
+          } else {
+            let pipe = try pipelines.pipeline(
+              named: dp4aBase + "_gate_up_grouped_id", bindingCount: 5,
+              pushConstantSize: MemoryLayout<FusedPC>.size)
+            try pipe.dispatch5(
+              qVk, gwVk, outVk, tilesVk, uwVk, pushConstants: pc, groupCountX: UInt32(width),
+              groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(maxTiles),
+              writeBindingMask: 4)
+          }
         } else {
-          let pipe = try pipelines.pipeline(
-            named: dp4aBase + "_gate_up_id", bindingCount: 5,
-            pushConstantSize: MemoryLayout<FusedPC>.size)
           let (qVk, gwVk, outVk, pkVk, uwVk) = try device.lookupBuffers(
             qBuf, gw.buffer, output.buffer, topkPacked, uw.buffer)
-          try pipe.dispatch5(
-            qVk, gwVk, outVk, pkVk, uwVk, pushConstants: pc, groupCountX: UInt32(width),
-            groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
-            writeBindingMask: 4)
+          if gKernel.usesIQGridBuffer {
+            let iqGridVk = try device.iqGridVkBuffer()
+            let pipe = try pipelines.pipeline(
+              named: dp4aBase + "_gate_up_id", bindingCount: 6,
+              pushConstantSize: MemoryLayout<FusedPC>.size)
+            try pipe.dispatch6(
+              qVk, gwVk, outVk, pkVk, uwVk, iqGridVk, pushConstants: pc,
+              groupCountX: UInt32(width),
+              groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
+              writeBindingMask: 4)
+          } else {
+            let pipe = try pipelines.pipeline(
+              named: dp4aBase + "_gate_up_id", bindingCount: 5,
+              pushConstantSize: MemoryLayout<FusedPC>.size)
+            try pipe.dispatch5(
+              qVk, gwVk, outVk, pkVk, uwVk, pushConstants: pc, groupCountX: UInt32(width),
+              groupCountY: UInt32((groups + width - 1) / width), groupCountZ: UInt32(totalSlots),
+              writeBindingMask: 4)
+          }
         }
         dispatcher.recordDispatch(gKernel)
         return
@@ -666,18 +782,31 @@ import AmatsubameCore
           yOffset: UInt32(act.byteOffset / 4), expertStride: UInt32(gate.stride),
           inputFlags: UInt32(topK),
           upByteOffset: UInt32(uw.byteOffset), upExpertStride: UInt32(up.stride))
-        let fusedPipe = try pipelines.pipeline(
-          named: gateCoopBase + (useTile32 ? "_gate_up_coopmat32" : "_gate_up_coopmat"),
-          bindingCount: 5,
-          pushConstantSize: MemoryLayout<CoopFusedPC>.size)
         let (inVk, gwVk, actVk, tilesVk, uwVk) = try device.lookupBuffers(
           input.buffer, gw.buffer, act.buffer, tilesBuf, uw.buffer)
-        try fusedPipe.dispatch5(
-          inVk, gwVk, actVk, tilesVk, uwVk, pushConstants: fusedPC,
-          groupCountX: UInt32((gw.outFeatures + 63) / 64),
-          groupCountY: 1,
-          groupCountZ: UInt32(maxTiles),
-          writeBindingMask: 4)
+        let fusedName = gateCoopBase + (useTile32 ? "_gate_up_coopmat32" : "_gate_up_coopmat")
+        if Self.usesIQGridBuffer(gw.quantFormat) {
+          let iqGridVk = try device.iqGridVkBuffer()
+          let fusedPipe = try pipelines.pipeline(
+            named: fusedName, bindingCount: 6,
+            pushConstantSize: MemoryLayout<CoopFusedPC>.size)
+          try fusedPipe.dispatch6(
+            inVk, gwVk, actVk, tilesVk, uwVk, iqGridVk, pushConstants: fusedPC,
+            groupCountX: UInt32((gw.outFeatures + 63) / 64),
+            groupCountY: 1,
+            groupCountZ: UInt32(maxTiles),
+            writeBindingMask: 4)
+        } else {
+          let fusedPipe = try pipelines.pipeline(
+            named: fusedName, bindingCount: 5,
+            pushConstantSize: MemoryLayout<CoopFusedPC>.size)
+          try fusedPipe.dispatch5(
+            inVk, gwVk, actVk, tilesVk, uwVk, pushConstants: fusedPC,
+            groupCountX: UInt32((gw.outFeatures + 63) / 64),
+            groupCountY: 1,
+            groupCountZ: UInt32(maxTiles),
+            writeBindingMask: 4)
+        }
 
         struct CoopPC {
           let outFeatures, inFeatures, xOffset, wByteOffset: UInt32
@@ -688,17 +817,30 @@ import AmatsubameCore
           xOffset: UInt32(act.byteOffset / 4), wByteOffset: UInt32(dw.byteOffset),
           yOffset: UInt32(out.byteOffset / 4), expertStride: UInt32(down.stride),
           inputFlags: UInt32(topK) | 0x8000_0000)
-        let downPipe = try pipelines.pipeline(
-          named: downCoopBase + (useTile32 ? "_coopmat32" : "_coopmat"),
-          bindingCount: 4,
-          pushConstantSize: MemoryLayout<CoopPC>.size)
         let (dwVk, outVk) = try device.lookupBuffers(dw.buffer, out.buffer)
-        try downPipe.dispatch4(
-          actVk, dwVk, outVk, tilesVk, pushConstants: downPC,
-          groupCountX: UInt32((dw.outFeatures + 63) / 64),
-          groupCountY: 1,
-          groupCountZ: UInt32(maxTiles),
-          writeBindingMask: 4)
+        let downName = downCoopBase + (useTile32 ? "_coopmat32" : "_coopmat")
+        if Self.usesIQGridBuffer(dw.quantFormat) {
+          let iqGridVk = try device.iqGridVkBuffer()
+          let downPipe = try pipelines.pipeline(
+            named: downName, bindingCount: 5,
+            pushConstantSize: MemoryLayout<CoopPC>.size)
+          try downPipe.dispatch5(
+            actVk, dwVk, outVk, tilesVk, iqGridVk, pushConstants: downPC,
+            groupCountX: UInt32((dw.outFeatures + 63) / 64),
+            groupCountY: 1,
+            groupCountZ: UInt32(maxTiles),
+            writeBindingMask: 4)
+        } else {
+          let downPipe = try pipelines.pipeline(
+            named: downName, bindingCount: 4,
+            pushConstantSize: MemoryLayout<CoopPC>.size)
+          try downPipe.dispatch4(
+            actVk, dwVk, outVk, tilesVk, pushConstants: downPC,
+            groupCountX: UInt32((dw.outFeatures + 63) / 64),
+            groupCountY: 1,
+            groupCountZ: UInt32(maxTiles),
+            writeBindingMask: 4)
+        }
 
         try moeReduceWeightedDevice(
           accum: accum, expertOutputs: out, topkPacked: topkPacked, topK: topK)
@@ -747,17 +889,30 @@ import AmatsubameCore
           width: UInt32(guWidth), stride: UInt32(gate.stride),
           inputStride: guPackedStride,
           upWeight: UInt32(uw.byteOffset), upStride: UInt32(up.stride))
-        let guPipe = try pipelines.pipeline(
-          named: gateDp4a + "_gate_up_grouped_id", bindingCount: 5,
-          pushConstantSize: MemoryLayout<FusedPC>.size)
         let (qInVk, gwVk, actVk, tilesVk, uwVk) = try device.lookupBuffers(
           qInBuf, gw.buffer, act.buffer, tilesBuf, uw.buffer)
-        try guPipe.dispatch5(
-          qInVk, gwVk, actVk, tilesVk, uwVk, pushConstants: guPC,
-          groupCountX: UInt32(guWidth),
-          groupCountY: UInt32((guGroups + guWidth - 1) / guWidth),
-          groupCountZ: UInt32(maxTiles),
-          writeBindingMask: 4)
+        if gKernel.usesIQGridBuffer {
+          let iqGridVk = try device.iqGridVkBuffer()
+          let guPipe = try pipelines.pipeline(
+            named: gateDp4a + "_gate_up_grouped_id", bindingCount: 6,
+            pushConstantSize: MemoryLayout<FusedPC>.size)
+          try guPipe.dispatch6(
+            qInVk, gwVk, actVk, tilesVk, uwVk, iqGridVk, pushConstants: guPC,
+            groupCountX: UInt32(guWidth),
+            groupCountY: UInt32((guGroups + guWidth - 1) / guWidth),
+            groupCountZ: UInt32(maxTiles),
+            writeBindingMask: 4)
+        } else {
+          let guPipe = try pipelines.pipeline(
+            named: gateDp4a + "_gate_up_grouped_id", bindingCount: 5,
+            pushConstantSize: MemoryLayout<FusedPC>.size)
+          try guPipe.dispatch5(
+            qInVk, gwVk, actVk, tilesVk, uwVk, pushConstants: guPC,
+            groupCountX: UInt32(guWidth),
+            groupCountY: UInt32((guGroups + guWidth - 1) / guWidth),
+            groupCountZ: UInt32(maxTiles),
+            writeBindingMask: 4)
+        }
         dispatcher.recordDispatch(gKernel)
 
         let qActBuf = try quantizeInputQ81(input: act, rows: totalSlots, inDim: dw.inFeatures)
@@ -776,17 +931,30 @@ import AmatsubameCore
           x: 0, weight: UInt32(dw.byteOffset), y: UInt32(out.byteOffset / 4),
           width: UInt32(dWidth), stride: UInt32(down.stride),
           inputStride: dPackedStride)
-        let dPipe = try pipelines.pipeline(
-          named: downDp4a + "_grouped_id", bindingCount: 4,
-          pushConstantSize: MemoryLayout<DownPC>.size)
         let (qActVk, dwVk, outVk) = try device.lookupBuffers(
           qActBuf, dw.buffer, out.buffer)
-        try dPipe.dispatch4(
-          qActVk, dwVk, outVk, tilesVk, pushConstants: dPC,
-          groupCountX: UInt32(dWidth),
-          groupCountY: UInt32((dGroups + dWidth - 1) / dWidth),
-          groupCountZ: UInt32(maxTiles),
-          writeBindingMask: 4)
+        if dKernel.usesIQGridBuffer {
+          let iqGridVk = try device.iqGridVkBuffer()
+          let dPipe = try pipelines.pipeline(
+            named: downDp4a + "_grouped_id", bindingCount: 5,
+            pushConstantSize: MemoryLayout<DownPC>.size)
+          try dPipe.dispatch5(
+            qActVk, dwVk, outVk, tilesVk, iqGridVk, pushConstants: dPC,
+            groupCountX: UInt32(dWidth),
+            groupCountY: UInt32((dGroups + dWidth - 1) / dWidth),
+            groupCountZ: UInt32(maxTiles),
+            writeBindingMask: 4)
+        } else {
+          let dPipe = try pipelines.pipeline(
+            named: downDp4a + "_grouped_id", bindingCount: 4,
+            pushConstantSize: MemoryLayout<DownPC>.size)
+          try dPipe.dispatch4(
+            qActVk, dwVk, outVk, tilesVk, pushConstants: dPC,
+            groupCountX: UInt32(dWidth),
+            groupCountY: UInt32((dGroups + dWidth - 1) / dWidth),
+            groupCountZ: UInt32(maxTiles),
+            writeBindingMask: 4)
+        }
         dispatcher.recordDispatch(dKernel)
 
         try moeReduceWeightedDevice(
@@ -945,18 +1113,31 @@ import AmatsubameCore
         yOffset: UInt32(act.byteOffset / 4), expertStride: UInt32(gate.stride),
         inputFlags: UInt32(maxK),
         upByteOffset: UInt32(uw.byteOffset), upExpertStride: UInt32(up.stride))
-      let fusedPipe = try pipelines.pipeline(
-        named: gateCoopBase + (useTile32 ? "_gate_up_coopmat32" : "_gate_up_coopmat"),
-        bindingCount: 5,
-        pushConstantSize: MemoryLayout<CoopFusedPC>.size)
       let (inVk, gwVk, actVk, tilesVk, uwVk) = try device.lookupBuffers(
         input.buffer, gw.buffer, act.buffer, tilesBuf, uw.buffer)
-      try fusedPipe.dispatch5(
-        inVk, gwVk, actVk, tilesVk, uwVk, pushConstants: fusedPC,
-        groupCountX: UInt32((gw.outFeatures + 63) / 64),
-        groupCountY: 1,
-        groupCountZ: UInt32(totalTiles),
-        writeBindingMask: 4)
+      let fusedName = gateCoopBase + (useTile32 ? "_gate_up_coopmat32" : "_gate_up_coopmat")
+      if Self.usesIQGridBuffer(gw.quantFormat) {
+        let iqGridVk = try device.iqGridVkBuffer()
+        let fusedPipe = try pipelines.pipeline(
+          named: fusedName, bindingCount: 6,
+          pushConstantSize: MemoryLayout<CoopFusedPC>.size)
+        try fusedPipe.dispatch6(
+          inVk, gwVk, actVk, tilesVk, uwVk, iqGridVk, pushConstants: fusedPC,
+          groupCountX: UInt32((gw.outFeatures + 63) / 64),
+          groupCountY: 1,
+          groupCountZ: UInt32(totalTiles),
+          writeBindingMask: 4)
+      } else {
+        let fusedPipe = try pipelines.pipeline(
+          named: fusedName, bindingCount: 5,
+          pushConstantSize: MemoryLayout<CoopFusedPC>.size)
+        try fusedPipe.dispatch5(
+          inVk, gwVk, actVk, tilesVk, uwVk, pushConstants: fusedPC,
+          groupCountX: UInt32((gw.outFeatures + 63) / 64),
+          groupCountY: 1,
+          groupCountZ: UInt32(totalTiles),
+          writeBindingMask: 4)
+      }
 
       struct CoopPC {
         let outFeatures, inFeatures, xOffset, wByteOffset: UInt32
@@ -967,17 +1148,30 @@ import AmatsubameCore
         xOffset: UInt32(act.byteOffset / 4), wByteOffset: UInt32(dw.byteOffset),
         yOffset: UInt32(out.byteOffset / 4), expertStride: UInt32(down.stride),
         inputFlags: UInt32(maxK) | 0x8000_0000)
-      let downPipe = try pipelines.pipeline(
-        named: downCoopBase + (useTile32 ? "_coopmat32" : "_coopmat"),
-        bindingCount: 4,
-        pushConstantSize: MemoryLayout<CoopPC>.size)
       let (dwVk, outVk) = try device.lookupBuffers(dw.buffer, out.buffer)
-      try downPipe.dispatch4(
-        actVk, dwVk, outVk, tilesVk, pushConstants: downPC,
-        groupCountX: UInt32((dw.outFeatures + 63) / 64),
-        groupCountY: 1,
-        groupCountZ: UInt32(totalTiles),
-        writeBindingMask: 4)
+      let downName = downCoopBase + (useTile32 ? "_coopmat32" : "_coopmat")
+      if Self.usesIQGridBuffer(dw.quantFormat) {
+        let iqGridVk = try device.iqGridVkBuffer()
+        let downPipe = try pipelines.pipeline(
+          named: downName, bindingCount: 5,
+          pushConstantSize: MemoryLayout<CoopPC>.size)
+        try downPipe.dispatch5(
+          actVk, dwVk, outVk, tilesVk, iqGridVk, pushConstants: downPC,
+          groupCountX: UInt32((dw.outFeatures + 63) / 64),
+          groupCountY: 1,
+          groupCountZ: UInt32(totalTiles),
+          writeBindingMask: 4)
+      } else {
+        let downPipe = try pipelines.pipeline(
+          named: downName, bindingCount: 4,
+          pushConstantSize: MemoryLayout<CoopPC>.size)
+        try downPipe.dispatch4(
+          actVk, dwVk, outVk, tilesVk, pushConstants: downPC,
+          groupCountX: UInt32((dw.outFeatures + 63) / 64),
+          groupCountY: 1,
+          groupCountZ: UInt32(totalTiles),
+          writeBindingMask: 4)
+      }
 
       try moeReduceWeightedDevice(
         accum: accum, expertOutputs: out, topkPacked: packedBuf, topK: maxK)
@@ -1011,6 +1205,16 @@ import AmatsubameCore
       case .ggmlIQ4XS:
         guard byteOffset.isMultiple(of: 4), expertStride.isMultiple(of: 4) else { return nil }
         return "iq4_xs"
+      case .ggmlIQ2XXS:
+        return "iq2_xxs"
+      case .ggmlIQ2XS:
+        return "iq2_xs"
+      case .ggmlIQ2S:
+        return "iq2_s"
+      case .ggmlIQ3XXS:
+        return "iq3_xxs"
+      case .ggmlIQ3S:
+        return "iq3_s"
       default:
         return nil
       }
@@ -1062,28 +1266,46 @@ import AmatsubameCore
         let gateByteOffset, gateExpertStride: UInt32
         let upByteOffset, upExpertStride: UInt32
       }
-      let guPipe = try pipelines.pipeline(
-        named: "linear_\(guFmt)_moe_gate_up_q81_dp4a",
-        bindingCount: 5,
-        pushConstantSize: MemoryLayout<GateUpQ81PC>.size
-      )
       let (qhVk, gwVk, qaVk, pkVk, uwVk) = try device.lookupBuffers(
         qHidden, gw.buffer, qActBuf, topkPacked, uw.buffer)
-      try guPipe.dispatch5(
-        qhVk, gwVk, qaVk, pkVk, uwVk,
-        pushConstants: GateUpQ81PC(
-          outFeatures: UInt32(gw.outFeatures),
-          inFeatures: UInt32(gw.inFeatures),
-          gateByteOffset: UInt32(gw.byteOffset),
-          gateExpertStride: UInt32(gate.stride),
-          upByteOffset: UInt32(uw.byteOffset),
-          upExpertStride: UInt32(up.stride)
-        ),
-        groupCountX: UInt32(gw.outFeatures / 32),
-        groupCountY: 1,
-        groupCountZ: UInt32(topK),
-        writeBindingMask: (1 << 2)
+      let guPC = GateUpQ81PC(
+        outFeatures: UInt32(gw.outFeatures),
+        inFeatures: UInt32(gw.inFeatures),
+        gateByteOffset: UInt32(gw.byteOffset),
+        gateExpertStride: UInt32(gate.stride),
+        upByteOffset: UInt32(uw.byteOffset),
+        upExpertStride: UInt32(up.stride)
       )
+      if Self.usesIQGridBuffer(gw.quantFormat) {
+        let iqGridVk = try device.iqGridVkBuffer()
+        let guPipe = try pipelines.pipeline(
+          named: "linear_\(guFmt)_moe_gate_up_q81_dp4a",
+          bindingCount: 6,
+          pushConstantSize: MemoryLayout<GateUpQ81PC>.size
+        )
+        try guPipe.dispatch6(
+          qhVk, gwVk, qaVk, pkVk, uwVk, iqGridVk,
+          pushConstants: guPC,
+          groupCountX: UInt32(gw.outFeatures / 32),
+          groupCountY: 1,
+          groupCountZ: UInt32(topK),
+          writeBindingMask: (1 << 2)
+        )
+      } else {
+        let guPipe = try pipelines.pipeline(
+          named: "linear_\(guFmt)_moe_gate_up_q81_dp4a",
+          bindingCount: 5,
+          pushConstantSize: MemoryLayout<GateUpQ81PC>.size
+        )
+        try guPipe.dispatch5(
+          qhVk, gwVk, qaVk, pkVk, uwVk,
+          pushConstants: guPC,
+          groupCountX: UInt32(gw.outFeatures / 32),
+          groupCountY: 1,
+          groupCountZ: UInt32(topK),
+          writeBindingMask: (1 << 2)
+        )
+      }
 
       // Wave 4 相当: 既存の 1 列/ワープ・高並列 linear_<fmt>_dp4a_id へ Q8_1 バッファを直接供給する。
       struct DownIDPC {
@@ -1092,31 +1314,49 @@ import AmatsubameCore
       let downGroups = (dw.outFeatures + 3) / 4
       let downWidth = min(downGroups, 32768)
       let downQRowWords = (dw.inFeatures / 32) * 10
-      let downPipe = try pipelines.pipeline(
-        named: "linear_\(downFmt)_dp4a_id",
-        bindingCount: 4,
-        pushConstantSize: MemoryLayout<DownIDPC>.size
-      )
       let (qaVk2, dwVk, outVk, pkVk2) = try device.lookupBuffers(
         qActBuf, dw.buffer, output.buffer, topkPacked)
-      try downPipe.dispatch4(
-        qaVk2, dwVk, outVk, pkVk2,
-        pushConstants: DownIDPC(
-          rows: 1,
-          outFeatures: UInt32(dw.outFeatures),
-          inFeatures: UInt32(dw.inFeatures),
-          x: 0,
-          weight: UInt32(dw.byteOffset),
-          y: UInt32(output.byteOffset / 4),
-          width: UInt32(downWidth),
-          stride: UInt32(down.stride),
-          inputStride: UInt32(downQRowWords)
-        ),
-        groupCountX: UInt32(downWidth),
-        groupCountY: UInt32((downGroups + downWidth - 1) / downWidth),
-        groupCountZ: UInt32(topK),
-        writeBindingMask: (1 << 2)
+      let dPC = DownIDPC(
+        rows: 1,
+        outFeatures: UInt32(dw.outFeatures),
+        inFeatures: UInt32(dw.inFeatures),
+        x: 0,
+        weight: UInt32(dw.byteOffset),
+        y: UInt32(output.byteOffset / 4),
+        width: UInt32(downWidth),
+        stride: UInt32(down.stride),
+        inputStride: UInt32(downQRowWords)
       )
+      if Self.usesIQGridBuffer(dw.quantFormat) {
+        let iqGridVk = try device.iqGridVkBuffer()
+        let downPipe = try pipelines.pipeline(
+          named: "linear_\(downFmt)_dp4a_id",
+          bindingCount: 5,
+          pushConstantSize: MemoryLayout<DownIDPC>.size
+        )
+        try downPipe.dispatch5(
+          qaVk2, dwVk, outVk, pkVk2, iqGridVk,
+          pushConstants: dPC,
+          groupCountX: UInt32(downWidth),
+          groupCountY: UInt32((downGroups + downWidth - 1) / downWidth),
+          groupCountZ: UInt32(topK),
+          writeBindingMask: (1 << 2)
+        )
+      } else {
+        let downPipe = try pipelines.pipeline(
+          named: "linear_\(downFmt)_dp4a_id",
+          bindingCount: 4,
+          pushConstantSize: MemoryLayout<DownIDPC>.size
+        )
+        try downPipe.dispatch4(
+          qaVk2, dwVk, outVk, pkVk2,
+          pushConstants: dPC,
+          groupCountX: UInt32(downWidth),
+          groupCountY: UInt32((downGroups + downWidth - 1) / downWidth),
+          groupCountZ: UInt32(topK),
+          writeBindingMask: (1 << 2)
+        )
+      }
       return true
     }
 
@@ -1256,28 +1496,46 @@ import AmatsubameCore
         let gateByteOffset, gateExpertStride: UInt32
         let upByteOffset, upExpertStride: UInt32
       }
-      let guPipe = try pipelines.pipeline(
-        named: "linear_\(guFmt)_moe_gate_up_q81_dp4a",
-        bindingCount: 5,
-        pushConstantSize: MemoryLayout<GateUpQ81PC>.size
-      )
       let (qhVk, gwVk, qaVk, pkVk, uwVk) = try device.lookupBuffers(
         qHidden, gw.buffer, qActBuf, packed, uw.buffer)
-      try guPipe.dispatch5(
-        qhVk, gwVk, qaVk, pkVk, uwVk,
-        pushConstants: GateUpQ81PC(
-          outFeatures: UInt32(routedInter),
-          inFeatures: UInt32(gw.inFeatures),
-          gateByteOffset: UInt32(gw.byteOffset),
-          gateExpertStride: UInt32(routedGate.stride),
-          upByteOffset: UInt32(uw.byteOffset),
-          upExpertStride: UInt32(routedUp.stride)
-        ),
-        groupCountX: UInt32(routedInter / 32),
-        groupCountY: 1,
-        groupCountZ: UInt32(topK),
-        writeBindingMask: (1 << 2)
+      let guPC = GateUpQ81PC(
+        outFeatures: UInt32(routedInter),
+        inFeatures: UInt32(gw.inFeatures),
+        gateByteOffset: UInt32(gw.byteOffset),
+        gateExpertStride: UInt32(routedGate.stride),
+        upByteOffset: UInt32(uw.byteOffset),
+        upExpertStride: UInt32(routedUp.stride)
       )
+      if Self.usesIQGridBuffer(gw.quantFormat) {
+        let iqGridVk = try device.iqGridVkBuffer()
+        let guPipe = try pipelines.pipeline(
+          named: "linear_\(guFmt)_moe_gate_up_q81_dp4a",
+          bindingCount: 6,
+          pushConstantSize: MemoryLayout<GateUpQ81PC>.size
+        )
+        try guPipe.dispatch6(
+          qhVk, gwVk, qaVk, pkVk, uwVk, iqGridVk,
+          pushConstants: guPC,
+          groupCountX: UInt32(routedInter / 32),
+          groupCountY: 1,
+          groupCountZ: UInt32(topK),
+          writeBindingMask: (1 << 2)
+        )
+      } else {
+        let guPipe = try pipelines.pipeline(
+          named: "linear_\(guFmt)_moe_gate_up_q81_dp4a",
+          bindingCount: 5,
+          pushConstantSize: MemoryLayout<GateUpQ81PC>.size
+        )
+        try guPipe.dispatch5(
+          qhVk, gwVk, qaVk, pkVk, uwVk,
+          pushConstants: guPC,
+          groupCountX: UInt32(routedInter / 32),
+          groupCountY: 1,
+          groupCountZ: UInt32(topK),
+          writeBindingMask: (1 << 2)
+        )
+      }
 
       // Wave 4（Wave32 時: 融合 Down + Shared Sigmoid Scale + Top-K Weighted Reduce を 1 ディスパッチ完結）
       // 40 層分の sigmoidScaleRows・中間 out[topK, hidden]（64 KiB 書込/読込）・Wave4->Wave5 バリア・
@@ -1295,30 +1553,46 @@ import AmatsubameCore
             let sharedOutOffset, sharedGateOffset, yOffset: UInt32
           }
           let downQRowWords = (dw.inFeatures / 32) * 10
-          let downPipe = try pipelines.pipeline(
-            named: "linear_\(downFmt)_moe_down_reduce_dp4a",
-            bindingCount: 6,
-            pushConstantSize: MemoryLayout<DownReducePC>.size
-          )
           let (qaVk2, dwVk, pkVk2, sOutVk, sGateVk, yVk) = try device.lookupBuffers(
             qActBuf, dw.buffer, packed, sOut.buffer, sGateRaw.buffer, accumView.buffer
           )
-          try downPipe.dispatch6(
-            qaVk2, dwVk, pkVk2, sOutVk, sGateVk, yVk,
-            pushConstants: DownReducePC(
-              outFeatures: UInt32(dw.outFeatures),
-              inFeatures: UInt32(dw.inFeatures),
-              topK: UInt32(topK),
-              wByteOffset: UInt32(dw.byteOffset),
-              expertStride: UInt32(routedDown.stride),
-              inputStride: UInt32(downQRowWords),
-              sharedOutOffset: UInt32(sOut.byteOffset / 4),
-              sharedGateOffset: UInt32(sGateRaw.byteOffset / 4),
-              yOffset: UInt32(accumView.byteOffset / 4)
-            ),
-            groupCountX: UInt32((dw.outFeatures + 1) / 2),
-            writeBindingMask: (1 << 5)
+          let drPC = DownReducePC(
+            outFeatures: UInt32(dw.outFeatures),
+            inFeatures: UInt32(dw.inFeatures),
+            topK: UInt32(topK),
+            wByteOffset: UInt32(dw.byteOffset),
+            expertStride: UInt32(routedDown.stride),
+            inputStride: UInt32(downQRowWords),
+            sharedOutOffset: UInt32(sOut.byteOffset / 4),
+            sharedGateOffset: UInt32(sGateRaw.byteOffset / 4),
+            yOffset: UInt32(accumView.byteOffset / 4)
           )
+          if Self.usesIQGridBuffer(dw.quantFormat) {
+            let iqGridVk = try device.iqGridVkBuffer()
+            let downPipe = try pipelines.pipeline(
+              named: "linear_\(downFmt)_moe_down_reduce_dp4a",
+              bindingCount: 7,
+              pushConstantSize: MemoryLayout<DownReducePC>.size
+            )
+            try downPipe.dispatch7(
+              qaVk2, dwVk, pkVk2, sOutVk, sGateVk, yVk, iqGridVk,
+              pushConstants: drPC,
+              groupCountX: UInt32((dw.outFeatures + 1) / 2),
+              writeBindingMask: (1 << 5)
+            )
+          } else {
+            let downPipe = try pipelines.pipeline(
+              named: "linear_\(downFmt)_moe_down_reduce_dp4a",
+              bindingCount: 6,
+              pushConstantSize: MemoryLayout<DownReducePC>.size
+            )
+            try downPipe.dispatch6(
+              qaVk2, dwVk, pkVk2, sOutVk, sGateVk, yVk,
+              pushConstants: drPC,
+              groupCountX: UInt32((dw.outFeatures + 1) / 2),
+              writeBindingMask: (1 << 5)
+            )
+          }
           return accumView
         }
 
@@ -1333,31 +1607,49 @@ import AmatsubameCore
         let downGroups = (dw.outFeatures + 3) / 4
         let downWidth = min(downGroups, 32768)
         let downQRowWords = (dw.inFeatures / 32) * 10
-        let downPipe = try pipelines.pipeline(
-          named: "linear_\(downFmt)_dp4a_id",
-          bindingCount: 4,
-          pushConstantSize: MemoryLayout<DownIDPC>.size
-        )
         let (qaVk2, dwVk, outVk, pkVk2) = try device.lookupBuffers(
           qActBuf, dw.buffer, out.buffer, packed)
-        try downPipe.dispatch4(
-          qaVk2, dwVk, outVk, pkVk2,
-          pushConstants: DownIDPC(
-            rows: 1,
-            outFeatures: UInt32(dw.outFeatures),
-            inFeatures: UInt32(dw.inFeatures),
-            x: 0,
-            weight: UInt32(dw.byteOffset),
-            y: UInt32(out.byteOffset / 4),
-            width: UInt32(downWidth),
-            stride: UInt32(routedDown.stride),
-            inputStride: UInt32(downQRowWords)
-          ),
-          groupCountX: UInt32(downWidth),
-          groupCountY: UInt32((downGroups + downWidth - 1) / downWidth),
-          groupCountZ: UInt32(topK),
-          writeBindingMask: (1 << 2)
+        let dPC = DownIDPC(
+          rows: 1,
+          outFeatures: UInt32(dw.outFeatures),
+          inFeatures: UInt32(dw.inFeatures),
+          x: 0,
+          weight: UInt32(dw.byteOffset),
+          y: UInt32(out.byteOffset / 4),
+          width: UInt32(downWidth),
+          stride: UInt32(routedDown.stride),
+          inputStride: UInt32(downQRowWords)
         )
+        if Self.usesIQGridBuffer(dw.quantFormat) {
+          let iqGridVk = try device.iqGridVkBuffer()
+          let downPipe = try pipelines.pipeline(
+            named: "linear_\(downFmt)_dp4a_id",
+            bindingCount: 5,
+            pushConstantSize: MemoryLayout<DownIDPC>.size
+          )
+          try downPipe.dispatch5(
+            qaVk2, dwVk, outVk, pkVk2, iqGridVk,
+            pushConstants: dPC,
+            groupCountX: UInt32(downWidth),
+            groupCountY: UInt32((downGroups + downWidth - 1) / downWidth),
+            groupCountZ: UInt32(topK),
+            writeBindingMask: (1 << 2)
+          )
+        } else {
+          let downPipe = try pipelines.pipeline(
+            named: "linear_\(downFmt)_dp4a_id",
+            bindingCount: 4,
+            pushConstantSize: MemoryLayout<DownIDPC>.size
+          )
+          try downPipe.dispatch4(
+            qaVk2, dwVk, outVk, pkVk2,
+            pushConstants: dPC,
+            groupCountX: UInt32(downWidth),
+            groupCountY: UInt32((downGroups + downWidth - 1) / downWidth),
+            groupCountZ: UInt32(topK),
+            writeBindingMask: (1 << 2)
+          )
+        }
 
         // Wave 5（バリア 4: accumView へ Top-K 重み付き加算）
         try moeReduceWeightedDevice(
@@ -1544,29 +1836,47 @@ import AmatsubameCore
         for (idx, v) in validated.enumerated() {
           let gw = v.group.gate.first
           let uw = v.group.up.first
-          let guPipe = try pipelines.pipeline(
-            named: "linear_\(v.guFmt)_moe_gate_up_q81_dp4a",
-            bindingCount: 5,
-            pushConstantSize: MemoryLayout<GateUpQ81PC>.size
-          )
           let (qhVk, gwVk, qaVk, pkVk, uwVk) = try device.lookupBuffers(
             qHidden, gw.buffer, qActBufs[idx], packedBufs[idx], uw.buffer
           )
-          try guPipe.dispatch5(
-            qhVk, gwVk, qaVk, pkVk, uwVk,
-            pushConstants: GateUpQ81PC(
-              outFeatures: UInt32(v.interSize),
-              inFeatures: UInt32(hiddenSize),
-              gateByteOffset: UInt32(gw.byteOffset),
-              gateExpertStride: UInt32(v.group.gate.stride),
-              upByteOffset: UInt32(uw.byteOffset),
-              upExpertStride: UInt32(v.group.up.stride)
-            ),
-            groupCountX: UInt32(v.interSize / 32),
-            groupCountY: 1,
-            groupCountZ: UInt32(v.count),
-            writeBindingMask: (1 << 2)
+          let guPC = GateUpQ81PC(
+            outFeatures: UInt32(v.interSize),
+            inFeatures: UInt32(hiddenSize),
+            gateByteOffset: UInt32(gw.byteOffset),
+            gateExpertStride: UInt32(v.group.gate.stride),
+            upByteOffset: UInt32(uw.byteOffset),
+            upExpertStride: UInt32(v.group.up.stride)
           )
+          if Self.usesIQGridBuffer(gw.quantFormat) {
+            let iqGridVk = try device.iqGridVkBuffer()
+            let guPipe = try pipelines.pipeline(
+              named: "linear_\(v.guFmt)_moe_gate_up_q81_dp4a",
+              bindingCount: 6,
+              pushConstantSize: MemoryLayout<GateUpQ81PC>.size
+            )
+            try guPipe.dispatch6(
+              qhVk, gwVk, qaVk, pkVk, uwVk, iqGridVk,
+              pushConstants: guPC,
+              groupCountX: UInt32(v.interSize / 32),
+              groupCountY: 1,
+              groupCountZ: UInt32(v.count),
+              writeBindingMask: (1 << 2)
+            )
+          } else {
+            let guPipe = try pipelines.pipeline(
+              named: "linear_\(v.guFmt)_moe_gate_up_q81_dp4a",
+              bindingCount: 5,
+              pushConstantSize: MemoryLayout<GateUpQ81PC>.size
+            )
+            try guPipe.dispatch5(
+              qhVk, gwVk, qaVk, pkVk, uwVk,
+              pushConstants: guPC,
+              groupCountX: UInt32(v.interSize / 32),
+              groupCountY: 1,
+              groupCountZ: UInt32(v.count),
+              writeBindingMask: (1 << 2)
+            )
+          }
         }
       }
 
@@ -1590,30 +1900,46 @@ import AmatsubameCore
           let sharedOutOffset, sharedGateOffset, yOffset: UInt32
         }
         let downQRowWords0 = (dw0.inFeatures / 32) * 10
-        let downPipe0 = try pipelines.pipeline(
-          named: "linear_\(v0.downFmt)_moe_down_reduce_dp4a",
-          bindingCount: 6,
-          pushConstantSize: MemoryLayout<DownReducePC>.size
-        )
         let (qaVk0, dwVk0, pkVk0, sOutVk, sGateVk, yVk) = try device.lookupBuffers(
           qActBufs[0], dw0.buffer, packedBufs[0], sOut.buffer, sGateRaw.buffer, accumView.buffer
         )
-        try downPipe0.dispatch6(
-          qaVk0, dwVk0, pkVk0, sOutVk, sGateVk, yVk,
-          pushConstants: DownReducePC(
-            outFeatures: UInt32(dw0.outFeatures),
-            inFeatures: UInt32(dw0.inFeatures),
-            topK: UInt32(v0.count),
-            wByteOffset: UInt32(dw0.byteOffset),
-            expertStride: UInt32(v0.group.down.stride),
-            inputStride: UInt32(downQRowWords0),
-            sharedOutOffset: UInt32(sOut.byteOffset / 4),
-            sharedGateOffset: UInt32(sGateRaw.byteOffset / 4),
-            yOffset: UInt32(accumView.byteOffset / 4)
-          ),
-          groupCountX: UInt32((dw0.outFeatures + 1) / 2),
-          writeBindingMask: (1 << 5)
+        let drPC0 = DownReducePC(
+          outFeatures: UInt32(dw0.outFeatures),
+          inFeatures: UInt32(dw0.inFeatures),
+          topK: UInt32(v0.count),
+          wByteOffset: UInt32(dw0.byteOffset),
+          expertStride: UInt32(v0.group.down.stride),
+          inputStride: UInt32(downQRowWords0),
+          sharedOutOffset: UInt32(sOut.byteOffset / 4),
+          sharedGateOffset: UInt32(sGateRaw.byteOffset / 4),
+          yOffset: UInt32(accumView.byteOffset / 4)
         )
+        if Self.usesIQGridBuffer(dw0.quantFormat) {
+          let iqGridVk = try device.iqGridVkBuffer()
+          let downPipe0 = try pipelines.pipeline(
+            named: "linear_\(v0.downFmt)_moe_down_reduce_dp4a",
+            bindingCount: 7,
+            pushConstantSize: MemoryLayout<DownReducePC>.size
+          )
+          try downPipe0.dispatch7(
+            qaVk0, dwVk0, pkVk0, sOutVk, sGateVk, yVk, iqGridVk,
+            pushConstants: drPC0,
+            groupCountX: UInt32((dw0.outFeatures + 1) / 2),
+            writeBindingMask: (1 << 5)
+          )
+        } else {
+          let downPipe0 = try pipelines.pipeline(
+            named: "linear_\(v0.downFmt)_moe_down_reduce_dp4a",
+            bindingCount: 6,
+            pushConstantSize: MemoryLayout<DownReducePC>.size
+          )
+          try downPipe0.dispatch6(
+            qaVk0, dwVk0, pkVk0, sOutVk, sGateVk, yVk,
+            pushConstants: drPC0,
+            groupCountX: UInt32((dw0.outFeatures + 1) / 2),
+            writeBindingMask: (1 << 5)
+          )
+        }
 
         // スラブヒットが複数 256 MiB アリーナに跨った場合の追加グループは dp4a_id + moe_reduce_weighted_id でインプレース加算
         if validated.count > 1 {
@@ -1628,32 +1954,50 @@ import AmatsubameCore
             let downGroups = (dw.outFeatures + 3) / 4
             let downWidth = min(downGroups, 32768)
             let downQRowWords = (dw.inFeatures / 32) * 10
-            let downPipe = try pipelines.pipeline(
-              named: "linear_\(v.downFmt)_dp4a_id",
-              bindingCount: 4,
-              pushConstantSize: MemoryLayout<DownIDPC>.size
-            )
             let (qaVk, dwVk, outVk, pkVk) = try device.lookupBuffers(
               qActBufs[idx], dw.buffer, extraOut.buffer, packedBufs[idx]
             )
-            try downPipe.dispatch4(
-              qaVk, dwVk, outVk, pkVk,
-              pushConstants: DownIDPC(
-                rows: 1,
-                outFeatures: UInt32(dw.outFeatures),
-                inFeatures: UInt32(dw.inFeatures),
-                x: 0,
-                weight: UInt32(dw.byteOffset),
-                y: UInt32(extraOut.byteOffset / 4),
-                width: UInt32(downWidth),
-                stride: UInt32(v.group.down.stride),
-                inputStride: UInt32(downQRowWords)
-              ),
-              groupCountX: UInt32(downWidth),
-              groupCountY: UInt32((downGroups + downWidth - 1) / downWidth),
-              groupCountZ: UInt32(v.count),
-              writeBindingMask: (1 << 2)
+            let dPC = DownIDPC(
+              rows: 1,
+              outFeatures: UInt32(dw.outFeatures),
+              inFeatures: UInt32(dw.inFeatures),
+              x: 0,
+              weight: UInt32(dw.byteOffset),
+              y: UInt32(extraOut.byteOffset / 4),
+              width: UInt32(downWidth),
+              stride: UInt32(v.group.down.stride),
+              inputStride: UInt32(downQRowWords)
             )
+            if Self.usesIQGridBuffer(dw.quantFormat) {
+              let iqGridVk = try device.iqGridVkBuffer()
+              let downPipe = try pipelines.pipeline(
+                named: "linear_\(v.downFmt)_dp4a_id",
+                bindingCount: 5,
+                pushConstantSize: MemoryLayout<DownIDPC>.size
+              )
+              try downPipe.dispatch5(
+                qaVk, dwVk, outVk, pkVk, iqGridVk,
+                pushConstants: dPC,
+                groupCountX: UInt32(downWidth),
+                groupCountY: UInt32((downGroups + downWidth - 1) / downWidth),
+                groupCountZ: UInt32(v.count),
+                writeBindingMask: (1 << 2)
+              )
+            } else {
+              let downPipe = try pipelines.pipeline(
+                named: "linear_\(v.downFmt)_dp4a_id",
+                bindingCount: 4,
+                pushConstantSize: MemoryLayout<DownIDPC>.size
+              )
+              try downPipe.dispatch4(
+                qaVk, dwVk, outVk, pkVk,
+                pushConstants: dPC,
+                groupCountX: UInt32(downWidth),
+                groupCountY: UInt32((downGroups + downWidth - 1) / downWidth),
+                groupCountZ: UInt32(v.count),
+                writeBindingMask: (1 << 2)
+              )
+            }
             try moeReduceWeightedDevice(
               accum: accumView,
               expertOutputs: extraOut,

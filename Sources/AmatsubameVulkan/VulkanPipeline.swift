@@ -657,6 +657,61 @@ import Foundation
         timingLabel: timingLabel
       )
     }
+
+    func dispatch7<PC>(
+      _ b0: VkBuffer,
+      _ b1: VkBuffer,
+      _ b2: VkBuffer,
+      _ b3: VkBuffer,
+      _ b4: VkBuffer,
+      _ b5: VkBuffer,
+      _ b6: VkBuffer,
+      pushConstants: PC,
+      groupCountX: UInt32,
+      groupCountY: UInt32 = 1,
+      groupCountZ: UInt32 = 1,
+      writeBindingMask: UInt32? = nil,
+      timingLabel: String? = nil
+    ) throws {
+      if usesPushDescriptors {
+        guard bindingCount == 7 else {
+          throw VulkanError.invalidDispatch(
+            reason: "Pipeline '\(name)' expects \(bindingCount) buffers, got 7.")
+        }
+        guard groupCountX > 0, groupCountY > 0, groupCountZ > 0 else { return }
+        let effectiveWriteMask = writeBindingMask ?? (1 << 6)
+        var sept = (b0, b1, b2, b3, b4, b5, b6)
+        var pcCopy = pushConstants
+        try withUnsafePointer(to: &sept) { septPtr in
+          let rawBufs = UnsafeBufferPointer(
+            start: UnsafeRawPointer(septPtr).assumingMemoryBound(to: VkBuffer.self), count: 7)
+          try withUnsafeBytes(of: &pcCopy) { rawPC in
+            try device.recordBatchedPushDispatch(
+              label: timingLabel ?? name,
+              pipeline: pipeline,
+              pipelineLayout: pipelineLayout,
+              buffers: rawBufs,
+              writeMask: effectiveWriteMask,
+              pushConstants: rawPC.baseAddress,
+              pushConstantSize: pushConstantSize,
+              groupCountX: groupCountX,
+              groupCountY: groupCountY,
+              groupCountZ: groupCountZ
+            )
+          }
+        }
+        return
+      }
+      try dispatch(
+        buffers: [b0, b1, b2, b3, b4, b5, b6],
+        pushConstants: pushConstants,
+        groupCountX: groupCountX,
+        groupCountY: groupCountY,
+        groupCountZ: groupCountZ,
+        writeBindingMask: writeBindingMask,
+        timingLabel: timingLabel
+      )
+    }
   }
 
   // SPIR-V バイナリ（Bundle.module/Shaders/*.spv）からパイプラインを遅延生成・キャッシュする。
@@ -702,6 +757,8 @@ import Foundation
         || name.hasPrefix("linear_q5_k")
         || name.hasPrefix("linear_q6_k")
         || name.hasPrefix("linear_iq4_xs")
+        || name.hasPrefix("linear_iq2_")
+        || name.hasPrefix("linear_iq3_")
         || name.hasPrefix("linear_f32")
     }
 

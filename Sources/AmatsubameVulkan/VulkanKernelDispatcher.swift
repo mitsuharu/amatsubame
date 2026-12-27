@@ -1,8 +1,8 @@
 import AmatsubameBackend
 
+// 実行時の DeviceCapabilities と行列形状から最適な Linear カーネル経路を選択するディスパッチャ。
 import AmatsubameCore
 
-// 実行時の DeviceCapabilities と行列形状から最適な Linear カーネル経路を選択するディスパッチャ。
 import Foundation
 
 public enum SelectedLinearKernel: String, Sendable, Hashable, CaseIterable {
@@ -11,6 +11,11 @@ public enum SelectedLinearKernel: String, Sendable, Hashable, CaseIterable {
   case baselineQ80 = "linear_q8_0"
   case baselineIQ4NL = "linear_iq4_nl"
   case baselineIQ4XS = "linear_iq4_xs"
+  case baselineIQ2XXS = "linear_iq2_xxs"
+  case baselineIQ2XS = "linear_iq2_xs"
+  case baselineIQ2S = "linear_iq2_s"
+  case baselineIQ3XXS = "linear_iq3_xxs"
+  case baselineIQ3S = "linear_iq3_s"
   case baselineQ2K = "linear_q2_k"
   case baselineQ3K = "linear_q3_k"
   case baselineQ4K = "linear_q4_k"
@@ -27,6 +32,15 @@ public enum SelectedLinearKernel: String, Sendable, Hashable, CaseIterable {
   case fp8Block128 = "linear_fp8_block128"
   // Tier 3: 将来のネイティブ FP4（Blackwell 世代等）向け拡張予約スロット
   case nativeFP4Reserved = "linear_fp4_reserved"
+
+  public var usesIQGridBuffer: Bool {
+    switch self {
+    case .baselineIQ2XXS, .baselineIQ2XS, .baselineIQ2S, .baselineIQ3XXS, .baselineIQ3S:
+      return true
+    default:
+      return false
+    }
+  }
 }
 public final class VulkanKernelDispatcher: @unchecked Sendable {
   public let capabilities: DeviceCapabilities
@@ -42,19 +56,24 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
     case .baselineQ80: return 2
     case .baselineIQ4NL: return 3
     case .baselineIQ4XS: return 4
-    case .baselineQ2K: return 5
-    case .baselineQ3K: return 6
-    case .baselineQ4K: return 7
-    case .baselineQ5K: return 8
-    case .baselineQ6K: return 9
-    case .cooperativeMatrixF16: return 10
-    case .cooperativeMatrixF32: return 11
-    case .cooperativeMatrixQ80: return 12
-    case .cooperativeMatrixQ80Tile64x32: return 13
-    case .cooperativeMatrixQ80Tile32: return 14
-    case .cooperativeMatrixBF16: return 15
-    case .fp8Block128: return 16
-    case .nativeFP4Reserved: return 17
+    case .baselineIQ2XXS: return 5
+    case .baselineIQ2XS: return 6
+    case .baselineIQ2S: return 7
+    case .baselineIQ3XXS: return 8
+    case .baselineIQ3S: return 9
+    case .baselineQ2K: return 10
+    case .baselineQ3K: return 11
+    case .baselineQ4K: return 12
+    case .baselineQ5K: return 13
+    case .baselineQ6K: return 14
+    case .cooperativeMatrixF16: return 15
+    case .cooperativeMatrixF32: return 16
+    case .cooperativeMatrixQ80: return 17
+    case .cooperativeMatrixQ80Tile64x32: return 18
+    case .cooperativeMatrixQ80Tile32: return 19
+    case .cooperativeMatrixBF16: return 20
+    case .fp8Block128: return 21
+    case .nativeFP4Reserved: return 22
     }
   }
 
@@ -149,6 +168,21 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
 
     case .ggmlIQ4XS:
       return .baselineIQ4XS
+
+    case .ggmlIQ2XXS:
+      return .baselineIQ2XXS
+
+    case .ggmlIQ2XS:
+      return .baselineIQ2XS
+
+    case .ggmlIQ2S:
+      return .baselineIQ2S
+
+    case .ggmlIQ3XXS:
+      return .baselineIQ3XXS
+
+    case .ggmlIQ3S:
+      return .baselineIQ3S
 
     case .ggmlQ2K:
       return .baselineQ2K

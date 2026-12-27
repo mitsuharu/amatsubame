@@ -9,6 +9,11 @@ public enum QuantFormat: Sendable, Hashable, Codable {
   case ggmlQ6K
   case ggmlIQ4NL
   case ggmlIQ4XS
+  case ggmlIQ2XXS
+  case ggmlIQ2XS
+  case ggmlIQ2S
+  case ggmlIQ3XXS
+  case ggmlIQ3S
   // 公式 Qwen/Qwen4-35B-A3B-FP8（128x128 ブロック E4M3）および独自統一 Q4 パック向け
   case fp8Block128
   case affineQ4(groupSize: Int)
@@ -24,6 +29,11 @@ public enum QuantFormat: Sendable, Hashable, Codable {
     case .ggmlQ6K: return "Q6_K"
     case .ggmlIQ4NL: return "IQ4_NL"
     case .ggmlIQ4XS: return "IQ4_XS"
+    case .ggmlIQ2XXS: return "IQ2_XXS"
+    case .ggmlIQ2XS: return "IQ2_XS"
+    case .ggmlIQ2S: return "IQ2_S"
+    case .ggmlIQ3XXS: return "IQ3_XXS"
+    case .ggmlIQ3S: return "IQ3_S"
     case .fp8Block128: return "FP8_BLOCK128"
     case .affineQ4(let groupSize): return "AFFINE_Q4_G\(groupSize)"
     }
@@ -35,7 +45,8 @@ public enum QuantFormat: Sendable, Hashable, Codable {
       return 1
     case .ggmlQ80, .ggmlIQ4NL:
       return 32
-    case .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlIQ4XS:
+    case .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlIQ4XS,
+      .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S:
       return 256
     case .fp8Block128:
       return 128
@@ -72,6 +83,21 @@ public enum QuantFormat: Sendable, Hashable, Codable {
     case .ggmlIQ4XS:
       // d (2B) + scales_h (2B) + scales_l (4B) + 256 x 4bit (128B)
       return 136
+    case .ggmlIQ2XXS:
+      // d (2B) + qs (32 x uint16 = 64B)
+      return 66
+    case .ggmlIQ2XS:
+      // d (2B) + qs (32 x uint16 = 64B) + scales (8B)
+      return 74
+    case .ggmlIQ2S:
+      // d (2B) + qs (64B) + qh (8B) + scales (8B)
+      return 82
+    case .ggmlIQ3XXS:
+      // d (2B) + qs (64B) + scales_and_signs (32B)
+      return 98
+    case .ggmlIQ3S:
+      // d (2B) + qs (64B) + qh (8B) + signs (32B) + scales (4B)
+      return 110
     case .fp8Block128:
       // データ本体は 1 byte/element（ブロック単位の FP32 スケールは別テンソル格納）
       return 128

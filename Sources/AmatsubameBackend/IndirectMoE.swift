@@ -1,10 +1,11 @@
 // 全 Expert の先頭行列とバイト間隔。融合 gate/up は同じストライドの別ビューになる。
-import AmatsubameCore
 
 // 単 GPU ハイブリッドオフロード時に同一 VRAM アリーナバッファへ常駐しているスラブヒット群を
 // 1 本の規則ストライド ExpertMatrix としてまとめた間接バッチ記述子。
 
 // ルーティング結果は同じデバイス、同じ Expert 数で生成したものを渡す。
+
+import AmatsubameCore
 
 public struct ExpertMatrix: Sendable {
   public let first: MatrixWeightView
@@ -18,7 +19,9 @@ public struct ExpertMatrix: Sendable {
     else { return nil }
     switch base.quantFormat {
     case .none(.float32): guard base.byteOffset.isMultiple(of: 4) else { return nil }
-    case .ggmlQ80, .ggmlIQ4NL, .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K: break
+    case .ggmlQ80, .ggmlIQ4NL, .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K,
+      .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S:
+      break
     default: return nil
     }
     for (i, v) in views.enumerated() {
@@ -50,7 +53,9 @@ public struct ExpertMatrix: Sendable {
     else { return nil }
     switch first.quantFormat {
     case .none(.float32): guard first.byteOffset.isMultiple(of: 4) else { return nil }
-    case .ggmlQ80, .ggmlIQ4NL, .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K: break
+    case .ggmlQ80, .ggmlIQ4NL, .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K,
+      .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S:
+      break
     default: return nil
     }
     self.first = first

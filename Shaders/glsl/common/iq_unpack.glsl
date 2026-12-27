@@ -1,0 +1,141 @@
+// GGML IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S 共通アンパック補助関数。
+// 全 5 形式のグリッド LUT を単一 17 KiB ストレージバッファ iqGridU32[]（4,352 u32）へ格納し、
+// SPIR-V 肥大化とドライバによるスレッドローカルコピーを回避しつつ L1 キャッシュ常駐を実現する。
+//   offset    0.. 511: iq2xxs_grid (256 x 2 u32)
+//   offset  512..1535: iq2xs_grid  (512 x 2 u32)
+//   offset 1536..3583: iq2s_grid   (1024 x 2 u32)
+//   offset 3584..3839: iq3xxs_grid (256 x 1 u32)
+//   offset 3840..4351: iq3s_grid   (512 x 1 u32)
+
+#if defined(FORMAT_IQ2_XXS)
+const uint IQ_BLOCK_BYTES = 66u;
+#elif defined(FORMAT_IQ2_XS)
+const uint IQ_BLOCK_BYTES = 74u;
+#elif defined(FORMAT_IQ2_S)
+const uint IQ_BLOCK_BYTES = 82u;
+#elif defined(FORMAT_IQ3_XXS)
+const uint IQ_BLOCK_BYTES = 98u;
+#elif defined(FORMAT_IQ3_S)
+const uint IQ_BLOCK_BYTES = 110u;
+#endif
+
+// 7-bit 符号インデックスから公式 ksigns_iq2xs（bit7 = popcount(s7) & 1 の偶数パリティ）を復元する。
+uint iqExpandKSign7(uint s7) {
+  uint v = s7 & 127u;
+  return v | ((uint(bitCount(v)) & 1u) << 7u);
+}
+
+// 4 バイト unsigned グリッド値（全形式 1..62 で 0 なし）に 4-bit 符号マスクを適用し int8x4 へ変換する。
+// 各バイトの絶対値が 1..62 であるため ((gWord ^ mask8) + neg) でバイト間キャリーは一切発生しない。
+int iqApplySign4x8(uint gWord, uint s4) {
+  uint neg = ((s4 & 0x0Fu) * 0x00204081u) & 0x01010101u;
+  uint mask8 = ((neg << 7u) - neg) | (neg << 7u);
+  return int((gWord ^ mask8) + neg);
+}
+
+// 主バッファ（readU8 / readU16LE / readU32LE 定義済み前提）から 8 要素分のグリッド・符号・スケールを取り出す。
+void iqDecode8(uint blk, float d, uint ib32, uint l,
+               out uint gLo, out uint gHi, out uint signs, out float scale) {
+#if defined(FORMAT_IQ2_XXS)
+  uint aux0 = readU32LE(blk + 2u + ib32 * 8u);
+  uint aux1 = readU32LE(blk + 6u + ib32 * 8u);
+  scale = d * (0.5 + float(aux1 >> 28u)) * 0.25;
+  uint gIdx = (aux0 >> (l * 8u)) & 0xFFu;
+  gLo = iqGridU32[0u + (gIdx << 1u)];
+  gHi = iqGridU32[0u + (gIdx << 1u) + 1u];
+  signs = iqExpandKSign7(aux1 >> (7u * l));
+#elif defined(FORMAT_IQ2_XS)
+  uint scByte = readU8(blk + 66u + ib32);
+  uint scNib = (l < 2u) ? (scByte & 0x0Fu) : (scByte >> 4u);
+  scale = d * (0.5 + float(scNib)) * 0.25;
+  uint q16 = readU16LE(blk + 2u + (ib32 * 4u + l) * 2u);
+  uint gIdx = q16 & 511u;
+  gLo = iqGridU32[512u + (gIdx << 1u)];
+  gHi = iqGridU32[512u + (gIdx << 1u) + 1u];
+  signs = iqExpandKSign7(q16 >> 9u);
+#elif defined(FORMAT_IQ2_S)
+  uint scByte = readU8(blk + 74u + ib32);
+  uint scNib = (l < 2u) ? (scByte & 0x0Fu) : (scByte >> 4u);
+  scale = d * (0.5 + float(scNib)) * 0.25;
+  uint qh = readU8(blk + 66u + ib32);
+  uint qLo = readU8(blk + 2u + ib32 * 4u + l);
+  uint gIdx = qLo | ((qh << (8u - 2u * l)) & 0x300u);
+  gLo = iqGridU32[1536u + (gIdx << 1u)];
+  gHi = iqGridU32[1536u + (gIdx << 1u) + 1u];
+  signs = readU8(blk + 34u + ib32 * 4u + l);
+#elif defined(FORMAT_IQ3_XXS)
+  uint aux32 = readU32LE(blk + 66u + ib32 * 4u);
+  scale = d * (0.5 + float(aux32 >> 28u)) * 0.5;
+  uint q0 = readU8(blk + 2u + ib32 * 8u + l * 2u);
+  uint q1 = readU8(blk + 2u + ib32 * 8u + l * 2u + 1u);
+  gLo = iqGridU32[3584u + q0];
+  gHi = iqGridU32[3584u + q1];
+  signs = iqExpandKSign7(aux32 >> (7u * l));
+#elif defined(FORMAT_IQ3_S)
+  uint scByte = readU8(blk + 106u + (ib32 >> 1u));
+  uint scNib = ((ib32 & 1u) != 0u) ? (scByte >> 4u) : (scByte & 0x0Fu);
+  scale = d * float(1u + 2u * scNib);
+  uint qh = readU8(blk + 66u + ib32);
+  uint q0 = readU8(blk + 2u + ib32 * 8u + l * 2u);
+  uint q1 = readU8(blk + 2u + ib32 * 8u + l * 2u + 1u);
+  uint gIdx0 = q0 | ((qh << (8u - 2u * l)) & 256u);
+  uint gIdx1 = q1 | ((qh << (7u - 2u * l)) & 256u);
+  gLo = iqGridU32[3840u + gIdx0];
+  gHi = iqGridU32[3840u + gIdx1];
+  signs = readU8(blk + 74u + ib32 * 4u + l);
+#endif
+}
+
+#ifdef IQ_HAS_UP_WEIGHTS
+void iqDecode8Up(uint blk, float d, uint ib32, uint l,
+                 out uint gLo, out uint gHi, out uint signs, out float scale) {
+#if defined(FORMAT_IQ2_XXS)
+  uint aux0 = readUpU32LE(blk + 2u + ib32 * 8u);
+  uint aux1 = readUpU32LE(blk + 6u + ib32 * 8u);
+  scale = d * (0.5 + float(aux1 >> 28u)) * 0.25;
+  uint gIdx = (aux0 >> (l * 8u)) & 0xFFu;
+  gLo = iqGridU32[0u + (gIdx << 1u)];
+  gHi = iqGridU32[0u + (gIdx << 1u) + 1u];
+  signs = iqExpandKSign7(aux1 >> (7u * l));
+#elif defined(FORMAT_IQ2_XS)
+  uint scByte = readUpU8(blk + 66u + ib32);
+  uint scNib = (l < 2u) ? (scByte & 0x0Fu) : (scByte >> 4u);
+  scale = d * (0.5 + float(scNib)) * 0.25;
+  uint q16 = readUpU16LE(blk + 2u + (ib32 * 4u + l) * 2u);
+  uint gIdx = q16 & 511u;
+  gLo = iqGridU32[512u + (gIdx << 1u)];
+  gHi = iqGridU32[512u + (gIdx << 1u) + 1u];
+  signs = iqExpandKSign7(q16 >> 9u);
+#elif defined(FORMAT_IQ2_S)
+  uint scByte = readUpU8(blk + 74u + ib32);
+  uint scNib = (l < 2u) ? (scByte & 0x0Fu) : (scByte >> 4u);
+  scale = d * (0.5 + float(scNib)) * 0.25;
+  uint qh = readUpU8(blk + 66u + ib32);
+  uint qLo = readUpU8(blk + 2u + ib32 * 4u + l);
+  uint gIdx = qLo | ((qh << (8u - 2u * l)) & 0x300u);
+  gLo = iqGridU32[1536u + (gIdx << 1u)];
+  gHi = iqGridU32[1536u + (gIdx << 1u) + 1u];
+  signs = readUpU8(blk + 34u + ib32 * 4u + l);
+#elif defined(FORMAT_IQ3_XXS)
+  uint aux32 = readUpU32LE(blk + 66u + ib32 * 4u);
+  scale = d * (0.5 + float(aux32 >> 28u)) * 0.5;
+  uint q0 = readUpU8(blk + 2u + ib32 * 8u + l * 2u);
+  uint q1 = readUpU8(blk + 2u + ib32 * 8u + l * 2u + 1u);
+  gLo = iqGridU32[3584u + q0];
+  gHi = iqGridU32[3584u + q1];
+  signs = iqExpandKSign7(aux32 >> (7u * l));
+#elif defined(FORMAT_IQ3_S)
+  uint scByte = readUpU8(blk + 106u + (ib32 >> 1u));
+  uint scNib = ((ib32 & 1u) != 0u) ? (scByte >> 4u) : (scByte & 0x0Fu);
+  scale = d * float(1u + 2u * scNib);
+  uint qh = readUpU8(blk + 66u + ib32);
+  uint q0 = readUpU8(blk + 2u + ib32 * 8u + l * 2u);
+  uint q1 = readUpU8(blk + 2u + ib32 * 8u + l * 2u + 1u);
+  uint gIdx0 = q0 | ((qh << (8u - 2u * l)) & 256u);
+  uint gIdx1 = q1 | ((qh << (7u - 2u * l)) & 256u);
+  gLo = iqGridU32[3840u + gIdx0];
+  gHi = iqGridU32[3840u + gIdx1];
+  signs = readUpU8(blk + 74u + ib32 * 4u + l);
+#endif
+}
+#endif

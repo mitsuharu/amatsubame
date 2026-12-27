@@ -2,9 +2,9 @@ import AmatsubameBackend
 
 import AmatsubameCore
 
+// Qwen4SparseMoE のエキスパート単体実行・DMA オフロード・CPU AVX2 ハイブリッド計算ヘルパ。
 import AmatsubameWeights
 
-// Qwen4SparseMoE のエキスパート単体実行・DMA オフロード・CPU AVX2 ハイブリッド計算ヘルパ。
 import Foundation
 
 extension Qwen4SparseMoE {
@@ -490,7 +490,8 @@ extension Qwen4SparseMoE {
 
   internal static func isKQuantDecodeBatchFormat(_ format: QuantFormat) -> Bool {
     switch format {
-    case .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlIQ4XS:
+    case .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlIQ4XS,
+      .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S:
       return true
     default:
       return false

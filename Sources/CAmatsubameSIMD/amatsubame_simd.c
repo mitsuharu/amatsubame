@@ -1299,6 +1299,196 @@ static void dot_q3_k_q8_k_batch_avx2(
 }
 
 __attribute__((target("avx2,fma,f16c")))
+static inline int32_t iq_block_bytes(int format_id) {
+  switch (format_id) {
+    case 8: return 66;   // IQ2_XXS
+    case 9: return 74;   // IQ2_XS
+    case 10: return 82;  // IQ2_S
+    case 11: return 98;  // IQ3_XXS
+    case 12: return 110; // IQ3_S
+    default: return 0;
+  }
+}
+
+// 8 ビット符号マスク（bit j == 1 で負）から 8 バイトの符号（+1 / -1）を int8x8 へ展開する。
+static inline uint64_t expand_sign8_mask(uint8_t s) {
+  uint64_t out = 0;
+  for (int j = 0; j < 8; ++j) {
+    uint64_t byteVal = (s & (1u << j)) ? 0xFFULL : 0x01ULL;
+    out |= (byteVal << (j * 8));
+  }
+  return out;
+}
+
+__attribute__((target("avx2,fma,f16c")))
+static float unpack_iq_superblock_avx2(
+    int format_id,
+    const uint8_t *blk,
+    __m256i w_abs[8],
+    __m256i w_sign[8],
+    __m256i sc_vecs[8]
+) {
+  const float d_w = fp16_to_fp32_f16c(read_u16_le(blk));
+  uint64_t abs64[4];
+  uint64_t sgn64[4];
+
+  if (format_id == 8) {
+    // IQ2_XXS: d(2) + qs(64)
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+      uint32_t aux0, aux1;
+      memcpy(&aux0, blk + 2 + ib32 * 8, 4);
+      memcpy(&aux1, blk + 6 + ib32 * 8, 4);
+      int16_t sc = (int16_t)(1 + 2 * (int)(aux1 >> 28));
+      sc_vecs[ib32] = _mm256_set1_epi16(sc);
+      for (int l = 0; l < 4; ++l) {
+        abs64[l] = amatsubame_iq2xxs_grid[(aux0 >> (l * 8)) & 0xFFu];
+        uint8_t s = amatsubame_ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+        sgn64[l] = expand_sign8_mask(s);
+      }
+      w_abs[ib32] = _mm256_loadu_si256((const __m256i *)abs64);
+      w_sign[ib32] = _mm256_loadu_si256((const __m256i *)sgn64);
+    }
+    return d_w * 0.125f;
+  } else if (format_id == 9) {
+    // IQ2_XS: d(2) + qs(64) + scales(8)
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+      uint8_t scb = blk[66 + ib32];
+      int16_t sc0 = (int16_t)(1 + 2 * (int)(scb & 0x0Fu));
+      int16_t sc1 = (int16_t)(1 + 2 * (int)(scb >> 4));
+      sc_vecs[ib32] = _mm256_set_m128i(_mm_set1_epi16(sc1), _mm_set1_epi16(sc0));
+      for (int l = 0; l < 4; ++l) {
+        uint16_t q16 = read_u16_le(blk + 2 + (4 * ib32 + l) * 2);
+        abs64[l] = amatsubame_iq2xs_grid[q16 & 511u];
+        uint8_t s = amatsubame_ksigns_iq2xs[q16 >> 9];
+        sgn64[l] = expand_sign8_mask(s);
+      }
+      w_abs[ib32] = _mm256_loadu_si256((const __m256i *)abs64);
+      w_sign[ib32] = _mm256_loadu_si256((const __m256i *)sgn64);
+    }
+    return d_w * 0.125f;
+  } else if (format_id == 10) {
+    // IQ2_S: d(2) + qs(64: 32 grid + 32 signs) + qh(8) + scales(8)
+    const uint8_t *qs = blk + 2;
+    const uint8_t *signs = blk + 34;
+    const uint8_t *qh = blk + 66;
+    const uint8_t *scales = blk + 74;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+      uint8_t scb = scales[ib32];
+      int16_t sc0 = (int16_t)(1 + 2 * (int)(scb & 0x0Fu));
+      int16_t sc1 = (int16_t)(1 + 2 * (int)(scb >> 4));
+      sc_vecs[ib32] = _mm256_set_m128i(_mm_set1_epi16(sc1), _mm_set1_epi16(sc0));
+      uint32_t qhb = qh[ib32];
+      for (int l = 0; l < 4; ++l) {
+        uint32_t gidx = (uint32_t)qs[ib32 * 4 + l] | ((qhb << (8 - 2 * l)) & 0x300u);
+        abs64[l] = amatsubame_iq2s_grid[gidx];
+        sgn64[l] = expand_sign8_mask(signs[ib32 * 4 + l]);
+      }
+      w_abs[ib32] = _mm256_loadu_si256((const __m256i *)abs64);
+      w_sign[ib32] = _mm256_loadu_si256((const __m256i *)sgn64);
+    }
+    return d_w * 0.125f;
+  } else if (format_id == 11) {
+    // IQ3_XXS: d(2) + qs(64) + scales_and_signs(32)
+    const uint8_t *qs = blk + 2;
+    const uint8_t *ss = blk + 66;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+      uint32_t aux32;
+      memcpy(&aux32, ss + ib32 * 4, 4);
+      int16_t sc = (int16_t)(1 + 2 * (int)(aux32 >> 28));
+      sc_vecs[ib32] = _mm256_set1_epi16(sc);
+      for (int l = 0; l < 4; ++l) {
+        uint32_t g1 = amatsubame_iq3xxs_grid[qs[ib32 * 8 + 2 * l + 0]];
+        uint32_t g2 = amatsubame_iq3xxs_grid[qs[ib32 * 8 + 2 * l + 1]];
+        abs64[l] = (uint64_t)g1 | ((uint64_t)g2 << 32);
+        uint8_t s = amatsubame_ksigns_iq2xs[(aux32 >> (7 * l)) & 127u];
+        sgn64[l] = expand_sign8_mask(s);
+      }
+      w_abs[ib32] = _mm256_loadu_si256((const __m256i *)abs64);
+      w_sign[ib32] = _mm256_loadu_si256((const __m256i *)sgn64);
+    }
+    return d_w * 0.25f;
+  } else {
+    // IQ3_S: d(2) + qs(64) + qh(8) + signs(32) + scales(4)
+    const uint8_t *qs = blk + 2;
+    const uint8_t *qh = blk + 66;
+    const uint8_t *signs = blk + 74;
+    const uint8_t *scales = blk + 106;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+      uint8_t scb = scales[ib32 >> 1];
+      int16_t sc = (int16_t)(1 + 2 * (int)((ib32 & 1) ? (scb >> 4) : (scb & 0x0Fu)));
+      sc_vecs[ib32] = _mm256_set1_epi16(sc);
+      uint32_t qhb = qh[ib32];
+      for (int l = 0; l < 4; ++l) {
+        uint32_t g1 = amatsubame_iq3s_grid[(uint32_t)qs[ib32 * 8 + 2 * l + 0] | ((qhb << (8 - 2 * l)) & 256u)];
+        uint32_t g2 = amatsubame_iq3s_grid[(uint32_t)qs[ib32 * 8 + 2 * l + 1] | ((qhb << (7 - 2 * l)) & 256u)];
+        abs64[l] = (uint64_t)g1 | ((uint64_t)g2 << 32);
+        sgn64[l] = expand_sign8_mask(signs[ib32 * 4 + l]);
+      }
+      w_abs[ib32] = _mm256_loadu_si256((const __m256i *)abs64);
+      w_sign[ib32] = _mm256_loadu_si256((const __m256i *)sgn64);
+    }
+    return d_w;
+  }
+}
+
+__attribute__((target("avx2,fma,f16c")))
+static void dot_iq_q8_k_batch_avx2(
+    int format_id,
+    const uint8_t *w_row,
+    const amatsubame_q8_k_block *const *x_ptrs,
+    int nb,
+    int rows,
+    float *out
+) {
+  const int blk_bytes = iq_block_bytes(format_id);
+  memset(out, 0, (size_t)rows * sizeof(float));
+
+  for (int b = 0; b < nb; ++b) {
+    __m256i w_abs[8];
+    __m256i w_sign[8];
+    __m256i sc_vecs[8];
+    float d_eff = unpack_iq_superblock_avx2(
+        format_id, w_row + b * blk_bytes, w_abs, w_sign, sc_vecs);
+
+    int r = 0;
+    for (; r + 4 <= rows; r += 4) {
+      const amatsubame_q8_k_block *x0 = x_ptrs[r] + b;
+      const amatsubame_q8_k_block *x1 = x_ptrs[r + 1] + b;
+      const amatsubame_q8_k_block *x2 = x_ptrs[r + 2] + b;
+      const amatsubame_q8_k_block *x3 = x_ptrs[r + 3] + b;
+      __m256i p0 = _mm256_setzero_si256();
+      __m256i p1 = _mm256_setzero_si256();
+      __m256i p2 = _mm256_setzero_si256();
+      __m256i p3 = _mm256_setzero_si256();
+      for (int g = 0; g < 8; ++g) {
+        __m256i aw = w_abs[g];
+        __m256i sw = w_sign[g];
+        __m256i sv = sc_vecs[g];
+        int off = g * 32;
+        p0 = _mm256_add_epi32(p0, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)(x0->qs + off)), sw)), sv));
+        p1 = _mm256_add_epi32(p1, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)(x1->qs + off)), sw)), sv));
+        p2 = _mm256_add_epi32(p2, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)(x2->qs + off)), sw)), sv));
+        p3 = _mm256_add_epi32(p3, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)(x3->qs + off)), sw)), sv));
+      }
+      out[r] += (d_eff * x0->d) * (float)hsum_i32_avx2(p0);
+      out[r + 1] += (d_eff * x1->d) * (float)hsum_i32_avx2(p1);
+      out[r + 2] += (d_eff * x2->d) * (float)hsum_i32_avx2(p2);
+      out[r + 3] += (d_eff * x3->d) * (float)hsum_i32_avx2(p3);
+    }
+    for (; r < rows; ++r) {
+      const amatsubame_q8_k_block *xr = x_ptrs[r] + b;
+      __m256i pr = _mm256_setzero_si256();
+      for (int g = 0; g < 8; ++g) {
+        int off = g * 32;
+        __m256i sq = _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)(xr->qs + off)), w_sign[g]);
+        pr = _mm256_add_epi32(pr, _mm256_madd_epi16(_mm256_maddubs_epi16(w_abs[g], sq), sc_vecs[g]));
+      }
+      out[r] += (d_eff * xr->d) * (float)hsum_i32_avx2(pr);
+    }
+  }
+}
+
+__attribute__((target("avx2,fma,f16c")))
 static inline void dispatch_avx2_dot_batch(
     int format_id,
     const uint8_t *w_row,
@@ -1328,6 +1518,13 @@ static inline void dispatch_avx2_dot_batch(
       return;
     case 7:
       dot_q3_k_q8_k_batch_avx2(w_row, x_ptrs, n_blocks, rows, out_vals);
+      return;
+    case 8:
+    case 9:
+    case 10:
+    case 11:
+    case 12:
+      dot_iq_q8_k_batch_avx2(format_id, w_row, x_ptrs, n_blocks, rows, out_vals);
       return;
     default:
       memset(out_vals, 0, (size_t)rows * sizeof(float));

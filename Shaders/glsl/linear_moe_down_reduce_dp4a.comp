@@ -29,6 +29,11 @@ layout(set = 0, binding = 4) readonly buffer SharedGateBuf {
 layout(set = 0, binding = 5) writeonly buffer OutputBuf {
   float yData[];
 };
+#ifdef USE_IQ_GRID
+layout(set = 0, binding = 6) readonly buffer IQGridBuf {
+  uint iqGridU32[];
+};
+#endif
 
 layout(push_constant) uniform PushConstants {
   uint outFeatures;
@@ -75,7 +80,7 @@ void decodeScaleMinK4(uint s0, uint s1, uint s2, uint subPair,
 }
 #endif
 
-#if defined(FORMAT_Q6_K) || defined(FORMAT_Q3_K)
+#if defined(FORMAT_Q6_K) || defined(FORMAT_Q3_K) || defined(USE_IQ_GRID)
 uint readU32LE(uint byteIdx) {
   uint wordIdx = byteIdx >> 2u;
   uint shift = (byteIdx & 3u) * 8u;
@@ -97,11 +102,17 @@ uint readU16LE(uint byteIdx) {
 }
 #endif
 
-#if defined(FORMAT_Q3_K)
+#if defined(FORMAT_Q3_K) || defined(USE_IQ_GRID)
 uint readU8(uint byteIdx) {
   return (wU32[byteIdx >> 2u] >> ((byteIdx & 3u) * 8u)) & 0xFFu;
 }
+#endif
 
+#if defined(USE_IQ_GRID)
+#include "common/iq_unpack.glsl"
+#endif
+
+#if defined(FORMAT_Q3_K)
 float decodeQ3Scale(uint base, uint isIdx) {
   uint scRaw;
   if (isIdx < 8u) {
@@ -182,7 +193,39 @@ void main() {
     float acc0 = 0.0;
     float acc1 = 0.0;
 
-#if defined(FORMAT_Q2_K)
+#if defined(USE_IQ_GRID)
+    uint rowBytes = numBlocks * IQ_BLOCK_BYTES;
+    uint wBase0 = pc.wByteOffset + expertId * pc.expertStride + colBase * rowBytes;
+    uint ib32 = laneId >> 2u;
+    uint l = laneId & 3u;
+    uint xWordOff = 2u + (l << 1u);
+    for (uint b = 0u; b < numBlocks; ++b) {
+      uint xBlk = xSlotBase + (b * 8u + ib32) * 10u;
+      float dx = uintBitsToFloat(xQ8[xBlk]);
+      int xLo = int(xQ8[xBlk + xWordOff]);
+      int xHi = int(xQ8[xBlk + xWordOff + 1u]);
+
+      uint gb0 = wBase0 + b * IQ_BLOCK_BYTES;
+      float d0 = unpackHalf2x16(readU16LE(gb0)).x;
+      uint gLo0, gHi0, signs0;
+      float sc0;
+      iqDecode8(gb0, d0, ib32, l, gLo0, gHi0, signs0, sc0);
+      int qLo0 = iqApplySign4x8(gLo0, signs0);
+      int qHi0 = iqApplySign4x8(gHi0, signs0 >> 4u);
+      acc0 += (sc0 * dx) * float(dotPacked4x8EXT(qLo0, xLo) + dotPacked4x8EXT(qHi0, xHi));
+
+      if (valid1) {
+        uint gb1 = gb0 + rowBytes;
+        float d1 = unpackHalf2x16(readU16LE(gb1)).x;
+        uint gLo1, gHi1, signs1;
+        float sc1;
+        iqDecode8(gb1, d1, ib32, l, gLo1, gHi1, signs1, sc1);
+        int qLo1 = iqApplySign4x8(gLo1, signs1);
+        int qHi1 = iqApplySign4x8(gHi1, signs1 >> 4u);
+        acc1 += (sc1 * dx) * float(dotPacked4x8EXT(qLo1, xLo) + dotPacked4x8EXT(qHi1, xHi));
+      }
+    }
+#elif defined(FORMAT_Q2_K)
     uint rowWords = numBlocks * 21u;
     uint wBase0 = ((pc.wByteOffset + expertId * pc.expertStride) >> 2u) + colBase * rowWords;
     uint halfIdx = laneId >> 4u;
