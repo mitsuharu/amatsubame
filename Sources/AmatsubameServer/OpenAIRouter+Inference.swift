@@ -1,8 +1,8 @@
 import AmatsubameCore
 
+// OpenAIRouter の /v1/chat/completions および /v1/responses 推論・SSE ストリーミングハンドラ。
 import AmatsubameModel
 
-// OpenAIRouter の /v1/chat/completions および /v1/responses 推論・SSE ストリーミングハンドラ。
 import Foundation
 
 extension OpenAIRouter {
@@ -47,10 +47,13 @@ extension OpenAIRouter {
       return
     }
 
+    // ローカル RAG が有効な場合、関連チャンクを検索してシステムプロンプトへ自動注入する。
+    let (effectiveChatReq, ragCitations) = ragStore.augmentChatRequest(chatReq)
+
     // SSE 200 ヘッダを送出する前にサンプリング・思考制御・Vision 可否・コンテキスト上限を検証し、
     // 不正値時は空ストリームではなく HTTP 400 / 503 JSON エラーを確実に返す。
     do {
-      try engine.validateChatRequest(chatReq)
+      try engine.validateChatRequest(effectiveChatReq)
     } catch let err as ModelSessionError {
       _ = writeChunk(
         errorResponse(
@@ -127,7 +130,7 @@ extension OpenAIRouter {
 
       do {
         let summary = try engine.streamChatCompletion(
-          request: chatReq,
+          request: effectiveChatReq,
           cancellationToken: cancellationToken
         ) { event in
           let delta = ChatCompletionDelta(
@@ -160,7 +163,8 @@ extension OpenAIRouter {
               promptTokens: summary.promptTokens,
               completionTokens: summary.completionTokens,
               cachedTokens: summary.cachedPromptTokens
-            )
+            ),
+            citations: ragCitations.isEmpty ? nil : ragCitations
           )
           if let frame = try? SSEFormatter.formatChunk(finalChunk) {
             _ = writeChunk(frame)
@@ -195,7 +199,7 @@ extension OpenAIRouter {
 
     do {
       let summary = try engine.streamChatCompletion(
-        request: chatReq,
+        request: effectiveChatReq,
         cancellationToken: cancellationToken
       ) { _ in true }
       let resp = ChatCompletionResponse(
@@ -217,7 +221,8 @@ extension OpenAIRouter {
           promptTokens: summary.promptTokens,
           completionTokens: summary.completionTokens,
           cachedTokens: summary.cachedPromptTokens
-        )
+        ),
+        citations: ragCitations.isEmpty ? nil : ragCitations
       )
       _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: resp).serialize())
       recordChatLog(statusCode: 200, summary: summary)
@@ -345,10 +350,11 @@ extension OpenAIRouter {
       priorMessages = entry.conversationMessages
     }
 
-    let chatReq = ResponsesRequestConverter.convert(
+    let baseChatReq = ResponsesRequestConverter.convert(
       request: respReq,
       priorMessages: priorMessages
     )
+    let (chatReq, _) = ragStore.augmentChatRequest(baseChatReq)
     guard !chatReq.messages.isEmpty else {
       _ = writeChunk(
         errorResponse(

@@ -1,10 +1,10 @@
 import AmatsubameCore
 
-import Foundation
-
 // 最小 HTTP/1.1 リクエストパーサ（外部依存ゼロ・Keep-Alive パイプライン対応・最大サイズ制限付き）。
 
 // OpenAI 互換 API + Studio モデル管理 API ルーター（HTTP 層とソケット層を分離してユニットテスト容易性を確保）。
+import Foundation
+
 public struct HTTPRequest: Sendable, Equatable {
   public let method: String
   public let path: String
@@ -278,6 +278,7 @@ public struct OpenAIRouter: Sendable {
   public let sessionStore: ChatSessionStore
   public let responsesStore: ResponsesStore
   public let apiDebugLogs: APIDebugLogStore
+  public let ragStore: LocalRAGStore
 
   public init(
     engine: any ChatInferenceBackend,
@@ -286,16 +287,25 @@ public struct OpenAIRouter: Sendable {
     updateManager: AppUpdateManager = .shared,
     sessionStore: ChatSessionStore = ChatSessionStore(),
     responsesStore: ResponsesStore = ResponsesStore(),
-    apiDebugLogs: APIDebugLogStore = APIDebugLogStore()
+    apiDebugLogs: APIDebugLogStore = APIDebugLogStore(),
+    ragStore: LocalRAGStore? = nil
   ) {
     self.engine = engine
-    self.sessionManager = engine as? ModelSessionManager
+    let mgr = engine as? ModelSessionManager
+    self.sessionManager = mgr
     self.monitorRecorder = monitorRecorder
     self.telemetryCollector = telemetryCollector
     self.updateManager = updateManager
     self.sessionStore = sessionStore
     self.responsesStore = responsesStore
     self.apiDebugLogs = apiDebugLogs
+    if let ragStore {
+      self.ragStore = ragStore
+    } else if let mgr {
+      self.ragStore = LocalRAGStore(settings: mgr.settingsStore.current().rag)
+    } else {
+      self.ragStore = LocalRAGStore()
+    }
   }
 
   public init(
@@ -305,7 +315,8 @@ public struct OpenAIRouter: Sendable {
     updateManager: AppUpdateManager = .shared,
     sessionStore: ChatSessionStore = ChatSessionStore(),
     responsesStore: ResponsesStore = ResponsesStore(),
-    apiDebugLogs: APIDebugLogStore = APIDebugLogStore()
+    apiDebugLogs: APIDebugLogStore = APIDebugLogStore(),
+    ragStore: LocalRAGStore? = nil
   ) {
     self.engine = sessionManager
     self.sessionManager = sessionManager
@@ -315,6 +326,7 @@ public struct OpenAIRouter: Sendable {
     self.sessionStore = sessionStore
     self.responsesStore = responsesStore
     self.apiDebugLogs = apiDebugLogs
+    self.ragStore = ragStore ?? LocalRAGStore(settings: sessionManager.settingsStore.current().rag)
   }
 
   // ストリームの場合は writeChunk へ逐次書き出し、非ストリームは一括 HTTPResponse を書き出す。
@@ -535,6 +547,7 @@ public struct OpenAIRouter: Sendable {
         do {
           let decoded = try JSONDecoder().decode(AppSettings.self, from: request.body)
           let saved = try manager.settingsStore.update(decoded)
+          _ = ragStore.updateSettings(saved.rag, reindexNow: !saved.rag.folders.isEmpty)
           _ = writeChunk(
             jsonResponse(statusCode: 200, statusText: "OK", payload: saved).serialize()
           )
@@ -788,6 +801,83 @@ public struct OpenAIRouter: Sendable {
             statusCode: 400,
             statusText: "Bad Request",
             message: "Invalid cancel request: \(error)"
+          ).serialize()
+        )
+      }
+
+    case "/api/rag/status":
+      guard request.method == "GET" else {
+        _ = writeChunk(methodNotAllowed("Use GET.").serialize())
+        return
+      }
+      _ = writeChunk(
+        jsonResponse(statusCode: 200, statusText: "OK", payload: ragStore.status()).serialize()
+      )
+
+    case "/api/rag/settings":
+      if request.method == "GET" {
+        _ = writeChunk(
+          jsonResponse(statusCode: 200, statusText: "OK", payload: ragStore.currentSettings())
+            .serialize()
+        )
+      } else if request.method == "POST" {
+        do {
+          let decoded = try JSONDecoder().decode(LocalRAGSettings.self, from: request.body)
+          if let manager = sessionManager {
+            _ = try? manager.settingsStore.mutate { current in
+              current.rag = decoded
+            }
+          }
+          let st = ragStore.updateSettings(decoded, reindexNow: true)
+          _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: st).serialize())
+        } catch {
+          _ = writeChunk(
+            errorResponse(
+              statusCode: 400,
+              statusText: "Bad Request",
+              message: "Invalid RAG settings payload: \(error)"
+            ).serialize()
+          )
+        }
+      } else {
+        _ = writeChunk(methodNotAllowed("Use GET or POST.").serialize())
+      }
+
+    case "/api/rag/reindex":
+      guard request.method == "POST" else {
+        _ = writeChunk(methodNotAllowed("Use POST.").serialize())
+        return
+      }
+      let st = ragStore.reindex()
+      _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: st).serialize())
+
+    case "/api/rag/search":
+      guard request.method == "POST" else {
+        _ = writeChunk(methodNotAllowed("Use POST.").serialize())
+        return
+      }
+      do {
+        let req = try JSONDecoder().decode(RAGSearchRequest.self, from: request.body)
+        let citations = ragStore.search(
+          query: req.query,
+          topK: req.topK,
+          maxContextChars: req.maxContextChars,
+          autoReindexIfNeeded: true
+        )
+        let st = ragStore.status()
+        let resp = RAGSearchResponse(
+          query: req.query,
+          citations: citations,
+          fileCount: st.fileCount,
+          chunkCount: st.chunkCount
+        )
+        _ = writeChunk(jsonResponse(statusCode: 200, statusText: "OK", payload: resp).serialize())
+      } catch {
+        _ = writeChunk(
+          errorResponse(
+            statusCode: 400,
+            statusText: "Bad Request",
+            message: "Invalid RAG search payload: \(error)"
           ).serialize()
         )
       }
