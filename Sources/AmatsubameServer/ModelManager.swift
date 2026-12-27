@@ -1,6 +1,12 @@
+import AmatsubameCore
+
 import AmatsubameModel
+
 import AmatsubameWeights
+
 import Foundation
+
+// MARK: - ローカルモデル一覧・動的セッション管理 DTO
 
 #if canImport(Darwin)
   import Darwin
@@ -8,7 +14,7 @@ import Foundation
   import Glibc
 #endif
 
-// MARK: - ローカルモデル一覧・動的セッション管理 DTO
+// MARK: - 動的モデルセッション＆ダウンロードマネージャ
 
 public struct LocalModelEntry: Sendable, Codable, Equatable {
   public let id: String
@@ -83,7 +89,6 @@ public struct LocalModelEntry: Sendable, Codable, Equatable {
     self.mmprojPath = try c.decodeIfPresent(String.self, forKey: .mmprojPath)
   }
 }
-
 public struct ModelLoadRequest: Sendable, Codable, Equatable {
   public let path: String
   public let modelName: String?
@@ -117,7 +122,6 @@ public struct ModelLoadRequest: Sendable, Codable, Equatable {
     self.engine = engine
   }
 }
-
 public struct ModelSessionState: Sendable, Codable, Equatable {
   public let status: String
   public let loadedModelId: String?
@@ -175,7 +179,6 @@ public struct ModelSessionState: Sendable, Codable, Equatable {
     self.lanAddresses = lanAddresses
   }
 }
-
 public enum ModelSessionError: Error, Sendable, Equatable, CustomStringConvertible {
   case noModelLoaded
   case alreadyLoading
@@ -195,9 +198,6 @@ public enum ModelSessionError: Error, Sendable, Equatable, CustomStringConvertib
     }
   }
 }
-
-// MARK: - 動的モデルセッション＆ダウンロードマネージャ
-
 public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendable {
   public typealias LoadProgressHandler = @Sendable (_ progress: Double, _ message: String) -> Void
   public typealias BackendLoader =
@@ -313,13 +313,25 @@ public final class ModelSessionManager: ChatInferenceBackend, @unchecked Sendabl
     request: ChatCompletionRequest,
     onEvent: (GenerationEvent) throws -> Bool
   ) throws -> GenerationSummary {
+    try streamChatCompletion(request: request, cancellationToken: nil, onEvent: onEvent)
+  }
+
+  public func streamChatCompletion(
+    request: ChatCompletionRequest,
+    cancellationToken: InferenceCancellationToken?,
+    onEvent: (GenerationEvent) throws -> Bool
+  ) throws -> GenerationSummary {
     stateLock.lock()
     let backend = activeBackend
     stateLock.unlock()
     guard let backend else {
       throw ModelSessionError.noModelLoaded
     }
-    return try backend.streamChatCompletion(request: request, onEvent: onEvent)
+    return try backend.streamChatCompletion(
+      request: request,
+      cancellationToken: cancellationToken,
+      onEvent: onEvent
+    )
   }
 
   public func metricsSnapshot() -> ServerMetricsSnapshot {

@@ -1,12 +1,14 @@
+// Qwen4 チャットエンコーダが依存する最小トークナイザ契約（公式 TokenizerProtocol と同等）。
 import Foundation
 
-// Qwen4 チャットエンコーダが依存する最小トークナイザ契約（公式 TokenizerProtocol と同等）。
+// バイトレベル BPE（tiktoken.model および Hugging Face tokenizer.json 両対応）。
+
+// ゼロアロケーションのスライス検索を提供するフラット FNV-1a オープンアドレスハッシュ表。
+// BPE マージ中の `Array(bytes[start..<end])` ヒープ確保を完全に排除する。
 public protocol SegmentTokenizer: Sendable {
   func tokenizeSegment(_ text: String, allowSpecial: Bool) -> [Int]
   func decode(_ tokenIds: [Int], skipSpecialTokens: Bool) -> String
 }
-
-// バイトレベル BPE（tiktoken.model および Hugging Face tokenizer.json 両対応）。
 public final class BPETokenizer: SegmentTokenizer, @unchecked Sendable {
   // 公式 tokenization_qwen4.py（Qwen4Tokenizer.pat_str）から確認した前分割パターン。
   public static let qwen4PreTokenizationPattern =
@@ -24,6 +26,7 @@ public final class BPETokenizer: SegmentTokenizer, @unchecked Sendable {
   public let specialTokenIds: [Int: String]
   public let vocabSize: Int
 
+  private let rankTable: ByteSliceRankTable
   private let sortedSpecialStrings: [String]
   private let preTokenizerRegex: NSRegularExpression?
 
@@ -64,6 +67,7 @@ public final class BPETokenizer: SegmentTokenizer, @unchecked Sendable {
     self.rankToBytes = reverse
     self.specialTokens = specialTokens
     self.specialTokenIds = specialById
+    self.rankTable = ByteSliceRankTable(mergeableRanks: mergeableRanks)
     // 最長一致で特殊トークンを分割するため、長い順に並べて保持する。
     self.sortedSpecialStrings = specialTokens.keys.sorted { lhs, rhs in
       if lhs.count != rhs.count { return lhs.count > rhs.count }
@@ -350,49 +354,193 @@ public final class BPETokenizer: SegmentTokenizer, @unchecked Sendable {
     return ids
   }
 
-  // tiktoken と同等のランク最小ペア反復マージを行う。
+  // tiktoken と完全に同一のランク最小（同ランク時は最左優先）ペア反復マージを
+  // ゼロアロケーションハッシュ表＋双方向連結リスト＋最小ヒープ（O(N log N)）で実行する。
   private func encodeChunkBytes(_ bytes: [UInt8]) -> [Int] {
-    guard !bytes.isEmpty else { return [] }
-    if let direct = byteToRank[bytes] {
-      return [direct]
-    }
-    if bytes.count == 1 {
-      return byteToRank[bytes].map { [$0] } ?? []
-    }
+    let n = bytes.count
+    guard n > 0 else { return [] }
+    return bytes.withUnsafeBufferPointer { buf -> [Int] in
+      if let direct = rankTable.lookup(buf, start: 0, end: n) {
+        return [direct]
+      }
+      if n == 1 {
+        return []
+      }
 
-    // parts[i] は各トークン断片の開始オフセット。末尾に bytes.count を番兵として置く。
-    var boundaries = Array(0...bytes.count)
+      // 短い通常単語（<= 24 バイト）はヒープ構築を避け、ゼロアロケーション走査で最速処理する。
+      if n <= 24 {
+        var boundaries = [Int](repeating: 0, count: n + 1)
+        for i in 0...n { boundaries[i] = i }
+        var count = n + 1
 
-    while boundaries.count > 2 {
-      var bestRank = Int.max
-      var bestPairIndex = -1
+        while count > 2 {
+          var bestRank = Int.max
+          var bestPairIndex = -1
+          for pairIndex in 0..<(count - 2) {
+            if let rank = rankTable.lookup(
+              buf, start: boundaries[pairIndex], end: boundaries[pairIndex + 2]),
+              rank < bestRank
+            {
+              bestRank = rank
+              bestPairIndex = pairIndex
+            }
+          }
+          if bestPairIndex < 0 { break }
+          let removeIdx = bestPairIndex + 1
+          for i in removeIdx..<(count - 1) {
+            boundaries[i] = boundaries[i + 1]
+          }
+          count -= 1
+        }
 
-      for pairIndex in 0..<(boundaries.count - 2) {
-        let start = boundaries[pairIndex]
-        let end = boundaries[pairIndex + 2]
-        let candidate = Array(bytes[start..<end])
-        if let rank = byteToRank[candidate], rank < bestRank {
-          bestRank = rank
-          bestPairIndex = pairIndex
+        var tokens: [Int] = []
+        tokens.reserveCapacity(count - 1)
+        for i in 0..<(count - 1) {
+          if let rank = rankTable.lookup(buf, start: boundaries[i], end: boundaries[i + 1]) {
+            tokens.append(rank)
+          }
+        }
+        return tokens
+      }
+
+      // 長大チャンク（> 24 バイト）: 双方向連結リスト + (rank, start) 最小ヒープで O(N log N) マージ。
+      // 同ランクの候補が複数位置にある場合は start が小さい方（最左）を優先することで、
+      // 従来の O(N^2) 左から右走査と 100% ビット同一の結果を保証する。
+      var prevNode = [Int](repeating: -1, count: n)
+      var nextNode = [Int](repeating: -1, count: n)
+      var endOffset = [Int](repeating: 0, count: n)
+      var alive = [Bool](repeating: true, count: n)
+      for i in 0..<n {
+        prevNode[i] = i - 1
+        nextNode[i] = (i + 1 < n) ? (i + 1) : -1
+        endOffset[i] = i + 1
+      }
+
+      struct MergeCandidate {
+        let rank: Int
+        let start: Int
+        let right: Int
+        let leftEnd: Int
+        let rightEnd: Int
+
+        @inline(__always)
+        static func isHigherPriority(_ lhs: MergeCandidate, _ rhs: MergeCandidate) -> Bool {
+          if lhs.rank != rhs.rank { return lhs.rank < rhs.rank }
+          return lhs.start < rhs.start
         }
       }
 
-      if bestPairIndex < 0 {
-        break
-      }
-      // 隣接 2 断片を結合する（中間の境界を 1 つ除去）。
-      boundaries.remove(at: bestPairIndex + 1)
-    }
+      var heap: [MergeCandidate] = []
+      heap.reserveCapacity(n)
 
-    var tokens: [Int] = []
-    tokens.reserveCapacity(boundaries.count - 1)
-    for index in 0..<(boundaries.count - 1) {
-      let piece = Array(bytes[boundaries[index]..<boundaries[index + 1]])
-      if let rank = byteToRank[piece] {
-        tokens.append(rank)
+      @inline(__always)
+      func heapPush(_ item: MergeCandidate) {
+        heap.append(item)
+        var idx = heap.count - 1
+        while idx > 0 {
+          let parent = (idx - 1) >> 1
+          if MergeCandidate.isHigherPriority(heap[idx], heap[parent]) {
+            heap.swapAt(idx, parent)
+            idx = parent
+          } else {
+            break
+          }
+        }
       }
+
+      @inline(__always)
+      func heapPop() -> MergeCandidate {
+        let top = heap[0]
+        let last = heap.removeLast()
+        if !heap.isEmpty {
+          heap[0] = last
+          var idx = 0
+          let cnt = heap.count
+          while true {
+            let left = (idx << 1) + 1
+            if left >= cnt { break }
+            let right = left + 1
+            var smallest = left
+            if right < cnt && MergeCandidate.isHigherPriority(heap[right], heap[left]) {
+              smallest = right
+            }
+            if MergeCandidate.isHigherPriority(heap[smallest], heap[idx]) {
+              heap.swapAt(idx, smallest)
+              idx = smallest
+            } else {
+              break
+            }
+          }
+        }
+        return top
+      }
+
+      for i in 0..<(n - 1) {
+        if let rank = rankTable.lookup(buf, start: i, end: i + 2) {
+          heapPush(
+            MergeCandidate(rank: rank, start: i, right: i + 1, leftEnd: i + 1, rightEnd: i + 2))
+        }
+      }
+
+      while !heap.isEmpty {
+        let c = heapPop()
+        // 遅延削除チェック: 既に結合済みまたは隣接関係が変化した古い候補を O(1) で棄却
+        guard alive[c.start], alive[c.right],
+          nextNode[c.start] == c.right,
+          endOffset[c.start] == c.leftEnd,
+          endOffset[c.right] == c.rightEnd
+        else {
+          continue
+        }
+
+        let after = nextNode[c.right]
+        endOffset[c.start] = endOffset[c.right]
+        nextNode[c.start] = after
+        if after >= 0 {
+          prevNode[after] = c.start
+        }
+        alive[c.right] = false
+
+        let before = prevNode[c.start]
+        if before >= 0,
+          let r = rankTable.lookup(buf, start: before, end: endOffset[c.start])
+        {
+          heapPush(
+            MergeCandidate(
+              rank: r,
+              start: before,
+              right: c.start,
+              leftEnd: endOffset[before],
+              rightEnd: endOffset[c.start]
+            )
+          )
+        }
+        if after >= 0,
+          let r = rankTable.lookup(buf, start: c.start, end: endOffset[after])
+        {
+          heapPush(
+            MergeCandidate(
+              rank: r,
+              start: c.start,
+              right: after,
+              leftEnd: endOffset[c.start],
+              rightEnd: endOffset[after]
+            )
+          )
+        }
+      }
+
+      var tokens: [Int] = []
+      tokens.reserveCapacity(n / 2 + 1)
+      var cur = 0
+      while cur >= 0 {
+        if let rank = rankTable.lookup(buf, start: cur, end: endOffset[cur]) {
+          tokens.append(rank)
+        }
+        cur = nextNode[cur]
+      }
+      return tokens
     }
-    return tokens
   }
 
   // GPT-2 / Hugging Face ByteLevel BPE の逆変換テーブル（Unicode scalar -> raw UInt8）。
@@ -422,5 +570,107 @@ public final class BPETokenizer: SegmentTokenizer, @unchecked Sendable {
       }
     }
     return table
+  }
+}
+private struct ByteSliceRankTable: Sendable {
+  private struct Slot: Sendable {
+    var hash: UInt64
+    var offset: UInt32
+    var length: UInt16
+    var rank: Int32
+  }
+
+  private let blob: [UInt8]
+  private let slots: [Slot]
+  private let mask: Int
+
+  init(mergeableRanks: [[UInt8]: Int]) {
+    var totalBytes = 0
+    for (bytes, _) in mergeableRanks {
+      totalBytes += bytes.count
+    }
+    var packedBlob: [UInt8] = []
+    packedBlob.reserveCapacity(totalBytes)
+
+    var cap = 16
+    let minCap = max(16, mergeableRanks.count * 2)
+    while cap < minCap {
+      cap <<= 1
+    }
+    let tableMask = cap - 1
+    var table = [Slot](
+      repeating: Slot(hash: 0, offset: 0, length: 0, rank: -1),
+      count: cap
+    )
+
+    for (bytes, rank) in mergeableRanks {
+      guard bytes.count <= Int(UInt16.max), packedBlob.count <= Int(UInt32.max),
+        rank >= 0 && rank <= Int(Int32.max)
+      else {
+        continue
+      }
+      let off = UInt32(packedBlob.count)
+      packedBlob.append(contentsOf: bytes)
+      let h = Self.fnv1a(bytes)
+      var idx = Int(truncatingIfNeeded: h) & tableMask
+      while table[idx].rank >= 0 {
+        idx = (idx + 1) & tableMask
+      }
+      table[idx] = Slot(
+        hash: h,
+        offset: off,
+        length: UInt16(bytes.count),
+        rank: Int32(rank)
+      )
+    }
+
+    self.blob = packedBlob
+    self.slots = table
+    self.mask = tableMask
+  }
+
+  @inline(__always)
+  private static func fnv1a(_ bytes: [UInt8]) -> UInt64 {
+    var h: UInt64 = 14_695_981_039_346_656_037
+    for b in bytes {
+      h ^= UInt64(b)
+      h = h &* 1_099_511_628_211
+    }
+    return h
+  }
+
+  @inline(__always)
+  func lookup(_ buffer: UnsafeBufferPointer<UInt8>, start: Int, end: Int) -> Int? {
+    let len = end - start
+    guard len > 0, len <= Int(UInt16.max), let base = buffer.baseAddress else { return nil }
+    var h: UInt64 = 14_695_981_039_346_656_037
+    for i in start..<end {
+      h ^= UInt64(base[i])
+      h = h &* 1_099_511_628_211
+    }
+    var idx = Int(truncatingIfNeeded: h) & mask
+    return blob.withUnsafeBufferPointer { blobBuf -> Int? in
+      guard let blobBase = blobBuf.baseAddress else { return nil }
+      while true {
+        let slot = slots[idx]
+        if slot.rank < 0 {
+          return nil
+        }
+        if slot.hash == h && Int(slot.length) == len {
+          let off = Int(slot.offset)
+          var match = true
+          for j in 0..<len {
+            if blobBase[off + j] != base[start + j] {
+              match = false
+              break
+            }
+          }
+          if match {
+            return Int(slot.rank)
+          }
+        }
+        idx = (idx + 1) & mask
+      }
+    }
   }
 }

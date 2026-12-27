@@ -1,6 +1,6 @@
+// Qwen4Model の順伝播（Prefill・Decode・マルチ GPU パイプライン・Suffix Prefill）。
 import AmatsubameBackend
 
-// Qwen4Model の順伝播（Prefill・Decode・マルチ GPU パイプライン・Suffix Prefill）。
 import AmatsubameCore
 
 import Foundation
@@ -97,8 +97,10 @@ extension Qwen4Model {
     logitBitmask: [UInt32]? = nil,
     skipOutputHead: Bool = false,
     hasInFlightPreviousChunk: Bool = false,
-    embeddingInjections: [VisionEmbeddingInjection] = []
+    embeddingInjections: [VisionEmbeddingInjection] = [],
+    cancellationToken: InferenceCancellationToken? = nil
   ) throws -> ForwardDetailedDeviceOutput {
+    try cancellationToken?.throwIfCancelled()
     guard !inputIds.isEmpty else {
       throw ModelError.invalidInputShape(
         component: "Qwen4Model.forward",
@@ -202,6 +204,7 @@ extension Qwen4Model {
     }
 
     for (idx, layer) in layers.enumerated() {
+      try cancellationToken?.throwIfCancelled()
       let backend = layer.backend
       if (owner as AnyObject) !== (backend as AnyObject) {
         if let n = precomputedNormed {
@@ -514,6 +517,7 @@ extension Qwen4Model {
     }
 
     let sLM = profile ? BackendProfileCounters.seconds : 0.0
+    try cancellationToken?.throwIfCancelled()
     let backend = owner
     let finalNormed = precomputedNormed
     precomputedNormed = nil
@@ -679,8 +683,10 @@ extension Qwen4Model {
     samplingParameters: SamplingParameters? = nil,
     logitBitmask: [UInt32]? = nil,
     prefillChunkSize: Int? = nil,
-    embeddingInjections: [VisionEmbeddingInjection] = []
+    embeddingInjections: [VisionEmbeddingInjection] = [],
+    cancellationToken: InferenceCancellationToken? = nil
   ) throws -> PrefillSuffixOutput {
+    try cancellationToken?.throwIfCancelled()
     guard !suffixTokens.isEmpty else {
       throw ModelError.invalidInputShape(
         component: "Qwen4Model.forwardPrefillSuffix",
@@ -708,6 +714,7 @@ extension Qwen4Model {
     var lastTopK: TopKRowResult? = nil
 
     while offset < suffixTokens.count {
+      try cancellationToken?.throwIfCancelled()
       var end = min(offset + chunkLimit, suffixTokens.count)
       var captureAfterChunk = false
       if targetIdx < targets.count {
@@ -740,7 +747,8 @@ extension Qwen4Model {
         logitBitmask: isLast ? logitBitmask : nil,
         skipOutputHead: !isLast,
         hasInFlightPreviousChunk: offset > 0,
-        embeddingInjections: chunkInjections
+        embeddingInjections: chunkInjections,
+        cancellationToken: cancellationToken
       )
       if captureAfterChunk, cache != nil {
         let absPos = baseProcessed + end

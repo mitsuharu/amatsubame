@@ -1,14 +1,14 @@
 import AmatsubameBackend
 
-import AmatsubameCore
-
 // ストリーミング生成の 1 ステップ分の出力イベント。
-import AmatsubameModel
+import AmatsubameCore
 
 // HTTP ルーターと推論モデルを疎結合にするプロトコル（テストでは Mock で差し替え可能）。
 
 // Qwen4Model + BPETokenizer + Qwen4ChatEncoder を統合する本番チャット推論エンジン。
 // 複数 HTTP 接続からの同時推論要求をロックで直列化し、KV / SSM キャッシュの競合を防ぐ。
+import AmatsubameModel
+
 import AmatsubameTokenizer
 
 import Foundation
@@ -69,10 +69,25 @@ public protocol ChatInferenceBackend: Sendable {
     onEvent: (GenerationEvent) throws -> Bool
   ) throws -> GenerationSummary
 
+  // Prefill / Vision 中の即時キャンセル通知トークンを受け取る拡張入口。
+  func streamChatCompletion(
+    request: ChatCompletionRequest,
+    cancellationToken: InferenceCancellationToken?,
+    onEvent: (GenerationEvent) throws -> Bool
+  ) throws -> GenerationSummary
+
   func metricsSnapshot() -> ServerMetricsSnapshot
 }
 extension ChatInferenceBackend {
   public var supportsVision: Bool { false }
+
+  public func streamChatCompletion(
+    request: ChatCompletionRequest,
+    cancellationToken: InferenceCancellationToken?,
+    onEvent: (GenerationEvent) throws -> Bool
+  ) throws -> GenerationSummary {
+    try streamChatCompletion(request: request, onEvent: onEvent)
+  }
 
   public func validateChatRequest(_ request: ChatCompletionRequest) throws {
     _ = try Self.validateBaseChatRequest(request)
@@ -412,6 +427,14 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     request: ChatCompletionRequest,
     onEvent: (GenerationEvent) throws -> Bool
   ) throws -> GenerationSummary {
+    try streamChatCompletion(request: request, cancellationToken: nil, onEvent: onEvent)
+  }
+
+  public func streamChatCompletion(
+    request: ChatCompletionRequest,
+    cancellationToken: InferenceCancellationToken?,
+    onEvent: (GenerationEvent) throws -> Bool
+  ) throws -> GenerationSummary {
     let effort = try Self.validateBaseChatRequest(request)
     let structuredConstraint = try Self.compileStructuredOutputConstraint(request.responseFormat)
 
@@ -490,6 +513,17 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       metricsLock.unlock()
     }
 
+    if cancellationToken?.isCancelled == true {
+      return GenerationSummary(
+        promptTokens: 0,
+        cachedPromptTokens: 0,
+        completionTokens: 0,
+        finishReason: "cancelled",
+        fullReasoning: nil,
+        fullContent: ""
+      )
+    }
+
     // Vision Encoder が GPU バックエンドを共有する可能性があるため inferenceLock 内で実行する。
     // Turn 2 以降で同一画像が再送された場合は VisionInputCache から即座に再利用し ViT をスキップする。
     var encodedImages: [(pixelDigest: VisionDigest128, encoded: EncodedVisionImage)] = []
@@ -500,32 +534,48 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
           "Vision projection dim (\(visionEncoder.config.projectionDim)) does not match model hidden_size (\(model.config.hiddenSize))."
         )
       }
-      for (msgIdx, items) in preparedImagesByMessage.enumerated() {
-        var counts: [Int] = []
-        counts.reserveCapacity(items.count)
-        for item in items {
-          switch item {
-          case .cached(let pixelDigest, let encoded):
-            encodedImages.append((pixelDigest, encoded))
-            counts.append(encoded.tokenCount)
-          case .needsEncode(let urlDigest, let pixelDigest, let img):
-            if let raced = visionInputCache.lookupEncodedByPixel(pixelDigest, urlDigest: urlDigest)
-            {
-              encodedImages.append((pixelDigest, raced))
-              counts.append(raced.tokenCount)
-            } else {
-              let encoded = try visionEncoder.encode(image: img)
-              visionInputCache.recordEncoded(
-                urlDigest: urlDigest,
-                pixelDigest: pixelDigest,
-                encoded: encoded
-              )
+      do {
+        for (msgIdx, items) in preparedImagesByMessage.enumerated() {
+          var counts: [Int] = []
+          counts.reserveCapacity(items.count)
+          for item in items {
+            try cancellationToken?.throwIfCancelled()
+            switch item {
+            case .cached(let pixelDigest, let encoded):
               encodedImages.append((pixelDigest, encoded))
               counts.append(encoded.tokenCount)
+            case .needsEncode(let urlDigest, let pixelDigest, let img):
+              if let raced = visionInputCache.lookupEncodedByPixel(
+                pixelDigest, urlDigest: urlDigest)
+              {
+                encodedImages.append((pixelDigest, raced))
+                counts.append(raced.tokenCount)
+              } else {
+                let encoded = try visionEncoder.encode(
+                  image: img,
+                  cancellationToken: cancellationToken
+                )
+                visionInputCache.recordEncoded(
+                  urlDigest: urlDigest,
+                  pixelDigest: pixelDigest,
+                  encoded: encoded
+                )
+                encodedImages.append((pixelDigest, encoded))
+                counts.append(encoded.tokenCount)
+              }
             }
           }
+          imageCountsByMessage[msgIdx] = counts
         }
-        imageCountsByMessage[msgIdx] = counts
+      } catch ModelError.cancelled {
+        return GenerationSummary(
+          promptTokens: 0,
+          cachedPromptTokens: 0,
+          completionTokens: 0,
+          finishReason: "cancelled",
+          fullReasoning: nil,
+          fullContent: ""
+        )
       }
     }
 
@@ -781,51 +831,66 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
 
     let nextToken: Int
     let capturedPrefillCheckpoints: [(tokenCount: Int, snapshot: Qwen4StepStateSnapshot)]
-    if useSpeculative, let specSession = speculativeSession {
-      let specPrefill = try specSession.beginRequest(
-        promptTokens: promptTokens,
-        reusedTokens: reusedTokens,
-        cache: &cache,
-        checkpointAtAbsoluteTokenCounts: checkpointTargets,
-        pinnedBoundary: systemBoundary,
-        deferCheckpointMaterialization: true,
-        parameters: params,
-        generator: &rng,
-        embeddingInjections: suffixVisionInjections
-      )
-      nextToken = specPrefill.firstToken
-      capturedPrefillCheckpoints = specPrefill.capturedCheckpoints
-    } else {
-      speculativeSession?.invalidate()
-      let firstBitmask = constraintSession?.allowedTokenBitmask()
-      let prefillOut = try model.forwardPrefillSuffix(
-        suffixTokens: suffixTokens,
-        cache: &cache,
-        checkpointAtAbsoluteTokenCounts: checkpointTargets,
-        pinnedBoundary: systemBoundary,
-        deferCheckpointMaterialization: true,
-        greedyArgmaxOnly: isGreedy,
-        samplingParameters: isGreedy ? nil : params,
-        logitBitmask: firstBitmask,
-        embeddingInjections: suffixVisionInjections
-      )
-      capturedPrefillCheckpoints = prefillOut.capturedCheckpoints
-      if isGreedy, let greedyToken = prefillOut.greedyTokenId {
-        nextToken = greedyToken
-      } else if let topK = prefillOut.lastTokenTopK {
-        nextToken = try TokenSampler.sample(
-          topKResult: topK,
+    do {
+      if useSpeculative, let specSession = speculativeSession {
+        let specPrefill = try specSession.beginRequest(
+          promptTokens: promptTokens,
+          reusedTokens: reusedTokens,
+          cache: &cache,
+          checkpointAtAbsoluteTokenCounts: checkpointTargets,
+          pinnedBoundary: systemBoundary,
+          deferCheckpointMaterialization: true,
           parameters: params,
-          generator: &rng
+          generator: &rng,
+          embeddingInjections: suffixVisionInjections,
+          cancellationToken: cancellationToken
         )
+        nextToken = specPrefill.firstToken
+        capturedPrefillCheckpoints = specPrefill.capturedCheckpoints
       } else {
-        nextToken = try TokenSampler.sample(
-          logits: prefillOut.lastTokenLogits,
-          parameters: params,
-          generator: &rng
+        speculativeSession?.invalidate()
+        let firstBitmask = constraintSession?.allowedTokenBitmask()
+        let prefillOut = try model.forwardPrefillSuffix(
+          suffixTokens: suffixTokens,
+          cache: &cache,
+          checkpointAtAbsoluteTokenCounts: checkpointTargets,
+          pinnedBoundary: systemBoundary,
+          deferCheckpointMaterialization: true,
+          greedyArgmaxOnly: isGreedy,
+          samplingParameters: isGreedy ? nil : params,
+          logitBitmask: firstBitmask,
+          embeddingInjections: suffixVisionInjections,
+          cancellationToken: cancellationToken
         )
+        capturedPrefillCheckpoints = prefillOut.capturedCheckpoints
+        if isGreedy, let greedyToken = prefillOut.greedyTokenId {
+          nextToken = greedyToken
+        } else if let topK = prefillOut.lastTokenTopK {
+          nextToken = try TokenSampler.sample(
+            topKResult: topK,
+            parameters: params,
+            generator: &rng
+          )
+        } else {
+          nextToken = try TokenSampler.sample(
+            logits: prefillOut.lastTokenLogits,
+            parameters: params,
+            generator: &rng
+          )
+        }
+        constraintSession?.advance(tokenId: nextToken)
       }
-      constraintSession?.advance(tokenId: nextToken)
+    } catch ModelError.cancelled {
+      // Prefill 途中で中断されたキャッシュは未完状態のため promptCache へ commit せず即座に破棄する。
+      speculativeSession?.invalidate()
+      return GenerationSummary(
+        promptTokens: promptTokens.count,
+        cachedPromptTokens: reusedTokens,
+        completionTokens: 0,
+        finishReason: "cancelled",
+        fullReasoning: nil,
+        fullContent: ""
+      )
     }
     let ttftMs = max(0, (ProcessInfo.processInfo.systemUptime - prefillStart) * 1000.0)
     let prefillTPS = ttftMs > 0 ? (Double(suffixTokens.count) / (ttftMs / 1000.0)) : 0
@@ -922,6 +987,11 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
         if useSpeculative, let specSession = speculativeSession {
           var draftRng = SeededGenerator(seed: params.seed ^ 0xA5A5_5A5A_1234_5678)
           while keepGoing && completionTokens < maxNewTokens {
+            if cancellationToken?.isCancelled == true {
+              cancelled = true
+              finishReason = "cancelled"
+              break
+            }
             let remaining = maxNewTokens - completionTokens
             let stepMetrics = try specSession.step(
               cache: &cache,
@@ -966,6 +1036,11 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
           }
           var currentToken = nextToken
           while keepGoing && completionTokens < maxNewTokens {
+            if cancellationToken?.isCancelled == true {
+              cancelled = true
+              finishReason = "cancelled"
+              break
+            }
             let fedToken = currentToken
             let stepBitmask = constraintSession?.allowedTokenBitmask()
             if isGreedy && !hasPenalties && stepBitmask == nil {

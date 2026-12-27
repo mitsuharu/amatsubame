@@ -8,6 +8,7 @@ public enum ModelError: Error, Sendable, Equatable, CustomStringConvertible {
   case invalidCacheState(String)
   case invalidSamplingParameter(String)
   case invalidConfiguration(String)
+  case cancelled
 
   public var description: String {
     switch self {
@@ -25,6 +26,16 @@ public enum ModelError: Error, Sendable, Equatable, CustomStringConvertible {
       return "Invalid sampling parameter: \(reason)"
     case .invalidConfiguration(let reason):
       return "Invalid model configuration: \(reason)"
+    case .cancelled:
+      return "Inference was cancelled."
+    }
+  }
+}
+extension InferenceCancellationToken {
+  @inline(__always)
+  public func throwIfCancelled() throws {
+    if isCancelled {
+      throw ModelError.cancelled
     }
   }
 }
