@@ -42,6 +42,10 @@ public enum GGMLDequantizer {
       try dequantizeUnquantized(bytes: bytes, dtype: dtype, count: elementCount, into: out)
     case .ggmlQ80:
       dequantizeQ80(bytes: bytes, count: elementCount, into: out)
+    case .ggmlQ2K:
+      dequantizeQ2K(bytes: bytes, count: elementCount, into: out)
+    case .ggmlQ3K:
+      dequantizeQ3K(bytes: bytes, count: elementCount, into: out)
     case .ggmlQ4K:
       dequantizeQ4K(bytes: bytes, count: elementCount, into: out)
     case .ggmlQ5K:
@@ -222,6 +226,124 @@ public enum GGMLDequantizer {
       for i in 0..<32 {
         let q = Int8(bitPattern: bytes[base + 2 + i])
         out[outBase + i] = d * Float(q)
+      }
+    }
+  }
+
+  private static func dequantizeQ2K(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: UnsafeMutablePointer<Float>
+  ) {
+    // GGML block_q2_K: 256 要素 = 84 バイト
+    // [scales: u8[16] (16B), qs: u8[64] (64B), d: f16 (2B), dmin: f16 (2B)]
+    let blockCount = count / 256
+    for b in 0..<blockCount {
+      let base = b * 84
+      let scalesBase = base
+      var qBase = base + 16
+      let d = Float16Bits(bitPattern: readUInt16LE(bytes, at: base + 80)).floatValue
+      let dmin = Float16Bits(bitPattern: readUInt16LE(bytes, at: base + 82)).floatValue
+      var yBase = b * 256
+      var isIdx = 0
+
+      for _ in 0..<2 {
+        var shift = 0
+        for _ in 0..<4 {
+          let sc0 = bytes[scalesBase + isIdx]
+          isIdx += 1
+          let dl0 = d * Float(sc0 & 0x0F)
+          let ml0 = dmin * Float(sc0 >> 4)
+          for l in 0..<16 {
+            let q = Int((bytes[qBase + l] >> shift) & 3)
+            out[yBase + l] = dl0 * Float(q) - ml0
+          }
+          yBase += 16
+
+          let sc1 = bytes[scalesBase + isIdx]
+          isIdx += 1
+          let dl1 = d * Float(sc1 & 0x0F)
+          let ml1 = dmin * Float(sc1 >> 4)
+          for l in 0..<16 {
+            let q = Int((bytes[qBase + l + 16] >> shift) & 3)
+            out[yBase + l] = dl1 * Float(q) - ml1
+          }
+          yBase += 16
+          shift += 2
+        }
+        qBase += 32
+      }
+    }
+  }
+
+  private static func dequantizeQ3K(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: UnsafeMutablePointer<Float>
+  ) {
+    // GGML block_q3_K: 256 要素 = 110 バイト
+    // [hmask: u8[32] (32B), qs: u8[64] (64B), scales: u8[12] (12B), d: f16 (2B)]
+    let blockCount = count / 256
+    let kmask1: UInt32 = 0x0303_0303
+    let kmask2: UInt32 = 0x0F0F_0F0F
+
+    for b in 0..<blockCount {
+      let base = b * 110
+      let hmBase = base
+      var qBase = base + 32
+      let scBase = base + 96
+      let dAll = Float16Bits(bitPattern: readUInt16LE(bytes, at: base + 108)).floatValue
+
+      let raw0 = readUInt32LE(bytes, at: scBase)
+      let raw1 = readUInt32LE(bytes, at: scBase + 4)
+      let tmp = readUInt32LE(bytes, at: scBase + 8)
+      let aux0 = (raw0 & kmask2) | (((tmp >> 0) & kmask1) << 4)
+      let aux1 = (raw1 & kmask2) | (((tmp >> 2) & kmask1) << 4)
+      let aux2 = ((raw0 >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4)
+      let aux3 = ((raw1 >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4)
+
+      @inline(__always)
+      func scaleAt(_ idx: Int) -> Float {
+        let word: UInt32
+        switch idx >> 2 {
+        case 0: word = aux0
+        case 1: word = aux1
+        case 2: word = aux2
+        default: word = aux3
+        }
+        let byte = UInt8(truncatingIfNeeded: word >> ((idx & 3) * 8))
+        return Float(Int(Int8(bitPattern: byte)) - 32)
+      }
+
+      var yBase = b * 256
+      var isIdx = 0
+      var m: UInt8 = 1
+
+      for _ in 0..<2 {
+        var shift = 0
+        for _ in 0..<4 {
+          let dl0 = dAll * scaleAt(isIdx)
+          isIdx += 1
+          for l in 0..<16 {
+            let low = Int((bytes[qBase + l] >> shift) & 3)
+            let highSub = (bytes[hmBase + l] & m) != 0 ? 0 : 4
+            out[yBase + l] = dl0 * Float(low - highSub)
+          }
+          yBase += 16
+
+          let dl1 = dAll * scaleAt(isIdx)
+          isIdx += 1
+          for l in 0..<16 {
+            let low = Int((bytes[qBase + l + 16] >> shift) & 3)
+            let highSub = (bytes[hmBase + l + 16] & m) != 0 ? 0 : 4
+            out[yBase + l] = dl1 * Float(low - highSub)
+          }
+          yBase += 16
+
+          shift += 2
+          m <<= 1
+        }
+        qBase += 32
       }
     }
   }

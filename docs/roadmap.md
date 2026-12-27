@@ -324,17 +324,17 @@ Phase 15 完了後のライブ Studio 動作計測および `AMATSUBAME_GPU_TIMI
 
 ---
 
-## Phase 17: 低量子化（Q2〜Q3 / IQ2〜IQ3 系）対応・実用 API 強化・パッケージ配布基盤（予定）
+## Phase 17: 低量子化（Q2〜Q3 / IQ2〜IQ3 系）対応・実用 API 強化・パッケージ配布基盤（進行中）
 
-省メモリ環境（16〜32 GB RAM・8〜12 GB VRAM）でも `Qwen4-35B-A3B` クラスのモデルを実用稼働させるための **低量子化 GGUF カーネル群（CPU / AVX2 / Vulkan）** を主軸に、エージェント向け構造化出力・サーバー応答性改善・パッケージマネージャ配布基盤を段階的に整備するフェーズです。
+省メモリ環境（16〜32 GB RAM・8〜12 GB VRAM）でも `Qwen4-35B-A3B` クラスのモデルを実用稼働させるための **低量子化 GGUF カーネル群（CPU / AVX2 / Vulkan）** を主軸に、エージェント向け構造化出力・サーバー応答性改善・パッケージマネージャ配布基盤（`v1.0.0` 本配布に向けた準備）を段階的に整備するフェーズです。
 
 | 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
-| **17-1** | 未着手 | **低量子化 GGUF 第 1 弾：`Q2_K` / `Q3_K`（CPU・AVX2・Vulkan 基盤＆Prefill/Decode カーネル）** | `QuantFormat`・`GGUFWeightStore`・`GGMLDequantizer`・`CAmatsubameSIMD`（AVX2）・Vulkan Baseline / `dp4a` / CoopMat / Indirect MoE / Embedding へ `Q2_K`・`Q3_K` を追加し、PyTorch / GGML リファレンスとの数値一致（Tier 1/2/3）を確立 | `83-low-bit-kquants-q2k-q3k.md` | **Neon** |
-| **17-2** | 未着手 | **低量子化 GGUF 第 2 弾：`IQ2_*` / `IQ3_*`（`IQ2_XXS` / `IQ2_XS` / `IQ2_S` / `IQ3_XXS` / `IQ3_S`）& 実モデル検証** | Unsloth Dynamic 2-bit / 3-bit GGUF（`UD-Q2_K_XL` / `UD-IQ2_XXS` / `UD-Q3_K_XL` 等）で実使用される重要度量子化（グリッド LUT 展開）を CPU / AVX2 / Vulkan へ実装し、省メモリ環境でのロード・速度・出力品質を実機検証 | `84-importance-quants-iq2-iq3.md` | **Neon** |
+| **17-1** | 完了 | **低量子化 GGUF 第 1 弾：`Q2_K` / `Q3_K`（CPU・AVX2・Vulkan 基盤＆Prefill/Decode カーネル）** | `QuantFormat`・`GGUFFile`（type 10/11）・`GGMLDequantizer`・`FastCPUQuantGEMM`（Swift SIMD8＋C AVX2 `Q8_K`）・Vulkan Baseline / `dp4a` / Indirect MoE Decode 直接 `Q8_1` / Prefill CoopMat16・32 / GPU Embedding（mode 9/10）へ `Q2_K`（84 B）・`Q3_K`（110 B）を一気通貫実装し、Tier 1/2/3 数値一致テストを確立 | `83-low-bit-kquants-q2k-q3k.md` | **Neon** |
+| **17-2** | 未着手 | **低量子化 GGUF 第 2 弾：`IQ2_*` / `IQ3_*`（`IQ2_XXS` / `IQ2_XS` / `IQ2_S` / `IQ3_XXS` / `IQ3_S`）& 実モデル検証** | Unsloth Dynamic 2-bit / 3-bit GGUF（実ヘッダ確認済み `UD-IQ2_M`: MoE Expert に `IQ3_XXS` 72 / `IQ3_S` 32 / `IQ2_S` 16、および `IQ2_XXS` / `IQ2_XS`）の重要度量子化グリッド LUT 展開を CPU / AVX2 / Vulkan 全経路へ実装し、実モデル `Qwen4-35B-A3B-UD-IQ2_M` でロード・速度・出力品質を実機検証 | `84-importance-quants-iq2-iq3.md` | **Neon** |
 | **17-3** | 未着手 | **構造化出力（`response_format`: `json_object` / `json_schema` 制約付きデコード）** | `Sources/AmatsubameModel/`, `Sources/AmatsubameServer/` — JSON Schema から軽量 FSM / 許可トークンビットマスクを生成し GPU Top-K 直前で適用することで、エージェントハーネス（`dsh` / Codex / Cline 等）向けに 100% 破損しない JSON / ツール引数を出力 | `85-structured-outputs-and-constrained-decoding.md` | **Neon** |
 | **17-4** | 未着手 | **Prefill / Vision 即時キャンセル応答・HTTP/1.1 Keep-Alive・BPE トークナイザ $O(N \log N)$ 高速化** | チャンク・層境界への `CancellationToken` 伝播による長文 Prefill / 画像解析中の即時 GPU 解放、`HTTPProtocol` の Keep-Alive 対応による Studio モニター負荷削減、`ByteLevelBPE.encodeChunkBytes` の $O(N \log N)$・ゼロアロケーション化 | — | 標準/軽量 |
-| **17-5** | 未着手 | **バイナリ配布拡充（プリビルド自己更新 ＋ `winget` / `Homebrew` / Ubuntu `.deb` パッケージ基盤）** | `amatsubame update --channel stable` の GitHub Releases プリビルド直接置換（SHA-256 検証付き）に加え、Ubuntu `.deb` パッケージ生成（`dpkg` / デスクトップエントリ同梱）・Windows `winget` マニフェストテンプレート・`Homebrew` Formula テンプレートとリリース自動生成フローを整備 | — | 標準/軽量 |
+| **17-5** | 未着手 | **バイナリ配布拡充の準備（プリビルド自己更新 ＋ `winget` / `Homebrew` / Ubuntu `.deb` パッケージ生成・検証基盤）** | `amatsubame update --channel stable` の GitHub Releases プリビルド直接置換（SHA-256 検証付き）に加え、Ubuntu `.deb`・Windows `winget` マニフェスト・`Homebrew` Formula のテンプレート／生成スクリプト／CI 検証を**準備まで**整備する（※ 実際の `winget-pkgs` 登録・Homebrew Tap 公開・APT 配布は **`v1.0.0` リリース時**に実施） | — | 標準/軽量 |
 
 ---
 
@@ -372,10 +372,10 @@ Phase 15 完了後のライブ Studio 動作計測および `AMATSUBAME_GPU_TIMI
 2. **他モデルアーキテクチャ対応（例: `deepseek41` / DeepSeek v4.1 Flash、Qwen3 等）**: `AmatsubameModel` にモデルグラフ抽象化を導入し、`ModelManager` で自動切替できるように拡張。
 3. **極低量子化（1-bit 系 `IQ1_S` / `IQ1_M`・`TQ1_0` 等）および `Q8_K` 等の追加 GGUF 型対応**: Phase 17 の Q2/Q3/IQ2/IQ3 に続くさらなる省メモリ拡張。
 4. **ネイティブ FP4 経路（RTX 5000 Blackwell 等）**: `Capability` 判定による次世代量子化カーネル自動切替。
-5. **パッケージマネージャ・バイナリ配布（目標方針）**:
-   - 商用アプリストア（Microsoft Store / Mac App Store）ではなく、**GitHub Releases のプリビルドバイナリ配布を軸に、主要パッケージマネージャ経由での導入・更新を目標**とする。
-   - **Ubuntu `.deb` パッケージ / APT リポジトリ（PPA）**: `dpkg` / `apt install amatsubame` で依存解決・デスクトップランチャー登録・更新を完結（Phase 17-5 で `.deb` 生成基盤を着手）。
-   - **Windows `winget` 配布**: `winget install` による標準導入・更新を目標（Phase 17-5 でマニフェスト生成基盤を整備し、リリース安定後に `microsoft/winget-pkgs` 登録を検討）。
-   - **macOS / Linux `Homebrew` 配布**: 自前 Tap（`brew install mitsuharu/tap/amatsubame`）による Formula / Cask 配布を目標（Linux バイナリ先行＋将来の macOS `MetalBackend` 対応時に macOS バイナリを追加）。
+5. **パッケージマネージャ・バイナリ配布（目標方針・実配布は `v1.0.0` 時）**:
+   - 商用アプリストア（Microsoft Store / Mac App Store）ではなく、**GitHub Releases のプリビルドバイナリ配布を軸に、主要パッケージマネージャ経由での導入・更新を目標**とする。Phase 17-5 では生成・検証基盤の**準備まで**を整備し、実際の公開・登録は完成度を高めた **`v1.0.0` リリース時**に実施する。
+   - **Ubuntu `.deb` パッケージ / APT リポジトリ（PPA）**: `dpkg` / `apt install amatsubame` で依存解決・デスクトップランチャー登録・更新を完結（Phase 17-5 で `.deb` 生成基盤を準備）。
+   - **Windows `winget` 配布**: `winget install` による標準導入・更新を目標（Phase 17-5 でマニフェスト生成基盤を準備し、`v1.0.0` で `microsoft/winget-pkgs` へ登録）。
+   - **macOS / Linux `Homebrew` 配布**: 自前 Tap（`brew install mitsuharu/tap/amatsubame`）による Formula / Cask 配布を目標（Phase 17-5 で Formula テンプレートを準備し、`v1.0.0` で公開。将来の macOS `MetalBackend` 対応時に macOS バイナリを追加）。
 
 > **継続的な保守・安全性メモ**: Phase X-4 にあったモノリス分割・GLSL `#include` 共通化・`~Copyable` 所有型導入・`ComputeBackend` 2 層分離は **Phase 13-6（PR #130〜#132）で全完了**しました。残存モデル層への `OwnedTensor` / `ScratchScope` 展開などは、今後の機能追加・リファクタリング時に随時段階適用します。

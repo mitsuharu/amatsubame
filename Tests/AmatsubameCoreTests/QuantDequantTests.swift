@@ -1,5 +1,7 @@
 import AmatsubameCore
+
 import Foundation
+
 import Testing
 
 @Suite("GGML 量子化ブロックのデクォンタイズと往復精度")
@@ -110,6 +112,61 @@ struct QuantDequantTests {
       try GGMLDequantizer.dequantizeRow(bytes: raw, elementCount: 256, format: .ggmlQ6K)
     }
     #expect(abs(y6k[0] - 3.0) < 1e-4)
+
+    // 4. Q2_K (84B): scales[0]=(2<<4)|3 (sc=3, m=2), scales[1]=(1<<4)|5 (sc=5, m=1),
+    //    qs[0] = 0b00_00_01_10 (j=0 -> q=2, j=1 -> q=1), qs[16] = 0b00_00_00_11 (j=0 -> q=3),
+    //    scales[2] = (3<<4)|4 (sc=4, m=3), d=0.5, dmin=0.25
+    //    y[0]  = 0.5 * 3 * 2 - 0.25 * 2 = 2.5
+    //    y[16] = 0.5 * 5 * 3 - 0.25 * 1 = 7.25
+    //    y[32] = 0.5 * 4 * 1 - 0.25 * 3 = 1.25
+    var q2k = [UInt8](repeating: 0, count: 84)
+    let dmQuarter = Float16Bits(0.25).bitPattern
+    q2k[0] = (2 << 4) | 3
+    q2k[1] = (1 << 4) | 5
+    q2k[2] = (3 << 4) | 4
+    q2k[16 + 0] = 0b00_00_01_10
+    q2k[16 + 16] = 0b00_00_00_11
+    q2k[80] = UInt8(dmHalf & 0xFF)
+    q2k[81] = UInt8(dmHalf >> 8)
+    q2k[82] = UInt8(dmQuarter & 0xFF)
+    q2k[83] = UInt8(dmQuarter >> 8)
+
+    let y2k = try q2k.withUnsafeBytes { raw in
+      try GGMLDequantizer.dequantizeRow(bytes: raw, elementCount: 256, format: .ggmlQ2K)
+    }
+    #expect(abs(y2k[0] - 2.5) < 1e-4)
+    #expect(abs(y2k[16] - 7.25) < 1e-4)
+    #expect(abs(y2k[32] - 1.25) < 1e-4)
+
+    // 5. Q3_K (110B): d=0.5,
+    //    scales[0] lo4=3 (is=0) + scales[8] bits 0..1=2 -> sc[0] = 35 -> (35-32) = +3
+    //    scales[1] lo4=1 (is=1) + scales[9] bits 0..1=1 -> sc[1] = 17 -> (17-32) = -15
+    //    scales[0] hi4=4 (is=8) + scales[8] bits 4..5=2 -> sc[8] = 36 -> (36-32) = +4
+    //    hmask[0]=0b0001_0001 (bit0=1 -> m=1 で正, bit4=1 -> m=16 で正), hmask[16]=0 (bit0=0 -> -4)
+    //    qs[0] = 0b00_00_01_10 (j=0 -> q2=2, hmask bit0=1 -> q=+2; j=1 -> q2=1, hmask bit1=0 -> q=1-4=-3)
+    //    qs[16] = 0b00_00_00_11 (j=0 -> q2=3, hmask bit0=0 -> q=3-4=-1)
+    //    qs[32] = 0b00_00_00_01 (half1, j=0 -> q2=1, hmask bit4=1 -> q=+1)
+    //    y[0]   = 0.5 * (+3) * (+2) = +3.0
+    //    y[16]  = 0.5 * (-15) * (-1) = +7.5
+    //    y[128] = 0.5 * (+4) * (+1) = +2.0
+    var q3k = [UInt8](repeating: 0, count: 110)
+    q3k[0] = 0b0001_0001
+    q3k[32 + 0] = 0b00_00_01_10
+    q3k[32 + 16] = 0b00_00_00_11
+    q3k[32 + 32] = 0b00_00_00_01
+    q3k[96 + 0] = (4 << 4) | 3
+    q3k[96 + 1] = 1
+    q3k[96 + 8] = (2 << 4) | 2
+    q3k[96 + 9] = 1
+    q3k[108] = UInt8(dmHalf & 0xFF)
+    q3k[109] = UInt8(dmHalf >> 8)
+
+    let y3k = try q3k.withUnsafeBytes { raw in
+      try GGMLDequantizer.dequantizeRow(bytes: raw, elementCount: 256, format: .ggmlQ3K)
+    }
+    #expect(abs(y3k[0] - 3.0) < 1e-4)
+    #expect(abs(y3k[16] - 7.5) < 1e-4)
+    #expect(abs(y3k[128] - 2.0) < 1e-4)
   }
 
   @Test("IQ4_XS スーパーブロック展開が GGML ビット仕様（136B / 256要素）と一致する")
@@ -160,7 +217,7 @@ struct QuantDequantTests {
     }
 
     let formats: [QuantFormat] = [
-      .ggmlIQ4XS, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80, .ggmlIQ4NL,
+      .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80, .ggmlIQ4NL,
       .none(.float32), .none(.float16), .none(.bfloat16),
     ]
 
@@ -197,7 +254,15 @@ struct QuantDequantTests {
           // 先頭 Float16 スケール（および Q4_K/Q5_K の dmin、Q6_K の末尾 d）を安全な有限値へ設定
           let safeD = Float16Bits(0.125 + Float(o) * 0.01).bitPattern
           let safeDMin = Float16Bits(0.0625 + Float(o) * 0.005).bitPattern
-          if format == .ggmlQ6K {
+          if format == .ggmlQ2K {
+            weights[base + 80] = UInt8(safeD & 0xFF)
+            weights[base + 81] = UInt8(safeD >> 8)
+            weights[base + 82] = UInt8(safeDMin & 0xFF)
+            weights[base + 83] = UInt8(safeDMin >> 8)
+          } else if format == .ggmlQ3K {
+            weights[base + 108] = UInt8(safeD & 0xFF)
+            weights[base + 109] = UInt8(safeD >> 8)
+          } else if format == .ggmlQ6K {
             weights[base + 208] = UInt8(safeD & 0xFF)
             weights[base + 209] = UInt8(safeD >> 8)
           } else if format == .ggmlQ80 {
@@ -283,7 +348,9 @@ struct QuantDequantTests {
     "FastCPUQuantGEMM.runMoEExpertsBatch matches FP32 reference across all 5 AVX2 Q8_K formats (Decode r=1 and Prefill r=5)"
   )
   func testFastCPUMoEBatchAVX2Parity() throws {
-    let formats: [QuantFormat] = [.ggmlIQ4XS, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80]
+    let formats: [QuantFormat] = [
+      .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80,
+    ]
     let hiddenSize = 256
     let interSize = 256
     let seqLen = 19
@@ -303,7 +370,15 @@ struct QuantDequantTests {
       for i in 0..<bytes.count { bytes[i] = nextByte() }
       for r in 0..<rows {
         let base = r * rowBytes
-        if format == .ggmlQ6K {
+        if format == .ggmlQ2K {
+          bytes[base + 80] = UInt8(safeD & 0xFF)
+          bytes[base + 81] = UInt8(safeD >> 8)
+          bytes[base + 82] = UInt8(safeDMin & 0xFF)
+          bytes[base + 83] = UInt8(safeDMin >> 8)
+        } else if format == .ggmlQ3K {
+          bytes[base + 108] = UInt8(safeD & 0xFF)
+          bytes[base + 109] = UInt8(safeD >> 8)
+        } else if format == .ggmlQ6K {
           bytes[base + 208] = UInt8(safeD & 0xFF)
           bytes[base + 209] = UInt8(safeD >> 8)
         } else if format == .ggmlQ80 {

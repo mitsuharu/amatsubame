@@ -1,8 +1,8 @@
 import AmatsubameCore
 
+// 単一 GGUF v2/v3 ファイルのゼロコピー mmap リーダー（Qwen4-35B-A3B 限定サブセット）。
 import Foundation
 
-// 単一 GGUF v2/v3 ファイルのゼロコピー mmap リーダー（Qwen4-35B-A3B 限定サブセット）。
 public enum GGUFMetadataValue: Sendable, Equatable {
   case uint8(UInt8)
   case int8(Int8)
@@ -285,6 +285,8 @@ public final class GGUFFile: Sendable {
     case 0: return .none(.float32)
     case 1: return .none(.float16)
     case 8: return .ggmlQ80
+    case 10: return .ggmlQ2K
+    case 11: return .ggmlQ3K
     case 12: return .ggmlQ4K
     case 13: return .ggmlQ5K
     case 14: return .ggmlQ6K
@@ -301,6 +303,8 @@ public final class GGUFFile: Sendable {
     case .none(.float32): return 0
     case .none(.float16): return 1
     case .ggmlQ80: return 8
+    case .ggmlQ2K: return 10
+    case .ggmlQ3K: return 11
     case .ggmlQ4K: return 12
     case .ggmlQ5K: return 13
     case .ggmlQ6K: return 14

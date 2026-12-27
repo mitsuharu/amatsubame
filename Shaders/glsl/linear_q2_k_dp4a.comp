@@ -1,0 +1,309 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_integer_dot_product : enable
+
+// GGML Q2_K（256 要素 = 84B = 21 u32）× Q8_1（10 u32/32要素）ハードウェア dp4a カーネル。
+// 16 要素ごとに異なる dmin * m 項を dotPacked4x8EXT(0x01010101, xWord) で厳密算出する。
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QuantInputBuf {
+  uint xQ8[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint outFeatures;
+  uint inFeatures;
+  uint xBlockOffset;
+  uint wByteOffset;
+  uint yOffset;
+  uint outColStride;
+#ifdef EXPERT_ID
+  uint expertStride;
+  uint inputStride;
+#endif
+#ifdef FUSED_GATE_UP
+  uint upByteOffset;
+  uint upExpertStride;
+#endif
+} pc;
+
+#include "linear_expert_dp4a.glsl"
+
+shared float sReduce[4][32];
+#ifdef FUSED_GATE_UP
+shared float sReduceUp[4][32];
+#endif
+
+void reduceAndStore(uint subRow, uint laneId, bool validCol, uint row, uint outCol,
+                    float val
+#ifdef FUSED_GATE_UP
+                    , float valUp
+#endif
+) {
+  if (gl_SubgroupSize == 32u) {
+    float sum = subgroupAdd(val);
+#ifdef FUSED_GATE_UP
+    float sumUp = subgroupAdd(valUp);
+    if (validCol && laneId == 0u) {
+      yData[DP4A_Y_BASE + row * pc.outFeatures + outCol] = (sum / (1.0 + exp(-sum))) * sumUp;
+    }
+#else
+    if (validCol && laneId == 0u) {
+      yData[DP4A_Y_BASE + row * pc.outFeatures + outCol] = sum;
+    }
+#endif
+  } else {
+    sReduce[subRow][laneId] = val;
+#ifdef FUSED_GATE_UP
+    sReduceUp[subRow][laneId] = valUp;
+#endif
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+      if (laneId < stride) {
+        sReduce[subRow][laneId] += sReduce[subRow][laneId + stride];
+#ifdef FUSED_GATE_UP
+        sReduceUp[subRow][laneId] += sReduceUp[subRow][laneId + stride];
+#endif
+      }
+      barrier();
+    }
+    if (validCol && laneId == 0u) {
+      float sum = sReduce[subRow][0];
+#ifdef FUSED_GATE_UP
+      float sumUp = sReduceUp[subRow][0];
+      yData[DP4A_Y_BASE + row * pc.outFeatures + outCol] = (sum / (1.0 + exp(-sum))) * sumUp;
+#else
+      yData[DP4A_Y_BASE + row * pc.outFeatures + outCol] = sum;
+#endif
+    }
+    barrier();
+  }
+}
+
+void main() {
+#ifdef GROUPED_TILES
+  uint tileIdx = gl_WorkGroupID.z;
+  if (tileIdx >= tiles[0]) {
+    return;
+  }
+  uint tileOff = (tileIdx + 1u) << 3u;
+  uint expertId = tiles[tileOff + 0u];
+  uint rCount = tiles[tileOff + 1u];
+  uint yRow0 = tiles[tileOff + 2u];
+  uint yRow1 = tiles[tileOff + 3u];
+  uint yRow2 = tiles[tileOff + 4u];
+  uint yRow3 = tiles[tileOff + 5u];
+#else
+  uint rowBase = DP4A_INPUT_ROW * 4u;
+  if (rowBase >= pc.rows) {
+    return;
+  }
+  uint rCount = min(4u, pc.rows - rowBase);
+  uint yRow0 = rowBase + 0u;
+  uint yRow1 = rowBase + 1u;
+  uint yRow2 = rowBase + 2u;
+  uint yRow3 = rowBase + 3u;
+#endif
+  uint laneId = gl_LocalInvocationID.x;
+  uint subRow = gl_LocalInvocationID.y;
+  uint outCol = (gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride) * 4u + subRow;
+  bool validCol = outCol < pc.outFeatures;
+
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+  float acc2 = 0.0;
+  float acc3 = 0.0;
+#ifdef FUSED_GATE_UP
+  float accUp0 = 0.0;
+#ifdef GROUPED_TILES
+  float accUp1 = 0.0;
+  float accUp2 = 0.0;
+  float accUp3 = 0.0;
+#endif
+#endif
+
+  if (validCol) {
+    uint numBlocks = pc.inFeatures >> 8u;
+    uint rowWords = numBlocks * 21u;
+    uint wRowWord = (DP4A_W_BASE >> 2u) + outCol * rowWords;
+#ifdef FUSED_GATE_UP
+    uint wUpRowWord = (DP4A_WUP_BASE >> 2u) + outCol * rowWords;
+#endif
+    uint sub32 = laneId >> 2u;
+    uint laneIn4 = laneId & 3u;
+    uint halfIdx = sub32 >> 2u;
+    uint shift = (sub32 & 3u) * 2u;
+    uint scWordOff = sub32 >> 1u;
+    uint scShift = (sub32 & 1u) * 16u;
+    uint qLoOff = 4u + halfIdx * 8u + laneIn4;
+    uint qHiOff = qLoOff + 4u;
+    uint xRowWords = (pc.inFeatures >> 5u) * 10u;
+#ifdef GROUPED_TILES
+    uint xStride = pc.inputStride & 0x00FFFFFFu;
+    uint topK = (pc.inputStride >> 24u) & 0x7Fu;
+    bool perSlot = (pc.inputStride & 0x80000000u) != 0u;
+    uint xBase0 = pc.xBlockOffset + (perSlot ? yRow0 : (yRow0 / topK)) * xStride;
+    uint xBase1 = pc.xBlockOffset + (perSlot ? yRow1 : (yRow1 / topK)) * xStride;
+    uint xBase2 = pc.xBlockOffset + (perSlot ? yRow2 : (yRow2 / topK)) * xStride;
+    uint xBase3 = pc.xBlockOffset + (perSlot ? yRow3 : (yRow3 / topK)) * xStride;
+#else
+    uint xBase0 = DP4A_X_BASE + rowBase * xRowWords;
+    uint xBase1 = xBase0 + xRowWords;
+    uint xBase2 = xBase0 + xRowWords * 2u;
+    uint xBase3 = xBase0 + xRowWords * 3u;
+#endif
+    const int ones4 = int(0x01010101u);
+
+    if (rCount == 1u) {
+      for (uint b = 0u; b < numBlocks; ++b) {
+        uint xBlk = xBase0 + (b * 8u + sub32) * 10u;
+        float dx = uintBitsToFloat(xQ8[xBlk]);
+        int xLo = int(xQ8[xBlk + 2u + laneIn4]);
+        int xHi = int(xQ8[xBlk + 6u + laneIn4]);
+        float sxLo = float(dotPacked4x8EXT(ones4, xLo));
+        float sxHi = float(dotPacked4x8EXT(ones4, xHi));
+
+        uint bw = wRowWord + b * 21u;
+        vec2 dm = unpackHalf2x16(wU32[bw + 20u]);
+        uint scPair = (wU32[bw + scWordOff] >> scShift) & 0xFFFFu;
+        float dl0 = dm.x * float(scPair & 0x0Fu);
+        float ml0 = dm.y * float((scPair >> 4u) & 0x0Fu);
+        float dl1 = dm.x * float((scPair >> 8u) & 0x0Fu);
+        float ml1 = dm.y * float((scPair >> 12u) & 0x0Fu);
+        int qLo = int((wU32[bw + qLoOff] >> shift) & 0x03030303u);
+        int qHi = int((wU32[bw + qHiOff] >> shift) & 0x03030303u);
+        acc0 += dx * (
+          dl0 * float(dotPacked4x8EXT(qLo, xLo)) + dl1 * float(dotPacked4x8EXT(qHi, xHi))
+          - ml0 * sxLo - ml1 * sxHi
+        );
+
+#ifdef FUSED_GATE_UP
+        uint bwU = wUpRowWord + b * 21u;
+        vec2 dmU = unpackHalf2x16(wUpU32[bwU + 20u]);
+        uint scPairU = (wUpU32[bwU + scWordOff] >> scShift) & 0xFFFFu;
+        float dl0U = dmU.x * float(scPairU & 0x0Fu);
+        float ml0U = dmU.y * float((scPairU >> 4u) & 0x0Fu);
+        float dl1U = dmU.x * float((scPairU >> 8u) & 0x0Fu);
+        float ml1U = dmU.y * float((scPairU >> 12u) & 0x0Fu);
+        int qLoU = int((wUpU32[bwU + qLoOff] >> shift) & 0x03030303u);
+        int qHiU = int((wUpU32[bwU + qHiOff] >> shift) & 0x03030303u);
+        accUp0 += dx * (
+          dl0U * float(dotPacked4x8EXT(qLoU, xLo)) + dl1U * float(dotPacked4x8EXT(qHiU, xHi))
+          - ml0U * sxLo - ml1U * sxHi
+        );
+#endif
+      }
+    } else {
+      for (uint b = 0u; b < numBlocks; ++b) {
+        uint bw = wRowWord + b * 21u;
+        vec2 dm = unpackHalf2x16(wU32[bw + 20u]);
+        uint scPair = (wU32[bw + scWordOff] >> scShift) & 0xFFFFu;
+        float dl0 = dm.x * float(scPair & 0x0Fu);
+        float ml0 = dm.y * float((scPair >> 4u) & 0x0Fu);
+        float dl1 = dm.x * float((scPair >> 8u) & 0x0Fu);
+        float ml1 = dm.y * float((scPair >> 12u) & 0x0Fu);
+        int qLo = int((wU32[bw + qLoOff] >> shift) & 0x03030303u);
+        int qHi = int((wU32[bw + qHiOff] >> shift) & 0x03030303u);
+
+        uint blkOff = (b * 8u + sub32) * 10u;
+        uint xBlk0 = xBase0 + blkOff;
+        float dx0 = uintBitsToFloat(xQ8[xBlk0]);
+        int xLo0 = int(xQ8[xBlk0 + 2u + laneIn4]);
+        int xHi0 = int(xQ8[xBlk0 + 6u + laneIn4]);
+        float sxLo0 = float(dotPacked4x8EXT(ones4, xLo0));
+        float sxHi0 = float(dotPacked4x8EXT(ones4, xHi0));
+        acc0 += dx0 * (dl0 * float(dotPacked4x8EXT(qLo, xLo0)) + dl1 * float(dotPacked4x8EXT(qHi, xHi0)) - ml0 * sxLo0 - ml1 * sxHi0);
+
+        float dx1 = 0.0, sxLo1 = 0.0, sxHi1 = 0.0;
+        int xLo1 = 0, xHi1 = 0;
+        if (rCount > 1u) {
+          uint xBlk1 = xBase1 + blkOff;
+          dx1 = uintBitsToFloat(xQ8[xBlk1]);
+          xLo1 = int(xQ8[xBlk1 + 2u + laneIn4]);
+          xHi1 = int(xQ8[xBlk1 + 6u + laneIn4]);
+          sxLo1 = float(dotPacked4x8EXT(ones4, xLo1));
+          sxHi1 = float(dotPacked4x8EXT(ones4, xHi1));
+          acc1 += dx1 * (dl0 * float(dotPacked4x8EXT(qLo, xLo1)) + dl1 * float(dotPacked4x8EXT(qHi, xHi1)) - ml0 * sxLo1 - ml1 * sxHi1);
+        }
+        float dx2 = 0.0, sxLo2 = 0.0, sxHi2 = 0.0;
+        int xLo2 = 0, xHi2 = 0;
+        if (rCount > 2u) {
+          uint xBlk2 = xBase2 + blkOff;
+          dx2 = uintBitsToFloat(xQ8[xBlk2]);
+          xLo2 = int(xQ8[xBlk2 + 2u + laneIn4]);
+          xHi2 = int(xQ8[xBlk2 + 6u + laneIn4]);
+          sxLo2 = float(dotPacked4x8EXT(ones4, xLo2));
+          sxHi2 = float(dotPacked4x8EXT(ones4, xHi2));
+          acc2 += dx2 * (dl0 * float(dotPacked4x8EXT(qLo, xLo2)) + dl1 * float(dotPacked4x8EXT(qHi, xHi2)) - ml0 * sxLo2 - ml1 * sxHi2);
+        }
+        float dx3 = 0.0, sxLo3 = 0.0, sxHi3 = 0.0;
+        int xLo3 = 0, xHi3 = 0;
+        if (rCount > 3u) {
+          uint xBlk3 = xBase3 + blkOff;
+          dx3 = uintBitsToFloat(xQ8[xBlk3]);
+          xLo3 = int(xQ8[xBlk3 + 2u + laneIn4]);
+          xHi3 = int(xQ8[xBlk3 + 6u + laneIn4]);
+          sxLo3 = float(dotPacked4x8EXT(ones4, xLo3));
+          sxHi3 = float(dotPacked4x8EXT(ones4, xHi3));
+          acc3 += dx3 * (dl0 * float(dotPacked4x8EXT(qLo, xLo3)) + dl1 * float(dotPacked4x8EXT(qHi, xHi3)) - ml0 * sxLo3 - ml1 * sxHi3);
+        }
+
+#if defined(FUSED_GATE_UP) && defined(GROUPED_TILES)
+        uint bwU = wUpRowWord + b * 21u;
+        vec2 dmU = unpackHalf2x16(wUpU32[bwU + 20u]);
+        uint scPairU = (wUpU32[bwU + scWordOff] >> scShift) & 0xFFFFu;
+        float dl0U = dmU.x * float(scPairU & 0x0Fu);
+        float ml0U = dmU.y * float((scPairU >> 4u) & 0x0Fu);
+        float dl1U = dmU.x * float((scPairU >> 8u) & 0x0Fu);
+        float ml1U = dmU.y * float((scPairU >> 12u) & 0x0Fu);
+        int qLoU = int((wUpU32[bwU + qLoOff] >> shift) & 0x03030303u);
+        int qHiU = int((wUpU32[bwU + qHiOff] >> shift) & 0x03030303u);
+
+        accUp0 += dx0 * (dl0U * float(dotPacked4x8EXT(qLoU, xLo0)) + dl1U * float(dotPacked4x8EXT(qHiU, xHi0)) - ml0U * sxLo0 - ml1U * sxHi0);
+        if (rCount > 1u) {
+          accUp1 += dx1 * (dl0U * float(dotPacked4x8EXT(qLoU, xLo1)) + dl1U * float(dotPacked4x8EXT(qHiU, xHi1)) - ml0U * sxLo1 - ml1U * sxHi1);
+        }
+        if (rCount > 2u) {
+          accUp2 += dx2 * (dl0U * float(dotPacked4x8EXT(qLoU, xLo2)) + dl1U * float(dotPacked4x8EXT(qHiU, xHi2)) - ml0U * sxLo2 - ml1U * sxHi2);
+        }
+        if (rCount > 3u) {
+          accUp3 += dx3 * (dl0U * float(dotPacked4x8EXT(qLoU, xLo3)) + dl1U * float(dotPacked4x8EXT(qHiU, xHi3)) - ml0U * sxLo3 - ml1U * sxHi3);
+        }
+#endif
+      }
+    }
+  }
+
+#ifdef FUSED_GATE_UP
+  reduceAndStore(subRow, laneId, validCol, yRow0, outCol, acc0, accUp0);
+#ifdef GROUPED_TILES
+  if (rCount > 1u) {
+    reduceAndStore(subRow, laneId, validCol, yRow1, outCol, acc1, accUp1);
+  }
+  if (rCount > 2u) {
+    reduceAndStore(subRow, laneId, validCol, yRow2, outCol, acc2, accUp2);
+  }
+  if (rCount > 3u) {
+    reduceAndStore(subRow, laneId, validCol, yRow3, outCol, acc3, accUp3);
+  }
+#endif
+#else
+  reduceAndStore(subRow, laneId, validCol, yRow0, outCol, acc0);
+  if (rCount > 1u) {
+    reduceAndStore(subRow, laneId, validCol, yRow1, outCol, acc1);
+  }
+  if (rCount > 2u) {
+    reduceAndStore(subRow, laneId, validCol, yRow2, outCol, acc2);
+  }
+  if (rCount > 3u) {
+    reduceAndStore(subRow, laneId, validCol, yRow3, outCol, acc3);
+  }
+#endif
+}

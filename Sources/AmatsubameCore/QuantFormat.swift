@@ -1,7 +1,9 @@
 public enum QuantFormat: Sendable, Hashable, Codable {
   case none(DType)
-  // unsloth/Qwen4-35B-A3B-GGUF（UD-Q4_K_XL / UD-Q4_K_M）の実ヘッダで確認された GGML 量子化型
+  // unsloth/Qwen4-35B-A3B-GGUF 等の実ヘッダで確認された GGML 量子化型
   case ggmlQ80
+  case ggmlQ2K
+  case ggmlQ3K
   case ggmlQ4K
   case ggmlQ5K
   case ggmlQ6K
@@ -15,6 +17,8 @@ public enum QuantFormat: Sendable, Hashable, Codable {
     switch self {
     case .none(let dtype): return dtype.safetensorsCode
     case .ggmlQ80: return "Q8_0"
+    case .ggmlQ2K: return "Q2_K"
+    case .ggmlQ3K: return "Q3_K"
     case .ggmlQ4K: return "Q4_K"
     case .ggmlQ5K: return "Q5_K"
     case .ggmlQ6K: return "Q6_K"
@@ -31,7 +35,7 @@ public enum QuantFormat: Sendable, Hashable, Codable {
       return 1
     case .ggmlQ80, .ggmlIQ4NL:
       return 32
-    case .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlIQ4XS:
+    case .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlIQ4XS:
       return 256
     case .fp8Block128:
       return 128
@@ -47,6 +51,12 @@ public enum QuantFormat: Sendable, Hashable, Codable {
     case .ggmlQ80:
       // fp16 scale (2B) + 32 x int8 (32B)
       return 34
+    case .ggmlQ2K:
+      // scales (16B) + qs (64B) + d (2B) + dmin (2B)
+      return 84
+    case .ggmlQ3K:
+      // hmask (32B) + qs (64B) + scales (12B) + d (2B)
+      return 110
     case .ggmlQ4K:
       // d (2B) + dmin (2B) + scales (12B) + 256 x 4bit (128B)
       return 144

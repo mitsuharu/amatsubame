@@ -1,0 +1,352 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_integer_dot_product : enable
+
+// GGML Q3_K（256 要素 = 110B）× Q8_1（10 u32/32要素）ハードウェア dp4a カーネル。
+// 3-bit 値（-4..+3）をボローなしビット演算で 4 要素同時 int8x4 パックへ変換する。
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QuantInputBuf {
+  uint xQ8[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint outFeatures;
+  uint inFeatures;
+  uint xBlockOffset;
+  uint wByteOffset;
+  uint yOffset;
+  uint outColStride;
+#ifdef EXPERT_ID
+  uint expertStride;
+  uint inputStride;
+#endif
+#ifdef FUSED_GATE_UP
+  uint upByteOffset;
+  uint upExpertStride;
+#endif
+} pc;
+
+#include "linear_expert_dp4a.glsl"
+
+shared float sReduce[4][32];
+#ifdef FUSED_GATE_UP
+shared float sReduceUp[4][32];
+#endif
+
+#include "common/kquant_unpack.glsl"
+
+float decodeQ3Scale(uint base, uint isIdx) {
+  uint scRaw;
+  if (isIdx < 8u) {
+    uint lo4 = readU8(base + 96u + isIdx) & 0x0Fu;
+    uint hi2 = (readU8(base + 104u + (isIdx & 3u)) >> ((isIdx >> 2u) * 2u)) & 3u;
+    scRaw = lo4 | (hi2 << 4u);
+  } else {
+    uint lo4 = readU8(base + 96u + (isIdx - 8u)) >> 4u;
+    uint hi2 = (readU8(base + 104u + (isIdx & 3u)) >> (((isIdx - 8u) >> 2u) * 2u + 4u)) & 3u;
+    scRaw = lo4 | (hi2 << 4u);
+  }
+  return float(int(scRaw) - 32);
+}
+
+#ifdef FUSED_GATE_UP
+uint readUpU8(uint byteIdx) {
+  uint word = wUpU32[byteIdx >> 2u];
+  return (word >> ((byteIdx & 3u) * 8u)) & 0xFFu;
+}
+
+uint readUpU32LE(uint byteIdx) {
+  uint wordIdx = byteIdx >> 2u;
+  uint shift = (byteIdx & 3u) * 8u;
+  uint lo = wUpU32[wordIdx];
+  if (shift == 0u) {
+    return lo;
+  }
+  return (lo >> shift) | (wUpU32[wordIdx + 1u] << (32u - shift));
+}
+
+uint readUpU16LE(uint byteIdx) {
+  uint wordIdx = byteIdx >> 2u;
+  uint rem = byteIdx & 3u;
+  uint lo = wUpU32[wordIdx];
+  if (rem <= 2u) {
+    return (lo >> (rem * 8u)) & 0xFFFFu;
+  }
+  return (lo >> 24u) | ((wUpU32[wordIdx + 1u] & 0xFFu) << 8u);
+}
+
+float decodeQ3ScaleUp(uint base, uint isIdx) {
+  uint scRaw;
+  if (isIdx < 8u) {
+    uint lo4 = readUpU8(base + 96u + isIdx) & 0x0Fu;
+    uint hi2 = (readUpU8(base + 104u + (isIdx & 3u)) >> ((isIdx >> 2u) * 2u)) & 3u;
+    scRaw = lo4 | (hi2 << 4u);
+  } else {
+    uint lo4 = readUpU8(base + 96u + (isIdx - 8u)) >> 4u;
+    uint hi2 = (readUpU8(base + 104u + (isIdx & 3u)) >> (((isIdx - 8u) >> 2u) * 2u + 4u)) & 3u;
+    scRaw = lo4 | (hi2 << 4u);
+  }
+  return float(int(scRaw) - 32);
+}
+#endif
+
+// 2-bit 下位値と 1-bit hmask からボローなしで 4 要素同時 int8x4（-4..+3）へ変換する。
+int unpackQ3x4(uint qWord, uint hmWord, uint shift, uint mBit) {
+  uint q2 = (qWord >> shift) & 0x03030303u;
+  uint neg = (~(hmWord >> mBit)) & 0x01010101u;
+  return int(q2 | (((neg << 6u) - neg) << 2u));
+}
+
+void reduceAndStore(uint subRow, uint laneId, bool validCol, uint row, uint outCol,
+                    float val
+#ifdef FUSED_GATE_UP
+                    , float valUp
+#endif
+) {
+  if (gl_SubgroupSize == 32u) {
+    float sum = subgroupAdd(val);
+#ifdef FUSED_GATE_UP
+    float sumUp = subgroupAdd(valUp);
+    if (validCol && laneId == 0u) {
+      yData[DP4A_Y_BASE + row * pc.outFeatures + outCol] = (sum / (1.0 + exp(-sum))) * sumUp;
+    }
+#else
+    if (validCol && laneId == 0u) {
+      yData[DP4A_Y_BASE + row * pc.outFeatures + outCol] = sum;
+    }
+#endif
+  } else {
+    sReduce[subRow][laneId] = val;
+#ifdef FUSED_GATE_UP
+    sReduceUp[subRow][laneId] = valUp;
+#endif
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+      if (laneId < stride) {
+        sReduce[subRow][laneId] += sReduce[subRow][laneId + stride];
+#ifdef FUSED_GATE_UP
+        sReduceUp[subRow][laneId] += sReduceUp[subRow][laneId + stride];
+#endif
+      }
+      barrier();
+    }
+    if (validCol && laneId == 0u) {
+      float sum = sReduce[subRow][0];
+#ifdef FUSED_GATE_UP
+      float sumUp = sReduceUp[subRow][0];
+      yData[DP4A_Y_BASE + row * pc.outFeatures + outCol] = (sum / (1.0 + exp(-sum))) * sumUp;
+#else
+      yData[DP4A_Y_BASE + row * pc.outFeatures + outCol] = sum;
+#endif
+    }
+    barrier();
+  }
+}
+
+void main() {
+#ifdef GROUPED_TILES
+  uint tileIdx = gl_WorkGroupID.z;
+  if (tileIdx >= tiles[0]) {
+    return;
+  }
+  uint tileOff = (tileIdx + 1u) << 3u;
+  uint expertId = tiles[tileOff + 0u];
+  uint rCount = tiles[tileOff + 1u];
+  uint yRow0 = tiles[tileOff + 2u];
+  uint yRow1 = tiles[tileOff + 3u];
+  uint yRow2 = tiles[tileOff + 4u];
+  uint yRow3 = tiles[tileOff + 5u];
+#else
+  uint rowBase = DP4A_INPUT_ROW * 4u;
+  if (rowBase >= pc.rows) {
+    return;
+  }
+  uint rCount = min(4u, pc.rows - rowBase);
+  uint yRow0 = rowBase + 0u;
+  uint yRow1 = rowBase + 1u;
+  uint yRow2 = rowBase + 2u;
+  uint yRow3 = rowBase + 3u;
+#endif
+  uint laneId = gl_LocalInvocationID.x;
+  uint subRow = gl_LocalInvocationID.y;
+  uint outCol = (gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride) * 4u + subRow;
+  bool validCol = outCol < pc.outFeatures;
+
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+  float acc2 = 0.0;
+  float acc3 = 0.0;
+#ifdef FUSED_GATE_UP
+  float accUp0 = 0.0;
+#ifdef GROUPED_TILES
+  float accUp1 = 0.0;
+  float accUp2 = 0.0;
+  float accUp3 = 0.0;
+#endif
+#endif
+
+  if (validCol) {
+    uint numBlocks = pc.inFeatures >> 8u;
+    uint rowWeightBytes = numBlocks * 110u;
+    uint wRowBase = DP4A_W_BASE + outCol * rowWeightBytes;
+#ifdef FUSED_GATE_UP
+    uint wUpRowBase = DP4A_WUP_BASE + outCol * rowWeightBytes;
+#endif
+    uint sub32 = laneId >> 2u;
+    uint laneIn4 = laneId & 3u;
+    uint halfIdx = sub32 >> 2u;
+    uint shift = (sub32 & 3u) * 2u;
+    uint mBit = sub32;
+    uint xRowWords = (pc.inFeatures >> 5u) * 10u;
+#ifdef GROUPED_TILES
+    uint xStride = pc.inputStride & 0x00FFFFFFu;
+    uint topK = (pc.inputStride >> 24u) & 0x7Fu;
+    bool perSlot = (pc.inputStride & 0x80000000u) != 0u;
+    uint xBase0 = pc.xBlockOffset + (perSlot ? yRow0 : (yRow0 / topK)) * xStride;
+    uint xBase1 = pc.xBlockOffset + (perSlot ? yRow1 : (yRow1 / topK)) * xStride;
+    uint xBase2 = pc.xBlockOffset + (perSlot ? yRow2 : (yRow2 / topK)) * xStride;
+    uint xBase3 = pc.xBlockOffset + (perSlot ? yRow3 : (yRow3 / topK)) * xStride;
+#else
+    uint xBase0 = DP4A_X_BASE + rowBase * xRowWords;
+    uint xBase1 = xBase0 + xRowWords;
+    uint xBase2 = xBase0 + xRowWords * 2u;
+    uint xBase3 = xBase0 + xRowWords * 3u;
+#endif
+
+    if (rCount == 1u) {
+      for (uint b = 0u; b < numBlocks; ++b) {
+        uint xBlk = xBase0 + (b * 8u + sub32) * 10u;
+        float dx = uintBitsToFloat(xQ8[xBlk]);
+        int xLo = int(xQ8[xBlk + 2u + laneIn4]);
+        int xHi = int(xQ8[xBlk + 6u + laneIn4]);
+
+        uint base = wRowBase + b * 110u;
+        float d = unpackHalf2x16(readU16LE(base + 108u)).x;
+        float dl0 = d * decodeQ3Scale(base, sub32 * 2u);
+        float dl1 = d * decodeQ3Scale(base, sub32 * 2u + 1u);
+        int qLo = unpackQ3x4(
+          readU32LE(base + 32u + halfIdx * 32u + laneIn4 * 4u),
+          readU32LE(base + laneIn4 * 4u), shift, mBit);
+        int qHi = unpackQ3x4(
+          readU32LE(base + 32u + halfIdx * 32u + 16u + laneIn4 * 4u),
+          readU32LE(base + 16u + laneIn4 * 4u), shift, mBit);
+        acc0 += dx * (dl0 * float(dotPacked4x8EXT(qLo, xLo)) + dl1 * float(dotPacked4x8EXT(qHi, xHi)));
+
+#ifdef FUSED_GATE_UP
+        uint baseU = wUpRowBase + b * 110u;
+        float dU = unpackHalf2x16(readUpU16LE(baseU + 108u)).x;
+        float dl0U = dU * decodeQ3ScaleUp(baseU, sub32 * 2u);
+        float dl1U = dU * decodeQ3ScaleUp(baseU, sub32 * 2u + 1u);
+        int qLoU = unpackQ3x4(
+          readUpU32LE(baseU + 32u + halfIdx * 32u + laneIn4 * 4u),
+          readUpU32LE(baseU + laneIn4 * 4u), shift, mBit);
+        int qHiU = unpackQ3x4(
+          readUpU32LE(baseU + 32u + halfIdx * 32u + 16u + laneIn4 * 4u),
+          readUpU32LE(baseU + 16u + laneIn4 * 4u), shift, mBit);
+        accUp0 += dx * (dl0U * float(dotPacked4x8EXT(qLoU, xLo)) + dl1U * float(dotPacked4x8EXT(qHiU, xHi)));
+#endif
+      }
+    } else {
+      for (uint b = 0u; b < numBlocks; ++b) {
+        uint base = wRowBase + b * 110u;
+        float d = unpackHalf2x16(readU16LE(base + 108u)).x;
+        float dl0 = d * decodeQ3Scale(base, sub32 * 2u);
+        float dl1 = d * decodeQ3Scale(base, sub32 * 2u + 1u);
+        int qLo = unpackQ3x4(
+          readU32LE(base + 32u + halfIdx * 32u + laneIn4 * 4u),
+          readU32LE(base + laneIn4 * 4u), shift, mBit);
+        int qHi = unpackQ3x4(
+          readU32LE(base + 32u + halfIdx * 32u + 16u + laneIn4 * 4u),
+          readU32LE(base + 16u + laneIn4 * 4u), shift, mBit);
+
+        uint blkOff = (b * 8u + sub32) * 10u;
+        uint xBlk0 = xBase0 + blkOff;
+        float dx0 = uintBitsToFloat(xQ8[xBlk0]);
+        int xLo0 = int(xQ8[xBlk0 + 2u + laneIn4]);
+        int xHi0 = int(xQ8[xBlk0 + 6u + laneIn4]);
+        acc0 += dx0 * (dl0 * float(dotPacked4x8EXT(qLo, xLo0)) + dl1 * float(dotPacked4x8EXT(qHi, xHi0)));
+
+        float dx1 = 0.0, dx2 = 0.0, dx3 = 0.0;
+        int xLo1 = 0, xHi1 = 0, xLo2 = 0, xHi2 = 0, xLo3 = 0, xHi3 = 0;
+        if (rCount > 1u) {
+          uint xBlk1 = xBase1 + blkOff;
+          dx1 = uintBitsToFloat(xQ8[xBlk1]);
+          xLo1 = int(xQ8[xBlk1 + 2u + laneIn4]);
+          xHi1 = int(xQ8[xBlk1 + 6u + laneIn4]);
+          acc1 += dx1 * (dl0 * float(dotPacked4x8EXT(qLo, xLo1)) + dl1 * float(dotPacked4x8EXT(qHi, xHi1)));
+        }
+        if (rCount > 2u) {
+          uint xBlk2 = xBase2 + blkOff;
+          dx2 = uintBitsToFloat(xQ8[xBlk2]);
+          xLo2 = int(xQ8[xBlk2 + 2u + laneIn4]);
+          xHi2 = int(xQ8[xBlk2 + 6u + laneIn4]);
+          acc2 += dx2 * (dl0 * float(dotPacked4x8EXT(qLo, xLo2)) + dl1 * float(dotPacked4x8EXT(qHi, xHi2)));
+        }
+        if (rCount > 3u) {
+          uint xBlk3 = xBase3 + blkOff;
+          dx3 = uintBitsToFloat(xQ8[xBlk3]);
+          xLo3 = int(xQ8[xBlk3 + 2u + laneIn4]);
+          xHi3 = int(xQ8[xBlk3 + 6u + laneIn4]);
+          acc3 += dx3 * (dl0 * float(dotPacked4x8EXT(qLo, xLo3)) + dl1 * float(dotPacked4x8EXT(qHi, xHi3)));
+        }
+
+#if defined(FUSED_GATE_UP) && defined(GROUPED_TILES)
+        uint baseU = wUpRowBase + b * 110u;
+        float dU = unpackHalf2x16(readUpU16LE(baseU + 108u)).x;
+        float dl0U = dU * decodeQ3ScaleUp(baseU, sub32 * 2u);
+        float dl1U = dU * decodeQ3ScaleUp(baseU, sub32 * 2u + 1u);
+        int qLoU = unpackQ3x4(
+          readUpU32LE(baseU + 32u + halfIdx * 32u + laneIn4 * 4u),
+          readUpU32LE(baseU + laneIn4 * 4u), shift, mBit);
+        int qHiU = unpackQ3x4(
+          readUpU32LE(baseU + 32u + halfIdx * 32u + 16u + laneIn4 * 4u),
+          readUpU32LE(baseU + 16u + laneIn4 * 4u), shift, mBit);
+        accUp0 += dx0 * (dl0U * float(dotPacked4x8EXT(qLoU, xLo0)) + dl1U * float(dotPacked4x8EXT(qHiU, xHi0)));
+        if (rCount > 1u) {
+          accUp1 += dx1 * (dl0U * float(dotPacked4x8EXT(qLoU, xLo1)) + dl1U * float(dotPacked4x8EXT(qHiU, xHi1)));
+        }
+        if (rCount > 2u) {
+          accUp2 += dx2 * (dl0U * float(dotPacked4x8EXT(qLoU, xLo2)) + dl1U * float(dotPacked4x8EXT(qHiU, xHi2)));
+        }
+        if (rCount > 3u) {
+          accUp3 += dx3 * (dl0U * float(dotPacked4x8EXT(qLoU, xLo3)) + dl1U * float(dotPacked4x8EXT(qHiU, xHi3)));
+        }
+#endif
+      }
+    }
+  }
+
+#ifdef FUSED_GATE_UP
+  reduceAndStore(subRow, laneId, validCol, yRow0, outCol, acc0, accUp0);
+#ifdef GROUPED_TILES
+  if (rCount > 1u) {
+    reduceAndStore(subRow, laneId, validCol, yRow1, outCol, acc1, accUp1);
+  }
+  if (rCount > 2u) {
+    reduceAndStore(subRow, laneId, validCol, yRow2, outCol, acc2, accUp2);
+  }
+  if (rCount > 3u) {
+    reduceAndStore(subRow, laneId, validCol, yRow3, outCol, acc3, accUp3);
+  }
+#endif
+#else
+  reduceAndStore(subRow, laneId, validCol, yRow0, outCol, acc0);
+  if (rCount > 1u) {
+    reduceAndStore(subRow, laneId, validCol, yRow1, outCol, acc1);
+  }
+  if (rCount > 2u) {
+    reduceAndStore(subRow, laneId, validCol, yRow2, outCol, acc2);
+  }
+  if (rCount > 3u) {
+    reduceAndStore(subRow, laneId, validCol, yRow3, outCol, acc3);
+  }
+#endif
+}
