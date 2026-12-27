@@ -210,46 +210,51 @@ struct Phase20FP4FusedMoETests {
           let usedQ81 = try gpu.linearIndirectGateUpDownQ81Decode(
             input: gX, gate: gGateMat, up: gUpMat, down: gDownMat,
             topkPacked: topkBuf, topK: topK, output: gOut)
-          #expect(
-            usedQ81,
-            "Expected linearIndirectGateUpDownQ81Decode to take fast path for \(format.displayName)"
-          )
-          let gotSlots = try gpu.downloadFloat32(gOut)
+          if gpu.supportsOffloadedMoEDecodeBatch {
+            #expect(
+              usedQ81,
+              "Expected linearIndirectGateUpDownQ81Decode to take fast path for \(format.displayName)"
+            )
+            let gotSlots = try gpu.downloadFloat32(gOut)
 
-          let cX = try cpu.uploadFloat32(xData, shape: TensorShape([1, hiddenDim]))
-          defer { cpu.release(cX.buffer) }
-          let maxL = logits.max() ?? 0
-          let exps = logits.map { expf($0 - maxL) }
-          let sumE = exps.reduce(0, +)
-          let ranked = exps.map { $0 / sumE }.enumerated().sorted { $0.element > $1.element }
-            .prefix(topK)
-          var refSlots = [Float](repeating: 0, count: topK * hiddenDim)
-          for (kIdx, item) in ranked.enumerated() {
-            let e = item.offset
-            let cG = try cpu.allocateTensor(shape: TensorShape([1, interDim]))
-            let cU = try cpu.allocateTensor(shape: TensorShape([1, interDim]))
-            let cD = try cpu.allocateTensor(shape: TensorShape([1, hiddenDim]))
-            defer {
-              cpu.release(cG.buffer)
-              cpu.release(cU.buffer)
-              cpu.release(cD.buffer)
+            let cX = try cpu.uploadFloat32(xData, shape: TensorShape([1, hiddenDim]))
+            defer { cpu.release(cX.buffer) }
+            let maxL = logits.max() ?? 0
+            let exps = logits.map { expf($0 - maxL) }
+            let sumE = exps.reduce(0, +)
+            let ranked = exps.map { $0 / sumE }.enumerated().sorted { $0.element > $1.element }
+              .prefix(topK)
+            var refSlots = [Float](repeating: 0, count: topK * hiddenDim)
+            for (kIdx, item) in ranked.enumerated() {
+              let e = item.offset
+              let cG = try cpu.allocateTensor(shape: TensorShape([1, interDim]))
+              let cU = try cpu.allocateTensor(shape: TensorShape([1, interDim]))
+              let cD = try cpu.allocateTensor(shape: TensorShape([1, hiddenDim]))
+              defer {
+                cpu.release(cG.buffer)
+                cpu.release(cU.buffer)
+                cpu.release(cD.buffer)
+              }
+              try cpu.linear(input: cX, weight: cGateViews[e], output: cG)
+              try cpu.linear(input: cX, weight: cUpViews[e], output: cU)
+              let gF = try cpu.downloadFloat32(cG)
+              let uF = try cpu.downloadFloat32(cU)
+              let actF = zip(gF, uF).map { ($0 / (1.0 + expf(-$0))) * $1 }
+              let cAct = try cpu.uploadFloat32(actF, shape: TensorShape([1, interDim]))
+              defer { cpu.release(cAct.buffer) }
+              try cpu.linear(input: cAct, weight: cDownViews[e], output: cD)
+              let dF = try cpu.downloadFloat32(cD)
+              for d in 0..<hiddenDim { refSlots[kIdx * hiddenDim + d] = dF[d] }
             }
-            try cpu.linear(input: cX, weight: cGateViews[e], output: cG)
-            try cpu.linear(input: cX, weight: cUpViews[e], output: cU)
-            let gF = try cpu.downloadFloat32(cG)
-            let uF = try cpu.downloadFloat32(cU)
-            let actF = zip(gF, uF).map { ($0 / (1.0 + expf(-$0))) * $1 }
-            let cAct = try cpu.uploadFloat32(actF, shape: TensorShape([1, interDim]))
-            defer { cpu.release(cAct.buffer) }
-            try cpu.linear(input: cAct, weight: cDownViews[e], output: cD)
-            let dF = try cpu.downloadFloat32(cD)
-            for d in 0..<hiddenDim { refSlots[kIdx * hiddenDim + d] = dF[d] }
+            let relErr = maxRelErrFP4MoE(gotSlots, refSlots)
+            #expect(
+              relErr < 2e-2,
+              "FP4 linearIndirectGateUpDownQ81Decode format=\(format.displayName) relErr=\(relErr)"
+            )
+          } else {
+            // 非 Wave32 環境（Lavapipe 等）では安全にフォールバックすることを確認する。
+            #expect(!usedQ81)
           }
-          let relErr = maxRelErrFP4MoE(gotSlots, refSlots)
-          #expect(
-            relErr < 2e-2,
-            "FP4 linearIndirectGateUpDownQ81Decode format=\(format.displayName) relErr=\(relErr)"
-          )
         }
 
         // 2. Decode フル 4-Wave 融合: forwardIndirectMoEDecode (Shared + Routed + DownReduce)
@@ -298,105 +303,111 @@ struct Phase20FP4FusedMoETests {
             gpu.release(gSExpGate.buffer)
           }
 
-          let fusedOut = try #require(
-            try gpu.forwardIndirectMoEDecode(
-              hiddenStates: gX,
-              routerGate: gRouter,
-              sharedGateProj: gSGate,
-              sharedUpProj: gSUp,
-              sharedDownProj: gSDown,
-              sharedExpertGate: gSExpGate,
-              routedGate: gGateMat,
-              routedUp: gUpMat,
-              routedDown: gDownMat,
-              topK: topK,
-              normalizeWeights: true
-            ),
-            "Expected forwardIndirectMoEDecode fast path for \(format.displayName)"
+          let maybeFusedOut = try gpu.forwardIndirectMoEDecode(
+            hiddenStates: gX,
+            routerGate: gRouter,
+            sharedGateProj: gSGate,
+            sharedUpProj: gSUp,
+            sharedDownProj: gSDown,
+            sharedExpertGate: gSExpGate,
+            routedGate: gGateMat,
+            routedUp: gUpMat,
+            routedDown: gDownMat,
+            topK: topK,
+            normalizeWeights: true
           )
-          defer { gpu.release(fusedOut.buffer) }
-          let got = try gpu.downloadFloat32(fusedOut)
+          if gpu.supportsOffloadedMoEDecodeBatch {
+            let fusedOut = try #require(
+              maybeFusedOut,
+              "Expected forwardIndirectMoEDecode fast path for \(format.displayName)"
+            )
+            defer { gpu.release(fusedOut.buffer) }
+            let got = try gpu.downloadFloat32(fusedOut)
 
-          // CPU 参照計算
-          let cX = try cpu.uploadFloat32(xData, shape: TensorShape([1, hiddenDim]))
-          let cRouter = try uploadF32Weight(
-            routerW, outDim: numExperts, inDim: hiddenDim, backend: cpu)
-          let cSGate = try uploadF32Weight(
-            sGateW, outDim: sharedInter, inDim: hiddenDim, backend: cpu)
-          let cSUp = try uploadF32Weight(
-            sUpW, outDim: sharedInter, inDim: hiddenDim, backend: cpu)
-          let cSDown = try uploadF32Weight(
-            sDownW, outDim: hiddenDim, inDim: sharedInter, backend: cpu)
-          let cSExpGate = try uploadF32Weight(
-            sExpGateW, outDim: 1, inDim: hiddenDim, backend: cpu)
-          let cLogits = try cpu.allocateTensor(shape: TensorShape([1, numExperts]))
-          let cSG = try cpu.allocateTensor(shape: TensorShape([1, sharedInter]))
-          let cSU = try cpu.allocateTensor(shape: TensorShape([1, sharedInter]))
-          let cSD = try cpu.allocateTensor(shape: TensorShape([1, hiddenDim]))
-          let cSGRaw = try cpu.allocateTensor(shape: TensorShape([1, 1]))
-          defer {
-            cpu.release(cX.buffer)
-            cpu.release(cRouter.buffer)
-            cpu.release(cSGate.buffer)
-            cpu.release(cSUp.buffer)
-            cpu.release(cSDown.buffer)
-            cpu.release(cSExpGate.buffer)
-            cpu.release(cLogits.buffer)
-            cpu.release(cSG.buffer)
-            cpu.release(cSU.buffer)
-            cpu.release(cSD.buffer)
-            cpu.release(cSGRaw.buffer)
-          }
-          try cpu.linear(input: cX, weight: cRouter, output: cLogits)
-          try cpu.linear(input: cX, weight: cSGate, output: cSG)
-          try cpu.linear(input: cX, weight: cSUp, output: cSU)
-          let sgF = try cpu.downloadFloat32(cSG)
-          let suF = try cpu.downloadFloat32(cSU)
-          let sActF = zip(sgF, suF).map { ($0 / (1.0 + expf(-$0))) * $1 }
-          let cSAct = try cpu.uploadFloat32(sActF, shape: TensorShape([1, sharedInter]))
-          defer { cpu.release(cSAct.buffer) }
-          try cpu.linear(input: cSAct, weight: cSDown, output: cSD)
-          try cpu.linear(input: cX, weight: cSExpGate, output: cSGRaw)
-
-          let sOutF = try cpu.downloadFloat32(cSD)
-          let sGateScalar = 1.0 / (1.0 + expf(-(try cpu.downloadFloat32(cSGRaw))[0]))
-          var ref = sOutF.map { $0 * sGateScalar }
-
-          let logitsF = try cpu.downloadFloat32(cLogits)
-          let maxL = logitsF.max() ?? 0
-          let exps = logitsF.map { expf($0 - maxL) }
-          let sumE = exps.reduce(0, +)
-          let ranked = exps.map { $0 / sumE }.enumerated().sorted { $0.element > $1.element }
-            .prefix(topK)
-          let wSum = ranked.reduce(Float(0)) { $0 + $1.element }
-          for item in ranked {
-            let e = item.offset
-            let w = item.element / wSum
-            let cG = try cpu.allocateTensor(shape: TensorShape([1, interDim]))
-            let cU = try cpu.allocateTensor(shape: TensorShape([1, interDim]))
-            let cD = try cpu.allocateTensor(shape: TensorShape([1, hiddenDim]))
+            // CPU 参照計算
+            let cX = try cpu.uploadFloat32(xData, shape: TensorShape([1, hiddenDim]))
+            let cRouter = try uploadF32Weight(
+              routerW, outDim: numExperts, inDim: hiddenDim, backend: cpu)
+            let cSGate = try uploadF32Weight(
+              sGateW, outDim: sharedInter, inDim: hiddenDim, backend: cpu)
+            let cSUp = try uploadF32Weight(
+              sUpW, outDim: sharedInter, inDim: hiddenDim, backend: cpu)
+            let cSDown = try uploadF32Weight(
+              sDownW, outDim: hiddenDim, inDim: sharedInter, backend: cpu)
+            let cSExpGate = try uploadF32Weight(
+              sExpGateW, outDim: 1, inDim: hiddenDim, backend: cpu)
+            let cLogits = try cpu.allocateTensor(shape: TensorShape([1, numExperts]))
+            let cSG = try cpu.allocateTensor(shape: TensorShape([1, sharedInter]))
+            let cSU = try cpu.allocateTensor(shape: TensorShape([1, sharedInter]))
+            let cSD = try cpu.allocateTensor(shape: TensorShape([1, hiddenDim]))
+            let cSGRaw = try cpu.allocateTensor(shape: TensorShape([1, 1]))
             defer {
-              cpu.release(cG.buffer)
-              cpu.release(cU.buffer)
-              cpu.release(cD.buffer)
+              cpu.release(cX.buffer)
+              cpu.release(cRouter.buffer)
+              cpu.release(cSGate.buffer)
+              cpu.release(cSUp.buffer)
+              cpu.release(cSDown.buffer)
+              cpu.release(cSExpGate.buffer)
+              cpu.release(cLogits.buffer)
+              cpu.release(cSG.buffer)
+              cpu.release(cSU.buffer)
+              cpu.release(cSD.buffer)
+              cpu.release(cSGRaw.buffer)
             }
-            try cpu.linear(input: cX, weight: cGateViews[e], output: cG)
-            try cpu.linear(input: cX, weight: cUpViews[e], output: cU)
-            let gF = try cpu.downloadFloat32(cG)
-            let uF = try cpu.downloadFloat32(cU)
-            let actF = zip(gF, uF).map { ($0 / (1.0 + expf(-$0))) * $1 }
-            let cAct = try cpu.uploadFloat32(actF, shape: TensorShape([1, interDim]))
-            defer { cpu.release(cAct.buffer) }
-            try cpu.linear(input: cAct, weight: cDownViews[e], output: cD)
-            let dF = try cpu.downloadFloat32(cD)
-            for d in 0..<hiddenDim { ref[d] += w * dF[d] }
-          }
+            try cpu.linear(input: cX, weight: cRouter, output: cLogits)
+            try cpu.linear(input: cX, weight: cSGate, output: cSG)
+            try cpu.linear(input: cX, weight: cSUp, output: cSU)
+            let sgF = try cpu.downloadFloat32(cSG)
+            let suF = try cpu.downloadFloat32(cSU)
+            let sActF = zip(sgF, suF).map { ($0 / (1.0 + expf(-$0))) * $1 }
+            let cSAct = try cpu.uploadFloat32(sActF, shape: TensorShape([1, sharedInter]))
+            defer { cpu.release(cSAct.buffer) }
+            try cpu.linear(input: cSAct, weight: cSDown, output: cSD)
+            try cpu.linear(input: cX, weight: cSExpGate, output: cSGRaw)
 
-          let relErr = maxRelErrFP4MoE(got, ref)
-          #expect(
-            relErr < 2e-2,
-            "FP4 forwardIndirectMoEDecode format=\(format.displayName) relErr=\(relErr)"
-          )
+            let sOutF = try cpu.downloadFloat32(cSD)
+            let sGateScalar = 1.0 / (1.0 + expf(-(try cpu.downloadFloat32(cSGRaw))[0]))
+            var ref = sOutF.map { $0 * sGateScalar }
+
+            let logitsF = try cpu.downloadFloat32(cLogits)
+            let maxL = logitsF.max() ?? 0
+            let exps = logitsF.map { expf($0 - maxL) }
+            let sumE = exps.reduce(0, +)
+            let ranked = exps.map { $0 / sumE }.enumerated().sorted { $0.element > $1.element }
+              .prefix(topK)
+            let wSum = ranked.reduce(Float(0)) { $0 + $1.element }
+            for item in ranked {
+              let e = item.offset
+              let w = item.element / wSum
+              let cG = try cpu.allocateTensor(shape: TensorShape([1, interDim]))
+              let cU = try cpu.allocateTensor(shape: TensorShape([1, interDim]))
+              let cD = try cpu.allocateTensor(shape: TensorShape([1, hiddenDim]))
+              defer {
+                cpu.release(cG.buffer)
+                cpu.release(cU.buffer)
+                cpu.release(cD.buffer)
+              }
+              try cpu.linear(input: cX, weight: cGateViews[e], output: cG)
+              try cpu.linear(input: cX, weight: cUpViews[e], output: cU)
+              let gF = try cpu.downloadFloat32(cG)
+              let uF = try cpu.downloadFloat32(cU)
+              let actF = zip(gF, uF).map { ($0 / (1.0 + expf(-$0))) * $1 }
+              let cAct = try cpu.uploadFloat32(actF, shape: TensorShape([1, interDim]))
+              defer { cpu.release(cAct.buffer) }
+              try cpu.linear(input: cAct, weight: cDownViews[e], output: cD)
+              let dF = try cpu.downloadFloat32(cD)
+              for d in 0..<hiddenDim { ref[d] += w * dF[d] }
+            }
+
+            let relErr = maxRelErrFP4MoE(got, ref)
+            #expect(
+              relErr < 2e-2,
+              "FP4 forwardIndirectMoEDecode format=\(format.displayName) relErr=\(relErr)"
+            )
+          } else {
+            // 非 Wave32 環境（Lavapipe 等）では安全に nil を返すことを確認する。
+            #expect(maybeFusedOut == nil)
+          }
         }
 
         // 3. Prefill CoopMat16 (seqLen=16) & CoopMat32 (seqLen=128)
