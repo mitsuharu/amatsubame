@@ -73,7 +73,7 @@ void amatsubame_quantize_row_q8_k(
 );
 
 // 単一出力行 w と 1..N 本の連続 Q8_K 入力行（stride = n_blocks）の融合バッチ内積を計算する。
-// format_id: 1=IQ4_XS, 2=Q4_K, 3=Q5_K, 4=Q6_K, 5=Q8_0
+// format_id: 1=IQ4_XS, 2=Q4_K, 3=Q5_K, 4=Q6_K, 5=Q8_0, 6=Q2_K, 7=Q3_K
 void amatsubame_avx2_dot_rows_q8_k(
     int format_id,
     const uint8_t *w_row,

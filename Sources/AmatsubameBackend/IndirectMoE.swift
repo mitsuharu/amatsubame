@@ -1,6 +1,11 @@
+// 全 Expert の先頭行列とバイト間隔。融合 gate/up は同じストライドの別ビューになる。
 import AmatsubameCore
 
-// 全 Expert の先頭行列とバイト間隔。融合 gate/up は同じストライドの別ビューになる。
+// 単 GPU ハイブリッドオフロード時に同一 VRAM アリーナバッファへ常駐しているスラブヒット群を
+// 1 本の規則ストライド ExpertMatrix としてまとめた間接バッチ記述子。
+
+// ルーティング結果は同じデバイス、同じ Expert 数で生成したものを渡す。
+
 public struct ExpertMatrix: Sendable {
   public let first: MatrixWeightView
   public let stride: Int
@@ -13,7 +18,7 @@ public struct ExpertMatrix: Sendable {
     else { return nil }
     switch base.quantFormat {
     case .none(.float32): guard base.byteOffset.isMultiple(of: 4) else { return nil }
-    case .ggmlQ80, .ggmlIQ4NL, .ggmlIQ4XS, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K: break
+    case .ggmlQ80, .ggmlIQ4NL, .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K: break
     default: return nil
     }
     for (i, v) in views.enumerated() {
@@ -45,7 +50,7 @@ public struct ExpertMatrix: Sendable {
     else { return nil }
     switch first.quantFormat {
     case .none(.float32): guard first.byteOffset.isMultiple(of: 4) else { return nil }
-    case .ggmlQ80, .ggmlIQ4NL, .ggmlIQ4XS, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K: break
+    case .ggmlQ80, .ggmlIQ4NL, .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K: break
     default: return nil
     }
     self.first = first
@@ -53,9 +58,6 @@ public struct ExpertMatrix: Sendable {
     self.count = count
   }
 }
-
-// 単 GPU ハイブリッドオフロード時に同一 VRAM アリーナバッファへ常駐しているスラブヒット群を
-// 1 本の規則ストライド ExpertMatrix としてまとめた間接バッチ記述子。
 public struct OffloadedArenaMoEGroup: Sendable {
   public let gate: ExpertMatrix
   public let up: ExpertMatrix
@@ -77,8 +79,6 @@ public struct OffloadedArenaMoEGroup: Sendable {
     self.weights = weights
   }
 }
-
-// ルーティング結果は同じデバイス、同じ Expert 数で生成したものを渡す。
 public protocol IndirectMoEBackend: ComputeBackend {
   func moeRouterTopKDevice(
     logits: TensorView, topK: Int, normalizeWeights: Bool, outPacked: DeviceBuffer) throws
@@ -153,7 +153,6 @@ public protocol IndirectMoEBackend: ComputeBackend {
     arenaGroups: [OffloadedArenaMoEGroup]
   ) throws -> TensorView?
 }
-
 extension IndirectMoEBackend {
   public func forwardIndirectMoERoutedPrefill(
     input: TensorView,
@@ -251,7 +250,6 @@ extension IndirectMoEBackend {
     try siluMul(gate: gBuf, up: uBuf, output: output)
   }
 }
-
 extension ComputeBackend {
   public var supportsGPUIndirectMoE: Bool { self is any IndirectMoEBackend }
 }

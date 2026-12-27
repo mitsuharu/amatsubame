@@ -3,7 +3,7 @@
 #extension GL_EXT_integer_dot_product : enable
 
 // Decode（seqLen == 1）向け MoE 融合 Down + Shared Sigmoid Scale + Top-K Weighted Reduce カーネル
-// （Q4_K / Q5_K / Q6_K / IQ4_XS、Wave32 専用）。
+// （Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / IQ4_XS、Wave32 専用）。
 // - 1 Workgroup（8 ワープ = 256 スレッド）で連続 2 出力列（colBase, colBase+1）× 全 Top-K エキスパートを担当
 //   （outFeatures=2048 で 1024 WG = 28.4 WG/SM の高占有率、4 列版よりレジスタ圧を半減）。
 // - Q4_K (144B = 9*16B) / Q5_K (176B = 11*16B) は 128-bit uvec4 ロードで先頭 16B ヘッダ (dm,s0,s1,s2) を
@@ -75,7 +75,7 @@ void decodeScaleMinK4(uint s0, uint s1, uint s2, uint subPair,
 }
 #endif
 
-#if defined(FORMAT_Q6_K)
+#if defined(FORMAT_Q6_K) || defined(FORMAT_Q3_K)
 uint readU32LE(uint byteIdx) {
   uint wordIdx = byteIdx >> 2u;
   uint shift = (byteIdx & 3u) * 8u;
@@ -95,7 +95,35 @@ uint readU16LE(uint byteIdx) {
   }
   return (lo >> 24u) | ((wU32[wordIdx + 1u] & 0xFFu) << 8u);
 }
+#endif
 
+#if defined(FORMAT_Q3_K)
+uint readU8(uint byteIdx) {
+  return (wU32[byteIdx >> 2u] >> ((byteIdx & 3u) * 8u)) & 0xFFu;
+}
+
+float decodeQ3Scale(uint base, uint isIdx) {
+  uint scRaw;
+  if (isIdx < 8u) {
+    uint lo4 = readU8(base + 96u + isIdx) & 0x0Fu;
+    uint hi2 = (readU8(base + 104u + (isIdx & 3u)) >> ((isIdx >> 2u) * 2u)) & 3u;
+    scRaw = lo4 | (hi2 << 4u);
+  } else {
+    uint lo4 = readU8(base + 96u + (isIdx - 8u)) >> 4u;
+    uint hi2 = (readU8(base + 104u + (isIdx & 3u)) >> (((isIdx - 8u) >> 2u) * 2u + 4u)) & 3u;
+    scRaw = lo4 | (hi2 << 4u);
+  }
+  return float(int(scRaw) - 32);
+}
+
+int unpackQ3x4(uint qWord, uint hmWord, uint shift, uint mBit) {
+  uint q2 = (qWord >> shift) & 0x03030303u;
+  uint neg = (~(hmWord >> mBit)) & 0x01010101u;
+  return int(q2 | (((neg << 6u) - neg) << 2u));
+}
+#endif
+
+#if defined(FORMAT_Q6_K)
 float readI8(uint byteIdx) {
   uint word = wU32[byteIdx >> 2u];
   return float(bitfieldExtract(int(word), int((byteIdx & 3u) * 8u), 8));
@@ -154,7 +182,114 @@ void main() {
     float acc0 = 0.0;
     float acc1 = 0.0;
 
-#if defined(FORMAT_Q4_K)
+#if defined(FORMAT_Q2_K)
+    uint rowWords = numBlocks * 21u;
+    uint wBase0 = ((pc.wByteOffset + expertId * pc.expertStride) >> 2u) + colBase * rowWords;
+    uint halfIdx = laneId >> 4u;
+    uint jGrp = (laneId >> 2u) & 3u;
+    uint lWord = laneId & 3u;
+    uint subIdx = halfIdx * 4u + jGrp;
+    uint jShift = jGrp * 2u;
+    uint isA = halfIdx * 8u + jGrp * 2u;
+    uint scWordOff = isA >> 2u;
+    uint scBitShift = (isA & 3u) * 8u;
+    uint qOffA = 4u + halfIdx * 8u + lWord;
+    uint qOffB = qOffA + 4u;
+    for (uint b = 0u; b < numBlocks; ++b) {
+      uint xBlk = xSlotBase + (b * 8u + subIdx) * 10u;
+      float dx = uintBitsToFloat(xQ8[xBlk]);
+      int xA = int(xQ8[xBlk + 2u + lWord]);
+      int xB = int(xQ8[xBlk + 6u + lWord]);
+      float sumXA = float(dotPacked4x8EXT(int(0x01010101u), xA));
+      float sumXB = float(dotPacked4x8EXT(int(0x01010101u), xB));
+
+      uint b0 = wBase0 + b * 21u;
+      uint dm0Raw = wU32[b0 + 20u];
+      uint sc0Raw = wU32[b0 + scWordOff];
+      uint qA0Raw = wU32[b0 + qOffA];
+      uint qB0Raw = wU32[b0 + qOffB];
+
+      uint dm1Raw = 0u, sc1Raw = 0u, qA1Raw = 0u, qB1Raw = 0u;
+      if (valid1) {
+        uint b1 = b0 + rowWords;
+        dm1Raw = wU32[b1 + 20u];
+        sc1Raw = wU32[b1 + scWordOff];
+        qA1Raw = wU32[b1 + qOffA];
+        qB1Raw = wU32[b1 + qOffB];
+      }
+
+      vec2 dm0 = unpackHalf2x16(dm0Raw);
+      uint sp0 = sc0Raw >> scBitShift;
+      acc0 += dx * (
+        (dm0.x * float(sp0 & 0x0Fu)) * float(dotPacked4x8EXT(int((qA0Raw >> jShift) & 0x03030303u), xA))
+        + (dm0.x * float((sp0 >> 8u) & 0x0Fu)) * float(dotPacked4x8EXT(int((qB0Raw >> jShift) & 0x03030303u), xB))
+        - (dm0.y * float((sp0 >> 4u) & 0x0Fu)) * sumXA
+        - (dm0.y * float((sp0 >> 12u) & 0x0Fu)) * sumXB
+      );
+      if (valid1) {
+        vec2 dm1 = unpackHalf2x16(dm1Raw);
+        uint sp1 = sc1Raw >> scBitShift;
+        acc1 += dx * (
+          (dm1.x * float(sp1 & 0x0Fu)) * float(dotPacked4x8EXT(int((qA1Raw >> jShift) & 0x03030303u), xA))
+          + (dm1.x * float((sp1 >> 8u) & 0x0Fu)) * float(dotPacked4x8EXT(int((qB1Raw >> jShift) & 0x03030303u), xB))
+          - (dm1.y * float((sp1 >> 4u) & 0x0Fu)) * sumXA
+          - (dm1.y * float((sp1 >> 12u) & 0x0Fu)) * sumXB
+        );
+      }
+    }
+#elif defined(FORMAT_Q3_K)
+    uint rowBytes = numBlocks * 110u;
+    uint wBase0 = pc.wByteOffset + expertId * pc.expertStride + colBase * rowBytes;
+    uint halfIdx = laneId >> 4u;
+    uint jGrp = (laneId >> 2u) & 3u;
+    uint lWord = laneId & 3u;
+    uint subIdx = halfIdx * 4u + jGrp;
+    uint jShift = jGrp * 2u;
+    uint isA = halfIdx * 8u + jGrp * 2u;
+    uint hmOffA = lWord << 2u;
+    uint hmOffB = 16u + hmOffA;
+    uint qsOffA = 32u + halfIdx * 32u + hmOffA;
+    uint qsOffB = qsOffA + 16u;
+    for (uint b = 0u; b < numBlocks; ++b) {
+      uint xBlk = xSlotBase + (b * 8u + subIdx) * 10u;
+      float dx = uintBitsToFloat(xQ8[xBlk]);
+      int xA = int(xQ8[xBlk + 2u + lWord]);
+      int xB = int(xQ8[xBlk + 6u + lWord]);
+
+      uint gb0 = wBase0 + b * 110u;
+      float d0 = unpackHalf2x16(readU16LE(gb0 + 108u)).x;
+      float scA0 = decodeQ3Scale(gb0, isA);
+      float scB0 = decodeQ3Scale(gb0, isA + 1u);
+      uint qsA0 = readU32LE(gb0 + qsOffA);
+      uint qsB0 = readU32LE(gb0 + qsOffB);
+      uint hmA0 = readU32LE(gb0 + hmOffA);
+      uint hmB0 = readU32LE(gb0 + hmOffB);
+
+      float d1 = 0.0, scA1 = 0.0, scB1 = 0.0;
+      uint qsA1 = 0u, qsB1 = 0u, hmA1 = 0u, hmB1 = 0u;
+      if (valid1) {
+        uint gb1 = gb0 + rowBytes;
+        d1 = unpackHalf2x16(readU16LE(gb1 + 108u)).x;
+        scA1 = decodeQ3Scale(gb1, isA);
+        scB1 = decodeQ3Scale(gb1, isA + 1u);
+        qsA1 = readU32LE(gb1 + qsOffA);
+        qsB1 = readU32LE(gb1 + qsOffB);
+        hmA1 = readU32LE(gb1 + hmOffA);
+        hmB1 = readU32LE(gb1 + hmOffB);
+      }
+
+      int qA0 = unpackQ3x4(qsA0, hmA0, jShift, subIdx);
+      int qB0 = unpackQ3x4(qsB0, hmB0, jShift, subIdx);
+      acc0 += (d0 * scA0 * dx) * float(dotPacked4x8EXT(qA0, xA))
+            + (d0 * scB0 * dx) * float(dotPacked4x8EXT(qB0, xB));
+      if (valid1) {
+        int qA1 = unpackQ3x4(qsA1, hmA1, jShift, subIdx);
+        int qB1 = unpackQ3x4(qsB1, hmB1, jShift, subIdx);
+        acc1 += (d1 * scA1 * dx) * float(dotPacked4x8EXT(qA1, xA))
+              + (d1 * scB1 * dx) * float(dotPacked4x8EXT(qB1, xB));
+      }
+    }
+#elif defined(FORMAT_Q4_K)
     uint rowWords = numBlocks * 36u;
     uint wBase0 = ((pc.wByteOffset + expertId * pc.expertStride) >> 2u) + colBase * rowWords;
     uint subPair = laneId >> 3u;

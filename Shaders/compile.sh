@@ -57,6 +57,8 @@ for src in "${GLSL_DIR}"/*.comp; do
   name="$(basename "${src}" .comp)"
   if [[ "$name" == "linear_moe_kquant_coopmat" ]]; then
     for fmt_pair in \
+      "q2_k:FORMAT_Q2_K" \
+      "q3_k:FORMAT_Q3_K" \
       "q4_k:FORMAT_Q4_K" \
       "q5_k:FORMAT_Q5_K" \
       "q6_k:FORMAT_Q6_K" \
@@ -101,6 +103,8 @@ for src in "${GLSL_DIR}"/*.comp; do
       suffix_name="moe_down_reduce_dp4a"
     fi
     for fmt_pair in \
+      "q2_k:FORMAT_Q2_K" \
+      "q3_k:FORMAT_Q3_K" \
       "q4_k:FORMAT_Q4_K" \
       "q5_k:FORMAT_Q5_K" \
       "q6_k:FORMAT_Q6_K" \
@@ -130,7 +134,7 @@ for src in "${GLSL_DIR}"/*.comp; do
   fi
   variants=("")
   case "$name" in
-    linear_f32|linear_q4_k|linear_q5_k|linear_q6_k|linear_iq4_nl|linear_iq4_xs) variants+=("_id") ;;
+    linear_f32|linear_q2_k|linear_q3_k|linear_q4_k|linear_q5_k|linear_q6_k|linear_iq4_nl|linear_iq4_xs) variants+=("_id") ;;
     linear_q8_0) variants+=("_id" "_vec4") ;;
     linear_q8_0_vec1) variants+=("_vec4") ;;
     linear_q8_0_vec1_2col_vec4) variants+=("_r4") ;;
@@ -140,7 +144,7 @@ for src in "${GLSL_DIR}"/*.comp; do
     gated_deltanet_step|causal_conv1d_silu) variants+=("_snap") ;;
     kv_cache_append) variants+=("_vec4") ;;
     gqa_attention_gqa8|gqa_attention_splitk_gqa8_stage1|gqa_attention_sparse_gqa8|gqa_attention_sparse_splitk_gqa8_stage1) variants+=("_q8") ;;
-    linear_q4_k_dp4a|linear_q5_k_dp4a|linear_q6_k_dp4a|linear_q8_0_dp4a|linear_iq4_xs_dp4a) variants+=("_id" "_gate_up_id" "_grouped_id" "_gate_up_grouped_id") ;;
+    linear_q2_k_dp4a|linear_q3_k_dp4a|linear_q4_k_dp4a|linear_q5_k_dp4a|linear_q6_k_dp4a|linear_q8_0_dp4a|linear_iq4_xs_dp4a) variants+=("_id" "_gate_up_id" "_grouped_id" "_gate_up_grouped_id") ;;
   esac
   for suffix in "${variants[@]}"; do
     base="$name$suffix"

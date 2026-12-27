@@ -1,5 +1,7 @@
 import AmatsubameBackend
+
 import AmatsubameCore
+
 import Foundation
 
 #if canImport(Darwin)
@@ -9,7 +11,6 @@ import Foundation
 #elseif canImport(ucrt)
   import ucrt
 #endif
-
 #if canImport(CVulkan)
   extension VulkanBackend {
     public func readProfileCounters() -> BackendProfileCounters { device.readProfileCounters() }
@@ -597,7 +598,8 @@ import Foundation
           groupCountZ: groupsZ
         )
 
-      case .baselineQ80, .baselineIQ4XS, .baselineQ4K, .baselineQ5K, .baselineQ6K:
+      case .baselineQ80, .baselineIQ4XS, .baselineQ2K, .baselineQ3K, .baselineQ4K, .baselineQ5K,
+        .baselineQ6K:
         struct LinearQuantPC {
           let rows: UInt32
           let outFeatures: UInt32
@@ -1067,6 +1069,8 @@ import Foundation
       case .ggmlQ6K: mode = 6
       case .ggmlIQ4NL: mode = 7
       case .ggmlIQ4XS: mode = 8
+      case .ggmlQ2K: mode = 9
+      case .ggmlQ3K: mode = 10
       case .none, .affineQ4, .fp8Block128: mode = nil
       }
 

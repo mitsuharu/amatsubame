@@ -1,14 +1,24 @@
 import AmatsubameBackend
+
 import AmatsubameCore
+
 import AmatsubameWeights
+
 import Dispatch
+
 import Foundation
 
+// トークン埋め込みテーブル。
+// - 非量子化重み（Safetensors 等）はバックエンドへ常駐させる。
+// - 量子化 GGUF（Q5_K / Q8_0 等）は、全層 GPU 常駐構成（2× 16 GB 等で空き VRAM が十分ある場合）では
+//   量子化のまま GPU へ常駐させてホストデクォンタイズと PCIe 転送をゼロにし、
+//   単 GPU ハイブリッドオフロード構成ではスラブ VRAM を削らないようホスト mmap からヒープ確保ゼロで並列展開する。
+
+// Qwen4 テキスト推論デコーダ全体（Embed -> N 層 -> HyperConnectionMixer -> LM Head + 任意 MTP）。
 public enum Qwen4AttentionBlock: Sendable {
   case linear(Qwen4GatedDeltaNet)
   case full(Qwen4SparseAttention)
 }
-
 public struct Qwen4DecoderLayer: Sendable {
   public let backend: any ComputeBackend
   internal let secondary: (any ComputeBackend)?
@@ -98,7 +108,6 @@ public struct Qwen4DecoderLayer: Sendable {
     return try primary.uploadFloat32(secondary.downloadFloat32(result), shape: result.shape)
   }
 }
-
 public struct VisionEmbeddingInjection: Sendable, Equatable {
   public let startIndex: Int
   public let tokenCount: Int
@@ -110,7 +119,6 @@ public struct VisionEmbeddingInjection: Sendable, Equatable {
     self.embeddings = embeddings
   }
 }
-
 public struct Qwen4ForwardOutput: Sendable {
   public let logits: [Float]
   public let finalHyperHidden: [Float]?
@@ -126,12 +134,6 @@ public struct Qwen4ForwardOutput: Sendable {
     self.stepSnapshots = stepSnapshots
   }
 }
-
-// トークン埋め込みテーブル。
-// - 非量子化重み（Safetensors 等）はバックエンドへ常駐させる。
-// - 量子化 GGUF（Q5_K / Q8_0 等）は、全層 GPU 常駐構成（2× 16 GB 等で空き VRAM が十分ある場合）では
-//   量子化のまま GPU へ常駐させてホストデクォンタイズと PCIe 転送をゼロにし、
-//   単 GPU ハイブリッドオフロード構成ではスラブ VRAM を削らないようホスト mmap からヒープ確保ゼロで並列展開する。
 public enum TokenEmbeddingTable: Sendable {
   case deviceTensor(TensorView)
   case deviceQuantized(
@@ -151,7 +153,7 @@ public enum TokenEmbeddingTable: Sendable {
 
   internal static func supportsDeviceQuantizedLookup(_ format: QuantFormat) -> Bool {
     switch format {
-    case .ggmlQ80, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlIQ4NL, .ggmlIQ4XS:
+    case .ggmlQ80, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlIQ4NL, .ggmlIQ4XS:
       return true
     case .none, .affineQ4, .fp8Block128:
       return false
@@ -262,8 +264,6 @@ public enum TokenEmbeddingTable: Sendable {
     }
   }
 }
-
-// Qwen4 テキスト推論デコーダ全体（Embed -> N 層 -> HyperConnectionMixer -> LM Head + 任意 MTP）。
 public struct Qwen4Model: Sendable {
   public let config: Qwen4Config
   public let backend: any ComputeBackend

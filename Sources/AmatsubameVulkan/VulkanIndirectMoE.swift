@@ -1,4 +1,5 @@
 import AmatsubameBackend
+
 import AmatsubameCore
 
 #if canImport(CVulkan)
@@ -77,6 +78,12 @@ import AmatsubameCore
       case .baselineQ80:
         guard inFeatures % 64 == 0, byteOffset % 4 == 0, expertStride % 4 == 0 else { return nil }
         return "linear_q8_0_dp4a"
+      case .baselineQ2K:
+        guard inFeatures % 256 == 0, byteOffset % 4 == 0, expertStride % 4 == 0 else { return nil }
+        return "linear_q2_k_dp4a"
+      case .baselineQ3K:
+        guard inFeatures % 256 == 0 else { return nil }
+        return "linear_q3_k_dp4a"
       case .baselineQ4K:
         guard inFeatures % 256 == 0, byteOffset % 4 == 0, expertStride % 4 == 0 else { return nil }
         return "linear_q4_k_dp4a"
@@ -144,6 +151,11 @@ import AmatsubameCore
         inFeatures >= 256, inFeatures.isMultiple(of: 256)
       else { return nil }
       switch format {
+      case .ggmlQ2K:
+        guard byteOffset.isMultiple(of: 4), expertStride.isMultiple(of: 4) else { return nil }
+        return "linear_q2_k_moe"
+      case .ggmlQ3K:
+        return "linear_q3_k_moe"
       case .ggmlQ4K:
         guard byteOffset.isMultiple(of: 16), expertStride.isMultiple(of: 16) else { return nil }
         return "linear_q4_k_moe"
@@ -983,6 +995,11 @@ import AmatsubameCore
         inFeatures >= 256, inFeatures.isMultiple(of: 256)
       else { return nil }
       switch format {
+      case .ggmlQ2K:
+        guard byteOffset.isMultiple(of: 4), expertStride.isMultiple(of: 4) else { return nil }
+        return "q2_k"
+      case .ggmlQ3K:
+        return "q3_k"
       case .ggmlQ4K:
         guard byteOffset.isMultiple(of: 4), expertStride.isMultiple(of: 4) else { return nil }
         return "q4_k"

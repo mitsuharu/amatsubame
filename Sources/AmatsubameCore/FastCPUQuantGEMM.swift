@@ -1,9 +1,10 @@
 import CAmatsubameSIMD
-import Foundation
 
 // ゼロコピー・ゼロアロケーション・ゼロ ARC 競合の SIMD8 融合量子化デクォンタイズ＋内積エンジン。
 // 静的 LUT を非管理生ポインタ（UnsafePointer<Float>）として保持し、並列ワーカー内で一切の
 // Swift Array retain/release（コア間キャッシュライン競合）を発生させずに DDR 帯域を引き出す。
+import Foundation
+
 public enum FastCPUQuantGEMM {
   // 永久確保の非管理 LUT アドレス（UInt は Sendable かつ ARC 参照カウントゼロ -> 8 コア同時読み取りで競合ゼロ）。
   private static let f16LUTAddr: UInt = {
@@ -47,6 +48,18 @@ public enum FastCPUQuantGEMM {
           out: outPtr, outStride: outStride, outCol: outCol, f16: f16, lut: iq4nl
         )
       }
+      return true
+    case .ggmlQ2K:
+      dotQ2K(
+        w: weightsRow, inFeatures: inFeatures, x: xPtr, rows: rows,
+        out: outPtr, outStride: outStride, outCol: outCol, f16: f16
+      )
+      return true
+    case .ggmlQ3K:
+      dotQ3K(
+        w: weightsRow, inFeatures: inFeatures, x: xPtr, rows: rows,
+        out: outPtr, outStride: outStride, outCol: outCol, f16: f16
+      )
       return true
     case .ggmlQ4K:
       dotQ4K(
@@ -220,6 +233,8 @@ public enum FastCPUQuantGEMM {
     case .ggmlQ5K: return 3
     case .ggmlQ6K: return 4
     case .ggmlQ80: return 5
+    case .ggmlQ2K: return 6
+    case .ggmlQ3K: return 7
     default: return 0
     }
   }
@@ -687,7 +702,7 @@ public enum FastCPUQuantGEMM {
 
   private static func isSupported(_ format: QuantFormat) -> Bool {
     switch format {
-    case .ggmlIQ4XS, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80, .ggmlIQ4NL,
+    case .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80, .ggmlIQ4NL,
       .none(.float32), .none(.float16), .none(.bfloat16):
       return true
     default:
@@ -895,6 +910,198 @@ public enum FastCPUQuantGEMM {
           s3 += wHi0 * loadSIMD8(x3.advanced(by: xOff + 16))
           s3 += wHi1 * loadSIMD8(x3.advanced(by: xOff + 24))
           acc3 += dl * s3.sum()
+        }
+      }
+    }
+
+    storeAccum(rows: rows, out: out, outStride: outStride, outCol: outCol, acc0, acc1, acc2, acc3)
+  }
+
+  // MARK: - Q2_K（256 要素 = 84 バイト）SIMD8 融合内積
+
+  private static func dotQ2K(
+    w: UnsafePointer<UInt8>,
+    inFeatures: Int,
+    x: UnsafePointer<Float>,
+    rows: Int,
+    out: UnsafeMutablePointer<Float>,
+    outStride: Int,
+    outCol: Int,
+    f16: UnsafePointer<Float>
+  ) {
+    let nb = inFeatures >> 8
+    let x1 = x.advanced(by: inFeatures)
+    let x2 = x.advanced(by: inFeatures * 2)
+    let x3 = x.advanced(by: inFeatures * 3)
+
+    var acc0: Float = 0
+    var acc1: Float = 0
+    var acc2: Float = 0
+    var acc3: Float = 0
+
+    for b in 0..<nb {
+      let blk = w.advanced(by: b * 84)
+      let scales = blk
+      let qs = blk.advanced(by: 16)
+      let d = f16[readU16(blk, at: 80)]
+      let dmin = f16[readU16(blk, at: 82)]
+      var isIdx = 0
+
+      for half in 0..<2 {
+        let qHalf = qs.advanced(by: half * 32)
+        for j in 0..<4 {
+          let shift = j * 2
+          for sub in 0..<2 {
+            let scByte = scales[isIdx]
+            let dl = d * Float(scByte & 0x0F)
+            let ml = dmin * Float(scByte >> 4)
+            let qPtr = qHalf.advanced(by: sub * 16)
+            let xOff = (b << 8) + isIdx * 16
+            isIdx += 1
+
+            let w0 = SIMD8<Float>(
+              Float((qPtr[0] >> shift) & 3), Float((qPtr[1] >> shift) & 3),
+              Float((qPtr[2] >> shift) & 3), Float((qPtr[3] >> shift) & 3),
+              Float((qPtr[4] >> shift) & 3), Float((qPtr[5] >> shift) & 3),
+              Float((qPtr[6] >> shift) & 3), Float((qPtr[7] >> shift) & 3)
+            )
+            let w1 = SIMD8<Float>(
+              Float((qPtr[8] >> shift) & 3), Float((qPtr[9] >> shift) & 3),
+              Float((qPtr[10] >> shift) & 3), Float((qPtr[11] >> shift) & 3),
+              Float((qPtr[12] >> shift) & 3), Float((qPtr[13] >> shift) & 3),
+              Float((qPtr[14] >> shift) & 3), Float((qPtr[15] >> shift) & 3)
+            )
+
+            let xv00 = loadSIMD8(x.advanced(by: xOff))
+            let xv01 = loadSIMD8(x.advanced(by: xOff + 8))
+            acc0 += dl * (w0 * xv00 + w1 * xv01).sum() - ml * (xv00 + xv01).sum()
+
+            if rows > 1 {
+              let xv10 = loadSIMD8(x1.advanced(by: xOff))
+              let xv11 = loadSIMD8(x1.advanced(by: xOff + 8))
+              acc1 += dl * (w0 * xv10 + w1 * xv11).sum() - ml * (xv10 + xv11).sum()
+            }
+            if rows > 2 {
+              let xv20 = loadSIMD8(x2.advanced(by: xOff))
+              let xv21 = loadSIMD8(x2.advanced(by: xOff + 8))
+              acc2 += dl * (w0 * xv20 + w1 * xv21).sum() - ml * (xv20 + xv21).sum()
+            }
+            if rows > 3 {
+              let xv30 = loadSIMD8(x3.advanced(by: xOff))
+              let xv31 = loadSIMD8(x3.advanced(by: xOff + 8))
+              acc3 += dl * (w0 * xv30 + w1 * xv31).sum() - ml * (xv30 + xv31).sum()
+            }
+          }
+        }
+      }
+    }
+
+    storeAccum(rows: rows, out: out, outStride: outStride, outCol: outCol, acc0, acc1, acc2, acc3)
+  }
+
+  // MARK: - Q3_K（256 要素 = 110 バイト）SIMD8 融合内積
+
+  private static func dotQ3K(
+    w: UnsafePointer<UInt8>,
+    inFeatures: Int,
+    x: UnsafePointer<Float>,
+    rows: Int,
+    out: UnsafeMutablePointer<Float>,
+    outStride: Int,
+    outCol: Int,
+    f16: UnsafePointer<Float>
+  ) {
+    let nb = inFeatures >> 8
+    let x1 = x.advanced(by: inFeatures)
+    let x2 = x.advanced(by: inFeatures * 2)
+    let x3 = x.advanced(by: inFeatures * 3)
+    let kmask1: UInt32 = 0x0303_0303
+    let kmask2: UInt32 = 0x0F0F_0F0F
+
+    var acc0: Float = 0
+    var acc1: Float = 0
+    var acc2: Float = 0
+    var acc3: Float = 0
+
+    for b in 0..<nb {
+      let blk = w.advanced(by: b * 110)
+      let hm = blk
+      let qs = blk.advanced(by: 32)
+      let scPtr = blk.advanced(by: 96)
+      let dAll = f16[readU16(blk, at: 108)]
+
+      let raw0 =
+        UInt32(scPtr[0]) | (UInt32(scPtr[1]) << 8)
+        | (UInt32(scPtr[2]) << 16) | (UInt32(scPtr[3]) << 24)
+      let raw1 =
+        UInt32(scPtr[4]) | (UInt32(scPtr[5]) << 8)
+        | (UInt32(scPtr[6]) << 16) | (UInt32(scPtr[7]) << 24)
+      let tmp =
+        UInt32(scPtr[8]) | (UInt32(scPtr[9]) << 8)
+        | (UInt32(scPtr[10]) << 16) | (UInt32(scPtr[11]) << 24)
+      let aux0 = (raw0 & kmask2) | (((tmp >> 0) & kmask1) << 4)
+      let aux1 = (raw1 & kmask2) | (((tmp >> 2) & kmask1) << 4)
+      let aux2 = ((raw0 >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4)
+      let aux3 = ((raw1 >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4)
+
+      var isIdx = 0
+      var m: UInt8 = 1
+      for half in 0..<2 {
+        let qHalf = qs.advanced(by: half * 32)
+        for j in 0..<4 {
+          let shift = j * 2
+          for sub in 0..<2 {
+            let word: UInt32
+            switch isIdx >> 2 {
+            case 0: word = aux0
+            case 1: word = aux1
+            case 2: word = aux2
+            default: word = aux3
+            }
+            let scByte = UInt8(truncatingIfNeeded: word >> ((isIdx & 3) * 8))
+            let dl = dAll * Float(Int(Int8(bitPattern: scByte)) - 32)
+            let qPtr = qHalf.advanced(by: sub * 16)
+            let hPtr = hm.advanced(by: sub * 16)
+            let xOff = (b << 8) + isIdx * 16
+            isIdx += 1
+
+            @inline(__always)
+            func q3Val(_ k: Int) -> Float {
+              Float(Int((qPtr[k] >> shift) & 3) - ((hPtr[k] & m) != 0 ? 0 : 4))
+            }
+            let w0 = SIMD8<Float>(
+              q3Val(0), q3Val(1), q3Val(2), q3Val(3),
+              q3Val(4), q3Val(5), q3Val(6), q3Val(7)
+            )
+            let w1 = SIMD8<Float>(
+              q3Val(8), q3Val(9), q3Val(10), q3Val(11),
+              q3Val(12), q3Val(13), q3Val(14), q3Val(15)
+            )
+
+            acc0 +=
+              dl
+              * (w0 * loadSIMD8(x.advanced(by: xOff)) + w1 * loadSIMD8(x.advanced(by: xOff + 8)))
+              .sum()
+            if rows > 1 {
+              acc1 +=
+                dl
+                * (w0 * loadSIMD8(x1.advanced(by: xOff)) + w1 * loadSIMD8(x1.advanced(by: xOff + 8)))
+                .sum()
+            }
+            if rows > 2 {
+              acc2 +=
+                dl
+                * (w0 * loadSIMD8(x2.advanced(by: xOff)) + w1 * loadSIMD8(x2.advanced(by: xOff + 8)))
+                .sum()
+            }
+            if rows > 3 {
+              acc3 +=
+                dl
+                * (w0 * loadSIMD8(x3.advanced(by: xOff)) + w1 * loadSIMD8(x3.advanced(by: xOff + 8)))
+                .sum()
+            }
+          }
+          m <<= 1
         }
       }
     }
