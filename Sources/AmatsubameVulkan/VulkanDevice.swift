@@ -1,11 +1,11 @@
 import AmatsubameBackend
 
+// 物理デバイスの選択優先ポリシー。
 import AmatsubameCore
 
-// 物理デバイスの選択優先ポリシー。
-import Foundation
-
 // 検出された Vulkan 物理デバイスの詳細情報（Capability 判定結果を含む）。
+
+import Foundation
 
 #if canImport(CVulkan)
   import CVulkan
@@ -188,10 +188,15 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     // サイズ帯別に 3 層で上限枠を分離する。
     // - Tiny (<= 256 KiB): Decode 時の全高頻度スクラッチ（計 < 4 MiB）を Prefill の 512 KiB〜16 MiB バッファから完全隔離。
     // - Medium (512 KiB〜1 MiB): pp64/pp128 中間バッファおよび lm_head 出力用。
-    // - Large (2 MiB〜64 MiB): 256 トークン複スロット Prefill 用。
+    // - Large (2 MiB〜64 MiB): 256/512 トークン複スロット Prefill 用。
+    //   20 GiB 以上の大容量 GPU（chunkSize=512 対象）では 32 MiB×3 + 16 MiB の同時保持でプール追い出しを防ぐため 192 MiB とする。
     internal let maxTinyPoolBytes: Int = 12 * 1024 * 1024
     internal let maxMediumPoolBytes: Int = 24 * 1024 * 1024
-    internal let maxLargePoolBytes: Int = 96 * 1024 * 1024
+    internal var maxLargePoolBytes: Int {
+      capabilities.vramBytes >= 20 * 1024 * 1024 * 1024
+        ? 192 * 1024 * 1024
+        : 96 * 1024 * 1024
+    }
 
     // .state バッファ（GDN 30 層・KV 10 層・Indexer K・PLE 等）専用 VRAM サブアロケータ＆プール（bufferLock 保護下）。
     // チャンク 1 の個別 vkAllocateMemory（~90 回・WDDM で ~29 ms）を 1〜2 回のスラブ確保へ統合し、

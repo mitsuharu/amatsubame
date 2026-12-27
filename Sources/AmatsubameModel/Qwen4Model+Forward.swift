@@ -1,4 +1,5 @@
 // Qwen4Model の順伝播（Prefill・Decode・マルチ GPU パイプライン・Suffix Prefill）。
+
 import AmatsubameBackend
 
 import AmatsubameCore
@@ -69,17 +70,63 @@ extension Qwen4Model {
   }
 
   /// 長文 Prefill 時の既定チャンク長。
-  /// - CoopMat 32x64x32 MoE グルーピング上限（totalSlots = 256 * topK(8) = 2048）へ一致させる
   /// - マルチ GPU ステージ間転送（[256, 8192] FP32 = 8 MiB）を Vulkan スロット別ステージング上限（16 MiB）内に収め、
   ///   GPU 0 / GPU 1 間の非同期チャンクパイプライン重複と O(1) ピーク VRAM を両立する
+  /// - 12〜16 GB 級 GPU の L2 キャッシュ・ピーク一時バッファ消費を抑える
   public static let defaultPrefillChunkSize: Int = 256
 
-  /// 既定の Prefill チャンクサイズ（256 トークン）。
-  /// 2× RTX 5060 Ti 実測で 512 チャンク比（L2 32 MiB ヒット率・パイプラインバブル 11% vs 20%）および
-  /// 128 マイクロチャンク比（256 エキスパート疎 MoE で seq=128 時点から全 256 エキスパートが活性化し
-  /// 分割すると GDDR7 重み転送量が倍増する）のいずれに対しても 256 が最速となるため既定とする。
+  /// 単 GPU 大容量 VRAM（全層常駐・CoopMat 対応）環境向けの拡張 Prefill チャンク長。
+  /// パイプライン段数 1 の環境では 256 -> 512 へ拡大することで、256 エキスパート疎 MoE の
+  /// チャンク当たり重み再読込回数を半減し、CoopMat 32x64x32 のゼロパディング率も低減する。
+  public static let largeSingleGPUPrefillChunkSize: Int = 512
+
+  /// 単 GPU 拡張チャンク（512）を自動有効化する最小 VRAM 閾値（20 GiB）。
+  /// 24 GB（RTX 4090 等）や 32 GB（AMD Radeon AI PRO R9700 / RTX 5090 等）を対象とし、
+  /// 12〜16 GB GPU は既定の 256 を維持する。
+  public static let largeSingleGPUChunkMinVRAMBytes: UInt64 = 20 * 1024 * 1024 * 1024
+
+  /// 実行環境（単 GPU / 全層常駐 / VRAM 容量 / CoopMat 対応）に応じた推奨 Prefill チャンクサイズを算出する。
+  /// 環境変数 `AMATSUBAME_PREFILL_CHUNK_SIZE`（64〜1024）が指定されている場合は明示値を優先する。
+  public static func computeRecommendedPrefillChunkSize(
+    isSingleGPU: Bool,
+    hasOffloadedMoE: Bool,
+    vramBytes: UInt64,
+    supportsCooperativeMatrix: Bool,
+    envOverride: String? = ProcessInfo.processInfo.environment["AMATSUBAME_PREFILL_CHUNK_SIZE"]
+  ) -> Int {
+    if let raw = envOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
+      let explicit = Int(raw),
+      (64...1024).contains(explicit)
+    {
+      return explicit
+    }
+    guard isSingleGPU,
+      !hasOffloadedMoE,
+      supportsCooperativeMatrix,
+      vramBytes >= largeSingleGPUChunkMinVRAMBytes
+    else {
+      return defaultPrefillChunkSize
+    }
+    return largeSingleGPUPrefillChunkSize
+  }
+
+  /// このモデル配置に対する推奨 Prefill チャンクサイズ。
+  /// - 2× GPU パイプラインおよび 12〜16 GB / CPU オフロード構成では 256 を維持する
+  /// - 20 GiB 以上の単 GPU 全層常駐（CoopMat 対応）構成では 512 を自動選択する
   public var recommendedPrefillChunkSize: Int {
-    Self.defaultPrefillChunkSize
+    let primaryID = ObjectIdentifier(backend as AnyObject)
+    let isSingleGPU =
+      ObjectIdentifier(outputBackend as AnyObject) == primaryID
+      && layers.allSatisfy { layer in
+        ObjectIdentifier(layer.backend as AnyObject) == primaryID && layer.secondary == nil
+      }
+    let hasOffloadedMoE = layers.contains { $0.mlp.isOffloaded }
+    return Self.computeRecommendedPrefillChunkSize(
+      isSingleGPU: isSingleGPU,
+      hasOffloadedMoE: hasOffloadedMoE,
+      vramBytes: backend.capabilities.vramBytes,
+      supportsCooperativeMatrix: backend.capabilities.supportsCooperativeMatrix
+    )
   }
 
   internal func forwardDetailedInternal(
