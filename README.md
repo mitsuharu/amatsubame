@@ -84,6 +84,8 @@ Ubuntu では通常ユーザーで `./Scripts/install.sh --update-path` を実�
 
 ```sh
 amatsubame app                                  # Studio を独立デスクトップウィンドウで起動（--browser で既定ブラウザ起動）
+amatsubame app --tray                           # システムトレイ常駐モードで起動（ウィンドウを閉じても裏で稼働・Ctrl+Alt+A で即呼び出し）
+amatsubame serve --tray --no-open               # ウィンドウを開かずトレイ常駐 API サーバーとして待機（--tray-hotkey none でホットキー無効）
 amatsubame serve --host 0.0.0.0 --port 8080     # 他 PC からも接続可能な LAN OpenAI API サーバー起動
 amatsubame dsh-config --host 127.0.0.1 --port 8080  # DeepSeek ハーネス (~/.dsh/settings.yaml) 設定を出力
 ```
@@ -288,7 +290,7 @@ swift run amatsubame bench /mnt/data/llm-models/Qwen4-35B-A3B-UD-Q4_K_M --backen
 - [docs/roadmap.md](docs/roadmap.md): PR 分割ロードマップと次期計画（Phase X）
 - [docs/release.md](docs/release.md): リリース手順（バージョン一元管理・タグ付け・プリビルド配布確認）
 - [AGENTS.md](AGENTS.md): 開発ルール（Git / PR / CI / テスト / パフォーマンス記録・モデル使い分け方針）
-- `docs/learn/`: PR と同期した技術解説シリーズ（`00-engine-overview.md` 〜 `63-mmap-prefetch-warmup.md`）
+- `docs/learn/`: PR と同期した技術解説シリーズ（`00-engine-overview.md` 〜 `93-system-tray-residency-and-quick-launch.md`）
 
 ## ライセンス
 
