@@ -1,14 +1,15 @@
 import AmatsubameModel
-import Foundation
 
 // リアルタイムパフォーマンスモニター向けの GPU / CPU / RAM ハードウェアメトリクス。
-#if os(Windows)
-  import WinSDK
-#endif
+import Foundation
 
 // Linux (/proc/stat, /proc/meminfo) + Windows (Win32) + NVIDIA (nvidia-smi) + 非 NVIDIA Vulkan GPU の軽量テレメトリ収集器。
 // 推論スループットへ影響しないよう最小 0.8 秒間隔で結果をキャッシュし、
 // nvidia-smi 未導入環境（AMD / Intel Arc / CI / macOS）でもフォールバックプロバイダ（Vulkan 直接列挙）で GPU を認識する。
+#if os(Windows)
+  import WinSDK
+#endif
+
 public struct GPUHardwareMetrics: Sendable, Codable, Equatable {
   public let index: Int?
   public let uuid: String?
@@ -19,6 +20,9 @@ public struct GPUHardwareMetrics: Sendable, Codable, Equatable {
   public let temperatureC: Double?
   public let powerWatts: Double?
   public let powerLimitWatts: Double?
+  public let smClockMHz: Double?
+  public let maxSmClockMHz: Double?
+  public let throttleReasons: String?
 
   enum CodingKeys: String, CodingKey {
     case name, index, uuid
@@ -28,6 +32,9 @@ public struct GPUHardwareMetrics: Sendable, Codable, Equatable {
     case temperatureC = "temperature_c"
     case powerWatts = "power_watts"
     case powerLimitWatts = "power_limit_watts"
+    case smClockMHz = "sm_clock_mhz"
+    case maxSmClockMHz = "max_sm_clock_mhz"
+    case throttleReasons = "throttle_reasons"
   }
 
   public init(
@@ -39,7 +46,10 @@ public struct GPUHardwareMetrics: Sendable, Codable, Equatable {
     vramTotalBytes: UInt64? = nil,
     temperatureC: Double? = nil,
     powerWatts: Double? = nil,
-    powerLimitWatts: Double? = nil
+    powerLimitWatts: Double? = nil,
+    smClockMHz: Double? = nil,
+    maxSmClockMHz: Double? = nil,
+    throttleReasons: String? = nil
   ) {
     self.name = name
     self.index = index
@@ -50,6 +60,67 @@ public struct GPUHardwareMetrics: Sendable, Codable, Equatable {
     self.temperatureC = temperatureC
     self.powerWatts = powerWatts
     self.powerLimitWatts = powerLimitWatts
+    self.smClockMHz = smClockMHz
+    self.maxSmClockMHz = maxSmClockMHz
+    self.throttleReasons = throttleReasons
+  }
+
+  /// 現在の SM クロック対最大 SM クロック比（`0.0...1.0`）。
+  public var clockRatio: Double? {
+    guard let cur = smClockMHz, let maxClk = maxSmClockMHz, maxClk > 0, cur >= 0 else {
+      return nil
+    }
+    return min(1.0, max(0.0, cur / maxClk))
+  }
+
+  /// NVML `clocks_event_reasons.active` ビットマスクまたは文字列から電力・熱スロットル発生中か判定する。
+  /// アイドル（`0x01`）やディスプレイクロック（`0x400`）は正常状態として除外する。
+  public var hasActiveThrottling: Bool {
+    guard let raw = throttleReasons?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !raw.isEmpty
+    else {
+      return false
+    }
+    let lowered = raw.lowercased()
+    if lowered.hasPrefix("0x"), let mask = UInt64(lowered.dropFirst(2), radix: 16) {
+      // SwPowerCap(0x04) | HwSlowdown(0x08) | SwThermal(0x20) | HwThermal(0x40) | HwPowerBrake(0x80)
+      let throttleMask: UInt64 = 0x00EC
+      return (mask & throttleMask) != 0
+    }
+    return lowered.contains("thermal") || lowered.contains("power") || lowered.contains("slowdown")
+  }
+
+  /// クロック実測・スロットル状態・温度から算出する相対性能スコア（`0.25...1.0`）。
+  /// アイドル P8 状態（稼働率 < 25% かつスロットルなし）やテレメトリ未取得 GPU（非 NVIDIA 等）では 1.0 を返す。
+  public var effectivePerformanceScore: Double {
+    var score = 1.0
+    let isUnderLoad = (utilizationPercent ?? 0) >= 25.0
+    let throttling = hasActiveThrottling
+
+    if let ratio = clockRatio, isUnderLoad || throttling {
+      // 稼働中またはスロットル中の SM クロック低下（例: WDDM 1,530 MHz 固定）を重みへ反映する。
+      score *= max(0.25, min(1.0, ratio))
+    } else if throttling {
+      // クロック未取得だがスロットルフラグのみ立っている場合の安全側ペナルティ。
+      let isHardThrottle: Bool
+      if let raw = throttleReasons?.lowercased(), raw.hasPrefix("0x"),
+        let mask = UInt64(raw.dropFirst(2), radix: 16)
+      {
+        isHardThrottle = (mask & 0x0048) != 0
+      } else {
+        isHardThrottle = false
+      }
+      score *= isHardThrottle ? 0.70 : 0.85
+    }
+
+    if let temp = temperatureC {
+      if temp >= 85.0 {
+        score *= 0.80
+      } else if temp >= 80.0 {
+        score *= 0.90
+      }
+    }
+    return min(1.0, max(0.25, score))
   }
 }
 public struct SystemHardwareSnapshot: Sendable, Codable, Equatable {
@@ -239,7 +310,10 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
           vramTotalBytes: gpu.vramTotalBytes,
           temperatureC: gpu.temperatureC,
           powerWatts: gpu.powerWatts,
-          powerLimitWatts: gpu.powerLimitWatts
+          powerLimitWatts: gpu.powerLimitWatts,
+          smClockMHz: gpu.smClockMHz,
+          maxSmClockMHz: gpu.maxSmClockMHz,
+          throttleReasons: gpu.throttleReasons
         )
       )
     }
@@ -250,25 +324,46 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
     var cols = line.split(separator: ",", omittingEmptySubsequences: false).map {
       $0.trimmingCharacters(in: .whitespaces)
     }
-    // 旧形式は番号なしの 7 列。デバイス名が同じでも番号で区別する。
+    // 7 列（旧: index/uuid なし）・8 列（index あり）・9 列（index+uuid）・12 列（+SMクロック/最大クロック/スロットル理由）に対応。
     let index: Int
-    let uuid = cols.count == 9 ? cols.removeLast() : nil
-    if cols.count == 8 {
+    var uuid: String? = nil
+    var rawSmClock: String? = nil
+    var rawMaxSmClock: String? = nil
+    var rawThrottle: String? = nil
+
+    if cols.count == 12 {
+      rawThrottle = cols.removeLast()
+      rawMaxSmClock = cols.removeLast()
+      rawSmClock = cols.removeLast()
+      uuid = cols.removeLast()
       guard let id = Int(cols.removeFirst()), id >= 0 else { return nil }
       index = id
-    } else if cols.count == 7, Int(cols[0]) == nil {
-      index = offset
     } else {
-      return nil
+      if cols.count == 9 {
+        uuid = cols.removeLast()
+      }
+      if cols.count == 8 {
+        guard let id = Int(cols.removeFirst()), id >= 0 else { return nil }
+        index = id
+      } else if cols.count == 7, Int(cols[0]) == nil {
+        index = offset
+      } else {
+        return nil
+      }
     }
     guard !cols[0].isEmpty else { return nil }
 
-    func parseDouble(_ idx: Int) -> Double? {
-      guard idx < cols.count else { return nil }
-      let v = cols[idx]
-      if v.isEmpty || v.uppercased() == "N/A" || v.contains("Not Supported") { return nil }
+    func parseRawDouble(_ raw: String?) -> Double? {
+      guard let v = raw, !v.isEmpty, v.uppercased() != "N/A", !v.contains("Not Supported") else {
+        return nil
+      }
       guard let value = Double(v), value.isFinite, value >= 0 else { return nil }
       return value
+    }
+
+    func parseDouble(_ idx: Int) -> Double? {
+      guard idx < cols.count else { return nil }
+      return parseRawDouble(cols[idx])
     }
 
     let name = cols[0]
@@ -278,6 +373,15 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
     let temp = parseDouble(4)
     let power = parseDouble(5)
     let powerLimit = parseDouble(6)
+    let smClock = parseRawDouble(rawSmClock)
+    let maxSmClock = parseRawDouble(rawMaxSmClock)
+    let throttle: String? = rawThrottle.flatMap { raw in
+      let upper = raw.uppercased()
+      if raw.isEmpty || upper == "N/A" || raw.contains("Not Supported") {
+        return nil
+      }
+      return raw
+    }
 
     return GPUHardwareMetrics(
       name: name,
@@ -288,7 +392,10 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
       vramTotalBytes: memTotalMiB.flatMap { UInt64(exactly: $0 * 1024.0 * 1024.0) },
       temperatureC: temp,
       powerWatts: power,
-      powerLimitWatts: powerLimit
+      powerLimitWatts: powerLimit,
+      smClockMHz: smClock,
+      maxSmClockMHz: maxSmClock,
+      throttleReasons: throttle
     )
   }
 
@@ -362,25 +469,37 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
   }
 
   private static func queryNvidiaSmi(executablePath: String) -> [GPUHardwareMetrics] {
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: executablePath)
-    process.arguments = [
-      "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,uuid",
-      "--format=csv,noheader,nounits",
-    ]
-    let outPipe = Pipe()
-    process.standardOutput = outPipe
-    process.standardError = FileHandle.nullDevice
-    do {
-      try process.run()
-      let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-      process.waitUntilExit()
-      guard process.terminationStatus == 0, let text = String(data: data, encoding: .utf8) else {
+    let extendedFields =
+      "index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,uuid,clocks.current.sm,clocks.max.sm,clocks_event_reasons.active"
+    let legacyFields =
+      "index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,uuid"
+
+    for fields in [extendedFields, legacyFields] {
+      let process = Process()
+      process.executableURL = URL(fileURLWithPath: executablePath)
+      process.arguments = [
+        "--query-gpu=\(fields)",
+        "--format=csv,noheader,nounits",
+      ]
+      let outPipe = Pipe()
+      process.standardOutput = outPipe
+      process.standardError = FileHandle.nullDevice
+      do {
+        try process.run()
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        if process.terminationStatus == 0,
+          let text = String(data: data, encoding: .utf8)
+        {
+          let parsed = parseNvidiaDevices(text)
+          if !parsed.isEmpty {
+            return parsed
+          }
+        }
+      } catch {
         return []
       }
-      return parseNvidiaDevices(text)
-    } catch {
-      return []
     }
+    return []
   }
 }

@@ -1,6 +1,6 @@
+// Studio の GPU 番号と Vulkan の列挙順は異なるため、保存・照合には UUID を使う。
 import AmatsubameModel
 
-// Studio の GPU 番号と Vulkan の列挙順は異なるため、保存・照合には UUID を使う。
 public struct GPULayerStage: Sendable {
   public let gpu: GPUHardwareMetrics
   public let layers: Range<Int>
@@ -29,7 +29,30 @@ public struct GPULayerStage: Sendable {
     self.estimatedWeightBytes = estimatedWeightBytes
   }
 }
+public struct StageRebalanceResult: Sendable {
+  public let stages: [GPULayerStage]
+  public let performanceWeights: [Double]
+  public let estimatedImbalanceBefore: Double
+  public let estimatedImbalanceAfter: Double
+  public let shiftedLayers: Int
+  public let reason: String
 
+  public init(
+    stages: [GPULayerStage],
+    performanceWeights: [Double],
+    estimatedImbalanceBefore: Double,
+    estimatedImbalanceAfter: Double,
+    shiftedLayers: Int,
+    reason: String
+  ) {
+    self.stages = stages
+    self.performanceWeights = performanceWeights
+    self.estimatedImbalanceBefore = estimatedImbalanceBefore
+    self.estimatedImbalanceAfter = estimatedImbalanceAfter
+    self.shiftedLayers = shiftedLayers
+    self.reason = reason
+  }
+}
 public struct GPUPlacement: Sendable {
   public let stages: [GPULayerStage]
   public var fullyResident: Bool { !stages.contains(where: \.usesOffload) }
@@ -113,7 +136,8 @@ public struct GPUPlacement: Sendable {
     vramBudgetBytes: UInt64? = nil,
     explicitResidentLayers: Int? = nil,
     explicitOffloadSlabs: Int? = nil,
-    extraHeadBytes: UInt64 = 0
+    extraHeadBytes: UInt64 = 0,
+    useTelemetryPerformanceWeights: Bool = true
   ) {
     self.init(
       devices: devices,
@@ -129,7 +153,8 @@ public struct GPUPlacement: Sendable {
       vramBudgetBytes: vramBudgetBytes,
       explicitResidentLayers: explicitResidentLayers,
       explicitOffloadSlabs: explicitOffloadSlabs,
-      extraHeadBytes: extraHeadBytes
+      extraHeadBytes: extraHeadBytes,
+      useTelemetryPerformanceWeights: useTelemetryPerformanceWeights
     )
   }
 
@@ -147,7 +172,8 @@ public struct GPUPlacement: Sendable {
     vramBudgetBytes: UInt64? = nil,
     explicitResidentLayers: Int? = nil,
     explicitOffloadSlabs: Int? = nil,
-    extraHeadBytes: UInt64 = 0
+    extraHeadBytes: UInt64 = 0,
+    useTelemetryPerformanceWeights: Bool = true
   ) {
     func freeVRAM(_ gpu: GPUHardwareMetrics) -> UInt64 {
       let total = gpu.vramTotalBytes ?? 0
@@ -189,7 +215,8 @@ public struct GPUPlacement: Sendable {
           headBytes: headBytes,
           tailBytes: tailBytes,
           workspaceReserve: workspaceReserve,
-          freeVRAM: freeVRAM
+          freeVRAM: freeVRAM,
+          useTelemetryPerformanceWeights: useTelemetryPerformanceWeights
         )
       }
       if plan.isEmpty {
@@ -328,7 +355,8 @@ public struct GPUPlacement: Sendable {
     headBytes: UInt64,
     tailBytes: UInt64,
     workspaceReserve: UInt64,
-    freeVRAM: (GPUHardwareMetrics) -> UInt64
+    freeVRAM: (GPUHardwareMetrics) -> UInt64,
+    useTelemetryPerformanceWeights: Bool = true
   ) -> [GPULayerStage] {
     let count = layerBytes.count
     // 末尾 GPU が `tailBytes + 最終層` すら収容できない極小デバイス（iGPU 等）は分割対象から除外する。
@@ -365,16 +393,28 @@ public struct GPUPlacement: Sendable {
     let totalLayerCap = layerCap.reduce(0, +)
     let sumRawUsable = rawUsable.reduce(0, +)
 
-    // 1. 全層常駐が可能な場合: 各 GPU の空き VRAM 比率へ総常駐バイト（head/tail 込み）を均衡させる。
+    // 1. 全層常駐が可能な場合: 空き VRAM 比 × 実効性能スコア（クロック・サーマル反映）で総常駐バイト目標を均衡させる。
+    //    全 GPU が健全（または非 NVIDIA でスコア 1.0）の場合は従来の空き VRAM 比率と完全に一致する。
     if totalLayerBytes <= totalLayerCap, sumRawUsable > 0 {
+      let perfScores: [Double] = active.map { gpu in
+        useTelemetryPerformanceWeights ? gpu.effectivePerformanceScore : 1.0
+      }
+      let weightedCapacity: [Double] = zip(rawUsable, perfScores).map { usable, score in
+        Double(usable) * score
+      }
+      let sumWeightedCap = weightedCapacity.reduce(0.0, +)
+
       var targetLayerBytes = [Double](repeating: 0, count: stageCount)
       for k in 0..<stageCount {
-        let targetTotal =
-          Double(totalModelBytes) * Double(rawUsable[k]) / Double(sumRawUsable)
+        let ratio =
+          sumWeightedCap > 0
+          ? (weightedCapacity[k] / sumWeightedCap)
+          : (Double(rawUsable[k]) / Double(sumRawUsable))
+        let targetTotal = Double(totalModelBytes) * ratio
         let headExtra = k == 0 ? Double(headBytes) : 0.0
         let tailExtra = k == stageCount - 1 ? Double(tailBytes) : 0.0
         let extra = headExtra + tailExtra
-        targetLayerBytes[k] = max(0.0, targetTotal - extra)
+        targetLayerBytes[k] = min(Double(layerCap[k]), max(0.0, targetTotal - extra))
       }
 
       var suffixCap = [UInt64](repeating: 0, count: stageCount + 1)
@@ -481,5 +521,170 @@ public struct GPUPlacement: Sendable {
       estimatedWeightBytes: primaryLayerBytes &+ headBytes
     )
     return [primaryStage] + secondaryReversed.reversed()
+  }
+
+  /// 実測ステージ別ステップ時間（`measuredMsByStage`）に基づき、VRAM 制約を厳守しつつ
+  /// ボトルネックステージのレイテンシ（`max_k (layers[k] * msPerLayer[k])`）を最小化する
+  /// 大域最適な連続層境界を厳密動的計画法（Minimax DP）で再計算する。
+  public static func rebalanceForMeasuredTimings(
+    currentStages: [GPULayerStage],
+    measuredMsByStage: [Double],
+    layerBytes: [UInt64],
+    headBytes: UInt64 = 0,
+    tailBytes: UInt64 = 0,
+    workspaceReserve: UInt64 = 2 * 1024 * 1024 * 1024,
+    vramBudgetBytes: UInt64? = nil,
+    imbalanceThreshold: Double = 0.12
+  ) -> StageRebalanceResult? {
+    let stageCount = currentStages.count
+    let layerCount = layerBytes.count
+    guard stageCount >= 2,
+      measuredMsByStage.count == stageCount,
+      layerCount >= stageCount + 1
+    else {
+      return nil
+    }
+    for (stage, ms) in zip(currentStages, measuredMsByStage) {
+      guard !stage.layers.isEmpty, ms.isFinite, ms > 0 else { return nil }
+    }
+
+    let msPerLayer: [Double] = zip(currentStages, measuredMsByStage).map { stage, ms in
+      ms / Double(stage.layers.count)
+    }
+    let rates: [Double] = msPerLayer.map { 1.0 / $0 }
+    let maxRate = rates.max() ?? 1.0
+    let normalizedWeights = rates.map { maxRate > 0 ? ($0 / maxRate) : 1.0 }
+
+    let maxBefore = measuredMsByStage.max() ?? 0
+    let minBefore = measuredMsByStage.min() ?? 0
+    let imbalanceBefore = maxBefore > 0 ? (maxBefore - minBefore) / maxBefore : 0
+
+    if imbalanceBefore < imbalanceThreshold {
+      return StageRebalanceResult(
+        stages: currentStages,
+        performanceWeights: normalizedWeights,
+        estimatedImbalanceBefore: imbalanceBefore,
+        estimatedImbalanceAfter: imbalanceBefore,
+        shiftedLayers: 0,
+        reason: "ステージ間の時間差が閾値未満のため現行配置を維持しました。"
+      )
+    }
+
+    func freeVRAM(_ gpu: GPUHardwareMetrics) -> UInt64 {
+      let total = gpu.vramTotalBytes ?? 0
+      let rawFree = total - min(total, gpu.vramUsedBytes ?? 0)
+      if let cap = vramBudgetBytes {
+        return min(rawFree, cap)
+      }
+      return rawFree
+    }
+
+    var layerCap: [UInt64] = currentStages.map { st in
+      let f = freeVRAM(st.gpu)
+      return f > workspaceReserve ? f - workspaceReserve : 0
+    }
+    layerCap[0] = layerCap[0] > headBytes ? layerCap[0] - headBytes : 0
+    layerCap[stageCount - 1] =
+      layerCap[stageCount - 1] > tailBytes ? layerCap[stageCount - 1] - tailBytes : 0
+
+    var prefix = [UInt64](repeating: 0, count: layerCount + 1)
+    for i in 0..<layerCount {
+      prefix[i + 1] = prefix[i] &+ layerBytes[i]
+    }
+
+    // Minimax DP: dp[k][i] = ステージ 0..k で先頭 i 層を VRAM 上限内で担当する最小ボトルネック時間 (ms)
+    let inf = Double.infinity
+    var dp = Array(repeating: Array(repeating: inf, count: layerCount + 1), count: stageCount)
+    var prevCut = Array(repeating: Array(repeating: -1, count: layerCount + 1), count: stageCount)
+
+    let minFirst = min(2, layerCount - (stageCount - 1))
+    for i in minFirst...(layerCount - (stageCount - 1)) {
+      if prefix[i] <= layerCap[0] {
+        dp[0][i] = Double(i) * msPerLayer[0]
+        prevCut[0][i] = 0
+      }
+    }
+
+    for k in 1..<stageCount {
+      let remainingAfter = stageCount - 1 - k
+      let iMin = minFirst + k
+      let iMax = layerCount - remainingAfter
+      if iMin > iMax { break }
+      for i in iMin...iMax {
+        var bestVal = inf
+        var bestP = -1
+        for p in (minFirst + k - 1)..<i {
+          let prevVal = dp[k - 1][p]
+          if !prevVal.isFinite { continue }
+          let segBytes = prefix[i] - prefix[p]
+          if segBytes > layerCap[k] { continue }
+          let stageMs = Double(i - p) * msPerLayer[k]
+          let cand = max(prevVal, stageMs)
+          if cand < bestVal - 1e-9 {
+            bestVal = cand
+            bestP = p
+          }
+        }
+        dp[k][i] = bestVal
+        prevCut[k][i] = bestP
+      }
+    }
+
+    guard dp[stageCount - 1][layerCount].isFinite else {
+      return StageRebalanceResult(
+        stages: currentStages,
+        performanceWeights: normalizedWeights,
+        estimatedImbalanceBefore: imbalanceBefore,
+        estimatedImbalanceAfter: imbalanceBefore,
+        shiftedLayers: 0,
+        reason: "VRAM 制約により再配分可能な境界が存在しないため現行配置を維持しました。"
+      )
+    }
+
+    var boundaries = Array(repeating: 0, count: stageCount + 1)
+    boundaries[stageCount] = layerCount
+    var cur = layerCount
+    for k in stride(from: stageCount - 1, through: 1, by: -1) {
+      let p = prevCut[k][cur]
+      guard p >= 0 else { return nil }
+      boundaries[k] = p
+      cur = p
+    }
+    boundaries[0] = 0
+
+    var newStages: [GPULayerStage] = []
+    var estStageMs: [Double] = []
+    var diffSum = 0
+    for k in 0..<stageCount {
+      let range = boundaries[k]..<boundaries[k + 1]
+      let segBytes = prefix[range.upperBound] - prefix[range.lowerBound]
+      let extra: UInt64 = (k == 0 ? headBytes : 0) &+ (k == stageCount - 1 ? tailBytes : 0)
+      newStages.append(
+        GPULayerStage(
+          gpu: currentStages[k].gpu,
+          layers: range,
+          usesOffload: false,
+          estimatedWeightBytes: segBytes &+ extra
+        )
+      )
+      estStageMs.append(Double(range.count) * msPerLayer[k])
+      diffSum += abs(range.count - currentStages[k].layers.count)
+    }
+
+    let maxAfter = estStageMs.max() ?? 0
+    let minAfter = estStageMs.min() ?? 0
+    let imbalanceAfter = maxAfter > 0 ? (maxAfter - minAfter) / maxAfter : 0
+    let shifted = diffSum / 2
+
+    return StageRebalanceResult(
+      stages: newStages,
+      performanceWeights: normalizedWeights,
+      estimatedImbalanceBefore: imbalanceBefore,
+      estimatedImbalanceAfter: imbalanceAfter,
+      shiftedLayers: shifted,
+      reason: shifted > 0
+        ? "実測ステージ時間差（\(Int((imbalanceBefore * 100).rounded()))% → \(Int((imbalanceAfter * 100).rounded()))%）を改善するため \(shifted) 層を再配分しました。"
+        : "VRAM 制約下で現行配置が既に最適です。"
+    )
   }
 }

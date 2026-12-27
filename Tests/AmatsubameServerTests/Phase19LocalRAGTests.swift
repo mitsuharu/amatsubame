@@ -94,13 +94,13 @@ struct Phase19LocalRAGTests {
     初回 Prefill では GDN 30 層と KV 10 層の状態バッファを
     64 MiB の専用 VRAM スラブへサブアロケーションします。
     StateArenaFreeList は Best-Fit と隣接結合で断片化を防ぎます。
-    """.write(to: dir.appendingPathComponent("state_arena.md"), atomically: true, encoding: .utf8)
+    """.write(to: dir.appendingPathComponent("state_arena.md"), atomically: false, encoding: .utf8)
 
     try """
     # ローカル HTTP サーバー設定
     amatsubame serve は OpenAI 互換 API と Keep-Alive に対応します。
     デフォルトポートは 8080 です。
-    """.write(to: dir.appendingPathComponent("server_guide.md"), atomically: true, encoding: .utf8)
+    """.write(to: dir.appendingPathComponent("server_guide.md"), atomically: false, encoding: .utf8)
 
     let store = LocalRAGStore(
       settings: LocalRAGSettings(enabled: true, folders: [dir.path], topK: 2, maxContextChars: 4000)
@@ -134,7 +134,7 @@ struct Phase19LocalRAGTests {
 
     let noteURL = dir.appendingPathComponent("notes.txt")
     try "Initial local note about Cooperative Matrix.\n".write(
-      to: noteURL, atomically: true, encoding: .utf8
+      to: noteURL, atomically: false, encoding: .utf8
     )
 
     // .git / node_modules / hidden / binary / oversized はすべて除外されるべき。
@@ -143,20 +143,20 @@ struct Phase19LocalRAGTests {
     try FileManager.default.createDirectory(at: gitDir, withIntermediateDirectories: true)
     try FileManager.default.createDirectory(at: nmDir, withIntermediateDirectories: true)
     try "secret git object".write(
-      to: gitDir.appendingPathComponent("config.txt"), atomically: true, encoding: .utf8)
+      to: gitDir.appendingPathComponent("config.txt"), atomically: false, encoding: .utf8)
     try "ignored package".write(
-      to: nmDir.appendingPathComponent("index.js"), atomically: true, encoding: .utf8)
+      to: nmDir.appendingPathComponent("index.js"), atomically: false, encoding: .utf8)
     try "hidden secret".write(
-      to: dir.appendingPathComponent(".hidden.txt"), atomically: true, encoding: .utf8)
+      to: dir.appendingPathComponent(".hidden.txt"), atomically: false, encoding: .utf8)
     try Data([0x50, 0x4B, 0x00, 0x04, 0x41, 0x42]).write(
       to: dir.appendingPathComponent("fake.txt")
     )
     try String(repeating: "A", count: 8000).write(
-      to: dir.appendingPathComponent("oversized.txt"), atomically: true, encoding: .utf8)
+      to: dir.appendingPathComponent("oversized.txt"), atomically: false, encoding: .utf8)
 
     // ルート外ファイルへのシンボリックリンク（作成権限がある環境でのみ検証）
     let secretOutside = outsideDir.appendingPathComponent("secret.txt")
-    try "OUTSIDE_SECRET_TOKEN_XYZ".write(to: secretOutside, atomically: true, encoding: .utf8)
+    try "OUTSIDE_SECRET_TOKEN_XYZ".write(to: secretOutside, atomically: false, encoding: .utf8)
     let linkURL = dir.appendingPathComponent("escape_link.txt")
     _ = try? FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: secretOutside)
 
@@ -178,7 +178,7 @@ struct Phase19LocalRAGTests {
 
     // ファイル更新時は変更分のみ再読み込みして新キーワードがヒットする
     try "Updated note about Blackwell MXFP4 quantization.\n".write(
-      to: noteURL, atomically: true, encoding: .utf8
+      to: noteURL, atomically: false, encoding: .utf8
     )
     let st3 = store.reindex()
     #expect(st3.fileCount == 1)
@@ -196,7 +196,7 @@ struct Phase19LocalRAGTests {
     try """
     # SubAllocation Spec
     The Vulkan .state arena allocates 64 MiB slabs using StateArenaFreeList.
-    """.write(to: dir.appendingPathComponent("spec.md"), atomically: true, encoding: .utf8)
+    """.write(to: dir.appendingPathComponent("spec.md"), atomically: false, encoding: .utf8)
 
     let engine = RAGCaptureMockEngine()
     let router = OpenAIRouter(engine: engine)
