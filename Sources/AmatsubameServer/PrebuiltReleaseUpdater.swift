@@ -404,6 +404,12 @@ public enum PrebuiltReleaseUpdater {
     )
   }
 
+  private static func nativeFileSystemPath(_ url: URL) -> String {
+    url.withUnsafeFileSystemRepresentation { ptr in
+      ptr.map { String(cString: $0) } ?? url.path
+    }
+  }
+
   public static func extractArchive(
     _ archiveURL: URL,
     to destinationDir: URL,
@@ -413,22 +419,32 @@ public enum PrebuiltReleaseUpdater {
     let pipe = Pipe()
     proc.standardOutput = pipe
     proc.standardError = pipe
+    let archivePath = nativeFileSystemPath(archiveURL)
+    let destPath = nativeFileSystemPath(destinationDir)
     if platform == .windows {
       #if os(Windows)
-        // Windows PowerShell の Expand-Archive は外部ツール不要で確実に .zip を展開できる。
-        proc.executableURL = URL(
-          fileURLWithPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
-        proc.arguments = [
-          "-NoProfile", "-NonInteractive", "-Command",
-          "Expand-Archive -LiteralPath '\(archiveURL.path.replacingOccurrences(of: "'", with: "''"))' -DestinationPath '\(destinationDir.path.replacingOccurrences(of: "'", with: "''"))' -Force",
-        ]
+        let systemTar = "C:\\Windows\\System32\\tar.exe"
+        if FileManager.default.fileExists(atPath: systemTar) {
+          // Windows 10/11・Server 2019+ 標準の bsdtar は .zip を高速かつ厳密な終了コードで展開できる。
+          proc.executableURL = URL(fileURLWithPath: systemTar)
+          proc.arguments = ["-xf", archivePath, "-C", destPath]
+        } else {
+          proc.executableURL = URL(
+            fileURLWithPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+          let escapedArchive = archivePath.replacingOccurrences(of: "'", with: "''")
+          let escapedDest = destPath.replacingOccurrences(of: "'", with: "''")
+          proc.arguments = [
+            "-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath '\(escapedArchive)' -DestinationPath '\(escapedDest)' -Force",
+          ]
+        }
       #else
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        proc.arguments = ["unzip", "-q", "-o", archiveURL.path, "-d", destinationDir.path]
+        proc.arguments = ["unzip", "-q", "-o", archivePath, "-d", destPath]
       #endif
     } else {
       proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-      proc.arguments = ["tar", "-xzf", archiveURL.path, "-C", destinationDir.path]
+      proc.arguments = ["tar", "-xzf", archivePath, "-C", destPath]
     }
     do {
       try proc.run()

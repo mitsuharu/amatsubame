@@ -95,31 +95,45 @@ struct Phase17PrebuiltUpdateAndPackagingTests {
     #expect(PrebuiltReleaseUpdater.downloadURLs(tag: "v1.0.0", platform: .macos) == nil)
   }
 
+  private func nativePath(_ url: URL) -> String {
+    url.withUnsafeFileSystemRepresentation { ptr in
+      ptr.map { String(cString: $0) } ?? url.path
+    }
+  }
+
   private func createTestArchive(
     payloadDir: URL,
     archiveURL: URL,
     platform: PrebuiltReleasePlatform
   ) throws {
     let proc = Process()
+    let payloadPath = nativePath(payloadDir)
+    let archivePath = nativePath(archiveURL)
     if platform == .windows {
       #if os(Windows)
-        proc.executableURL = URL(
-          fileURLWithPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
-        let srcGlob = payloadDir.appendingPathComponent("*").path.replacingOccurrences(
-          of: "'", with: "''")
-        let dst = archiveURL.path.replacingOccurrences(of: "'", with: "''")
-        proc.arguments = [
-          "-NoProfile", "-NonInteractive", "-Command",
-          "Compress-Archive -Path '\(srcGlob)' -DestinationPath '\(dst)' -Force",
-        ]
+        let systemTar = "C:\\Windows\\System32\\tar.exe"
+        if FileManager.default.fileExists(atPath: systemTar) {
+          proc.executableURL = URL(fileURLWithPath: systemTar)
+          proc.arguments = ["-a", "-cf", archivePath, "-C", payloadPath, "."]
+        } else {
+          proc.executableURL = URL(
+            fileURLWithPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+          let srcGlob = nativePath(payloadDir.appendingPathComponent("*")).replacingOccurrences(
+            of: "'", with: "''")
+          let dst = archivePath.replacingOccurrences(of: "'", with: "''")
+          proc.arguments = [
+            "-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference = 'Stop'; Compress-Archive -Path '\(srcGlob)' -DestinationPath '\(dst)' -Force",
+          ]
+        }
       #else
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         proc.currentDirectoryURL = payloadDir
-        proc.arguments = ["zip", "-qr", archiveURL.path, "."]
+        proc.arguments = ["zip", "-qr", archivePath, "."]
       #endif
     } else {
       proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-      proc.arguments = ["tar", "-czf", archiveURL.path, "-C", payloadDir.path, "."]
+      proc.arguments = ["tar", "-czf", archivePath, "-C", payloadPath, "."]
     }
     try proc.run()
     proc.waitUntilExit()
