@@ -1248,6 +1248,14 @@ extension WebUI {
             update_channel: (el("updateChannelSelect") && el("updateChannelSelect").value) || (currentSettings && currentSettings.update_channel) || "stable",
             send_shortcut: sendShortcutMode,
             image_resize_mode: (el("imageResolutionSelect") && el("imageResolutionSelect").value) || "standard",
+            rag: (typeof ragState !== "undefined" && ragState)
+              ? {
+                  enabled: !!ragState.enabled,
+                  folders: Array.isArray(ragState.folders) ? ragState.folders : [],
+                  top_k: Number(ragState.top_k) || 4,
+                  max_context_chars: Number(ragState.max_context_chars) || 6000,
+                }
+              : ((currentSettings && currentSettings.rag) || { enabled: false, folders: [], top_k: 4, max_context_chars: 6000 }),
           };
         }
 

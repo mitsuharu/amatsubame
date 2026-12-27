@@ -164,6 +164,48 @@ extension WebUI {
                 <button id="clearBtn" type="button">現在の会話をクリア</button>
               </div>
             </details>
+            <details class="param-panel" id="ragPanel">
+              <summary>ローカル RAG（フォルダ検索）</summary>
+              <div class="param-body">
+                <label class="rag-toggle-row">
+                  <input id="ragEnabledToggle" type="checkbox" />
+                  <span>チャット時にローカル資料を自動検索</span>
+                </label>
+                <div class="rag-status-line" id="ragStatusLine">未インデックス（0 files · 0 chunks）</div>
+                <div class="field">
+                  <label for="ragFolderInput">対象フォルダを追加</label>
+                  <div class="rag-input-row">
+                    <input id="ragFolderInput" type="text" placeholder="例: C:\docs または /home/user/notes" />
+                    <button id="ragAddFolderBtn" class="sm primary" type="button">追加</button>
+                  </div>
+                </div>
+                <div id="ragFolderList" class="rag-folder-list">
+                  <div class="session-empty">登録フォルダはありません</div>
+                </div>
+                <div class="field-row">
+                  <div class="field">
+                    <label for="ragTopKInput">Top-K</label>
+                    <input id="ragTopKInput" type="number" value="4" min="1" max="12" />
+                  </div>
+                  <div class="field">
+                    <label for="ragMaxCharsInput">最大文字数</label>
+                    <input id="ragMaxCharsInput" type="number" value="6000" min="500" max="32000" step="500" />
+                  </div>
+                </div>
+                <div class="param-btn-grid">
+                  <button id="ragSaveBtn" class="sm primary" type="button">設定保存・更新</button>
+                  <button id="ragReindexBtn" class="sm" type="button">再インデックス</button>
+                </div>
+                <div class="field">
+                  <label for="ragTestQueryInput">検索テスト（BM25）</label>
+                  <div class="rag-input-row">
+                    <input id="ragTestQueryInput" type="search" placeholder="キーワードで検索..." />
+                    <button id="ragTestSearchBtn" class="sm" type="button">検索</button>
+                  </div>
+                </div>
+                <div id="ragTestResults" class="rag-test-results"></div>
+              </div>
+            </details>
           </aside>
 
           <main class="chat-pane">

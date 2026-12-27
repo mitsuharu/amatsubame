@@ -1,5 +1,6 @@
 import Foundation
 
+// `~/.amatsubame/sessions/<id>.json` に会話セッションを永続化するスレッドセーフストア。
 public enum ChatSessionError: Error, Sendable, Equatable, CustomStringConvertible {
   case invalidSessionId(String)
   case invalidTitle
@@ -13,13 +14,13 @@ public enum ChatSessionError: Error, Sendable, Equatable, CustomStringConvertibl
     }
   }
 }
-
 public struct StoredChatMessage: Sendable, Codable, Equatable {
   public var role: String
   public var content: String
   public var reasoningContent: String?
   public var reasoningDurationSec: Double?
   public var images: [String]?
+  public var citations: [RAGCitation]?
   public var createdAt: Int
 
   enum CodingKeys: String, CodingKey {
@@ -28,6 +29,7 @@ public struct StoredChatMessage: Sendable, Codable, Equatable {
     case reasoningContent = "reasoning_content"
     case reasoningDurationSec = "reasoning_duration_sec"
     case images
+    case citations
     case createdAt = "created_at"
   }
 
@@ -37,6 +39,7 @@ public struct StoredChatMessage: Sendable, Codable, Equatable {
     reasoningContent: String? = nil,
     reasoningDurationSec: Double? = nil,
     images: [String]? = nil,
+    citations: [RAGCitation]? = nil,
     createdAt: Int = Int(Date().timeIntervalSince1970)
   ) {
     self.role = role
@@ -44,6 +47,7 @@ public struct StoredChatMessage: Sendable, Codable, Equatable {
     self.reasoningContent = reasoningContent
     self.reasoningDurationSec = reasoningDurationSec
     self.images = (images?.isEmpty == false) ? images : nil
+    self.citations = (citations?.isEmpty == false) ? citations : nil
     self.createdAt = createdAt
   }
 
@@ -55,11 +59,12 @@ public struct StoredChatMessage: Sendable, Codable, Equatable {
     self.reasoningDurationSec = try c.decodeIfPresent(Double.self, forKey: .reasoningDurationSec)
     let rawImages = try c.decodeIfPresent([String].self, forKey: .images)
     self.images = (rawImages?.isEmpty == false) ? rawImages : nil
+    let rawCitations = try c.decodeIfPresent([RAGCitation].self, forKey: .citations)
+    self.citations = (rawCitations?.isEmpty == false) ? rawCitations : nil
     self.createdAt =
       try c.decodeIfPresent(Int.self, forKey: .createdAt) ?? Int(Date().timeIntervalSince1970)
   }
 }
-
 public struct ChatSessionRecord: Sendable, Codable, Equatable {
   public var id: String
   public var title: String
@@ -120,7 +125,6 @@ public struct ChatSessionRecord: Sendable, Codable, Equatable {
     self.updatedAt = try c.decodeIfPresent(Int.self, forKey: .updatedAt) ?? now
   }
 }
-
 public struct ChatSessionSummary: Sendable, Codable, Equatable {
   public let id: String
   public let title: String
@@ -162,8 +166,6 @@ public struct ChatSessionSummary: Sendable, Codable, Equatable {
     self.updatedAt = record.updatedAt
   }
 }
-
-// `~/.amatsubame/sessions/<id>.json` に会話セッションを永続化するスレッドセーフストア。
 public final class ChatSessionStore: @unchecked Sendable {
   public let directoryURL: URL
   private let lock = NSLock()

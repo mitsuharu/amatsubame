@@ -761,6 +761,104 @@ extension WebUI {
           padding: 3px 8px;
           font-size: 11px;
         }
+        .rag-toggle-row {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          font-size: 12px;
+          cursor: pointer;
+          user-select: none;
+        }
+        .rag-status-line {
+          font-size: 11px;
+          color: var(--muted);
+          background: var(--bg);
+          border: 1px solid var(--border);
+          border-radius: 6px;
+          padding: 5px 8px;
+        }
+        .rag-input-row {
+          display: flex;
+          gap: 6px;
+        }
+        .rag-input-row input {
+          flex: 1;
+          min-width: 0;
+        }
+        .rag-folder-list {
+          display: flex;
+          flex-direction: column;
+          gap: 5px;
+          max-height: 120px;
+          overflow-y: auto;
+        }
+        .rag-folder-item {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 6px;
+          padding: 4px 7px;
+          border-radius: 6px;
+          background: var(--bg);
+          border: 1px solid var(--border);
+          font-size: 11px;
+          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        }
+        .rag-folder-path {
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          flex: 1;
+        }
+        .rag-test-results {
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+          max-height: 180px;
+          overflow-y: auto;
+        }
+        .rag-citations-box {
+          margin-top: 10px;
+          border: 1px solid var(--border);
+          border-radius: 8px;
+          background: var(--bg);
+          padding: 6px 10px;
+          font-size: 12px;
+        }
+        .rag-citations-box summary {
+          cursor: pointer;
+          font-weight: 600;
+          color: var(--accent);
+        }
+        .rag-citation-list {
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+          margin-top: 8px;
+        }
+        .rag-citation-card {
+          border: 1px solid var(--border);
+          border-radius: 6px;
+          background: var(--surface);
+          padding: 6px 8px;
+        }
+        .rag-citation-head {
+          display: flex;
+          justify-content: space-between;
+          gap: 8px;
+          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          font-size: 11px;
+          color: var(--accent);
+          margin-bottom: 4px;
+        }
+        .rag-citation-snippet {
+          font-size: 11px;
+          color: var(--muted);
+          white-space: pre-wrap;
+          max-height: 90px;
+          overflow-y: auto;
+          margin: 0;
+        }
         #messages {
           flex: 1;
           overflow-y: auto;

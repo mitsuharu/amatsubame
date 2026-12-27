@@ -571,6 +571,7 @@ extension WebUI {
               reasoning_content: m.reasoning_content || null,
               reasoning_duration_sec: typeof m.reasoning_duration_sec === "number" ? m.reasoning_duration_sec : null,
               images: (Array.isArray(m.images) && m.images.length > 0) ? m.images : null,
+              citations: (Array.isArray(m.citations) && m.citations.length > 0) ? m.citations : null,
               created_at: m.created_at || Math.floor(Date.now() / 1000),
             })),
           };
@@ -610,7 +611,8 @@ extension WebUI {
               m.content || "",
               m.reasoning_content || "",
               m.images || [],
-              m.reasoning_duration_sec
+              m.reasoning_duration_sec,
+              m.citations || []
             );
             if (m.role === "assistant") {
               attachAssistantActions(ui, m.content || "", isLast, i);
@@ -851,7 +853,39 @@ extension WebUI {
           return "思考プロセス (reasoning_content)";
         }
 
-        function appendMessageElement(role, initialText, initialReasoning, initialImages, reasoningDurationSec) {
+        function renderCitationsInto(container, citations) {
+          if (!container) return;
+          container.textContent = "";
+          if (!Array.isArray(citations) || citations.length === 0) {
+            container.style.display = "none";
+            return;
+          }
+          container.style.display = "block";
+          const summary = document.createElement("summary");
+          summary.textContent = `ローカル参照元（${citations.length} 件）`;
+          container.appendChild(summary);
+          const list = document.createElement("div");
+          list.className = "rag-citation-list";
+          for (const c of citations) {
+            const card = document.createElement("div");
+            card.className = "rag-citation-card";
+            const head = document.createElement("div");
+            head.className = "rag-citation-head";
+            const loc = document.createElement("span");
+            loc.textContent = `[${c.index}] ${c.path}:${c.start_line}-${c.end_line}`;
+            const score = document.createElement("span");
+            score.textContent = `score ${Number(c.score || 0).toFixed(2)}`;
+            head.append(loc, score);
+            const pre = document.createElement("pre");
+            pre.className = "rag-citation-snippet";
+            pre.textContent = c.snippet || "";
+            card.append(head, pre);
+            list.appendChild(card);
+          }
+          container.appendChild(list);
+        }
+
+        function appendMessageElement(role, initialText, initialReasoning, initialImages, reasoningDurationSec, initialCitations) {
           const box = el("messages");
           const standby = box.querySelector(".standby-card");
           if (standby) standby.remove();
@@ -883,6 +917,7 @@ extension WebUI {
           let reasoningBox = null;
           let reasoningSummary = null;
           let toolCallsBox = null;
+          let citationsBox = null;
           let actionsBox = null;
           if (role === "assistant") {
             phaseStatusBox = document.createElement("div");
@@ -919,6 +954,16 @@ extension WebUI {
           }
           wrap.appendChild(contentDiv);
 
+          if (role === "assistant") {
+            citationsBox = document.createElement("details");
+            citationsBox.className = "rag-citations-box";
+            citationsBox.style.display = "none";
+            if (Array.isArray(initialCitations) && initialCitations.length > 0) {
+              renderCitationsInto(citationsBox, initialCitations);
+            }
+            wrap.appendChild(citationsBox);
+          }
+
           actionsBox = document.createElement("div");
           actionsBox.className = "msg-actions";
           actionsBox.style.display = "none";
@@ -935,6 +980,7 @@ extension WebUI {
             reasoningSummary,
             reasoningBody,
             toolCallsBox,
+            citationsBox,
             actionsBox,
           };
         }
@@ -984,6 +1030,7 @@ extension WebUI {
 
           let fullContent = "";
           let fullReasoning = "";
+          let responseCitations = [];
           let reasoningStartedAt = null;
           let reasoningDurationSec = null;
 
@@ -1039,6 +1086,12 @@ extension WebUI {
                   if (parsed && parsed.error && parsed.error.message) {
                     throw new Error(parsed.error.message);
                   }
+                  if (Array.isArray(parsed.citations) && parsed.citations.length > 0) {
+                    responseCitations = parsed.citations;
+                    if (ui.citationsBox) {
+                      renderCitationsInto(ui.citationsBox, responseCitations);
+                    }
+                  }
                   const delta = parsed.choices && parsed.choices[0] && parsed.choices[0].delta;
                   if (!delta) continue;
                   if (delta.reasoning_content) {
@@ -1077,6 +1130,7 @@ extension WebUI {
               content: fullContent,
               reasoning_content: fullReasoning || undefined,
               reasoning_duration_sec: reasoningDurationSec != null ? Number(reasoningDurationSec.toFixed(2)) : undefined,
+              citations: responseCitations.length > 0 ? responseCitations : undefined,
               created_at: Math.floor(Date.now() / 1000),
             });
             // 再描画時にユーザー発言の「編集して再送信」「削除」が有効になるよう先に activeAbort を解除する。
@@ -1314,6 +1368,181 @@ extension WebUI {
         el("clearBtn").addEventListener("click", () => {
           startNewChatSession();
         });
+
+        // MARK: - Local Folder RAG Panel
+
+        let ragState = {
+          enabled: false,
+          folders: [],
+          top_k: 4,
+          max_context_chars: 6000,
+          file_count: 0,
+          chunk_count: 0,
+        };
+
+        function renderRAGPanel() {
+          const toggle = el("ragEnabledToggle");
+          const statusLine = el("ragStatusLine");
+          const folderList = el("ragFolderList");
+          const topKInput = el("ragTopKInput");
+          const maxCharsInput = el("ragMaxCharsInput");
+          if (!toggle || !statusLine || !folderList) return;
+
+          toggle.checked = !!ragState.enabled;
+          if (topKInput) topKInput.value = String(ragState.top_k || 4);
+          if (maxCharsInput) maxCharsInput.value = String(ragState.max_context_chars || 6000);
+
+          const warnText =
+            Array.isArray(ragState.warnings) && ragState.warnings.length > 0
+              ? ` · ⚠ ${ragState.warnings[0]}`
+              : "";
+          statusLine.textContent =
+            `${ragState.enabled ? "有効" : "無効"} · ${ragState.file_count || 0} files · ${ragState.chunk_count || 0} chunks${warnText}`;
+
+          folderList.textContent = "";
+          const folders = Array.isArray(ragState.folders) ? ragState.folders : [];
+          if (!folders.length) {
+            folderList.innerHTML = `<div class="session-empty">登録フォルダはありません</div>`;
+            return;
+          }
+          folders.forEach((folderPath, idx) => {
+            const row = document.createElement("div");
+            row.className = "rag-folder-item";
+            const label = document.createElement("span");
+            label.className = "rag-folder-path";
+            label.title = folderPath;
+            label.textContent = folderPath;
+            const rmBtn = document.createElement("button");
+            rmBtn.type = "button";
+            rmBtn.className = "sm danger";
+            rmBtn.textContent = "×";
+            rmBtn.title = "このフォルダを削除";
+            rmBtn.addEventListener("click", () => {
+              ragState.folders.splice(idx, 1);
+              renderRAGPanel();
+            });
+            row.append(label, rmBtn);
+            folderList.appendChild(row);
+          });
+        }
+
+        async function refreshRAGStatus() {
+          try {
+            const res = await fetch("/api/rag/status", { cache: "no-store" });
+            if (!res.ok) return;
+            ragState = await res.json();
+            renderRAGPanel();
+          } catch (_) {}
+        }
+
+        async function saveRAGSettings(showFeedback) {
+          const payload = {
+            enabled: !!(el("ragEnabledToggle") && el("ragEnabledToggle").checked),
+            folders: Array.isArray(ragState.folders) ? ragState.folders : [],
+            top_k: parseInt((el("ragTopKInput") && el("ragTopKInput").value) || "4", 10) || 4,
+            max_context_chars:
+              parseInt((el("ragMaxCharsInput") && el("ragMaxCharsInput").value) || "6000", 10) || 6000,
+          };
+          try {
+            const res = await fetch("/api/rag/settings", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            });
+            if (!res.ok) {
+              showToast("RAG 設定の保存に失敗しました");
+              return;
+            }
+            ragState = await res.json();
+            renderRAGPanel();
+            if (showFeedback) {
+              showToast(`RAG インデックスを更新しました（${ragState.file_count} files / ${ragState.chunk_count} chunks）`);
+            }
+          } catch (_) {
+            showToast("RAG 設定の保存に失敗しました");
+          }
+        }
+
+        async function runRAGReindex() {
+          try {
+            const res = await fetch("/api/rag/reindex", { method: "POST" });
+            if (!res.ok) return;
+            ragState = await res.json();
+            renderRAGPanel();
+            showToast(`再インデックス完了（${ragState.file_count} files / ${ragState.chunk_count} chunks）`);
+          } catch (_) {}
+        }
+
+        async function runRAGTestSearch() {
+          const q = (el("ragTestQueryInput") && el("ragTestQueryInput").value || "").trim();
+          const box = el("ragTestResults");
+          if (!box) return;
+          if (!q) {
+            box.textContent = "";
+            return;
+          }
+          try {
+            const res = await fetch("/api/rag/search", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ query: q, top_k: parseInt((el("ragTopKInput") && el("ragTopKInput").value) || "4", 10) || 4 }),
+            });
+            if (!res.ok) return;
+            const data = await res.json();
+            box.textContent = "";
+            if (!data.citations || !data.citations.length) {
+              box.innerHTML = `<div class="session-empty">一致するチャンクが見つかりませんでした</div>`;
+              return;
+            }
+            for (const c of data.citations) {
+              const card = document.createElement("div");
+              card.className = "rag-citation-card";
+              const head = document.createElement("div");
+              head.className = "rag-citation-head";
+              head.textContent = `[${c.index}] ${c.path}:${c.start_line}-${c.end_line} (${Number(c.score || 0).toFixed(2)})`;
+              const pre = document.createElement("pre");
+              pre.className = "rag-citation-snippet";
+              pre.textContent = c.snippet || "";
+              card.append(head, pre);
+              box.appendChild(card);
+            }
+          } catch (_) {}
+        }
+
+        if (el("ragAddFolderBtn") && el("ragFolderInput")) {
+          el("ragAddFolderBtn").addEventListener("click", () => {
+            const val = el("ragFolderInput").value.trim();
+            if (!val) return;
+            if (!Array.isArray(ragState.folders)) ragState.folders = [];
+            if (!ragState.folders.includes(val)) {
+              ragState.folders.push(val);
+            }
+            el("ragFolderInput").value = "";
+            renderRAGPanel();
+            saveRAGSettings(true);
+          });
+        }
+        if (el("ragEnabledToggle")) {
+          el("ragEnabledToggle").addEventListener("change", () => saveRAGSettings(true));
+        }
+        if (el("ragSaveBtn")) {
+          el("ragSaveBtn").addEventListener("click", () => saveRAGSettings(true));
+        }
+        if (el("ragReindexBtn")) {
+          el("ragReindexBtn").addEventListener("click", runRAGReindex);
+        }
+        if (el("ragTestSearchBtn")) {
+          el("ragTestSearchBtn").addEventListener("click", runRAGTestSearch);
+        }
+        if (el("ragTestQueryInput")) {
+          el("ragTestQueryInput").addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              runRAGTestSearch();
+            }
+          });
+        }
+        refreshRAGStatus();
 
     """# + "\n"
 }

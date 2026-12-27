@@ -1,8 +1,29 @@
 import AmatsubameCore
+
 import AmatsubameModel
-import Foundation
 
 // 推論エンジン読み込み時に適用する設定（Studio UI・CLI・永続化設定で共有）。
+import Foundation
+
+// チャット UI の既定サンプリング設定。
+
+// ユーザーが名前を付けて保存・切替できる推論パラメータプリセット。
+
+// アップデートチャネル（安定版リリース / main 追従開発版）。
+
+// モデルパスごとに前回使ったエンジン設定・mmproj・推奨サンプリングプリセットを自動記憶するプロファイル。
+
+// チャット入力欄の送信ショートカット設定。
+
+// 画像添付時のクライアント側リサイズ解像度モード（軽量 512 / 標準 1024 / 高精細 1536）。
+
+// ~/.amatsubame/config.json に永続化するアプリ全体設定。
+
+// スレッドセーフな設定読み書きストア。
+
+// Windows NTFS では直前の書き込み直後に Defender / Indexer が短時間ハンドルを保持し、
+// `.atomic` 置換（MoveFileExW）が一時的に ERROR_SHARING_VIOLATION (Win32 code 32) で失敗することがある。
+// 短時間の指数バックオフ再試行を行い、最終試行でもロック中の場合は直接上書きへフォールバックする。
 public struct EngineLoadSettings: Sendable, Codable, Equatable {
   public var backend: String
   public var gpuUUIDs: [String]?
@@ -50,8 +71,6 @@ public struct EngineLoadSettings: Sendable, Codable, Equatable {
     }
   }
 }
-
-// チャット UI の既定サンプリング設定。
 public struct DefaultSamplingSettings: Sendable, Codable, Equatable {
   public var temperature: Float
   public var topP: Float
@@ -120,8 +139,6 @@ public struct DefaultSamplingSettings: Sendable, Codable, Equatable {
     self.systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? ""
   }
 }
-
-// ユーザーが名前を付けて保存・切替できる推論パラメータプリセット。
 public struct SamplingPreset: Sendable, Codable, Equatable {
   public var id: String
   public var name: String
@@ -137,8 +154,6 @@ public struct SamplingPreset: Sendable, Codable, Equatable {
     self.sampling = sampling
   }
 }
-
-// アップデートチャネル（安定版リリース / main 追従開発版）。
 public enum UpdateChannel: String, Sendable, Codable, Equatable, CaseIterable {
   case stable
   case nightly
@@ -154,8 +169,6 @@ public enum UpdateChannel: String, Sendable, Codable, Equatable, CaseIterable {
     }
   }
 }
-
-// モデルパスごとに前回使ったエンジン設定・mmproj・推奨サンプリングプリセットを自動記憶するプロファイル。
 public struct ModelProfileSettings: Sendable, Codable, Equatable {
   public var engine: EngineLoadSettings
   public var mmprojPath: String?
@@ -191,22 +204,16 @@ public struct ModelProfileSettings: Sendable, Codable, Equatable {
       try c.decodeIfPresent(Int.self, forKey: .updatedAt) ?? Int(Date().timeIntervalSince1970)
   }
 }
-
-// チャット入力欄の送信ショートカット設定。
 public enum ChatSendShortcut: String, Sendable, Codable, Equatable, CaseIterable {
   case ctrlEnter = "ctrl_enter"
   case shiftEnter = "shift_enter"
   case enter = "enter"
 }
-
-// 画像添付時のクライアント側リサイズ解像度モード（軽量 512 / 標準 1024 / 高精細 1536）。
 public enum ImageResizeMode: String, Sendable, Codable, Equatable, CaseIterable {
   case light
   case standard
   case high
 }
-
-// ~/.amatsubame/config.json に永続化するアプリ全体設定。
 public struct AppSettings: Sendable, Codable, Equatable {
   public var modelsDirs: [String]
   public var downloadDir: String
@@ -218,6 +225,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
   public var updateChannel: UpdateChannel
   public var sendShortcut: ChatSendShortcut
   public var imageResizeMode: ImageResizeMode
+  public var rag: LocalRAGSettings
 
   enum CodingKeys: String, CodingKey {
     case modelsDirs = "models_dirs"
@@ -230,6 +238,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
     case updateChannel = "update_channel"
     case sendShortcut = "send_shortcut"
     case imageResizeMode = "image_resize_mode"
+    case rag
   }
 
   public init(
@@ -242,7 +251,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
     lastLoadedModelPath: String? = nil,
     updateChannel: UpdateChannel = .stable,
     sendShortcut: ChatSendShortcut = .ctrlEnter,
-    imageResizeMode: ImageResizeMode = .standard
+    imageResizeMode: ImageResizeMode = .standard,
+    rag: LocalRAGSettings = LocalRAGSettings()
   ) {
     let cleaned = Self.deduplicatePaths(modelsDirs)
     let fallbackDir = Self.defaultUserModelsDir()
@@ -260,6 +270,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
     self.updateChannel = updateChannel
     self.sendShortcut = sendShortcut
     self.imageResizeMode = imageResizeMode
+    self.rag = rag
   }
 
   public init(from decoder: Decoder) throws {
@@ -297,6 +308,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
       try container.decodeIfPresent(ChatSendShortcut.self, forKey: .sendShortcut) ?? .ctrlEnter
     self.imageResizeMode =
       try container.decodeIfPresent(ImageResizeMode.self, forKey: .imageResizeMode) ?? .standard
+    self.rag =
+      try container.decodeIfPresent(LocalRAGSettings.self, forKey: .rag) ?? LocalRAGSettings()
   }
 
   public static func defaultConfigURL() -> URL {
@@ -509,8 +522,6 @@ public struct AppSettings: Sendable, Codable, Equatable {
     return result
   }
 }
-
-// スレッドセーフな設定読み書きストア。
 public final class AppSettingsStore: Sendable {
   public let configURL: URL
   private let cached: LockedBox<AppSettings>
@@ -620,10 +631,6 @@ public final class AppSettingsStore: Sendable {
     return sanitized
   }
 }
-
-// Windows NTFS では直前の書き込み直後に Defender / Indexer が短時間ハンドルを保持し、
-// `.atomic` 置換（MoveFileExW）が一時的に ERROR_SHARING_VIOLATION (Win32 code 32) で失敗することがある。
-// 短時間の指数バックオフ再試行を行い、最終試行でもロック中の場合は直接上書きへフォールバックする。
 internal func writeDataAtomicallyResilient(_ data: Data, to url: URL) throws {
   let maxAttempts = 5
   var lastError: (any Error)? = nil

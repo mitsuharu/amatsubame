@@ -2,13 +2,14 @@
 // DeepSeek Harness (`dsh`) のツール呼び出し・マルチパートコンテンツ・思考履歴再生に対応した型定義。
 
 // JSON Schema や tool_choice など任意構造の JSON を Sendable + Codable に扱う値型。
-import Foundation
 
 // MARK: - OpenAI Tools / Function Calling スキーマ
 
 // MARK: - Structured Outputs（response_format: text / json_object / json_schema）
 
 // MARK: - Chat Messages（String / null / マルチパート配列すべてを安全にデコード）
+
+import Foundation
 
 public enum JSONValue: Sendable, Equatable, Codable {
   case null
@@ -424,6 +425,8 @@ public struct ChatCompletionRequest: Sendable, Codable, Equatable {
   public let tools: [OpenAITool]?
   public let toolChoice: JSONValue?
   public let responseFormat: OpenAIResponseFormat?
+  public let useRag: Bool?
+  public let ragTopK: Int?
 
   enum CodingKeys: String, CodingKey {
     case model
@@ -446,6 +449,8 @@ public struct ChatCompletionRequest: Sendable, Codable, Equatable {
     case tools
     case toolChoice = "tool_choice"
     case responseFormat = "response_format"
+    case useRag = "use_rag"
+    case ragTopK = "rag_top_k"
   }
 
   public var resolvedMaxTokens: Int? {
@@ -472,7 +477,9 @@ public struct ChatCompletionRequest: Sendable, Codable, Equatable {
     enableThinking: Bool? = nil,
     tools: [OpenAITool]? = nil,
     toolChoice: JSONValue? = nil,
-    responseFormat: OpenAIResponseFormat? = nil
+    responseFormat: OpenAIResponseFormat? = nil,
+    useRag: Bool? = nil,
+    ragTopK: Int? = nil
   ) {
     self.model = model
     self.messages = messages
@@ -494,6 +501,8 @@ public struct ChatCompletionRequest: Sendable, Codable, Equatable {
     self.tools = tools
     self.toolChoice = toolChoice
     self.responseFormat = responseFormat
+    self.useRag = useRag
+    self.ragTopK = ragTopK
   }
 
   public init(from decoder: any Decoder) throws {
@@ -531,6 +540,8 @@ public struct ChatCompletionRequest: Sendable, Codable, Equatable {
       OpenAIResponseFormat.self,
       forKey: .responseFormat
     )
+    self.useRag = try container.decodeIfPresent(Bool.self, forKey: .useRag)
+    self.ragTopK = try container.decodeIfPresent(Int.self, forKey: .ragTopK)
   }
 }
 public struct PromptTokensDetails: Sendable, Codable, Equatable {
@@ -588,6 +599,7 @@ public struct ChatCompletionResponse: Sendable, Codable, Equatable {
   public let model: String
   public let choices: [ChatCompletionChoice]
   public let usage: TokenUsage
+  public let citations: [RAGCitation]?
 
   public init(
     id: String,
@@ -595,7 +607,8 @@ public struct ChatCompletionResponse: Sendable, Codable, Equatable {
     created: Int = Int(Date().timeIntervalSince1970),
     model: String,
     choices: [ChatCompletionChoice],
-    usage: TokenUsage
+    usage: TokenUsage,
+    citations: [RAGCitation]? = nil
   ) {
     self.id = id
     self.object = object
@@ -603,6 +616,7 @@ public struct ChatCompletionResponse: Sendable, Codable, Equatable {
     self.model = model
     self.choices = choices
     self.usage = usage
+    self.citations = (citations?.isEmpty == false) ? citations : nil
   }
 }
 public struct ChatCompletionDelta: Sendable, Codable, Equatable {
@@ -654,6 +668,7 @@ public struct ChatCompletionChunk: Sendable, Codable, Equatable {
   public let model: String
   public let choices: [ChatCompletionChunkChoice]
   public let usage: TokenUsage?
+  public let citations: [RAGCitation]?
 
   public init(
     id: String,
@@ -661,7 +676,8 @@ public struct ChatCompletionChunk: Sendable, Codable, Equatable {
     created: Int = Int(Date().timeIntervalSince1970),
     model: String,
     choices: [ChatCompletionChunkChoice],
-    usage: TokenUsage? = nil
+    usage: TokenUsage? = nil,
+    citations: [RAGCitation]? = nil
   ) {
     self.id = id
     self.object = object
@@ -669,6 +685,7 @@ public struct ChatCompletionChunk: Sendable, Codable, Equatable {
     self.model = model
     self.choices = choices
     self.usage = usage
+    self.citations = (citations?.isEmpty == false) ? citations : nil
   }
 }
 public struct OpenAIErrorDetail: Sendable, Codable, Equatable {
