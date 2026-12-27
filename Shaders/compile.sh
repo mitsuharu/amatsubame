@@ -101,7 +101,9 @@ for src in "${GLSL_DIR}"/*.comp; do
       "iq2_xs:FORMAT_IQ2_XS" \
       "iq2_s:FORMAT_IQ2_S" \
       "iq3_xxs:FORMAT_IQ3_XXS" \
-      "iq3_s:FORMAT_IQ3_S"
+      "iq3_s:FORMAT_IQ3_S" \
+      "mxfp4:FORMAT_MXFP4" \
+      "nvfp4:FORMAT_NVFP4"
     do
       fmt="${fmt_pair%%:*}"
       macro="${fmt_pair##*:}"
@@ -155,7 +157,9 @@ for src in "${GLSL_DIR}"/*.comp; do
       "iq2_xs:FORMAT_IQ2_XS" \
       "iq2_s:FORMAT_IQ2_S" \
       "iq3_xxs:FORMAT_IQ3_XXS" \
-      "iq3_s:FORMAT_IQ3_S"
+      "iq3_s:FORMAT_IQ3_S" \
+      "mxfp4:FORMAT_MXFP4" \
+      "nvfp4:FORMAT_NVFP4"
     do
       fmt="${fmt_pair%%:*}"
       macro="${fmt_pair##*:}"

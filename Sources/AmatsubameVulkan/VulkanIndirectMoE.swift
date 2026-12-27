@@ -215,6 +215,10 @@ import AmatsubameCore
         return "linear_iq3_xxs_moe"
       case .ggmlIQ3S:
         return "linear_iq3_s_moe"
+      case .ggmlMXFP4:
+        return "linear_mxfp4_moe"
+      case .ggmlNVFP4:
+        return "linear_nvfp4_moe"
       default:
         return nil
       }
@@ -1246,6 +1250,10 @@ import AmatsubameCore
         return "iq3_xxs"
       case .ggmlIQ3S:
         return "iq3_s"
+      case .ggmlMXFP4:
+        return "mxfp4"
+      case .ggmlNVFP4:
+        return "nvfp4"
       default:
         return nil
       }

@@ -383,16 +383,20 @@ Phase X から優先度の高い 5 領域を昇格させ、1 項目 = 1 PR で�
 
 ---
 
-## Phase 20: 汎用 Vulkan Prefill 深掘り高速化 & Blackwell FP4 Decode 融合（進行中）
+## Phase 20: 汎用 Vulkan Prefill 深掘り高速化 & Blackwell FP4 Decode 融合（完了）
 
-RTX 5060 Ti 実機プロファイルで残っていた Prefill の明確なボトルネック（細長・高 `K` `Q8_0` 射影、MoE `IQ4_XS` / 入力スカラーロード、GatedDeltaNet 直列再帰）を汎用 `VK_KHR_cooperative_matrix` / Vulkan 1.3 準拠のまま解消し、あわせて他 GPU 環境へ一切悪影響を与えずに Blackwell FP4 Decode 融合経路を整備するフェーズです。
+RTX 5060 Ti 実機プロファイルで残っていた Prefill の明確なボトルネック（細長・高 `K` `Q8_0` 射影、MoE `IQ4_XS` / 入力スカラーロード、GatedDeltaNet 直列再帰）を汎用 `VK_KHR_cooperative_matrix` / Vulkan 1.3 準拠のまま解消し、あわせて他 GPU 環境へ一切悪影響を与えずに Blackwell FP4 融合 MoE 経路を整備完了したフェーズです。
 
 | 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
 | **20-1** | 完了（PR #165） | **細長・高 `K` `Q8_0` CoopMat への Z 軸 Split-K ＋ 直接 `coopMatStore` 導入** | `linear_q8_0_coopmat32.comp`（`32×32` / `64×32`）へ Z 軸 Split-K（2/4/8 分割＋決定論的 `reduce_splitk_f32`）と 4 要素アライン直接 `coopMatStore` を導入し、`[260×8192]` / `[512×2048]` / `[64×2048]` の SM 遊休と `pp64` の `quantize_q8_1 + dp4a` 落ちを解消。2× RTX 5060 Ti で **`pp64` `579.3 → 797.4 tok/s`（`80.26 ms`, +37.7%・`llama.cpp` 102.4% 逆転）・`pp256` `1,423.6 → 1,536.9 tok/s`（+8.0%）・`pp2048` `2,293.7 → 2,417.3 tok/s`（`847.2 ms`, +5.4%・`llama.cpp` 104.5% 逆転）** を達成 | `94-q80-coopmat-splitk.md` | **Neon** |
 | **20-2** | 完了（PR #166） | **MoE Prefill CoopMat（`IQ4_XS` 最適化・全形式 `vec4` 入力ロード・LUT 共有メモリ化）** | `linear_moe_kquant_coopmat.comp` 全 11 形式の入力 `X` を 128-bit `vec4` ロード（4→1 命令）へ刷新し、`IQ4_XS`（136 B = 17×8 B）を 64-bit `uvec2` 非重複ロード（4→1 ロード）＋共有メモリ `sIQ4Lut[16]` 化。2× RTX 5060 Ti で **`pp2048` `2,417.3 → 2,752.6 tok/s`（`744.0 ms`, +13.9%・`llama.cpp` 比 119.0%!!）・`pp4096` `2,498.6 tok/s`（120.7%!!）・`pp256` `1,536.9 → 1,694.5 tok/s`（+10.3%）**、1× 16 GB で **`UD-Q4_K_M` `pp256` `1,003.3 tok/s`（5.98×）・`UD-IQ2_M` `pp2048` `1,686.2 tok/s`（+14.5%）** を 100% ビット一致で達成 | `95-moe-coopmat-vec4-and-iq4xs.md` | **Neon** |
-| **20-3** | 完了 | **GatedDeltaNet & Causal Conv1D Prefill 最適化（レジスタ・スライディングウィンドウ＋4 トークン先読み・バリア削減）** | `causal_conv1d_silu.comp`（通常＆MTP スナップショット）に `kernelSize=4, histLen=3` 明示レジスタ・スライディングウィンドウを導入し毎トークンのグローバル読込を 8→1 回へ削減（Top 12 ボトルネックから完全消滅）。併せて `gated_deltanet_step.comp` の 4 トークン先読み L2 正規化・共有 `decay/beta`・二重バッファ化で `barrier()` を 6→2.75 回/tok へ削減（Warp-K 並列 2 案は実機 A/B 計測で Q/K 帯域増幅＋Shuffle 遅延を実証し不採用）。2× RTX 5060 Ti で **`pp256` `1,694.5 → 1,795.2 tok/s`（`142.6 ms`, `llama.cpp` 比 94.7%）・`pp2048` `2,752.6 → 2,916.2 tok/s`（`702.3 ms`, 126.1%!!）・`pp4096` `2,498.6 → 2,910.7 tok/s`（`1,407.2 ms`, +16.5%・140.6%!!）** を 100% ビット一致で達成 | `96-gated-deltanet-prefill-optimization.md` | **Neon** |
-| **20-4** | 予定 | **Blackwell `MXFP4` / `NVFP4` Decode 融合 MoE カーネル（他 GPU 影響ゼロ）** | `MXFP4` / `NVFP4` 向け融合 `moe_gate_up_q81_dp4a` / `moe_down_reduce_dp4a` を追加（`Q4_K`/`Q8_0` 既存経路・非 Blackwell GPU への影響ゼロを厳守） | `97-fp4-fused-moe-decode.md` | **Neon** |
+| **20-3** | 完了（PR #167） | **GatedDeltaNet & Causal Conv1D Prefill 最適化（レジスタ・スライディングウィンドウ＋4 トークン先読み・バリア削減）** | `causal_conv1d_silu.comp`（通常＆MTP スナップショット）に `kernelSize=4, histLen=3` 明示レジスタ・スライディングウィンドウを導入し毎トークンのグローバル読込を 8→1 回へ削減（Top 12 ボトルネックから完全消滅）。併せて `gated_deltanet_step.comp` の 4 トークン先読み L2 正規化・共有 `decay/beta`・二重バッファ化で `barrier()` を 6→2.75 回/tok へ削減（Warp-K 並列 2 案は実機 A/B 計測で Q/K 帯域増幅＋Shuffle 遅延を実証し不採用）。2× RTX 5060 Ti で **`pp256` `1,694.5 → 1,795.2 tok/s`（`142.6 ms`, `llama.cpp` 比 94.7%）・`pp2048` `2,752.6 → 2,916.2 tok/s`（`702.3 ms`, 126.1%!!）・`pp4096` `2,498.6 → 2,910.7 tok/s`（`1,407.2 ms`, +16.5%・140.6%!!）** を 100% ビット一致で達成 | `96-gated-deltanet-prefill-optimization.md` | **Neon** |
+| **20-4** | 完了 | **Blackwell `MXFP4` / `NVFP4` Decode 融合 MoE & Prefill CoopMat カーネル（他 GPU 影響ゼロ）** | `MXFP4`（type 39）/ `NVFP4`（type 40）向けに Decode 4-Wave 融合（`moe_gate_up_q81_dp4a` / `moe_down_reduce_dp4a`）および Prefill / Streamed MiniBatch 向け Tensor Core CoopMat16/32（`moe[_gate_up]_coopmat[32]`）の新規 12 SPIR-V シェーダー（計 313 本）を純粋追加。既存 301 本の `.spv` 差分ゼロ・他 GPU／既存量子化経路への悪影響ゼロを厳守しつつ RTX 5060 Ti（Vulkan Validation Layer 有効）で全経路の数値一致を確認 | `97-fp4-fused-moe-decode.md` | **Neon** |
+
+> **マイルストーン 15 達成（Phase 20 全 4 項目完了 — クロスベンダー Vulkan で `llama.cpp` Vulkan を全面超過・FP4 MoE 完全融合）**:
+> - **2× RTX 5060 Ti `UD-Q4_K_M`（`f16` KV・100% ビット一致）**: 汎用 `VK_KHR_cooperative_matrix` のまま **`pp64` `797.4 tok/s`（`llama.cpp` 比 102.4%）・`pp256` `1,795.2 tok/s`（94.7%）・`pp2048` `2,916.2 tok/s`（126.1% 圧勝!!）・`pp4096` `2,910.7 tok/s`（140.6% 圧勝!!）** に到達し、単機 16 GB でも **`UD-Q4_K_M` `pp256` `1,003.3 tok/s`（5.98×）・`UD-IQ2_M` `pp2048` `1,686.2 tok/s`** を記録。
+> - **Blackwell `MXFP4` / `NVFP4` 融合 MoE**: Decode 4-Wave 融合（`gate_up_q81_dp4a`＋`down_reduce_dp4a`）と Prefill CoopMat16/32（新規 12 SPIR-V）を既存 301 シェーダー 0 バイト変更で整備完了。
 
 ---
 
@@ -414,7 +418,7 @@ RTX 5060 Ti 実機プロファイルで残っていた Prefill の明確なボ�
   - **MTP `draft=2`（`seq=3` 検証バッチ）の微小丸め分岐調査**: Intel Arc B580 実測で非投機 `64/64` と `MTP draft=3` が完全一致する一方、`draft=2` のみ 15 トークン目で分岐（受諾率 `90.2% → 74.0%`）した要因を確認する。
 - **AMD RDNA 4 固有の追加高速化（優先度低〜中・Phase 18 後の残余項目・推奨: Neon）**:
   - `gated_deltanet_step`（`pp2048` `49.9 ms`, 32 WG で 64 CU 半数遊休）の並列度拡張、`VK_EXT_cooperative_matrix_maintenance1`（`KHR_coopmat_m1`）・`shaderFloat8CooperativeMatrix` / `shaderBFloat16CooperativeMatrix` 活用、単 GPU ロード（`9.5 s` ≒ `2.3 GB/s`）の並列ステージング／ReBAR 最適化、および `amatsubame bench` の AMD DPM ブースト立ち上がり安定化（短時間ウォームアップ）。
-- **NVIDIA 専用 `VK_NV_cooperative_matrix2` テンソルレイアウト本格対応 / 実行時特化（優先度低）**: 汎用 `VK_KHR_cooperative_matrix` で既に `pp4096` `110.1%`（逆転）・`pp2048` `99.6%` まで到達済みだが、`pp64`（`86.3%`）〜`pp256`（`75.8%`）の残り差を詰める場合の NVIDIA 固有高速経路候補（クロスベンダー保守性とのトレードオフを要検討）。
+- **NVIDIA 専用 `VK_NV_cooperative_matrix2` テンソルレイアウト本格対応 / 実行時特化（優先度低）**: 汎用 `VK_KHR_cooperative_matrix` で既に `pp4096` `140.6%`・`pp2048` `126.1%`・`pp64` `102.4%`（すべて逆転）・`pp256` `94.7%` まで到達済みであり、残り数％の `pp256` 差を詰める場合の NVIDIA 固有候補（クロスベンダー保守性とのトレードオフを要検討）。
 - **保留中（現ハードウェア・WDDM 下では費用対効果が低い）**:
   - **GPU 間 P2P 直接転送（Vulkan External Memory）**: 連続層分割後の Decode で GPU 間を跨ぐデータは 1 トークンあたり 32 KB × 1 回のみ（ホスト Pinned 経由でも 10 µs 未満）のため保留。
   - **Tensor Parallelism（層内分割）**: 1 層あたり AllReduce 2 回（計 80 同期/tok）が PCIe + Windows WDDM で逆効果になりやすいため、大規模バッチ向けとして後回し。
