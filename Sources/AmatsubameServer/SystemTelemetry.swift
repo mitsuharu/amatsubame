@@ -1,11 +1,14 @@
 import AmatsubameModel
 import Foundation
 
+// リアルタイムパフォーマンスモニター向けの GPU / CPU / RAM ハードウェアメトリクス。
 #if os(Windows)
   import WinSDK
 #endif
 
-// リアルタイムパフォーマンスモニター向けの GPU / CPU / RAM ハードウェアメトリクス。
+// Linux (/proc/stat, /proc/meminfo) + Windows (Win32) + NVIDIA (nvidia-smi) + 非 NVIDIA Vulkan GPU の軽量テレメトリ収集器。
+// 推論スループットへ影響しないよう最小 0.8 秒間隔で結果をキャッシュし、
+// nvidia-smi 未導入環境（AMD / Intel Arc / CI / macOS）でもフォールバックプロバイダ（Vulkan 直接列挙）で GPU を認識する。
 public struct GPUHardwareMetrics: Sendable, Codable, Equatable {
   public let index: Int?
   public let uuid: String?
@@ -49,7 +52,6 @@ public struct GPUHardwareMetrics: Sendable, Codable, Equatable {
     self.powerLimitWatts = powerLimitWatts
   }
 }
-
 public struct SystemHardwareSnapshot: Sendable, Codable, Equatable {
   public let cpuUsagePercent: Double?
   public let cpuCoreCount: Int
@@ -86,11 +88,9 @@ public struct SystemHardwareSnapshot: Sendable, Codable, Equatable {
     self.gpu = self.gpus.first
   }
 }
-
-// Linux (/proc/stat, /proc/meminfo) + NVIDIA GPU (nvidia-smi) の軽量テレメトリ収集器。
-// 推論スループットへ影響しないよう最小 0.8 秒間隔で結果をキャッシュし、
-// nvidia-smi 未導入環境（CI / CPU 専用機 / macOS）では初回判定後に呼び出しをスキップする。
 public final class SystemTelemetryCollector: @unchecked Sendable {
+  public typealias FallbackGPUProvider = @Sendable () -> [GPUHardwareMetrics]
+
   public static let shared = SystemTelemetryCollector()
 
   private let lock = NSLock()
@@ -99,8 +99,21 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
   private var previousCPUTicks: (total: UInt64, idle: UInt64)?
   private var nvidiaSmiChecked = false
   private var nvidiaSmiPath: String?
+  private var fallbackGPUProvider: FallbackGPUProvider?
 
-  public init() {}
+  public init(fallbackGPUProvider: FallbackGPUProvider? = nil) {
+    self.fallbackGPUProvider = fallbackGPUProvider
+  }
+
+  /// `nvidia-smi` 非対応 GPU（AMD Radeon / Intel Arc 等）を列挙するフォールバックプロバイダを登録する。
+  /// 既存のキャッシュは即座に破棄され、次回の `sample()` から反映される。
+  public func setFallbackGPUProvider(_ provider: FallbackGPUProvider?) {
+    lock.lock()
+    fallbackGPUProvider = provider
+    cachedSnapshot = nil
+    lastSampleUptime = 0
+    lock.unlock()
+  }
 
   public func sample(minIntervalSec: TimeInterval = 0.8) -> SystemHardwareSnapshot {
     let now = ProcessInfo.processInfo.systemUptime
@@ -111,6 +124,7 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
     }
     let prevCPU = previousCPUTicks
     let smiPath = resolveNvidiaSmiPathLocked()
+    let fallbackProvider = fallbackGPUProvider
     lock.unlock()
 
     var cpuPercent: Double?
@@ -155,7 +169,9 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
       }
     #endif
 
-    let gpus = smiPath.map { Self.queryNvidiaSmi(executablePath: $0) } ?? []
+    let nvidiaGPUs = smiPath.map { Self.queryNvidiaSmi(executablePath: $0) } ?? []
+    let fallbackGPUs = fallbackProvider?() ?? []
+    let gpus = Self.mergeGPUDevices(nvidia: nvidiaGPUs, fallback: fallbackGPUs)
 
     let snapshot = SystemHardwareSnapshot(
       cpuUsagePercent: cpuPercent,
@@ -190,6 +206,44 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
     output.split(whereSeparator: \.isNewline).enumerated().compactMap { offset, line in
       parseDevice(line, offset: offset)
     }
+  }
+
+  /// `nvidia-smi` で取得した GPU 群（温度・電力・使用率付き）を優先保持しつつ、
+  /// Vulkan 直接列挙等から得た非 NVIDIA GPU（AMD / Intel Arc 等）を UUID 重複排除のうえ統合する。
+  public static func mergeGPUDevices(
+    nvidia: [GPUHardwareMetrics],
+    fallback: [GPUHardwareMetrics]
+  ) -> [GPUHardwareMetrics] {
+    func normalizedUUID(_ raw: String?) -> String? {
+      guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+        return nil
+      }
+      let low = raw.lowercased()
+      return low.hasPrefix("gpu-") ? String(low.dropFirst(4)) : low
+    }
+
+    var merged = nvidia
+    var seenUUIDs: Set<String> = Set(nvidia.compactMap { normalizedUUID($0.uuid) })
+    for gpu in fallback {
+      if let norm = normalizedUUID(gpu.uuid) {
+        guard seenUUIDs.insert(norm).inserted else { continue }
+      }
+      let assignedIndex = nvidia.isEmpty ? (gpu.index ?? merged.count) : merged.count
+      merged.append(
+        GPUHardwareMetrics(
+          name: gpu.name,
+          index: assignedIndex,
+          uuid: normalizedUUID(gpu.uuid),
+          utilizationPercent: gpu.utilizationPercent,
+          vramUsedBytes: gpu.vramUsedBytes,
+          vramTotalBytes: gpu.vramTotalBytes,
+          temperatureC: gpu.temperatureC,
+          powerWatts: gpu.powerWatts,
+          powerLimitWatts: gpu.powerLimitWatts
+        )
+      )
+    }
+    return merged
   }
 
   private static func parseDevice(_ line: Substring, offset: Int) -> GPUHardwareMetrics? {
