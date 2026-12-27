@@ -1,4 +1,5 @@
 // 実行時の DeviceCapabilities と行列形状から最適な Linear カーネル経路を選択するディスパッチャ。
+
 import AmatsubameBackend
 
 import AmatsubameCore
@@ -27,6 +28,12 @@ public enum SelectedLinearKernel: String, Sendable, Hashable, CaseIterable {
   case cooperativeMatrixQ80 = "linear_q8_0_coopmat"
   case cooperativeMatrixQ80Tile64x32 = "linear_q8_0_coopmat32_m64"
   case cooperativeMatrixQ80Tile32 = "linear_q8_0_coopmat32"
+  case cooperativeMatrixQ4K = "linear_q4_k_coopmat"
+  case cooperativeMatrixQ4KTile64x32 = "linear_q4_k_coopmat_m64n32"
+  case cooperativeMatrixQ5K = "linear_q5_k_coopmat"
+  case cooperativeMatrixQ5KTile64x32 = "linear_q5_k_coopmat_m64n32"
+  case cooperativeMatrixQ6K = "linear_q6_k_coopmat"
+  case cooperativeMatrixQ6KTile64x32 = "linear_q6_k_coopmat_m64n32"
   case cooperativeMatrixBF16 = "linear_bf16_coopmat"
   // Tier 2: FP8 E4M3 128x128 ブロック量子化カーネル
   case fp8Block128 = "linear_fp8_block128"
@@ -71,9 +78,15 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
     case .cooperativeMatrixQ80: return 17
     case .cooperativeMatrixQ80Tile64x32: return 18
     case .cooperativeMatrixQ80Tile32: return 19
-    case .cooperativeMatrixBF16: return 20
-    case .fp8Block128: return 21
-    case .nativeFP4Reserved: return 22
+    case .cooperativeMatrixQ4K: return 20
+    case .cooperativeMatrixQ4KTile64x32: return 21
+    case .cooperativeMatrixQ5K: return 22
+    case .cooperativeMatrixQ5KTile64x32: return 23
+    case .cooperativeMatrixQ6K: return 24
+    case .cooperativeMatrixQ6KTile64x32: return 25
+    case .cooperativeMatrixBF16: return 26
+    case .fp8Block128: return 27
+    case .nativeFP4Reserved: return 28
     }
   }
 
@@ -190,12 +203,42 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
       return .baselineQ3K
 
     case .ggmlQ4K:
+      if cooperativeMatrixTile16Enabled,
+        rows >= 16,
+        outFeatures >= 32,
+        inFeatures >= 256,
+        inFeatures % 256 == 0,
+        byteOffset % 16 == 0
+      {
+        let tileCount64 = ((rows + 63) / 64) * ((outFeatures + 63) / 64)
+        return tileCount64 >= 64 ? .cooperativeMatrixQ4K : .cooperativeMatrixQ4KTile64x32
+      }
       return .baselineQ4K
 
     case .ggmlQ5K:
+      if cooperativeMatrixTile16Enabled,
+        rows >= 16,
+        outFeatures >= 32,
+        inFeatures >= 256,
+        inFeatures % 256 == 0,
+        byteOffset % 16 == 0
+      {
+        let tileCount64 = ((rows + 63) / 64) * ((outFeatures + 63) / 64)
+        return tileCount64 >= 64 ? .cooperativeMatrixQ5K : .cooperativeMatrixQ5KTile64x32
+      }
       return .baselineQ5K
 
     case .ggmlQ6K:
+      if cooperativeMatrixTile16Enabled,
+        rows >= 16,
+        outFeatures >= 32,
+        inFeatures >= 256,
+        inFeatures % 256 == 0,
+        byteOffset % 2 == 0
+      {
+        let tileCount64 = ((rows + 63) / 64) * ((outFeatures + 63) / 64)
+        return tileCount64 >= 64 ? .cooperativeMatrixQ6K : .cooperativeMatrixQ6KTile64x32
+      }
       return .baselineQ6K
 
     case .fp8Block128:
