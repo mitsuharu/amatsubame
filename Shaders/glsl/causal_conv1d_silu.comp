@@ -50,6 +50,48 @@ void main() {
   uint hBase = c * pc.histLen;
 
 #ifdef CAPTURE_SNAPSHOTS
+  if (pc.kernelSize == 4u && pc.histLen == 3u) {
+    float w0 = wData[wBase + 0u];
+    float w1 = wData[wBase + 1u];
+    float w2 = wData[wBase + 2u];
+    float w3 = wData[wBase + 3u];
+    float h0 = histData[hBase + 0u];
+    float h1 = histData[hBase + 1u];
+    float h2 = histData[hBase + 2u];
+
+    for (uint t = 0u; t < pc.seqLen; ++t) {
+      float xCur = xData[pc.xOffset + t * pc.convDim + c];
+      float acc = h0 * w0 + h1 * w1 + h2 * w2 + xCur * w3;
+      yData[pc.yOffset + t * pc.convDim + c] = acc / (1.0 + exp(-acc));
+      h0 = h1;
+      h1 = h2;
+      h2 = xCur;
+
+      if (t + 1u < pc.seqLen) {
+        if (t == 0u) {
+          snap0Data[hBase + 0u] = h0;
+          snap0Data[hBase + 1u] = h1;
+          snap0Data[hBase + 2u] = h2;
+        } else if (t == 1u) {
+          snap1Data[hBase + 0u] = h0;
+          snap1Data[hBase + 1u] = h1;
+          snap1Data[hBase + 2u] = h2;
+        } else if (t == 2u) {
+          snap2Data[hBase + 0u] = h0;
+          snap2Data[hBase + 1u] = h1;
+          snap2Data[hBase + 2u] = h2;
+        }
+      }
+    }
+
+    if (pc.updateHistory != 0u) {
+      histData[hBase + 0u] = h0;
+      histData[hBase + 1u] = h1;
+      histData[hBase + 2u] = h2;
+    }
+    return;
+  }
+
   float curHist[16];
   for (uint i = 0u; i < pc.histLen; ++i) {
     curHist[i] = histData[hBase + i];
@@ -103,7 +145,36 @@ void main() {
     }
   }
 #else
-  // 直近 histLen 個（最大 16）をレジスタへ退避してから出力・更新を行う。
+  // Qwen4 GDN 実運用形状（kernelSize == 4, histLen == 3）向けレジスタ・スライディングウィンドウ高速経路。
+  // 重み w0..w3 と直近 3 履歴 h0..h2 を明示レジスタへ常駐させることで、
+  // 動的配列スピルと毎トークン 8 回のグローバルメモリ読込（xData×4 + wData×4）を 1 回へ 8 分の 1 削減する。
+  if (pc.kernelSize == 4u && pc.histLen == 3u) {
+    float w0 = wData[wBase + 0u];
+    float w1 = wData[wBase + 1u];
+    float w2 = wData[wBase + 2u];
+    float w3 = wData[wBase + 3u];
+    float h0 = histData[hBase + 0u];
+    float h1 = histData[hBase + 1u];
+    float h2 = histData[hBase + 2u];
+
+    for (uint t = 0u; t < pc.seqLen; ++t) {
+      float xCur = xData[pc.xOffset + t * pc.convDim + c];
+      float acc = h0 * w0 + h1 * w1 + h2 * w2 + xCur * w3;
+      yData[pc.yOffset + t * pc.convDim + c] = acc / (1.0 + exp(-acc));
+      h0 = h1;
+      h1 = h2;
+      h2 = xCur;
+    }
+
+    if (pc.updateHistory != 0u) {
+      histData[hBase + 0u] = h0;
+      histData[hBase + 1u] = h1;
+      histData[hBase + 2u] = h2;
+    }
+    return;
+  }
+
+  // 直近 histLen 個（最大 16）をレジスタへ退避してから出力・更新を行う（汎用フォールバック）。
   float prevHist[16];
   for (uint i = 0u; i < pc.histLen; ++i) {
     prevHist[i] = histData[hBase + i];

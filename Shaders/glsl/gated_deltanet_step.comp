@@ -58,7 +58,16 @@ shared float qShared[256];
 shared float kShared[256];
 shared float sNormQ[128];
 shared float sNormK[128];
-shared float sWarp[4][32];
+// headKDim == 128 + subgroupSize == 32 高速経路用の 4 トークン先読み・二重バッファ共有メモリ。
+// 1 トークンあたり 6 回だった barrier() を 2.75 回へ削減し、exp/log 計算も 1/32 へ集約する。
+shared float qBatch[4][128];
+shared float kBatch[4][128];
+shared float sNormQ4[4][4];
+shared float sNormK4[4][4];
+shared float sDecay4[4];
+shared float sBeta4[4];
+shared float sWarpKv[4][32];
+shared float sWarpOut[2][4][32];
 
 vec4 loadState4(uint base, uint stride, uint kOff) {
   return vec4(
@@ -148,29 +157,179 @@ void main() {
       s7 = loadState4(colBase, vStride, kStart + 28u);
     }
 
-    for (uint t = 0u; t < pc.seqLen; ++t) {
-      uint convBase = pc.convOffset + t * convDim;
-      uint qStart = convBase + hk * 128u;
-      uint kStartConv = convBase + keyDim + hk * 128u;
-      uint vStart = convBase + keyDim * 2u + hv * pc.headVDim;
+    if (gl_SubgroupSize == 32u) {
+      // 4 トークン単位で Q/K の L2 正規化と decay/beta 算出を一括実行し、
+      // 共有メモリ二重バッファ（sWarpKv / sWarpOut[2]）でバリア回数を 6 -> 2.75 回/tok へ削減する。
+      for (uint t0 = 0u; t0 < pc.seqLen; t0 += 4u) {
+        uint batchCount = min(4u, pc.seqLen - t0);
 
-      // 1. Q / K の L2 正規化（FLA 準拠: rsqrt(sum(x^2) + 1e-6)）+ Q スケーリング
-      float qv = convData[qStart + tid];
-      float kv = convData[kStartConv + tid];
-      if (gl_SubgroupSize == 32u) {
-        float wq = subgroupAdd(qv * qv);
-        float wk = subgroupAdd(kv * kv);
-        if (lane == 0u) {
-          sNormQ[kGroup] = wq;
-          sNormK[kGroup] = wk;
+        float qRaw0 = 0.0, kRaw0 = 0.0;
+        float qRaw1 = 0.0, kRaw1 = 0.0;
+        float qRaw2 = 0.0, kRaw2 = 0.0;
+        float qRaw3 = 0.0, kRaw3 = 0.0;
+
+        {
+          uint convBase = pc.convOffset + (t0 + 0u) * convDim;
+          qRaw0 = convData[convBase + hk * 128u + tid];
+          kRaw0 = convData[convBase + keyDim + hk * 128u + tid];
+          float wq = subgroupAdd(qRaw0 * qRaw0);
+          float wk = subgroupAdd(kRaw0 * kRaw0);
+          if (lane == 0u) {
+            sNormQ4[0][kGroup] = wq;
+            sNormK4[0][kGroup] = wk;
+          }
         }
+        if (batchCount > 1u) {
+          uint convBase = pc.convOffset + (t0 + 1u) * convDim;
+          qRaw1 = convData[convBase + hk * 128u + tid];
+          kRaw1 = convData[convBase + keyDim + hk * 128u + tid];
+          float wq = subgroupAdd(qRaw1 * qRaw1);
+          float wk = subgroupAdd(kRaw1 * kRaw1);
+          if (lane == 0u) {
+            sNormQ4[1][kGroup] = wq;
+            sNormK4[1][kGroup] = wk;
+          }
+        }
+        if (batchCount > 2u) {
+          uint convBase = pc.convOffset + (t0 + 2u) * convDim;
+          qRaw2 = convData[convBase + hk * 128u + tid];
+          kRaw2 = convData[convBase + keyDim + hk * 128u + tid];
+          float wq = subgroupAdd(qRaw2 * qRaw2);
+          float wk = subgroupAdd(kRaw2 * kRaw2);
+          if (lane == 0u) {
+            sNormQ4[2][kGroup] = wq;
+            sNormK4[2][kGroup] = wk;
+          }
+        }
+        if (batchCount > 3u) {
+          uint convBase = pc.convOffset + (t0 + 3u) * convDim;
+          qRaw3 = convData[convBase + hk * 128u + tid];
+          kRaw3 = convData[convBase + keyDim + hk * 128u + tid];
+          float wq = subgroupAdd(qRaw3 * qRaw3);
+          float wk = subgroupAdd(kRaw3 * kRaw3);
+          if (lane == 0u) {
+            sNormQ4[3][kGroup] = wq;
+            sNormK4[3][kGroup] = wk;
+          }
+        }
+
+        if (tid < batchCount) {
+          uint abIdx = (t0 + tid) * pc.numVHeads + hv;
+          float aPlusBias = rawAData[pc.rawAOffset + abIdx] + dtBiasVal;
+          float softplus = (aPlusBias > 20.0) ? aPlusBias : log(1.0 + exp(aPlusBias));
+          sDecay4[tid] = exp(negExpALog * softplus);
+          sBeta4[tid] = 1.0 / (1.0 + exp(-rawBData[pc.rawBOffset + abIdx]));
+        }
+
         barrier();
-        float qSum = sNormQ[0] + sNormQ[1] + sNormQ[2] + sNormQ[3];
-        float kSum = sNormK[0] + sNormK[1] + sNormK[2] + sNormK[3];
-        qShared[tid] = qv * inversesqrt(qSum + 1e-6) * pc.qScale;
-        kShared[tid] = kv * inversesqrt(kSum + 1e-6);
+
+        {
+          float qSum = sNormQ4[0][0] + sNormQ4[0][1] + sNormQ4[0][2] + sNormQ4[0][3];
+          float kSum = sNormK4[0][0] + sNormK4[0][1] + sNormK4[0][2] + sNormK4[0][3];
+          qBatch[0][tid] = qRaw0 * inversesqrt(qSum + 1e-6) * pc.qScale;
+          kBatch[0][tid] = kRaw0 * inversesqrt(kSum + 1e-6);
+        }
+        if (batchCount > 1u) {
+          float qSum = sNormQ4[1][0] + sNormQ4[1][1] + sNormQ4[1][2] + sNormQ4[1][3];
+          float kSum = sNormK4[1][0] + sNormK4[1][1] + sNormK4[1][2] + sNormK4[1][3];
+          qBatch[1][tid] = qRaw1 * inversesqrt(qSum + 1e-6) * pc.qScale;
+          kBatch[1][tid] = kRaw1 * inversesqrt(kSum + 1e-6);
+        }
+        if (batchCount > 2u) {
+          float qSum = sNormQ4[2][0] + sNormQ4[2][1] + sNormQ4[2][2] + sNormQ4[2][3];
+          float kSum = sNormK4[2][0] + sNormK4[2][1] + sNormK4[2][2] + sNormK4[2][3];
+          qBatch[2][tid] = qRaw2 * inversesqrt(qSum + 1e-6) * pc.qScale;
+          kBatch[2][tid] = kRaw2 * inversesqrt(kSum + 1e-6);
+        }
+        if (batchCount > 3u) {
+          float qSum = sNormQ4[3][0] + sNormQ4[3][1] + sNormQ4[3][2] + sNormQ4[3][3];
+          float kSum = sNormK4[3][0] + sNormK4[3][1] + sNormK4[3][2] + sNormK4[3][3];
+          qBatch[3][tid] = qRaw3 * inversesqrt(qSum + 1e-6) * pc.qScale;
+          kBatch[3][tid] = kRaw3 * inversesqrt(kSum + 1e-6);
+        }
+
         barrier();
-      } else {
+
+        for (uint u = 0u; u < batchCount; ++u) {
+          uint t = t0 + u;
+          uint vStart = pc.convOffset + t * convDim + keyDim * 2u + hv * pc.headVDim;
+          float decay = sDecay4[u];
+          float beta = sBeta4[u];
+
+          vec4 k0 = vec4(kBatch[u][kStart + 0u],  kBatch[u][kStart + 1u],  kBatch[u][kStart + 2u],  kBatch[u][kStart + 3u]);
+          vec4 k1 = vec4(kBatch[u][kStart + 4u],  kBatch[u][kStart + 5u],  kBatch[u][kStart + 6u],  kBatch[u][kStart + 7u]);
+          vec4 k2 = vec4(kBatch[u][kStart + 8u],  kBatch[u][kStart + 9u],  kBatch[u][kStart + 10u], kBatch[u][kStart + 11u]);
+          vec4 k3 = vec4(kBatch[u][kStart + 12u], kBatch[u][kStart + 13u], kBatch[u][kStart + 14u], kBatch[u][kStart + 15u]);
+          vec4 k4 = vec4(kBatch[u][kStart + 16u], kBatch[u][kStart + 17u], kBatch[u][kStart + 18u], kBatch[u][kStart + 19u]);
+          vec4 k5 = vec4(kBatch[u][kStart + 20u], kBatch[u][kStart + 21u], kBatch[u][kStart + 22u], kBatch[u][kStart + 23u]);
+          vec4 k6 = vec4(kBatch[u][kStart + 24u], kBatch[u][kStart + 25u], kBatch[u][kStart + 26u], kBatch[u][kStart + 27u]);
+          vec4 k7 = vec4(kBatch[u][kStart + 28u], kBatch[u][kStart + 29u], kBatch[u][kStart + 30u], kBatch[u][kStart + 31u]);
+
+          s0 *= decay; s1 *= decay; s2 *= decay; s3 *= decay;
+          s4 *= decay; s5 *= decay; s6 *= decay; s7 *= decay;
+
+          float kvPart =
+            dot(s0, k0) + dot(s1, k1) + dot(s2, k2) + dot(s3, k3) +
+            dot(s4, k4) + dot(s5, k5) + dot(s6, k6) + dot(s7, k7);
+
+          sWarpKv[kGroup][lane] = kvPart;
+          barrier();
+          float totalKvMem = sWarpKv[0][lane] + sWarpKv[1][lane] + sWarpKv[2][lane] + sWarpKv[3][lane];
+
+          float vVal = validDv ? convData[vStart + dv] : 0.0;
+          float delta = (vVal - totalKvMem) * beta;
+
+          vec4 q0 = vec4(qBatch[u][kStart + 0u],  qBatch[u][kStart + 1u],  qBatch[u][kStart + 2u],  qBatch[u][kStart + 3u]);
+          vec4 q1 = vec4(qBatch[u][kStart + 4u],  qBatch[u][kStart + 5u],  qBatch[u][kStart + 6u],  qBatch[u][kStart + 7u]);
+          vec4 q2 = vec4(qBatch[u][kStart + 8u],  qBatch[u][kStart + 9u],  qBatch[u][kStart + 10u], qBatch[u][kStart + 11u]);
+          vec4 q3 = vec4(qBatch[u][kStart + 12u], qBatch[u][kStart + 13u], qBatch[u][kStart + 14u], qBatch[u][kStart + 15u]);
+          vec4 q4 = vec4(qBatch[u][kStart + 16u], qBatch[u][kStart + 17u], qBatch[u][kStart + 18u], qBatch[u][kStart + 19u]);
+          vec4 q5 = vec4(qBatch[u][kStart + 20u], qBatch[u][kStart + 21u], qBatch[u][kStart + 22u], qBatch[u][kStart + 23u]);
+          vec4 q6 = vec4(qBatch[u][kStart + 24u], qBatch[u][kStart + 25u], qBatch[u][kStart + 26u], qBatch[u][kStart + 27u]);
+          vec4 q7 = vec4(qBatch[u][kStart + 28u], qBatch[u][kStart + 29u], qBatch[u][kStart + 30u], qBatch[u][kStart + 31u]);
+
+          s0 += k0 * delta; s1 += k1 * delta; s2 += k2 * delta; s3 += k3 * delta;
+          s4 += k4 * delta; s5 += k5 * delta; s6 += k6 * delta; s7 += k7 * delta;
+
+          float oPart =
+            dot(s0, q0) + dot(s1, q1) + dot(s2, q2) + dot(s3, q3) +
+            dot(s4, q4) + dot(s5, q5) + dot(s6, q6) + dot(s7, q7);
+
+          uint pp = u & 1u;
+          sWarpOut[pp][kGroup][lane] = oPart;
+          barrier();
+          if (kGroup == 0u && validDv) {
+            uint outHeadBase = pc.outOffset + t * valueDim + hv * pc.headVDim;
+            outData[outHeadBase + dv] =
+              sWarpOut[pp][0][lane] + sWarpOut[pp][1][lane] + sWarpOut[pp][2][lane] + sWarpOut[pp][3][lane];
+          }
+#ifdef CAPTURE_SNAPSHOTS
+          if (validDv && t + 1u < pc.seqLen) {
+            if (t == 0u) {
+              STORE_SNAP_ALL(snap0Data);
+            } else if (t == 1u) {
+              STORE_SNAP_ALL(snap1Data);
+            } else if (t == 2u) {
+              STORE_SNAP_ALL(snap2Data);
+            }
+          }
+#endif
+        }
+
+        if (t0 + 4u < pc.seqLen) {
+          barrier();
+        }
+      }
+    } else {
+      // 非 Wave32（例: Lavapipe 等）フォールバック経路
+      for (uint t = 0u; t < pc.seqLen; ++t) {
+        uint convBase = pc.convOffset + t * convDim;
+        uint qStart = convBase + hk * 128u;
+        uint kStartConv = convBase + keyDim + hk * 128u;
+        uint vStart = convBase + keyDim * 2u + hv * pc.headVDim;
+
+        float qv = convData[qStart + tid];
+        float kv = convData[kStartConv + tid];
         qShared[tid] = qv;
         kShared[tid] = kv;
         sNormQ[tid] = qv * qv;
@@ -188,74 +347,72 @@ void main() {
         qShared[tid] *= qInv;
         kShared[tid] *= kInv;
         barrier();
-      }
 
-      // 2. 減衰率 decay と Delta 学習率 beta
-      uint abIdx = t * pc.numVHeads + hv;
-      float aPlusBias = rawAData[pc.rawAOffset + abIdx] + dtBiasVal;
-      float softplus = (aPlusBias > 20.0) ? aPlusBias : log(1.0 + exp(aPlusBias));
-      float decay = exp(negExpALog * softplus);
-      float beta = 1.0 / (1.0 + exp(-rawBData[pc.rawBOffset + abIdx]));
+        uint abIdx = t * pc.numVHeads + hv;
+        float aPlusBias = rawAData[pc.rawAOffset + abIdx] + dtBiasVal;
+        float softplus = (aPlusBias > 20.0) ? aPlusBias : log(1.0 + exp(aPlusBias));
+        float decay = exp(negExpALog * softplus);
+        float beta = 1.0 / (1.0 + exp(-rawBData[pc.rawBOffset + abIdx]));
 
-      // 3. K 部分内積（レジスタ上で完結）
-      vec4 k0 = vec4(kShared[kStart + 0u], kShared[kStart + 1u], kShared[kStart + 2u], kShared[kStart + 3u]);
-      vec4 k1 = vec4(kShared[kStart + 4u], kShared[kStart + 5u], kShared[kStart + 6u], kShared[kStart + 7u]);
-      vec4 k2 = vec4(kShared[kStart + 8u], kShared[kStart + 9u], kShared[kStart + 10u], kShared[kStart + 11u]);
-      vec4 k3 = vec4(kShared[kStart + 12u], kShared[kStart + 13u], kShared[kStart + 14u], kShared[kStart + 15u]);
-      vec4 k4 = vec4(kShared[kStart + 16u], kShared[kStart + 17u], kShared[kStart + 18u], kShared[kStart + 19u]);
-      vec4 k5 = vec4(kShared[kStart + 20u], kShared[kStart + 21u], kShared[kStart + 22u], kShared[kStart + 23u]);
-      vec4 k6 = vec4(kShared[kStart + 24u], kShared[kStart + 25u], kShared[kStart + 26u], kShared[kStart + 27u]);
-      vec4 k7 = vec4(kShared[kStart + 28u], kShared[kStart + 29u], kShared[kStart + 30u], kShared[kStart + 31u]);
+        vec4 k0 = vec4(kShared[kStart + 0u], kShared[kStart + 1u], kShared[kStart + 2u], kShared[kStart + 3u]);
+        vec4 k1 = vec4(kShared[kStart + 4u], kShared[kStart + 5u], kShared[kStart + 6u], kShared[kStart + 7u]);
+        vec4 k2 = vec4(kShared[kStart + 8u], kShared[kStart + 9u], kShared[kStart + 10u], kShared[kStart + 11u]);
+        vec4 k3 = vec4(kShared[kStart + 12u], kShared[kStart + 13u], kShared[kStart + 14u], kShared[kStart + 15u]);
+        vec4 k4 = vec4(kShared[kStart + 16u], kShared[kStart + 17u], kShared[kStart + 18u], kShared[kStart + 19u]);
+        vec4 k5 = vec4(kShared[kStart + 20u], kShared[kStart + 21u], kShared[kStart + 22u], kShared[kStart + 23u]);
+        vec4 k6 = vec4(kShared[kStart + 24u], kShared[kStart + 25u], kShared[kStart + 26u], kShared[kStart + 27u]);
+        vec4 k7 = vec4(kShared[kStart + 28u], kShared[kStart + 29u], kShared[kStart + 30u], kShared[kStart + 31u]);
 
-      s0 *= decay; s1 *= decay; s2 *= decay; s3 *= decay;
-      s4 *= decay; s5 *= decay; s6 *= decay; s7 *= decay;
+        s0 *= decay; s1 *= decay; s2 *= decay; s3 *= decay;
+        s4 *= decay; s5 *= decay; s6 *= decay; s7 *= decay;
 
-      float kvPart =
-        dot(s0, k0) + dot(s1, k1) + dot(s2, k2) + dot(s3, k3) +
-        dot(s4, k4) + dot(s5, k5) + dot(s6, k6) + dot(s7, k7);
+        float kvPart =
+          dot(s0, k0) + dot(s1, k1) + dot(s2, k2) + dot(s3, k3) +
+          dot(s4, k4) + dot(s5, k5) + dot(s6, k6) + dot(s7, k7);
 
-      sWarp[kGroup][lane] = kvPart;
-      barrier();
-      float totalKvMem = sWarp[0][lane] + sWarp[1][lane] + sWarp[2][lane] + sWarp[3][lane];
-      barrier();
+        sWarpKv[kGroup][lane] = kvPart;
+        barrier();
+        float totalKvMem = sWarpKv[0][lane] + sWarpKv[1][lane] + sWarpKv[2][lane] + sWarpKv[3][lane];
 
-      float vVal = validDv ? convData[vStart + dv] : 0.0;
-      float delta = (vVal - totalKvMem) * beta;
+        float vVal = validDv ? convData[vStart + dv] : 0.0;
+        float delta = (vVal - totalKvMem) * beta;
 
-      vec4 q0 = vec4(qShared[kStart + 0u], qShared[kStart + 1u], qShared[kStart + 2u], qShared[kStart + 3u]);
-      vec4 q1 = vec4(qShared[kStart + 4u], qShared[kStart + 5u], qShared[kStart + 6u], qShared[kStart + 7u]);
-      vec4 q2 = vec4(qShared[kStart + 8u], qShared[kStart + 9u], qShared[kStart + 10u], qShared[kStart + 11u]);
-      vec4 q3 = vec4(qShared[kStart + 12u], qShared[kStart + 13u], qShared[kStart + 14u], qShared[kStart + 15u]);
-      vec4 q4 = vec4(qShared[kStart + 16u], qShared[kStart + 17u], qShared[kStart + 18u], qShared[kStart + 19u]);
-      vec4 q5 = vec4(qShared[kStart + 20u], qShared[kStart + 21u], qShared[kStart + 22u], qShared[kStart + 23u]);
-      vec4 q6 = vec4(qShared[kStart + 24u], qShared[kStart + 25u], qShared[kStart + 26u], qShared[kStart + 27u]);
-      vec4 q7 = vec4(qShared[kStart + 28u], qShared[kStart + 29u], qShared[kStart + 30u], qShared[kStart + 31u]);
+        vec4 q0 = vec4(qShared[kStart + 0u], qShared[kStart + 1u], qShared[kStart + 2u], qShared[kStart + 3u]);
+        vec4 q1 = vec4(qShared[kStart + 4u], qShared[kStart + 5u], qShared[kStart + 6u], qShared[kStart + 7u]);
+        vec4 q2 = vec4(qShared[kStart + 8u], qShared[kStart + 9u], qShared[kStart + 10u], qShared[kStart + 11u]);
+        vec4 q3 = vec4(qShared[kStart + 12u], qShared[kStart + 13u], qShared[kStart + 14u], qShared[kStart + 15u]);
+        vec4 q4 = vec4(qShared[kStart + 16u], qShared[kStart + 17u], qShared[kStart + 18u], qShared[kStart + 19u]);
+        vec4 q5 = vec4(qShared[kStart + 20u], qShared[kStart + 21u], qShared[kStart + 22u], qShared[kStart + 23u]);
+        vec4 q6 = vec4(qShared[kStart + 24u], qShared[kStart + 25u], qShared[kStart + 26u], qShared[kStart + 27u]);
+        vec4 q7 = vec4(qShared[kStart + 28u], qShared[kStart + 29u], qShared[kStart + 30u], qShared[kStart + 31u]);
 
-      s0 += k0 * delta; s1 += k1 * delta; s2 += k2 * delta; s3 += k3 * delta;
-      s4 += k4 * delta; s5 += k5 * delta; s6 += k6 * delta; s7 += k7 * delta;
+        s0 += k0 * delta; s1 += k1 * delta; s2 += k2 * delta; s3 += k3 * delta;
+        s4 += k4 * delta; s5 += k5 * delta; s6 += k6 * delta; s7 += k7 * delta;
 
-      float oPart =
-        dot(s0, q0) + dot(s1, q1) + dot(s2, q2) + dot(s3, q3) +
-        dot(s4, q4) + dot(s5, q5) + dot(s6, q6) + dot(s7, q7);
+        float oPart =
+          dot(s0, q0) + dot(s1, q1) + dot(s2, q2) + dot(s3, q3) +
+          dot(s4, q4) + dot(s5, q5) + dot(s6, q6) + dot(s7, q7);
 
-      sWarp[kGroup][lane] = oPart;
-      barrier();
-      if (kGroup == 0u && validDv) {
-        uint outHeadBase = pc.outOffset + t * valueDim + hv * pc.headVDim;
-        outData[outHeadBase + dv] = sWarp[0][lane] + sWarp[1][lane] + sWarp[2][lane] + sWarp[3][lane];
-      }
-#ifdef CAPTURE_SNAPSHOTS
-      if (validDv && t + 1u < pc.seqLen) {
-        if (t == 0u) {
-          STORE_SNAP_ALL(snap0Data);
-        } else if (t == 1u) {
-          STORE_SNAP_ALL(snap1Data);
-        } else if (t == 2u) {
-          STORE_SNAP_ALL(snap2Data);
+        sWarpOut[0][kGroup][lane] = oPart;
+        barrier();
+        if (kGroup == 0u && validDv) {
+          uint outHeadBase = pc.outOffset + t * valueDim + hv * pc.headVDim;
+          outData[outHeadBase + dv] =
+            sWarpOut[0][0][lane] + sWarpOut[0][1][lane] + sWarpOut[0][2][lane] + sWarpOut[0][3][lane];
         }
-      }
+#ifdef CAPTURE_SNAPSHOTS
+        if (validDv && t + 1u < pc.seqLen) {
+          if (t == 0u) {
+            STORE_SNAP_ALL(snap0Data);
+          } else if (t == 1u) {
+            STORE_SNAP_ALL(snap1Data);
+          } else if (t == 2u) {
+            STORE_SNAP_ALL(snap2Data);
+          }
+        }
 #endif
-      barrier();
+        barrier();
+      }
     }
 
     if (validDv) {
