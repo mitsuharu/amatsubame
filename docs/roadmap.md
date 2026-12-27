@@ -346,7 +346,7 @@ Phase 15 完了後のライブ Studio 動作計測および `AMATSUBAME_GPU_TIMI
 
 | 項目 | 優先度目安 | 対象・内容 | 推奨モデル |
 | --- | --- | --- | --- |
-| **非 NVIDIA GPU 向けの列挙・テレメトリ拡張** | 中 | `Sources/AmatsubameServer/GPUPlacement.swift`, `SystemTelemetry.swift`, `VulkanDevice.swift` — `nvidia-smi` に依存せず Vulkan 物理デバイス列挙および `VK_EXT_memory_budget` から直接 UUID / VRAM 容量・使用量を取得するフォールバック経路（Intel Arc / AMD GPU の Studio モニター・GPU 選択対応） | 標準/軽量 |
+| **非 NVIDIA GPU 向けの列挙・テレメトリ拡張** | 中〜高 | `Sources/AmatsubameServer/GPUPlacement.swift`, `SystemTelemetry.swift`, `VulkanDevice.swift` — `nvidia-smi` に依存せず Vulkan 物理デバイス列挙および `VK_EXT_memory_budget` から直接 UUID / VRAM 容量・使用量を取得するフォールバック経路（Intel Arc / AMD GPU の Studio モニター・GPU 選択、および 2× AMD Radeon AI PRO R9700 等でのマルチ GPU 配置・2× GPU 並列ロード・大容量モデル分割対応） | 標準/軽量 |
 | **システムトレイ常駐＋クイック呼び出し** | 低 | ウィンドウを閉じても裏で API サーバーを維持し、トレイアイコンから再表示・アンロード・終了を操作 | **Neon** |
 | **軽量ローカル RAG（ローカルフォルダ参照）** | 低 | 指定フォルダの Markdown / ドキュメントをローカル全文検索し、引用付きで回答 | **Neon** |
 
@@ -357,7 +357,12 @@ Phase 15 完了後のライブ Studio 動作計測および `AMATSUBAME_GPU_TIMI
   - **Decode `gqa_attention` のレジスタ削減 / SIMD16 最適化**: Intel Arc B580 で Decode GPU 時間 `20.9 ms` の 22%（`4.63 ms / tok`、10 層）を `gqa_attention` が占めており、SIMD32 時の GRF 半減によるスピルを解消することで Decode `31.3 → 36+ tok/s` 圏を狙う。
   - **MTP `draft=2`（`seq=3` 検証バッチ）の微小丸め分岐調査**: Intel Arc B580 実測で非投機 `64/64` と `MTP draft=3` が完全一致する一方、`draft=2` のみ 15 トークン目で分岐（受諾率 `90.2% → 74.0%`）した要因を確認する。
 - **非 MoE Dense `Q4_K` / `Q5_K` / `Q6_K` の Tensor Core CoopMat GEMM 化（推奨: Neon）**: `UD-IQ2_M` 実測プロファイルで、Dense 射影（`attn_qkv_gate` `Q4_K`・`ssm_out` `Q6_K`・Shared Expert `Q5_K`）が `pp256` GPU 時間の約 61%（`175 ms / 284 ms`）を `dp4a` 経路で消費していることを確認。非 MoE 向け `Q4_K`/`Q5_K`/`Q6_K` CoopMat カーネルを追加することで、標準 K-Quant や `UD-IQ2_M` 系の Prefill を 2〜3 倍高速化できる。
-- **AMD GPU（RDNA Wave64 等）向け Vulkan Subgroup 最適化・実機検証（推奨: Neon）**: X-1 の非 NVIDIA GPU 列挙と合わせ、AMD RDNA（`subgroupSize == 64`）環境での Subgroup 還元・Split-K FlashDecoding・CoopMat 経路のチューニングとベンチマーク検証。
+- **AMD GPU（RDNA 4 / Wave64 既定環境）および大容量単 GPU 向け Vulkan 最適化（[docs/performance.md](performance.md) §1.4 2× Radeon AI PRO R9700 実機プロファイル由来・推奨: Neon）**:
+  - **短距離 Decode（`d < 128`）への GQA-8 Split-K 閾値引き下げ**: `VulkanBackend+Attention.swift` の Split-K 発動閾値が `validKeyCount >= 128` のため、R9700（64 CU）で `d=64..80` の `gqa_attention` が `1.33 → 1.61 ms`（GPU 時間の 17%）を消費する一方、`d=256` で Split-K が発動すると `< 0.23 ms`（GPU 合計 `9.49 → 8.12 ms`, **+16.9%**）へ短縮されることを確認。閾値を `>= 32` または `>= 64` へ引き下げる（または短距離 GQA-8 共有 KV 経路を追加する）ことで、R9700 の短距離 Decode を `~90 → ~108–112 tok/s` へ引き上げ、Intel Arc B580 の `gqa_attention` 負荷軽減にも寄与する。
+  - **初回 Prefill 状態バッファ（GDN 30 層 + KV 10 層）のプール再利用／サブアロケーション化**: Windows AMD WDDM 環境でチャンク 1 の個別 `vkAllocateMemory` が約 `29 ms`（`pp64` TTFT `87.6 ms` の 33%・`pp256` `146.3 ms` の 20%）を消費していることを確認。状態バッファのアリーナ／プール再利用により `pp64` を `1,080+ tok/s`（`llama.cpp` 1× R9700 同等）へ引き上げる。
+  - **`linear_f32_coopmat`（MoE Router `[256×2048]`）の高速化**: 32×32 タイル固定（`pp64` で 16 WG のみ）＋スカラー FP32 ロード＋毎回 `clamp`→FP16 変換により `pp64` `6.57 ms`（14%）・`pp256` `6.94 ms`・`pp2048` `52.55 ms` を消費。`vec4` 128-bit ロード＋小タイル／Split-K 化（または FP16 常駐キャッシュ化）で 3〜5× 短縮する。
+  - **単 GPU 大容量 VRAM（`>= 24 GiB`・全層常駐）向け Prefill チャンクサイズ動的拡張（`256 → 512`）**: パイプライン段数 1・64 CU・64 MB Infinity Cache の 1× R9700 では `chunkSize = 256` 固定だと `pp2048` で 256 エキスパート MoE（`240.8 ms`, 34.2%）を 8 回読み直し 75% ゼロパディングとなる。単 GPU 全層常駐時は `recommendedPrefillChunkSize = 512` へ動的切替し、`pp2048` / `pp4096` の `llama.cpp` 1× R9700（`3,721 tok/s`）との差を大幅に縮める。
+  - **RDNA 4 固有の追加高速化（優先度低〜中）**: `gated_deltanet_step`（`pp2048` `49.9 ms`, 32 WG で 64 CU 半数遊休）の並列度拡張、`VK_EXT_cooperative_matrix_maintenance1`（`KHR_coopmat_m1`）・`shaderFloat8CooperativeMatrix` / `shaderBFloat16CooperativeMatrix` 活用、単 GPU ロード（`9.5 s` ≒ `2.3 GB/s`）の並列ステージング／ReBAR 最適化、および `amatsubame bench` の AMD DPM ブースト立ち上がり安定化（短時間ウォームアップ）。
 - **NVIDIA 専用 `VK_NV_cooperative_matrix2` テンソルレイアウト本格対応 / 実行時特化（優先度低）**: 汎用 `VK_KHR_cooperative_matrix` で既に `pp4096` `110.1%`（逆転）・`pp2048` `97.8%` まで到達済みだが、`pp64`（`86.3%`）〜`pp256`（`75.8%`）の残り差を詰める場合の NVIDIA 固有高速経路候補（クロスベンダー保守性とのトレードオフを要検討）。
 - **マルチ GPU クロック制御 / サーマル実態に応じた重み再配分**: Windows WDDM 下の副 GPU クロック制約や異種 GPU の実測ステップ時間に応じて、起動後またはベンチ結果から層境界を自動微調整する拡張。
 - **保留中（現ハードウェア・WDDM 下では費用対効果が低い）**:
