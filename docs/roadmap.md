@@ -306,7 +306,7 @@ Phase 14 完了後の徹底コード監査・公式 GGUF `chat_template`/特殊�
 
 ---
 
-## Phase 16: 実用チャット体感 TTFT・MTP 適応制御 & 2× GPU Prefill 逆転高速化（完了・PR #143〜#146）
+## Phase 16: 実用チャット体感 TTFT・MTP 適応制御 & 2× GPU Prefill 逆転高速化（完了・PR #143〜#146・`v0.1.5`）
 
 Phase 15 完了後のライブ Studio 動作計測および `AMATSUBAME_GPU_TIMING=1` 詳細プロファイルで特定した **「実チャット体感速度の大きな伸び代（TTFT 内スナップショット転送・思考パート MTP 減速）」** と **「2× GPU 中〜長文 Prefill で `llama.cpp` Vulkan に残る差の主因（65.9 MiB ゼロ状態 PCIe アップロード・`Q8_0` CoopMat の 1 ウェーブ SM 遊休＆スカラー入力ロード・Shared Expert 一時バッファ）」** を 4 本の PR で全面解消したフェーズです。
 
@@ -324,29 +324,38 @@ Phase 15 完了後のライブ Studio 動作計測および `AMATSUBAME_GPU_TIMI
 
 ---
 
+## Phase 17: 低量子化（Q2〜Q3 / IQ2〜IQ3 系）対応・実用 API 強化・パッケージ配布基盤（予定）
+
+省メモリ環境（16〜32 GB RAM・8〜12 GB VRAM）でも `Qwen4-35B-A3B` クラスのモデルを実用稼働させるための **低量子化 GGUF カーネル群（CPU / AVX2 / Vulkan）** を主軸に、エージェント向け構造化出力・サーバー応答性改善・パッケージマネージャ配布基盤を段階的に整備するフェーズです。
+
+| 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
+| **17-1** | 未着手 | **低量子化 GGUF 第 1 弾：`Q2_K` / `Q3_K`（CPU・AVX2・Vulkan 基盤＆Prefill/Decode カーネル）** | `QuantFormat`・`GGUFWeightStore`・`GGMLDequantizer`・`CAmatsubameSIMD`（AVX2）・Vulkan Baseline / `dp4a` / CoopMat / Indirect MoE / Embedding へ `Q2_K`・`Q3_K` を追加し、PyTorch / GGML リファレンスとの数値一致（Tier 1/2/3）を確立 | `83-low-bit-kquants-q2k-q3k.md` | **Neon** |
+| **17-2** | 未着手 | **低量子化 GGUF 第 2 弾：`IQ2_*` / `IQ3_*`（`IQ2_XXS` / `IQ2_XS` / `IQ2_S` / `IQ3_XXS` / `IQ3_S`）& 実モデル検証** | Unsloth Dynamic 2-bit / 3-bit GGUF（`UD-Q2_K_XL` / `UD-IQ2_XXS` / `UD-Q3_K_XL` 等）で実使用される重要度量子化（グリッド LUT 展開）を CPU / AVX2 / Vulkan へ実装し、省メモリ環境でのロード・速度・出力品質を実機検証 | `84-importance-quants-iq2-iq3.md` | **Neon** |
+| **17-3** | 未着手 | **構造化出力（`response_format`: `json_object` / `json_schema` 制約付きデコード）** | `Sources/AmatsubameModel/`, `Sources/AmatsubameServer/` — JSON Schema から軽量 FSM / 許可トークンビットマスクを生成し GPU Top-K 直前で適用することで、エージェントハーネス（`dsh` / Codex / Cline 等）向けに 100% 破損しない JSON / ツール引数を出力 | `85-structured-outputs-and-constrained-decoding.md` | **Neon** |
+| **17-4** | 未着手 | **Prefill / Vision 即時キャンセル応答・HTTP/1.1 Keep-Alive・BPE トークナイザ $O(N \log N)$ 高速化** | チャンク・層境界への `CancellationToken` 伝播による長文 Prefill / 画像解析中の即時 GPU 解放、`HTTPProtocol` の Keep-Alive 対応による Studio モニター負荷削減、`ByteLevelBPE.encodeChunkBytes` の $O(N \log N)$・ゼロアロケーション化 | — | 標準/軽量 |
+| **17-5** | 未着手 | **バイナリ配布拡充（プリビルド自己更新 ＋ `winget` / `Homebrew` / Ubuntu `.deb` パッケージ基盤）** | `amatsubame update --channel stable` の GitHub Releases プリビルド直接置換（SHA-256 検証付き）に加え、Ubuntu `.deb` パッケージ生成（`dpkg` / デスクトップエントリ同梱）・Windows `winget` マニフェストテンプレート・`Homebrew` Formula テンプレートとリリース自動生成フローを整備 | — | 標準/軽量 |
+
+---
+
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜16 と明確に分離し、**未着手の次期・将来開発候補のみ**を領域別に管理するバックログです（Phase 13〜16 で完了した項目は各 Phase の実績表へ一本化し、本セクションから除外しました）。
+完了済み Phase 0〜16 および次期 Phase 17 と明確に分離し、中長期の未着手候補を領域別に管理するバックログです。
 
-### X-1. アプリ体験・API 機能・運用基盤の拡張
+### X-1. アプリ体験・ハードウェア連携の拡張
 
 | 項目 | 優先度目安 | 対象・内容 | 推奨モデル |
 | --- | --- | --- | --- |
-| **構造化出力（`response_format`: `json_object` / `json_schema` 制約付きデコード）** | 高 | `Sources/AmatsubameModel/`, `Sources/AmatsubameServer/` — JSON Schema から軽量 FSM / 許可トークンビットマスクを生成し GPU Top-K 直前で適用することで、エージェントハーネス（`dsh` / Codex / Cline 等）向けに 100% 破損しない JSON / ツール引数を出力 | **Neon** |
-| **Prefill / Vision 中の即時キャンセル応答 & HTTP Keep-Alive 対応** | 高 | `Sources/AmatsubameServer/InferenceEngine.swift`, `HTTPProtocol.swift`, `Qwen4Model.swift` — チャンク・層境界への `CancellationToken` 伝播による長文 Prefill / 画像処理中の即時 GPU 解放と、`Connection: close` 固定から HTTP/1.1 Keep-Alive 対応による Studio モニター定期ポーリングのオーバーヘッド削減 | 標準/軽量 |
 | **非 NVIDIA GPU 向けの列挙・テレメトリ拡張** | 中 | `Sources/AmatsubameServer/GPUPlacement.swift`, `SystemTelemetry.swift`, `VulkanDevice.swift` — `nvidia-smi` に依存せず Vulkan 物理デバイス列挙および `VK_EXT_memory_budget` から直接 UUID / VRAM 容量・使用量を取得するフォールバック経路（Intel Arc / AMD GPU の Studio モニター・GPU 選択対応） | 標準/軽量 |
-| **プリビルドバイナリによる `stable` チャネル自己更新** | 中 | GitHub Releases の `.tar.gz` / `.zip` + SHA-256 を `amatsubame update --channel stable`（および `--prebuilt`）で直接差し替え、Swift 未導入環境でもワンクリック更新可能にする（現状はソースビルド方式まで実装済み） | 標準/軽量 |
 | **システムトレイ常駐＋クイック呼び出し** | 低 | ウィンドウを閉じても裏で API サーバーを維持し、トレイアイコンから再表示・アンロード・終了を操作 | **Neon** |
 | **軽量ローカル RAG（ローカルフォルダ参照）** | 低 | 指定フォルダの Markdown / ドキュメントをローカル全文検索し、引用付きで回答 | **Neon** |
 
-### X-2. さらなる推論高速化・メモリ最適化（将来検討）
+### X-2. マルチベンダー GPU 最適化・さらなる推論高速化（将来検討）
 
-- **Intel Arc（Xe2 / XMX）向け Vulkan 最適化（[docs/performance.md](performance.md) §1.3 実機プロファイル由来・推奨: Neon）**:
+- **Intel Arc（Xe2 / XMX）向け Vulkan 最適化（[docs/performance.md](performance.md) §1.3 実機プロファイル由来・Arc 実機検証が必要・推奨: Neon）**:
   - **CoopMat `8×16×16` タイル対応**: 現状の `supportsCooperativeMatrix16x16x16F16F32` は `16×16×16` 固定のため Intel Xe2（XMX ネイティブ `8×16×16`）で CoopMat が 0 回となり、`pp256` GPU 時間の 52%（`300.5 ms`）を `linear_q8_0_dp4a` が占めている。Specialization Constant 等で `M=8` / `M=16` 双方へ対応し、Prefill 行列積（`Q8_0` / `BF16` / MoE K-Quant）を XMX 化する。
   - **Decode `gqa_attention` のレジスタ削減 / SIMD16 最適化**: Intel Arc B580 で Decode GPU 時間 `20.9 ms` の 22%（`4.63 ms / tok`、10 層）を `gqa_attention` が占めており、SIMD32 時の GRF 半減によるスピルを解消することで Decode `31.3 → 36+ tok/s` 圏を狙う。
-- **長文入力向け BPE トークナイザ $O(N \log N)$・ゼロアロケーション化（推奨: 標準/軽量）**:
-  - `ByteLevelBPE.encodeChunkBytes` の反復マージごとの `Array(bytes[start..<end])` ヒープ確保と線形探索（$O(N^2)$）を連結インデックス＋優先度付きキュー（またはスライスハッシュキー）へ置き換え、長大な minified JSON / Base64 / ログ入力時の CPU 詰まりを防ぐ。
-- **MTP `draft=2`（`seq=3` 検証バッチ）の微小丸め分岐調査（推奨: Neon）**: Intel Arc B580 実測で非投機 `64/64` と `MTP draft=3` が完全一致する一方、`draft=2` のみ 15 トークン目で分岐（受諾率 `90.2% → 74.0%`）した要因（`seq=3` vs `seq=4` の演算経路・丸め差）を確認する。
+  - **MTP `draft=2`（`seq=3` 検証バッチ）の微小丸め分岐調査**: Intel Arc B580 実測で非投機 `64/64` と `MTP draft=3` が完全一致する一方、`draft=2` のみ 15 トークン目で分岐（受諾率 `90.2% → 74.0%`）した要因を確認する。
 - **AMD GPU（RDNA Wave64 等）向け Vulkan Subgroup 最適化・実機検証（推奨: Neon）**: X-1 の非 NVIDIA GPU 列挙と合わせ、AMD RDNA（`subgroupSize == 64`）環境での Subgroup 還元・Split-K FlashDecoding・CoopMat 経路のチューニングとベンチマーク検証。
 - **NVIDIA 専用 `VK_NV_cooperative_matrix2` テンソルレイアウト本格対応 / 実行時特化（優先度低）**: 汎用 `VK_KHR_cooperative_matrix` で既に `pp4096` `110.1%`（逆転）・`pp2048` `97.8%` まで到達済みだが、`pp64`（`86.3%`）〜`pp256`（`75.8%`）の残り差を詰める場合の NVIDIA 固有高速経路候補（クロスベンダー保守性とのトレードオフを要検討）。
 - **マルチ GPU クロック制御 / サーマル実態に応じた重み再配分**: Windows WDDM 下の副 GPU クロック制約や異種 GPU の実測ステップ時間に応じて、起動後またはベンチ結果から層境界を自動微調整する拡張。
@@ -354,18 +363,19 @@ Phase 15 完了後のライブ Studio 動作計測および `AMATSUBAME_GPU_TIMI
   - **GPU 間 P2P 直接転送（Vulkan External Memory）**: 連続層分割後の Decode で GPU 間を跨ぐデータは 1 トークンあたり 32 KB × 1 回のみ（ホスト Pinned 経由でも 10 µs 未満）のため保留。
   - **Tensor Parallelism（層内分割）**: 1 層あたり AllReduce 2 回（計 80 同期/tok）が PCIe + Windows WDDM で逆効果になりやすいため、大規模バッチ向けとして後回し。
 
-### X-3. 対応プラットフォーム・モデル・公式配布拡大
+### X-3. 対応プラットフォーム・モデル・配布拡大
 
-1. **macOS 完全対応（Apple Silicon / Metal）**:
+1. **macOS 完全対応（Apple Silicon / Metal — 後続フェーズ）**:
    - **`MetalBackend` 実装**: `ComputeBackend` プロトコル準拠の Metal Compute シェーダー（RMSNorm / RoPE / GatedDeltaNet / Sparse Attention / 量子化 GEMV・GEMM / `simdgroup_matrix`）を実装し、Apple Silicon の Unified Memory（GPU/CPU ゼロコピー共有）を活かした高速推論に対応。
    - **Apple Silicon NEON / Accelerate（`CAmatsubameSIMD` ARM64 経路）**: CPU フォールバックや小規模演算の NEON SIMD 最適化。
-   - **ネイティブ配布体験**: macOS `.app` バンドル（添付済みの `amatsubame-macOS-1024.png` / `AppIcon.icns` 適用）、メニューバー常駐または独立ウィンドウ起動、Homebrew Formula / `.dmg` 配布、macOS 向けシステム監視（メモリ・GPU テレメトリ）。
+   - **ネイティブ配布体験**: macOS `.app` バンドル（添付済みの `amatsubame-macOS-1024.png` / `AppIcon.icns` 適用）、独立ウィンドウ起動、Homebrew Formula / `.dmg` 配布、macOS 向けシステム監視（メモリ・GPU テレメトリ）。
 2. **他モデルアーキテクチャ対応（例: `deepseek41` / DeepSeek v4.1 Flash、Qwen3 等）**: `AmatsubameModel` にモデルグラフ抽象化を導入し、`ModelManager` で自動切替できるように拡張。
-3. **低量子化（Q1〜Q3 系）および追加 GGUF 量子化型対応**: 16〜32 GB RAM / 8 GB VRAM 級の省メモリ環境（Mac 32 GB や小型 GPU 等）向けに、`Q2_K` / `Q3_K` / `IQ1_*` / `IQ2_*` / `IQ3_*`（および必要に応じ `Q8_K` 等）の GGML デクォンタイズ・CPU / GPU カーネルを追加対応。
+3. **極低量子化（1-bit 系 `IQ1_S` / `IQ1_M`・`TQ1_0` 等）および `Q8_K` 等の追加 GGUF 型対応**: Phase 17 の Q2/Q3/IQ2/IQ3 に続くさらなる省メモリ拡張。
 4. **ネイティブ FP4 経路（RTX 5000 Blackwell 等）**: `Capability` 判定による次世代量子化カーネル自動切替。
-5. **公式パッケージ・ストア配布（中期〜長期・希望含む）**:
-   - **Ubuntu `.deb` パッケージ / APT リポジトリ（PPA）配布**: `dpkg` / `apt install amatsubame` でシステム標準のパッケージ管理・依存解決・デスクトップランチャー登録・更新を完結できるようにする。
-   - **Windows 公式ストア / `winget` 配布（将来希望）**: まず `winget` 公式マニフェスト登録（`winget install amatsubame`）を検討し、コード署名・MSIX パッケージング体制が整った段階で **Microsoft Store** 公開も視野に入れる。
-   - **macOS 公式ストア / Homebrew Cask 配布（将来希望）**: `MetalBackend` と `.app` バンドル・公証済み `.dmg` が整った段階で Homebrew Cask 配布を行い、将来的に **Mac App Store** 公開（サンドボックス制約下での `NSOpenPanel` / Security-Scoped Bookmarks 設計を含む）も検討する。
+5. **パッケージマネージャ・バイナリ配布（目標方針）**:
+   - 商用アプリストア（Microsoft Store / Mac App Store）ではなく、**GitHub Releases のプリビルドバイナリ配布を軸に、主要パッケージマネージャ経由での導入・更新を目標**とする。
+   - **Ubuntu `.deb` パッケージ / APT リポジトリ（PPA）**: `dpkg` / `apt install amatsubame` で依存解決・デスクトップランチャー登録・更新を完結（Phase 17-5 で `.deb` 生成基盤を着手）。
+   - **Windows `winget` 配布**: `winget install` による標準導入・更新を目標（Phase 17-5 でマニフェスト生成基盤を整備し、リリース安定後に `microsoft/winget-pkgs` 登録を検討）。
+   - **macOS / Linux `Homebrew` 配布**: 自前 Tap（`brew install mitsuharu/tap/amatsubame`）による Formula / Cask 配布を目標（Linux バイナリ先行＋将来の macOS `MetalBackend` 対応時に macOS バイナリを追加）。
 
 > **継続的な保守・安全性メモ**: Phase X-4 にあったモノリス分割・GLSL `#include` 共通化・`~Copyable` 所有型導入・`ComputeBackend` 2 層分離は **Phase 13-6（PR #130〜#132）で全完了**しました。残存モデル層への `OwnedTensor` / `ScratchScope` 展開などは、今後の機能追加・リファクタリング時に随時段階適用します。
