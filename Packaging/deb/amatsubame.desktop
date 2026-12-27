@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=amatsubame Studio
+Comment=Local LLM Inference Engine & Studio WebUI
+Exec=/usr/bin/amatsubame app --open
+Icon=amatsubame
+Terminal=false
+Categories=Development;Utility;
+StartupNotify=true
