@@ -1,4 +1,5 @@
 // 単一 GGUF v2/v3 ファイルのゼロコピー mmap リーダー（Qwen4-35B-A3B 限定サブセット）。
+
 import AmatsubameCore
 
 import Foundation
@@ -290,14 +291,19 @@ public final class GGUFFile: Sendable {
     case 12: return .ggmlQ4K
     case 13: return .ggmlQ5K
     case 14: return .ggmlQ6K
+    case 15: return .ggmlQ8K
     case 16: return .ggmlIQ2XXS
     case 17: return .ggmlIQ2XS
     case 18: return .ggmlIQ3XXS
+    case 19: return .ggmlIQ1S
     case 20: return .ggmlIQ4NL
     case 21: return .ggmlIQ3S
     case 22: return .ggmlIQ2S
     case 23: return .ggmlIQ4XS
+    case 29: return .ggmlIQ1M
     case 30: return .none(.bfloat16)
+    case 34: return .ggmlTQ10
+    case 35: return .ggmlTQ20
     default:
       throw WeightsError.unsupportedGGMLType(tensor: tensorName, rawType: rawType)
     }
@@ -313,14 +319,19 @@ public final class GGUFFile: Sendable {
     case .ggmlQ4K: return 12
     case .ggmlQ5K: return 13
     case .ggmlQ6K: return 14
+    case .ggmlQ8K: return 15
     case .ggmlIQ2XXS: return 16
     case .ggmlIQ2XS: return 17
     case .ggmlIQ3XXS: return 18
+    case .ggmlIQ1S: return 19
     case .ggmlIQ4NL: return 20
     case .ggmlIQ3S: return 21
     case .ggmlIQ2S: return 22
     case .ggmlIQ4XS: return 23
+    case .ggmlIQ1M: return 29
     case .none(.bfloat16): return 30
+    case .ggmlTQ10: return 34
+    case .ggmlTQ20: return 35
     default:
       throw AmatsubameError.unsupportedDType(format.displayName)
     }

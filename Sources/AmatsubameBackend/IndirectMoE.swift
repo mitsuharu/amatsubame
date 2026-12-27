@@ -19,8 +19,9 @@ public struct ExpertMatrix: Sendable {
     else { return nil }
     switch base.quantFormat {
     case .none(.float32): guard base.byteOffset.isMultiple(of: 4) else { return nil }
-    case .ggmlQ80, .ggmlIQ4NL, .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K,
-      .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S:
+    case .ggmlQ80, .ggmlQ8K, .ggmlIQ4NL, .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K,
+      .ggmlQ6K, .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S,
+      .ggmlIQ1S, .ggmlIQ1M, .ggmlTQ10, .ggmlTQ20:
       break
     default: return nil
     }
@@ -53,8 +54,9 @@ public struct ExpertMatrix: Sendable {
     else { return nil }
     switch first.quantFormat {
     case .none(.float32): guard first.byteOffset.isMultiple(of: 4) else { return nil }
-    case .ggmlQ80, .ggmlIQ4NL, .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K,
-      .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S:
+    case .ggmlQ80, .ggmlQ8K, .ggmlIQ4NL, .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K,
+      .ggmlQ6K, .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S,
+      .ggmlIQ1S, .ggmlIQ1M, .ggmlTQ10, .ggmlTQ20:
       break
     default: return nil
     }

@@ -699,7 +699,8 @@ import Foundation
           groupCountZ: groupsZ
         )
 
-      case .baselineQ80, .baselineIQ4XS, .baselineIQ2XXS, .baselineIQ2XS, .baselineIQ2S,
+      case .baselineQ80, .baselineQ8K, .baselineIQ4XS, .baselineIQ1S, .baselineIQ1M,
+        .baselineTQ10, .baselineTQ20, .baselineIQ2XXS, .baselineIQ2XS, .baselineIQ2S,
         .baselineIQ3XXS, .baselineIQ3S, .baselineQ2K, .baselineQ3K, .baselineQ4K, .baselineQ5K,
         .baselineQ6K:
         struct LinearQuantPC {
@@ -1215,7 +1216,8 @@ import Foundation
       case .ggmlIQ4XS: mode = 8
       case .ggmlQ2K: mode = 9
       case .ggmlQ3K: mode = 10
-      case .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S,
+      case .ggmlQ8K, .ggmlIQ1S, .ggmlIQ1M, .ggmlTQ10, .ggmlTQ20,
+        .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S,
         .none, .affineQ4, .fp8Block128:
         mode = nil
       }

@@ -751,14 +751,18 @@ import Foundation
         || name.hasPrefix("topk_rows_stage")
         || name.hasPrefix("vision_bidirectional_attn")
         || name.hasPrefix("linear_q8_0")
+        || name.hasPrefix("linear_q8_k")
         || name.hasPrefix("linear_q2_k")
         || name.hasPrefix("linear_q3_k")
         || name.hasPrefix("linear_q4_k")
         || name.hasPrefix("linear_q5_k")
         || name.hasPrefix("linear_q6_k")
         || name.hasPrefix("linear_iq4_xs")
+        || name.hasPrefix("linear_iq1_")
         || name.hasPrefix("linear_iq2_")
         || name.hasPrefix("linear_iq3_")
+        || name.hasPrefix("linear_tq1_")
+        || name.hasPrefix("linear_tq2_")
         || name.hasPrefix("linear_f32")
     }
 

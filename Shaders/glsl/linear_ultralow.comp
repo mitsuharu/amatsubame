@@ -1,0 +1,136 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// GGML Q8_K / IQ1_S / IQ1_M / TQ1_0 / TQ2_0 統合 Baseline Linear カーネル（+ _id）。
+// 32x4 スレッド構成（4 出力列 × 最大 4 入力行を 1 ワークグループで処理し、重み展開を 4 行間で共有）。
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint outFeatures;
+  uint inFeatures;
+  uint xOffset;
+  uint wByteOffset;
+  uint yOffset;
+  uint outColStride;
+#ifdef EXPERT_ID
+  uint expertStride;
+  uint inputStride;
+#endif
+} pc;
+
+#define WEIGHT_OFFSET pc.wByteOffset
+#include "linear_expert.glsl"
+
+#ifdef USE_IQ_GRID
+#ifdef EXPERT_ID
+layout(set = 0, binding = 4) readonly buffer IQGridBuf {
+  uint iqGridU32[];
+};
+#else
+layout(set = 0, binding = 3) readonly buffer IQGridBuf {
+  uint iqGridU32[];
+};
+#endif
+#endif
+
+shared float sReduce[4][32];
+
+#include "common/kquant_unpack.glsl"
+#include "common/ultralow_unpack.glsl"
+
+void reduceAndStore(uint subRow, uint laneId, bool validCol, uint row, uint outCol, float val) {
+  if (gl_SubgroupSize == 32u) {
+    float sum = subgroupAdd(val);
+    if (validCol && laneId == 0u) {
+      yData[OUTPUT_BASE + row * pc.outFeatures + outCol] = sum;
+    }
+  } else {
+    sReduce[subRow][laneId] = val;
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+      if (laneId < stride) {
+        sReduce[subRow][laneId] += sReduce[subRow][laneId + stride];
+      }
+      barrier();
+    }
+    if (validCol && laneId == 0u) {
+      yData[OUTPUT_BASE + row * pc.outFeatures + outCol] = sReduce[subRow][0];
+    }
+  }
+}
+
+void main() {
+  uint laneId = gl_LocalInvocationID.x;
+  uint subRow = gl_LocalInvocationID.y;
+  uint colGroup = gl_WorkGroupID.y * pc.outColStride + gl_WorkGroupID.x;
+  uint outCol = colGroup * 4u + subRow;
+  bool validCol = outCol < pc.outFeatures;
+  uint rowBase = INPUT_ROW * 4u;
+  if (rowBase >= pc.rows) {
+    return;
+  }
+  uint rCount = min(4u, pc.rows - rowBase);
+
+  float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+  if (validCol) {
+    uint numBlocks = pc.inFeatures >> 8u;
+    uint rowBytes = numBlocks * UL_BLOCK_BYTES;
+    uint rowBaseByte = WEIGHT_BASE + outCol * rowBytes;
+    uint xBase0 = INPUT_BASE + rowBase * pc.inFeatures;
+    uint elemOff = laneId << 3u;
+
+    for (uint b = 0u; b < numBlocks; ++b) {
+      uint blk = rowBaseByte + b * UL_BLOCK_BYTES;
+      int qLo, qHi;
+      float sc, dlt;
+      ulDecode8(blk, laneId, qLo, qHi, sc, dlt);
+
+      float w0 = sc * (float(bitfieldExtract(qLo, 0, 8)) + dlt);
+      float w1 = sc * (float(bitfieldExtract(qLo, 8, 8)) + dlt);
+      float w2 = sc * (float(bitfieldExtract(qLo, 16, 8)) + dlt);
+      float w3 = sc * (float(bitfieldExtract(qLo, 24, 8)) + dlt);
+      float w4 = sc * (float(bitfieldExtract(qHi, 0, 8)) + dlt);
+      float w5 = sc * (float(bitfieldExtract(qHi, 8, 8)) + dlt);
+      float w6 = sc * (float(bitfieldExtract(qHi, 16, 8)) + dlt);
+      float w7 = sc * (float(bitfieldExtract(qHi, 24, 8)) + dlt);
+
+      uint kOff = (b << 8u) + elemOff;
+      {
+        uint xi = xBase0 + kOff;
+        acc0 += w0 * xData[xi + 0u] + w1 * xData[xi + 1u] + w2 * xData[xi + 2u] + w3 * xData[xi + 3u]
+              + w4 * xData[xi + 4u] + w5 * xData[xi + 5u] + w6 * xData[xi + 6u] + w7 * xData[xi + 7u];
+      }
+      if (rCount > 1u) {
+        uint xi = xBase0 + pc.inFeatures + kOff;
+        acc1 += w0 * xData[xi + 0u] + w1 * xData[xi + 1u] + w2 * xData[xi + 2u] + w3 * xData[xi + 3u]
+              + w4 * xData[xi + 4u] + w5 * xData[xi + 5u] + w6 * xData[xi + 6u] + w7 * xData[xi + 7u];
+      }
+      if (rCount > 2u) {
+        uint xi = xBase0 + 2u * pc.inFeatures + kOff;
+        acc2 += w0 * xData[xi + 0u] + w1 * xData[xi + 1u] + w2 * xData[xi + 2u] + w3 * xData[xi + 3u]
+              + w4 * xData[xi + 4u] + w5 * xData[xi + 5u] + w6 * xData[xi + 6u] + w7 * xData[xi + 7u];
+      }
+      if (rCount > 3u) {
+        uint xi = xBase0 + 3u * pc.inFeatures + kOff;
+        acc3 += w0 * xData[xi + 0u] + w1 * xData[xi + 1u] + w2 * xData[xi + 2u] + w3 * xData[xi + 3u]
+              + w4 * xData[xi + 4u] + w5 * xData[xi + 5u] + w6 * xData[xi + 6u] + w7 * xData[xi + 7u];
+      }
+    }
+  }
+
+  reduceAndStore(subRow, laneId, validCol, rowBase + 0u, outCol, acc0);
+  if (rCount > 1u) { reduceAndStore(subRow, laneId, validCol, rowBase + 1u, outCol, acc1); }
+  if (rCount > 2u) { reduceAndStore(subRow, laneId, validCol, rowBase + 2u, outCol, acc2); }
+  if (rCount > 3u) { reduceAndStore(subRow, laneId, validCol, rowBase + 3u, outCol, acc3); }
+}

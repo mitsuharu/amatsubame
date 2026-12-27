@@ -1,5 +1,6 @@
 // GGML 各量子化ブロック（Q8_0 / Q2_K..Q6_K / IQ2_* / IQ3_* / IQ4_NL / IQ4_XS）および Affine Q4 の
 // 純 Swift デクォンタイズ・エンコード実装（ggml/src/ggml-quants.c の仕様に厳密準拠）。
+
 import CAmatsubameSIMD
 
 public enum GGMLDequantizer {
@@ -80,6 +81,16 @@ public enum GGMLDequantizer {
       dequantizeIQ3XXS(bytes: bytes, count: elementCount, into: out)
     case .ggmlIQ3S:
       dequantizeIQ3S(bytes: bytes, count: elementCount, into: out)
+    case .ggmlQ8K:
+      dequantizeQ8K(bytes: bytes, count: elementCount, into: out)
+    case .ggmlIQ1S:
+      dequantizeIQ1S(bytes: bytes, count: elementCount, into: out)
+    case .ggmlIQ1M:
+      dequantizeIQ1M(bytes: bytes, count: elementCount, into: out)
+    case .ggmlTQ10:
+      dequantizeTQ10(bytes: bytes, count: elementCount, into: out)
+    case .ggmlTQ20:
+      dequantizeTQ20(bytes: bytes, count: elementCount, into: out)
     }
   }
 
@@ -743,6 +754,220 @@ public enum GGMLDequantizer {
               out[yIdx + j + 4] = db * m2 * s2
             }
             yIdx += 8
+          }
+        }
+      }
+    }
+  }
+
+  private static func dequantizeQ8K(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: UnsafeMutablePointer<Float>
+  ) {
+    // GGML block_q8_K: 256 要素 = 292B [d: f32(4B), qs: i8[256](256B), bsums: i16[16](32B)]
+    let blockCount = count / 256
+    for b in 0..<blockCount {
+      let base = b * 292
+      let d = Float(bitPattern: readUInt32LE(bytes, at: base))
+      let yBase = b * 256
+      for j in 0..<256 {
+        out[yBase + j] = d * Float(Int8(bitPattern: bytes[base + 4 + j]))
+      }
+    }
+  }
+
+  private static func dequantizeIQ1S(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: UnsafeMutablePointer<Float>
+  ) {
+    // GGML block_iq1_s: 256 要素 = 50B [d: f16(2B), qs: u8[32](32B), qh: u16[8](16B)]
+    let gridPtr = amatsubame_iq1s_grid_ptr()!
+    let iq1Delta: Float = 0.125
+    let blockCount = count / 256
+    for b in 0..<blockCount {
+      let base = b * 50
+      let d = Float16Bits(bitPattern: readUInt16LE(bytes, at: base)).floatValue
+      let qsBase = base + 2
+      let qhBase = base + 34
+      var yIdx = b * 256
+      for ib in 0..<8 {
+        let qh = readUInt16LE(bytes, at: qhBase + ib * 2)
+        let dl = d * Float(2 * Int((qh >> 12) & 7) + 1)
+        let delta: Float = (qh & 0x8000) != 0 ? -iq1Delta : iq1Delta
+        for l in 0..<4 {
+          let gIdx = Int(bytes[qsBase + ib * 4 + l]) | (Int((qh >> (3 * l)) & 7) << 8)
+          let gVal = gridPtr[gIdx]
+          for j in 0..<8 {
+            let v = Float(Int8(bitPattern: UInt8(truncatingIfNeeded: gVal >> (j * 8))))
+            out[yIdx + j] = dl * (v + delta)
+          }
+          yIdx += 8
+        }
+      }
+    }
+  }
+
+  private static func dequantizeIQ1M(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: UnsafeMutablePointer<Float>
+  ) {
+    // GGML block_iq1_m: 256 要素 = 56B [qs: u8[32](32B), qh: u8[16](16B), scales: u8[8](8B)]
+    let gridPtr = amatsubame_iq1s_grid_ptr()!
+    let iq1Delta: Float = 0.125
+    let blockCount = count / 256
+    for b in 0..<blockCount {
+      let base = b * 56
+      let qsBase = base
+      let qhBase = base + 32
+      let scBase = base + 48
+      let sc0 = readUInt16LE(bytes, at: scBase + 0)
+      let sc1 = readUInt16LE(bytes, at: scBase + 2)
+      let sc2 = readUInt16LE(bytes, at: scBase + 4)
+      let sc3 = readUInt16LE(bytes, at: scBase + 6)
+      let scArr = (sc0, sc1, sc2, sc3)
+      let scaleBits: UInt16 =
+        (sc0 >> 12) | ((sc1 >> 8) & 0x00F0) | ((sc2 >> 4) & 0x0F00) | (sc3 & 0xF000)
+      let d = Float16Bits(bitPattern: scaleBits).floatValue
+
+      var yIdx = b * 256
+      for ib in 0..<8 {
+        let scWord: UInt16
+        switch ib >> 1 {
+        case 0: scWord = scArr.0
+        case 1: scWord = scArr.1
+        case 2: scWord = scArr.2
+        default: scWord = scArr.3
+        }
+        let shift = 6 * (ib & 1)
+        let dl1 = d * Float(2 * Int((scWord >> shift) & 7) + 1)
+        let dl2 = d * Float(2 * Int((scWord >> (shift + 3)) & 7) + 1)
+
+        let q0 = Int(bytes[qsBase + ib * 4 + 0])
+        let q1 = Int(bytes[qsBase + ib * 4 + 1])
+        let q2 = Int(bytes[qsBase + ib * 4 + 2])
+        let q3 = Int(bytes[qsBase + ib * 4 + 3])
+        let h0 = Int(bytes[qhBase + ib * 2 + 0])
+        let h1 = Int(bytes[qhBase + ib * 2 + 1])
+
+        let idx0 = q0 | ((h0 << 8) & 0x700)
+        let idx1 = q1 | ((h0 << 4) & 0x700)
+        let idx2 = q2 | ((h1 << 8) & 0x700)
+        let idx3 = q3 | ((h1 << 4) & 0x700)
+        let d0: Float = (h0 & 0x08) != 0 ? -iq1Delta : iq1Delta
+        let d1: Float = (h0 & 0x80) != 0 ? -iq1Delta : iq1Delta
+        let d2: Float = (h1 & 0x08) != 0 ? -iq1Delta : iq1Delta
+        let d3: Float = (h1 & 0x80) != 0 ? -iq1Delta : iq1Delta
+
+        let idxs = (idx0, idx1, idx2, idx3)
+        let deltas = (d0, d1, d2, d3)
+        for l in 0..<4 {
+          let gIdx: Int
+          let delta: Float
+          switch l {
+          case 0: (gIdx, delta) = (idxs.0, deltas.0)
+          case 1: (gIdx, delta) = (idxs.1, deltas.1)
+          case 2: (gIdx, delta) = (idxs.2, deltas.2)
+          default: (gIdx, delta) = (idxs.3, deltas.3)
+          }
+          let dl = (l < 2) ? dl1 : dl2
+          let gVal = gridPtr[gIdx]
+          for j in 0..<8 {
+            let v = Float(Int8(bitPattern: UInt8(truncatingIfNeeded: gVal >> (j * 8))))
+            out[yIdx + j] = dl * (v + delta)
+          }
+          yIdx += 8
+        }
+      }
+    }
+  }
+
+  private static func dequantizeTQ10(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: UnsafeMutablePointer<Float>
+  ) {
+    // GGML block_tq1_0: 256 要素 = 54B [qs: u8[48](48B), qh: u8[4](4B), d: f16(2B)]
+    let pow3: (UInt8, UInt8, UInt8, UInt8, UInt8) = (1, 3, 9, 27, 81)
+    let blockCount = count / 256
+    for b in 0..<blockCount {
+      let base = b * 54
+      let d = Float16Bits(bitPattern: readUInt16LE(bytes, at: base + 52)).floatValue
+      var yIdx = b * 256
+
+      // 先頭 32 バイト × 5 trits = 160 要素
+      for n in 0..<5 {
+        let p: UInt8
+        switch n {
+        case 0: p = pow3.0
+        case 1: p = pow3.1
+        case 2: p = pow3.2
+        case 3: p = pow3.3
+        default: p = pow3.4
+        }
+        for m in 0..<32 {
+          let q = bytes[base + m] &* p
+          let xi = Int((UInt16(q) &* 3) >> 8)
+          out[yIdx] = Float(xi - 1) * d
+          yIdx += 1
+        }
+      }
+      // 残り 16 バイト × 5 trits = 80 要素
+      for n in 0..<5 {
+        let p: UInt8
+        switch n {
+        case 0: p = pow3.0
+        case 1: p = pow3.1
+        case 2: p = pow3.2
+        case 3: p = pow3.3
+        default: p = pow3.4
+        }
+        for m in 0..<16 {
+          let q = bytes[base + 32 + m] &* p
+          let xi = Int((UInt16(q) &* 3) >> 8)
+          out[yIdx] = Float(xi - 1) * d
+          yIdx += 1
+        }
+      }
+      // qh 4 バイト × 4 trits = 16 要素
+      for n in 0..<4 {
+        let p: UInt8
+        switch n {
+        case 0: p = pow3.0
+        case 1: p = pow3.1
+        case 2: p = pow3.2
+        default: p = pow3.3
+        }
+        for j in 0..<4 {
+          let q = bytes[base + 48 + j] &* p
+          let xi = Int((UInt16(q) &* 3) >> 8)
+          out[yIdx] = Float(xi - 1) * d
+          yIdx += 1
+        }
+      }
+    }
+  }
+
+  private static func dequantizeTQ20(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: UnsafeMutablePointer<Float>
+  ) {
+    // GGML block_tq2_0: 256 要素 = 66B [qs: u8[64](64B), d: f16(2B)]
+    let blockCount = count / 256
+    for b in 0..<blockCount {
+      let base = b * 66
+      let d = Float16Bits(bitPattern: readUInt16LE(bytes, at: base + 64)).floatValue
+      var yIdx = b * 256
+      for j in stride(from: 0, to: 64, by: 32) {
+        for l in 0..<4 {
+          let shift = l * 2
+          for m in 0..<32 {
+            let q = Int((bytes[base + j + m] >> shift) & 3)
+            out[yIdx] = Float(q - 1) * d
+            yIdx += 1
           }
         }
       }
