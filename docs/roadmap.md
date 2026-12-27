@@ -344,22 +344,27 @@ Phase 15 完了後のライブ Studio 動作計測および `AMATSUBAME_GPU_TIMI
 
 ---
 
-## Phase 18: マルチベンダー GPU 列挙 & RDNA 4 / 大容量単 GPU / 汎用 Vulkan 高速化（進行中）
+## Phase 18: マルチベンダー GPU 列挙 & RDNA 4 / 大容量単 GPU / 汎用 Vulkan 高速化（完了・PR #155〜#158）
 
-AMD Radeon AI PRO R9700 32 GB × 2 実機計測（PR #150・[docs/performance.md](performance.md) §1.4）およびプロファイル分析で特定した、**RDNA 4 / Intel Arc / RTX の全 Vulkan 環境へ共通して効く 4 つの高効果項目**を 1 項目 = 1 PR で段階的に実装するフェーズです。
+AMD Radeon AI PRO R9700 32 GB × 2 実機計測（PR #150・[docs/performance.md](performance.md) §1.4）およびプロファイル分析で特定した、**RDNA 4 / Intel Arc / RTX の全 Vulkan 環境へ共通して効く 4 つの高効果項目**を 1 項目 = 1 PR で完了したフェーズです。
 
 | 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
 | **18-1** | 完了（PR #155） | **短距離 Decode（`d >= 32`）GQA-8 Split-K 解放 & `64×32` Split-K `linear_f32_coopmat`（MoE Router）高速化** | `VulkanBackend+Attention.swift` の GQA-8 Split-K 閾値を `>= 128` から `>= 32` へ引き下げ（`TILE_KV=16` 整合分割数・FP16/Q8_0 両対応）、`linear_f32_coopmat.comp` を 32-lane 128B 単一行コアレス維持のまま `64×32` タイル（`matB` 2× 再利用）＋Z 軸 Split-K＋決定論的 `reduce_splitk_f32.comp`＋直接 `coopMatStore` へ刷新。2× RTX 5060 Ti で **`d=64` Decode `77.22 → 86.00–86.33 tok/s`（+11.8%・`11.58 ms/tok`）・`linear_f32_coopmat` ~3× 短縮（Top 12 消滅）** を達成 | `86-short-range-splitk-and-f32-router-coopmat.md` | **Neon** |
 | **18-2** | 完了（PR #156） | **初回 Prefill 状態バッファ（GDN 30 層 + KV 10 層）のサブアロケーション＆プール再利用化** | `.state` 専用 VRAM スラブ・サブアロケータ（`StateArenaFreeList` Best-Fit＋隣接結合・64 MiB スラブ）＋完全一致状態バッファプール（KV 倍増時自動フラッシュ＆結合）を実装し、初回 Prefill の `.state` `vkAllocateMemory` を 90+ 回 → 1〜2 回（再利用時 0 回）へ統合。2× RTX 5060 Ti で **`pp64` `119.6 → 106.9 ms`（`-12.8 ms`）・`pp2048` `905.3 → 888.7 ms`（`2,304.6 tok/s`・対 `llama.cpp` 99.6%!!）・プロファイル `gdn=1.3 ms / attn=0.3 ms`** を達成 | `87-state-buffer-pooling-and-suballocation.md` | **Neon** |
-| **18-3** | 完了 | **単 GPU 大容量 VRAM（`>= 20 GiB`・全層常駐）向け Prefill チャンクサイズ動的拡張（`256 → 512`）** | `Qwen4Model.computeRecommendedPrefillChunkSize` により 2× GPU パイプラインおよび 12/16 GB・オフロード構成では `256` を維持しつつ、`>= 20 GiB` 単 GPU 全層常駐・CoopMat 対応環境では `512` へ自動切替（`AMATSUBAME_PREFILL_CHUNK_SIZE` 明示指定対応・大容量 GPU の `maxLargePoolBytes` `96 → 192 MiB` 拡張込み）。`seqLen=512・topK=8`（`totalSlots=4096`）CoopMat32 数値一致と実モデル `pp2048` 動作を検証完了 | — | **Neon** |
-| **18-4** | 予定 | **非 NVIDIA GPU 向け Vulkan 物理デバイス直接列挙 & `VK_EXT_memory_budget` テレメトリ／マルチ GPU 配置** | `vkEnumeratePhysicalDevices`＋`VkPhysicalDeviceIDProperties`（UUID）＋`VK_EXT_memory_budget` を `SystemTelemetryCollector` と `GPUPlacement` へ統合し、AMD（2× R9700 等）や Intel Arc でも `nvidia-smi` なしで Studio モニター・GPU 選択・マルチ GPU 配置・並列ロードが機能するようにする | — | 標準/軽量 |
+| **18-3** | 完了（PR #157） | **単 GPU 大容量 VRAM（`>= 20 GiB`・全層常駐）向け Prefill チャンクサイズ動的拡張（`256 → 512`）** | `Qwen4Model.computeRecommendedPrefillChunkSize` により 2× GPU パイプラインおよび 12/16 GB・オフロード構成では `256` を維持しつつ、`>= 20 GiB` 単 GPU 全層常駐・CoopMat 対応環境では `512` へ自動切替（`AMATSUBAME_PREFILL_CHUNK_SIZE` 明示指定対応・大容量 GPU の `maxLargePoolBytes` `96 → 192 MiB` 拡張込み）。`seqLen=512・topK=8`（`totalSlots=4096`）CoopMat32 数値一致と実モデル `pp2048` 動作を検証完了 | — | **Neon** |
+| **18-4** | 完了 | **非 NVIDIA GPU 向け Vulkan 物理デバイス直接列挙 & `VK_EXT_memory_budget` テレメトリ／マルチ GPU 配置** | キャッシュ済み軽量 `VkInstance` による `VulkanDevice.enumerateTelemetryDevices()`（`VkPhysicalDeviceIDProperties` UUID＋`VK_EXT_memory_budget` 実 VRAM 使用量・予算）と単体 GPU 優先フィルタ（Lavapipe 除外・単体 GPU 共存時の iGPU 自動除外）を実装し、`SystemTelemetryCollector.mergeGPUDevices`（UUID 重複排除・`nvidia-smi` 優先統合）経由で Studio モニター・GPU 選択・`GPUPlacement` へ統合。AMD（2× R9700 等）や Intel Arc でも `nvidia-smi` なしでマルチ GPU 配置・VRAM 監視が動作 | — | 標準/軽量 |
+
+> **マイルストーン 13 達成（Phase 18 全 4 項目完了 — RDNA 4 / 大容量単 GPU / マルチベンダー Vulkan 全面強化）**:
+> - **短距離 Decode & MoE Router**: `d >= 32` GQA-8 Split-K ＋ `64×32` Split-K `linear_f32_coopmat` により、2× RTX 5060 Ti で `d=64 tg64` **`86.00–86.33 tok/s`**（+11.8%、**`llama.cpp b13559` Vulkan `84.65 tok/s` を超過!!**）、Router ~3× 短縮を達成。
+> - **初回 Prefill `.state` サブアロケーション**: 90+ 回の `vkAllocateMemory` を 1〜2 回（再利用時 0 回）へ統合し、2× RTX 5060 Ti で `pp64` **`-12.8 ms`**、`pp2048` **`2,304.6 tok/s`**（`888.7 ms`・**`llama.cpp` 比 99.6%!!**）を達成。
+> - **大容量単 GPU `chunkSize = 512` & 非 NVIDIA Vulkan テレメトリ**: `>= 20 GiB` 単 GPU 全層常駐環境での `512` チャンク自動拡張、および `VK_EXT_memory_budget` 対応のマルチベンダー GPU 自動列挙・マルチ GPU 配置統合を完了（AMD R9700 × 2 / Intel Arc で即利用可能）。
 
 ---
 
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜17 および進行中の Phase 18 と明確に分離し、中長期の未着手候補を領域別に管理するバックログです。
+完了済み Phase 0〜18 と明確に分離し、中長期の未着手候補を領域別に管理するバックログです。
 
 ### X-1. アプリ体験・ハードウェア連携の拡張
 

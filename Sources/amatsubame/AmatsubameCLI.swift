@@ -37,6 +37,7 @@ struct AmatsubameCLI {
         exit(1)
       }
     case "run":
+      registerVulkanTelemetryProvider()
       do {
         try runGenerate(arguments: Array(args.dropFirst()))
       } catch {
@@ -44,6 +45,7 @@ struct AmatsubameCLI {
         exit(1)
       }
     case "bench":
+      registerVulkanTelemetryProvider()
       do {
         try runBench(arguments: Array(args.dropFirst()))
       } catch {
@@ -51,6 +53,7 @@ struct AmatsubameCLI {
         exit(1)
       }
     case "serve":
+      registerVulkanTelemetryProvider()
       do {
         try runServe(arguments: Array(args.dropFirst()), defaultLaunchMode: .headless)
       } catch {
@@ -58,6 +61,7 @@ struct AmatsubameCLI {
         exit(1)
       }
     case "app":
+      registerVulkanTelemetryProvider()
       do {
         try runServe(arguments: Array(args.dropFirst()), defaultLaunchMode: .window)
       } catch {
@@ -1771,5 +1775,28 @@ struct AmatsubameCLI {
     let frac = abs(scaled % 100)
     let fracText = frac < 10 ? "0\(frac)" : "\(frac)"
     return "\(whole).\(fracText)"
+  }
+
+  /// `nvidia-smi` 非対応の Vulkan GPU（AMD Radeon / Intel Arc 等）を
+  /// `SystemTelemetryCollector` および `GPUPlacement` から自動認識できるように登録する。
+  private static func registerVulkanTelemetryProvider() {
+    guard VulkanDevice.isSupportedPlatform else { return }
+    SystemTelemetryCollector.shared.setFallbackGPUProvider {
+      let all = VulkanDevice.enumerateTelemetryDevices()
+      let hardware = VulkanPhysicalDeviceTelemetry.selectHardwareDevices(all)
+      return hardware.enumerated().map { listIdx, dev in
+        GPUHardwareMetrics(
+          name: dev.name,
+          index: listIdx,
+          uuid: dev.uuid,
+          utilizationPercent: nil,
+          vramUsedBytes: dev.vramUsedBytes,
+          vramTotalBytes: dev.vramTotalBytes,
+          temperatureC: nil,
+          powerWatts: nil,
+          powerLimitWatts: nil
+        )
+      }
+    }
   }
 }
