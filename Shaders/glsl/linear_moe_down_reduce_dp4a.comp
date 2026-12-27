@@ -80,7 +80,7 @@ void decodeScaleMinK4(uint s0, uint s1, uint s2, uint subPair,
 }
 #endif
 
-#if defined(FORMAT_Q6_K) || defined(FORMAT_Q3_K) || defined(USE_IQ_GRID)
+#if defined(FORMAT_Q6_K) || defined(FORMAT_Q3_K) || defined(USE_IQ_GRID) || defined(FORMAT_MXFP4) || defined(FORMAT_NVFP4)
 uint readU32LE(uint byteIdx) {
   uint wordIdx = byteIdx >> 2u;
   uint shift = (byteIdx & 3u) * 8u;
@@ -102,10 +102,13 @@ uint readU16LE(uint byteIdx) {
 }
 #endif
 
-#if defined(FORMAT_Q3_K) || defined(USE_IQ_GRID)
+#if defined(FORMAT_Q3_K) || defined(USE_IQ_GRID) || defined(FORMAT_MXFP4) || defined(FORMAT_NVFP4)
 uint readU8(uint byteIdx) {
   return (wU32[byteIdx >> 2u] >> ((byteIdx & 3u) * 8u)) & 0xFFu;
 }
+#endif
+#if defined(FORMAT_MXFP4) || defined(FORMAT_NVFP4)
+#include "common/fp4_unpack.glsl"
 #endif
 
 #if defined(USE_IQ_GRID)
@@ -531,6 +534,67 @@ void main() {
         int qLo1, qHi1;
         unpackIQ4Word(qw1, qLo1, qHi1);
         acc1 += (dl1 * dx) * float(dotPacked4x8EXT(qLo1, xLo) + dotPacked4x8EXT(qHi1, xHi));
+      }
+    }
+#elif defined(FORMAT_MXFP4)
+    uint rowBytes = numBlocks * 136u;
+    uint wBase0 = pc.wByteOffset + expertId * pc.expertStride + colBase * rowBytes;
+    uint ib = laneId >> 2u;
+    uint jWord = laneId & 3u;
+    uint qLocalByte = 1u + (jWord << 2u);
+    for (uint b = 0u; b < numBlocks; ++b) {
+      uint subIdx = b * 8u + ib;
+      uint xBlk = xSlotBase + subIdx * 10u;
+      float dx = uintBitsToFloat(xQ8[xBlk]);
+      int xLo = int(xQ8[xBlk + 2u + jWord]);
+      int xHi = int(xQ8[xBlk + 6u + jWord]);
+
+      uint gb0 = wBase0 + subIdx * 17u;
+      float d0 = e8m0ToFP32Half(readU8(gb0));
+      uint qw0 = readU32LE(gb0 + qLocalByte);
+      int wLo0 = fp4Pack4NibblesToI8x4(qw0, false);
+      int wHi0 = fp4Pack4NibblesToI8x4(qw0, true);
+      acc0 += (d0 * dx) * float(dotPacked4x8EXT(wLo0, xLo) + dotPacked4x8EXT(wHi0, xHi));
+
+      if (valid1) {
+        uint gb1 = gb0 + rowBytes;
+        float d1 = e8m0ToFP32Half(readU8(gb1));
+        uint qw1 = readU32LE(gb1 + qLocalByte);
+        int wLo1 = fp4Pack4NibblesToI8x4(qw1, false);
+        int wHi1 = fp4Pack4NibblesToI8x4(qw1, true);
+        acc1 += (d1 * dx) * float(dotPacked4x8EXT(wLo1, xLo) + dotPacked4x8EXT(wHi1, xHi));
+      }
+    }
+#elif defined(FORMAT_NVFP4)
+    uint rowBytes = numBlocks * 144u;
+    uint wBase0 = pc.wByteOffset + expertId * pc.expertStride + colBase * rowBytes;
+    uint sub16 = laneId >> 1u;
+    uint jWord = laneId & 1u;
+    uint blkInSB = sub16 >> 2u;
+    uint sIdx = sub16 & 3u;
+    uint halfInQ8 = (sub16 & 1u) << 2u;
+    uint qLocalByte = 4u + (sIdx << 3u) + (jWord << 2u);
+    for (uint b = 0u; b < numBlocks; ++b) {
+      uint q8Blk = b * 8u + (sub16 >> 1u);
+      uint xBlk = xSlotBase + q8Blk * 10u;
+      float dx = uintBitsToFloat(xQ8[xBlk]);
+      int xLo = int(xQ8[xBlk + 2u + halfInQ8 + jWord]);
+      int xHi = int(xQ8[xBlk + 4u + halfInQ8 + jWord]);
+
+      uint gb0 = wBase0 + (b * 4u + blkInSB) * 36u;
+      float d0 = ue4m3ToFP32Half(readU8(gb0 + sIdx));
+      uint qw0 = readU32LE(gb0 + qLocalByte);
+      int wLo0 = fp4Pack4NibblesToI8x4(qw0, false);
+      int wHi0 = fp4Pack4NibblesToI8x4(qw0, true);
+      acc0 += (d0 * dx) * float(dotPacked4x8EXT(wLo0, xLo) + dotPacked4x8EXT(wHi0, xHi));
+
+      if (valid1) {
+        uint gb1 = gb0 + rowBytes;
+        float d1 = ue4m3ToFP32Half(readU8(gb1 + sIdx));
+        uint qw1 = readU32LE(gb1 + qLocalByte);
+        int wLo1 = fp4Pack4NibblesToI8x4(qw1, false);
+        int wHi1 = fp4Pack4NibblesToI8x4(qw1, true);
+        acc1 += (d1 * dx) * float(dotPacked4x8EXT(wLo1, xLo) + dotPacked4x8EXT(wHi1, xHi));
       }
     }
 #endif
