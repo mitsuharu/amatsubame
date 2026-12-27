@@ -1,5 +1,7 @@
 import AmatsubameBackend
+
 import AmatsubameCore
+
 import Foundation
 
 #if canImport(CVulkan)
@@ -35,6 +37,13 @@ import Foundation
       // Vulkan 仕様では size > 0 が必須であり、シェーダーの uint32 パック読み出しを
       // 常にバッファ境界内へ収めるため 4 バイト境界に切り上げて確保する。
       let minAllocBytes = (max(bytes, 4) + 3) & ~3
+      if isStateSuballocatable(usage: usage, allocatedBytes: minAllocBytes) {
+        return try allocateSuballocatedStateBuffer(
+          logicalBytes: bytes,
+          allocBytes: minAllocBytes,
+          usage: usage
+        )
+      }
       let wantStaging = usage.contains(.staging)
       let usePool = isPoolable(usage: usage, allocatedBytes: minAllocBytes)
       let allocBytes = usePool ? Self.nextPowerOfTwo(minAllocBytes) : minAllocBytes
@@ -59,7 +68,8 @@ import Foundation
             logicalByteCount: bytes,
             allocatedByteCount: reused.allocatedByteCount,
             isHostVisible: reused.isHostVisible,
-            usage: usage
+            usage: usage,
+            stateArenaSuballoc: nil
           )
           bufferLock.unlock()
           return DeviceBuffer(
@@ -105,7 +115,8 @@ import Foundation
         logicalByteCount: bytes,
         allocatedByteCount: allocBytes,
         isHostVisible: rawAlloc.isHostVisible,
-        usage: usage
+        usage: usage,
+        stateArenaSuballoc: nil
       )
 
       bufferLock.lock()
@@ -158,11 +169,13 @@ import Foundation
     // queueLock 保持下（waitSlotLocked）から呼び出す。
     internal func recycleOrDestroyAllocation(_ alloc: BufferAllocation) {
       bufferLock.lock()
-      let pooled = tryPoolBufferLocked(alloc)
+      let (bufToDestroy, memToFree) = recycleOrCollectDestroyLocked(alloc)
       bufferLock.unlock()
-      if !pooled {
-        vkDestroyBuffer(device, alloc.buffer, nil)
-        vkFreeMemory(device, alloc.memory, nil)
+      if let b = bufToDestroy {
+        vkDestroyBuffer(device, b, nil)
+      }
+      if let m = memToFree {
+        vkFreeMemory(device, m, nil)
       }
     }
 
@@ -202,12 +215,14 @@ import Foundation
         slotPendingReleases[activeBatchSlot].append(alloc)
         queueLock.unlock()
       } else {
-        let pooled = tryPoolBufferLocked(alloc)
+        let (bufToDestroy, memToFree) = recycleOrCollectDestroyLocked(alloc)
         bufferLock.unlock()
         queueLock.unlock()
-        if !pooled {
-          vkDestroyBuffer(device, alloc.buffer, nil)
-          vkFreeMemory(device, alloc.memory, nil)
+        if let b = bufToDestroy {
+          vkDestroyBuffer(device, b, nil)
+        }
+        if let m = memToFree {
+          vkFreeMemory(device, m, nil)
         }
       }
     }

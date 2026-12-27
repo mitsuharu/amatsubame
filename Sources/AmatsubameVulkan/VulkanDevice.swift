@@ -2,14 +2,14 @@ import AmatsubameBackend
 
 import AmatsubameCore
 
+// 物理デバイスの選択優先ポリシー。
 import Foundation
 
-// 物理デバイスの選択優先ポリシー。
+// 検出された Vulkan 物理デバイスの詳細情報（Capability 判定結果を含む）。
+
 #if canImport(CVulkan)
   import CVulkan
 #endif
-
-// 検出された Vulkan 物理デバイスの詳細情報（Capability 判定結果を含む）。
 
 public enum VulkanDevicePreference: Sendable, Equatable {
   // Discrete GPU > Integrated GPU > Virtual GPU > CPU（Lavapipe）の順で自動選択する。
@@ -193,6 +193,18 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     internal let maxMediumPoolBytes: Int = 24 * 1024 * 1024
     internal let maxLargePoolBytes: Int = 96 * 1024 * 1024
 
+    // .state バッファ（GDN 30 層・KV 10 層・Indexer K・PLE 等）専用 VRAM サブアロケータ＆プール（bufferLock 保護下）。
+    // チャンク 1 の個別 vkAllocateMemory（~90 回・WDDM で ~29 ms）を 1〜2 回のスラブ確保へ統合し、
+    // さらにセッション切替・KV 拡張時は完全一致プールまたは隣接結合済みスラブから 0 ioctl で再利用する。
+    internal var stateArenaSlabs: [StateArenaSlab] = []
+    internal var nextStateSlabId: UInt64 = 1
+    internal var stateFreeBufferPool: [Int: PooledStateBufferBucket] = [:]
+    internal var statePooledByteCount: Int = 0
+    internal let maxWarmEmptyStateSlabs: Int = 1
+    internal var stateArenaVkAllocateCount: Int = 0
+    internal var stateArenaSuballocCount: Int = 0
+    internal var stateArenaPoolHitCount: Int = 0
+
     // コマンドバッファのバッチ記録状態（queueLock 保護下）。
     internal var batchActive: Bool = false
     internal var batchCommandCount: Int = 0
@@ -250,6 +262,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       let allocatedByteCount: Int
       let isHostVisible: Bool
       let usage: BufferUsage
+      let stateArenaSuballoc: StateArenaSuballocation?
     }
 
     public init(
@@ -547,7 +560,9 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       for slot in 0..<2 {
         for alloc in slotPendingReleases[slot] {
           vkDestroyBuffer(device, alloc.buffer, nil)
-          vkFreeMemory(device, alloc.memory, nil)
+          if alloc.stateArenaSuballoc == nil {
+            vkFreeMemory(device, alloc.memory, nil)
+          }
         }
         slotPendingReleases[slot].removeAll()
       }
@@ -563,15 +578,30 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       tinyPooledByteCount = 0
       mediumPooledByteCount = 0
       largePooledByteCount = 0
+      let pooledStates = stateFreeBufferPool.values.flatMap { bucket in
+        bucket.head < bucket.items.count ? Array(bucket.items[bucket.head...]) : []
+      }
+      stateFreeBufferPool.removeAll()
+      statePooledByteCount = 0
+      let arenaSlabs = stateArenaSlabs
+      stateArenaSlabs.removeAll()
       bufferLock.unlock()
 
       for alloc in remaining {
         vkDestroyBuffer(device, alloc.buffer, nil)
-        vkFreeMemory(device, alloc.memory, nil)
+        if alloc.stateArenaSuballoc == nil {
+          vkFreeMemory(device, alloc.memory, nil)
+        }
+      }
+      for pooled in pooledStates {
+        vkDestroyBuffer(device, pooled.buffer, nil)
       }
       for pooled in pooledAll {
         vkDestroyBuffer(device, pooled.buffer, nil)
         vkFreeMemory(device, pooled.memory, nil)
+      }
+      for slab in arenaSlabs {
+        vkFreeMemory(device, slab.memory, nil)
       }
 
       var mutableBatchCmds: [VkCommandBuffer?] = batchCommandBuffers.map { Optional($0) }
@@ -663,6 +693,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
     public func kickPendingWork() throws {
       throw VulkanError.unavailableOnPlatform(reason: "CVulkan is not available.")
+    }
+
+    public func stateArenaStats() -> VulkanStateArenaStats {
+      VulkanStateArenaStats()
     }
   }
 
