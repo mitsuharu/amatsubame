@@ -80,19 +80,22 @@ extern const uint64_t amatsubame_iq2xs_grid[512];
 extern const uint64_t amatsubame_iq2s_grid[1024];
 extern const uint32_t amatsubame_iq3xxs_grid[256];
 extern const uint32_t amatsubame_iq3s_grid[512];
-extern const uint32_t amatsubame_iq_grid_packed_u32[4352];
+extern const uint64_t amatsubame_iq1s_grid[2048];
+extern const uint32_t amatsubame_iq_grid_packed_u32[8448];
 const uint8_t *amatsubame_ksigns_iq2xs_ptr(void);
 const uint64_t *amatsubame_iq2xxs_grid_ptr(void);
 const uint64_t *amatsubame_iq2xs_grid_ptr(void);
 const uint64_t *amatsubame_iq2s_grid_ptr(void);
 const uint32_t *amatsubame_iq3xxs_grid_ptr(void);
 const uint32_t *amatsubame_iq3s_grid_ptr(void);
+const uint64_t *amatsubame_iq1s_grid_ptr(void);
 const uint32_t *amatsubame_iq_grid_packed_u32_ptr(void);
 size_t amatsubame_iq_grid_packed_u32_count(void);
 
 // 単一出力行 w と 1..N 本の連続 Q8_K 入力行（stride = n_blocks）の融合バッチ内積を計算する。
 // format_id: 1=IQ4_XS, 2=Q4_K, 3=Q5_K, 4=Q6_K, 5=Q8_0, 6=Q2_K, 7=Q3_K,
-//            8=IQ2_XXS, 9=IQ2_XS, 10=IQ2_S, 11=IQ3_XXS, 12=IQ3_S
+//            8=IQ2_XXS, 9=IQ2_XS, 10=IQ2_S, 11=IQ3_XXS, 12=IQ3_S,
+//            13=Q8_K, 14=IQ1_S, 15=IQ1_M, 16=TQ1_0, 17=TQ2_0
 void amatsubame_avx2_dot_rows_q8_k(
     int format_id,
     const uint8_t *w_row,

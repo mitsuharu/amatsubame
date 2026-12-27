@@ -78,6 +78,21 @@ import AmatsubameCore
       case .baselineQ80:
         guard inFeatures % 64 == 0, byteOffset % 4 == 0, expertStride % 4 == 0 else { return nil }
         return "linear_q8_0_dp4a"
+      case .baselineQ8K:
+        guard inFeatures % 256 == 0 else { return nil }
+        return "linear_q8_k_dp4a"
+      case .baselineIQ1S:
+        guard inFeatures % 256 == 0 else { return nil }
+        return "linear_iq1_s_dp4a"
+      case .baselineIQ1M:
+        guard inFeatures % 256 == 0 else { return nil }
+        return "linear_iq1_m_dp4a"
+      case .baselineTQ10:
+        guard inFeatures % 256 == 0 else { return nil }
+        return "linear_tq1_0_dp4a"
+      case .baselineTQ20:
+        guard inFeatures % 256 == 0 else { return nil }
+        return "linear_tq2_0_dp4a"
       case .baselineQ2K:
         guard inFeatures % 256 == 0, byteOffset % 4 == 0, expertStride % 4 == 0 else { return nil }
         return "linear_q2_k_dp4a"
@@ -199,7 +214,8 @@ import AmatsubameCore
 
     private static func usesIQGridBuffer(_ format: QuantFormat) -> Bool {
       switch format {
-      case .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S:
+      case .ggmlIQ1S, .ggmlIQ1M,
+        .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S:
         return true
       default:
         return false

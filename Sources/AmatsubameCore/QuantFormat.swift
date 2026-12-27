@@ -14,6 +14,11 @@ public enum QuantFormat: Sendable, Hashable, Codable {
   case ggmlIQ2S
   case ggmlIQ3XXS
   case ggmlIQ3S
+  case ggmlQ8K
+  case ggmlIQ1S
+  case ggmlIQ1M
+  case ggmlTQ10
+  case ggmlTQ20
   // 公式 Qwen/Qwen4-35B-A3B-FP8（128x128 ブロック E4M3）および独自統一 Q4 パック向け
   case fp8Block128
   case affineQ4(groupSize: Int)
@@ -34,6 +39,11 @@ public enum QuantFormat: Sendable, Hashable, Codable {
     case .ggmlIQ2S: return "IQ2_S"
     case .ggmlIQ3XXS: return "IQ3_XXS"
     case .ggmlIQ3S: return "IQ3_S"
+    case .ggmlQ8K: return "Q8_K"
+    case .ggmlIQ1S: return "IQ1_S"
+    case .ggmlIQ1M: return "IQ1_M"
+    case .ggmlTQ10: return "TQ1_0"
+    case .ggmlTQ20: return "TQ2_0"
     case .fp8Block128: return "FP8_BLOCK128"
     case .affineQ4(let groupSize): return "AFFINE_Q4_G\(groupSize)"
     }
@@ -45,8 +55,9 @@ public enum QuantFormat: Sendable, Hashable, Codable {
       return 1
     case .ggmlQ80, .ggmlIQ4NL:
       return 32
-    case .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlIQ4XS,
-      .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S:
+    case .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ8K, .ggmlIQ4XS,
+      .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S,
+      .ggmlIQ1S, .ggmlIQ1M, .ggmlTQ10, .ggmlTQ20:
       return 256
     case .fp8Block128:
       return 128
@@ -98,6 +109,21 @@ public enum QuantFormat: Sendable, Hashable, Codable {
     case .ggmlIQ3S:
       // d (2B) + qs (64B) + qh (8B) + signs (32B) + scales (4B)
       return 110
+    case .ggmlQ8K:
+      // d (4B f32) + qs (256B int8) + bsums (32B int16[16])
+      return 292
+    case .ggmlIQ1S:
+      // d (2B) + qs (32B) + qh (16B = u16[8])
+      return 50
+    case .ggmlIQ1M:
+      // qs (32B) + qh (16B) + scales (8B)
+      return 56
+    case .ggmlTQ10:
+      // qs (48B: 5 trits/B) + qh (4B: 4 trits/B) + d (2B)
+      return 54
+    case .ggmlTQ20:
+      // qs (64B: 4 trits/B) + d (2B)
+      return 66
     case .fp8Block128:
       // データ本体は 1 byte/element（ブロック単位の FP32 スケールは別テンソル格納）
       return 128

@@ -10,8 +10,13 @@ public enum SelectedLinearKernel: String, Sendable, Hashable, CaseIterable {
   case baselineF32 = "linear_f32"
   case baselineHalf = "linear_bf16_f16"
   case baselineQ80 = "linear_q8_0"
+  case baselineQ8K = "linear_q8_k"
   case baselineIQ4NL = "linear_iq4_nl"
   case baselineIQ4XS = "linear_iq4_xs"
+  case baselineIQ1S = "linear_iq1_s"
+  case baselineIQ1M = "linear_iq1_m"
+  case baselineTQ10 = "linear_tq1_0"
+  case baselineTQ20 = "linear_tq2_0"
   case baselineIQ2XXS = "linear_iq2_xxs"
   case baselineIQ2XS = "linear_iq2_xs"
   case baselineIQ2S = "linear_iq2_s"
@@ -42,7 +47,8 @@ public enum SelectedLinearKernel: String, Sendable, Hashable, CaseIterable {
 
   public var usesIQGridBuffer: Bool {
     switch self {
-    case .baselineIQ2XXS, .baselineIQ2XS, .baselineIQ2S, .baselineIQ3XXS, .baselineIQ3S:
+    case .baselineIQ1S, .baselineIQ1M,
+      .baselineIQ2XXS, .baselineIQ2XS, .baselineIQ2S, .baselineIQ3XXS, .baselineIQ3S:
       return true
     default:
       return false
@@ -61,32 +67,37 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
     case .baselineF32: return 0
     case .baselineHalf: return 1
     case .baselineQ80: return 2
-    case .baselineIQ4NL: return 3
-    case .baselineIQ4XS: return 4
-    case .baselineIQ2XXS: return 5
-    case .baselineIQ2XS: return 6
-    case .baselineIQ2S: return 7
-    case .baselineIQ3XXS: return 8
-    case .baselineIQ3S: return 9
-    case .baselineQ2K: return 10
-    case .baselineQ3K: return 11
-    case .baselineQ4K: return 12
-    case .baselineQ5K: return 13
-    case .baselineQ6K: return 14
-    case .cooperativeMatrixF16: return 15
-    case .cooperativeMatrixF32: return 16
-    case .cooperativeMatrixQ80: return 17
-    case .cooperativeMatrixQ80Tile64x32: return 18
-    case .cooperativeMatrixQ80Tile32: return 19
-    case .cooperativeMatrixQ4K: return 20
-    case .cooperativeMatrixQ4KTile64x32: return 21
-    case .cooperativeMatrixQ5K: return 22
-    case .cooperativeMatrixQ5KTile64x32: return 23
-    case .cooperativeMatrixQ6K: return 24
-    case .cooperativeMatrixQ6KTile64x32: return 25
-    case .cooperativeMatrixBF16: return 26
-    case .fp8Block128: return 27
-    case .nativeFP4Reserved: return 28
+    case .baselineQ8K: return 3
+    case .baselineIQ4NL: return 4
+    case .baselineIQ4XS: return 5
+    case .baselineIQ1S: return 6
+    case .baselineIQ1M: return 7
+    case .baselineTQ10: return 8
+    case .baselineTQ20: return 9
+    case .baselineIQ2XXS: return 10
+    case .baselineIQ2XS: return 11
+    case .baselineIQ2S: return 12
+    case .baselineIQ3XXS: return 13
+    case .baselineIQ3S: return 14
+    case .baselineQ2K: return 15
+    case .baselineQ3K: return 16
+    case .baselineQ4K: return 17
+    case .baselineQ5K: return 18
+    case .baselineQ6K: return 19
+    case .cooperativeMatrixF16: return 20
+    case .cooperativeMatrixF32: return 21
+    case .cooperativeMatrixQ80: return 22
+    case .cooperativeMatrixQ80Tile64x32: return 23
+    case .cooperativeMatrixQ80Tile32: return 24
+    case .cooperativeMatrixQ4K: return 25
+    case .cooperativeMatrixQ4KTile64x32: return 26
+    case .cooperativeMatrixQ5K: return 27
+    case .cooperativeMatrixQ5KTile64x32: return 28
+    case .cooperativeMatrixQ6K: return 29
+    case .cooperativeMatrixQ6KTile64x32: return 30
+    case .cooperativeMatrixBF16: return 31
+    case .fp8Block128: return 32
+    case .nativeFP4Reserved: return 33
     }
   }
 
@@ -180,6 +191,21 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
 
     case .ggmlIQ4XS:
       return .baselineIQ4XS
+
+    case .ggmlQ8K:
+      return .baselineQ8K
+
+    case .ggmlIQ1S:
+      return .baselineIQ1S
+
+    case .ggmlIQ1M:
+      return .baselineIQ1M
+
+    case .ggmlTQ10:
+      return .baselineTQ10
+
+    case .ggmlTQ20:
+      return .baselineTQ20
 
     case .ggmlIQ2XXS:
       return .baselineIQ2XXS

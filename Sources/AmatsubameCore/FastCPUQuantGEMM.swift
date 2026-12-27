@@ -1,6 +1,7 @@
 // ゼロコピー・ゼロアロケーション・ゼロ ARC 競合の SIMD8 融合量子化デクォンタイズ＋内積エンジン。
 // 静的 LUT を非管理生ポインタ（UnsafePointer<Float>）として保持し、並列ワーカー内で一切の
 // Swift Array retain/release（コア間キャッシュライン競合）を発生させずに DDR 帯域を引き出す。
+
 import CAmatsubameSIMD
 
 import Foundation
@@ -97,6 +98,12 @@ public enum FastCPUQuantGEMM {
       return true
     case .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S:
       dotIQ23(
+        format: format, w: weightsRow, inFeatures: inFeatures, x: xPtr, rows: rows,
+        out: outPtr, outStride: outStride, outCol: outCol, f16: f16
+      )
+      return true
+    case .ggmlQ8K, .ggmlIQ1S, .ggmlIQ1M, .ggmlTQ10, .ggmlTQ20:
+      dotUltraLowOrQ8K(
         format: format, w: weightsRow, inFeatures: inFeatures, x: xPtr, rows: rows,
         out: outPtr, outStride: outStride, outCol: outCol, f16: f16
       )
@@ -246,6 +253,11 @@ public enum FastCPUQuantGEMM {
     case .ggmlIQ2S: return 10
     case .ggmlIQ3XXS: return 11
     case .ggmlIQ3S: return 12
+    case .ggmlQ8K: return 13
+    case .ggmlIQ1S: return 14
+    case .ggmlIQ1M: return 15
+    case .ggmlTQ10: return 16
+    case .ggmlTQ20: return 17
     default: return 0
     }
   }
@@ -713,8 +725,9 @@ public enum FastCPUQuantGEMM {
 
   private static func isSupported(_ format: QuantFormat) -> Bool {
     switch format {
-    case .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80, .ggmlIQ4NL,
-      .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S,
+    case .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80, .ggmlQ8K,
+      .ggmlIQ4NL, .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S,
+      .ggmlIQ1S, .ggmlIQ1M, .ggmlTQ10, .ggmlTQ20,
       .none(.float32), .none(.float16), .none(.bfloat16):
       return true
     default:
@@ -876,6 +889,209 @@ public enum FastCPUQuantGEMM {
             accum8(decodeSignedGrid8(g1 | (g2 << 32), signs: signs), db, kBlock + ib32 * 32 + l * 8)
           }
         }
+      default:
+        break
+      }
+    }
+    storeAccum(rows: rows, out: out, outStride: outStride, outCol: outCol, a0, a1, a2, a3)
+  }
+
+  private static func dotUltraLowOrQ8K(
+    format: QuantFormat,
+    w: UnsafePointer<UInt8>,
+    inFeatures: Int,
+    x: UnsafePointer<Float>,
+    rows: Int,
+    out: UnsafeMutablePointer<Float>,
+    outStride: Int,
+    outCol: Int,
+    f16: UnsafePointer<Float>
+  ) {
+    let nb = inFeatures / 256
+    let g1s = amatsubame_iq1s_grid_ptr()!
+    let x1 = rows > 1 ? x.advanced(by: inFeatures) : x
+    let x2 = rows > 2 ? x.advanced(by: 2 * inFeatures) : x
+    let x3 = rows > 3 ? x.advanced(by: 3 * inFeatures) : x
+    var a0: Float = 0
+    var a1: Float = 0
+    var a2: Float = 0
+    var a3: Float = 0
+
+    @inline(__always)
+    func accum8(_ wv: SIMD8<Float>, _ scale: Float, _ kOff: Int) {
+      let ws = wv * scale
+      a0 += (ws * loadSIMD8(x.advanced(by: kOff))).sum()
+      if rows > 1 { a1 += (ws * loadSIMD8(x1.advanced(by: kOff))).sum() }
+      if rows > 2 { a2 += (ws * loadSIMD8(x2.advanced(by: kOff))).sum() }
+      if rows > 3 { a3 += (ws * loadSIMD8(x3.advanced(by: kOff))).sum() }
+    }
+
+    @inline(__always)
+    func decodeIQ1Grid8(_ g64: UInt64, delta: Float) -> SIMD8<Float> {
+      @inline(__always)
+      func lane(_ j: Int) -> Float {
+        Float(Int8(bitPattern: UInt8(truncatingIfNeeded: g64 >> (j * 8)))) + delta
+      }
+      return SIMD8<Float>(
+        lane(0), lane(1), lane(2), lane(3),
+        lane(4), lane(5), lane(6), lane(7)
+      )
+    }
+
+    let pow3: (UInt8, UInt8, UInt8, UInt8, UInt8) = (1, 3, 9, 27, 81)
+
+    for b in 0..<nb {
+      let kBlock = b * 256
+      switch format {
+      case .ggmlQ8K:
+        let blk = w.advanced(by: b * 292)
+        let d = Float(bitPattern: readU32(blk, at: 0))
+        let qs = blk.advanced(by: 4)
+        var j = 0
+        while j < 256 {
+          let wv = SIMD8<Float>(
+            Float(Int8(bitPattern: qs[j + 0])), Float(Int8(bitPattern: qs[j + 1])),
+            Float(Int8(bitPattern: qs[j + 2])), Float(Int8(bitPattern: qs[j + 3])),
+            Float(Int8(bitPattern: qs[j + 4])), Float(Int8(bitPattern: qs[j + 5])),
+            Float(Int8(bitPattern: qs[j + 6])), Float(Int8(bitPattern: qs[j + 7]))
+          )
+          accum8(wv, d, kBlock + j)
+          j += 8
+        }
+
+      case .ggmlIQ1S:
+        let blk = w.advanced(by: b * 50)
+        let d = f16[readU16(blk, at: 0)]
+        for ib in 0..<8 {
+          let qh = readU16(blk, at: 34 + ib * 2)
+          let dl = d * Float(2 * ((qh >> 12) & 7) + 1)
+          let delta: Float = (qh & 0x8000) != 0 ? -0.125 : 0.125
+          for l in 0..<4 {
+            let idx = Int(blk[2 + ib * 4 + l]) | (((qh >> (3 * l)) & 7) << 8)
+            accum8(decodeIQ1Grid8(g1s[idx], delta: delta), dl, kBlock + ib * 32 + l * 8)
+          }
+        }
+
+      case .ggmlIQ1M:
+        let blk = w.advanced(by: b * 56)
+        let sc0 = readU16(blk, at: 48)
+        let sc1 = readU16(blk, at: 50)
+        let sc2 = readU16(blk, at: 52)
+        let sc3 = readU16(blk, at: 54)
+        let scaleBits =
+          (sc0 >> 12) | ((sc1 >> 8) & 0x00F0) | ((sc2 >> 4) & 0x0F00) | (sc3 & 0xF000)
+        let d = f16[scaleBits]
+        let scArr: (Int, Int, Int, Int) = (sc0, sc1, sc2, sc3)
+        for ib in 0..<8 {
+          let scWord: Int
+          switch ib >> 1 {
+          case 0: scWord = scArr.0
+          case 1: scWord = scArr.1
+          case 2: scWord = scArr.2
+          default: scWord = scArr.3
+          }
+          let shiftBase = 6 * (ib & 1)
+          let dl1 = d * Float(2 * ((scWord >> shiftBase) & 7) + 1)
+          let dl2 = d * Float(2 * ((scWord >> (shiftBase + 3)) & 7) + 1)
+          let qh0 = Int(blk[32 + ib * 2])
+          let qh1 = Int(blk[32 + ib * 2 + 1])
+          let i0 = Int(blk[ib * 4 + 0]) | ((qh0 & 7) << 8)
+          let i1 = Int(blk[ib * 4 + 1]) | (((qh0 >> 4) & 7) << 8)
+          let i2 = Int(blk[ib * 4 + 2]) | ((qh1 & 7) << 8)
+          let i3 = Int(blk[ib * 4 + 3]) | (((qh1 >> 4) & 7) << 8)
+          let d0: Float = (qh0 & 0x08) != 0 ? -0.125 : 0.125
+          let d1: Float = (qh0 & 0x80) != 0 ? -0.125 : 0.125
+          let d2: Float = (qh1 & 0x08) != 0 ? -0.125 : 0.125
+          let d3: Float = (qh1 & 0x80) != 0 ? -0.125 : 0.125
+          accum8(decodeIQ1Grid8(g1s[i0], delta: d0), dl1, kBlock + ib * 32 + 0)
+          accum8(decodeIQ1Grid8(g1s[i1], delta: d1), dl1, kBlock + ib * 32 + 8)
+          accum8(decodeIQ1Grid8(g1s[i2], delta: d2), dl2, kBlock + ib * 32 + 16)
+          accum8(decodeIQ1Grid8(g1s[i3], delta: d3), dl2, kBlock + ib * 32 + 24)
+        }
+
+      case .ggmlTQ10:
+        let blk = w.advanced(by: b * 54)
+        let d = f16[readU16(blk, at: 52)]
+        var outIdx = kBlock
+        @inline(__always)
+        func tq1Val(_ byte: UInt8, _ mul: UInt8) -> Float {
+          let q = byte &* mul
+          let xi = (UInt16(q) * 3) >> 8
+          return Float(Int(xi) - 1)
+        }
+        for n in 0..<5 {
+          let mul: UInt8 =
+            n == 0 ? pow3.0 : (n == 1 ? pow3.1 : (n == 2 ? pow3.2 : (n == 3 ? pow3.3 : pow3.4)))
+          var m = 0
+          while m < 32 {
+            let wv = SIMD8<Float>(
+              tq1Val(blk[m + 0], mul), tq1Val(blk[m + 1], mul),
+              tq1Val(blk[m + 2], mul), tq1Val(blk[m + 3], mul),
+              tq1Val(blk[m + 4], mul), tq1Val(blk[m + 5], mul),
+              tq1Val(blk[m + 6], mul), tq1Val(blk[m + 7], mul)
+            )
+            accum8(wv, d, outIdx)
+            outIdx += 8
+            m += 8
+          }
+        }
+        for n in 0..<5 {
+          let mul: UInt8 =
+            n == 0 ? pow3.0 : (n == 1 ? pow3.1 : (n == 2 ? pow3.2 : (n == 3 ? pow3.3 : pow3.4)))
+          var m = 0
+          while m < 16 {
+            let wv = SIMD8<Float>(
+              tq1Val(blk[32 + m + 0], mul), tq1Val(blk[32 + m + 1], mul),
+              tq1Val(blk[32 + m + 2], mul), tq1Val(blk[32 + m + 3], mul),
+              tq1Val(blk[32 + m + 4], mul), tq1Val(blk[32 + m + 5], mul),
+              tq1Val(blk[32 + m + 6], mul), tq1Val(blk[32 + m + 7], mul)
+            )
+            accum8(wv, d, outIdx)
+            outIdx += 8
+            m += 8
+          }
+        }
+        let qh = blk.advanced(by: 48)
+        let wv0 = SIMD8<Float>(
+          tq1Val(qh[0], pow3.0), tq1Val(qh[1], pow3.0), tq1Val(qh[2], pow3.0),
+          tq1Val(qh[3], pow3.0),
+          tq1Val(qh[0], pow3.1), tq1Val(qh[1], pow3.1), tq1Val(qh[2], pow3.1), tq1Val(qh[3], pow3.1)
+        )
+        accum8(wv0, d, outIdx)
+        let wv1 = SIMD8<Float>(
+          tq1Val(qh[0], pow3.2), tq1Val(qh[1], pow3.2), tq1Val(qh[2], pow3.2),
+          tq1Val(qh[3], pow3.2),
+          tq1Val(qh[0], pow3.3), tq1Val(qh[1], pow3.3), tq1Val(qh[2], pow3.3), tq1Val(qh[3], pow3.3)
+        )
+        accum8(wv1, d, outIdx + 8)
+
+      case .ggmlTQ20:
+        let blk = w.advanced(by: b * 66)
+        let d = f16[readU16(blk, at: 64)]
+        var outIdx = kBlock
+        for half in 0..<2 {
+          let base = half * 32
+          for l in 0..<4 {
+            let shift = l * 2
+            var m = 0
+            while m < 32 {
+              let wv = SIMD8<Float>(
+                Float(Int((blk[base + m + 0] >> shift) & 3) - 1),
+                Float(Int((blk[base + m + 1] >> shift) & 3) - 1),
+                Float(Int((blk[base + m + 2] >> shift) & 3) - 1),
+                Float(Int((blk[base + m + 3] >> shift) & 3) - 1),
+                Float(Int((blk[base + m + 4] >> shift) & 3) - 1),
+                Float(Int((blk[base + m + 5] >> shift) & 3) - 1),
+                Float(Int((blk[base + m + 6] >> shift) & 3) - 1),
+                Float(Int((blk[base + m + 7] >> shift) & 3) - 1)
+              )
+              accum8(wv, d, outIdx)
+              outIdx += 8
+              m += 8
+            }
+          }
+        }
+
       default:
         break
       }
