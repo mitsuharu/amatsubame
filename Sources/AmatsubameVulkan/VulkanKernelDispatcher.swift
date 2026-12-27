@@ -185,11 +185,13 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
         if tileCount64x32 >= 64 {
           return .cooperativeMatrixQ80Tile64x32
         }
+        // 細長・高 K 射影（pp64/pp256 の HC [260x8192]、Shared Expert [512x2048]、GDN inProjBA [64x2048] 等）は
+        // 64x32 タイル（重み再利用 2x）＋ Z 軸 Split-K（2..8 分割）で 64〜144 WG へ引き上げて全 SM/CU を飽和させ、
+        // quantize_q8_1 + dp4a へのフォールバックと K=8192 の 256 反復直列ループを同時に解消する。
+        if rows >= 32, inFeatures >= 2048, rows * outFeatures <= 262_144 {
+          return .cooperativeMatrixQ80Tile64x32
+        }
         let tileCount32 = ((rows + 31) / 32) * ((outFeatures + 31) / 32)
-        // rows >= 128 かつ inFeatures >= 2048 の細長射影（例: GDN inProjBA [64x2048] @ rows=256 [16 WG]）では
-        // 重み（136 KiB）に対して入力 [rows x inFeatures]（2 MiB）の quantize_q8_1 コストが 15 倍大きく支配的なため
-        // tileCount32 >= 16 で Tensor Core 32x32 経路へ切り替える。一方 rows < 128（例: pp64 の [260x8192] = 18 WG）は
-        // 36 SM 環境で半数の SM が遊休してメモリ帯域が半減するため 1,040 WG の dp4a 経路を維持する。
         if tileCount32 >= 32 || (rows >= 128 && tileCount32 >= 16 && inFeatures >= 2048) {
           return .cooperativeMatrixQ80Tile32
         }
