@@ -324,44 +324,35 @@ Phase 15 完了後のライブ Studio 動作計測および `AMATSUBAME_GPU_TIMI
 
 ---
 
-## Phase X: 次期・将来開発プラン（バックログ）
+## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜12 と明確に分離し、中長期の拡張候補を領域別に管理するバックログです。
+完了済み Phase 0〜16 と明確に分離し、**未着手の次期・将来開発候補のみ**を領域別に管理するバックログです（Phase 13〜16 で完了した項目は各 Phase の実績表へ一本化し、本セクションから除外しました）。
 
 ### X-1. アプリ体験・API 機能・運用基盤の拡張
 
-| 項目 | 状態 | 対象・内容 | 推奨モデル |
+| 項目 | 優先度目安 | 対象・内容 | 推奨モデル |
 | --- | --- | --- | --- |
-| **反復ペナルティ（`presence_penalty` / `frequency_penalty` / `repetition_penalty`）対応** | 完了（Phase 13-3 / PR #126） | `apply_logit_penalties.comp`＋`Qwen4Model`/`Qwen4MTP`/`Qwen4SpeculativeSession`＋OpenAI Chat/Responses API＋Studio UI 連携完了（`presence=1.5` で `95.1 tok/s` 無劣化維持） | **Neon** |
-| **構造化出力（`response_format`: `json_object` / `json_schema` 制約付きデコード）** | 未着手 | `Sources/AmatsubameModel/`, `Sources/AmatsubameServer/` — JSON Schema から軽量 FSM / 許可トークンビットマスクを生成し GPU Top-K 直前で適用することで、エージェントハーネス（`dsh` / Codex / Cline 等）向けに 100% 破損しない JSON / ツール引数を出力 | **Neon** |
-| **Prefill / Vision 中の即時キャンセル応答 & HTTP Keep-Alive 対応** | 未着手 | `Sources/AmatsubameServer/InferenceEngine.swift`, `HTTPProtocol.swift`, `Qwen4Model.swift` — チャンク・層境界への `CancellationToken` 伝播による長文 Prefill / 画像処理中の即時 GPU 解放と、`Connection: close` 固定から HTTP/1.1 Keep-Alive 対応による Studio モニター定期ポーリングのオーバーヘッド削減 | 標準/軽量 |
-| **非 NVIDIA GPU 向けの列挙・テレメトリ拡張** | 未着手 | `Sources/AmatsubameServer/GPUPlacement.swift`, `SystemTelemetry.swift`, `VulkanDevice.swift` — `nvidia-smi` に依存せず Vulkan 物理デバイス列挙および `VK_EXT_memory_budget` から直接 UUID / VRAM 容量・使用量を取得するフォールバック経路（Intel Arc / AMD GPU の Studio モニター・GPU 選択対応） | 標準/軽量 |
-| **分割 GGUF 単一ファイル指定の自動シャード解決 & 診断表示強化** | 完了（Phase 13-5 / PR #129） | `GGUFWeightStore.resolveSplitShardURLs(for:)` による `*-00001-of-0000N.gguf` 単一指定自動解決（CLI / `ModelManager`）、および `amatsubame bench` の `device` 出力への `subgroup` / `coopmat16: on/off [tiles]` / `dp4a` 表示を実装済み | 標準/軽量 |
-| **プリビルドバイナリによる `stable` チャネル自己更新** | 未着手 | GitHub Releases の `.tar.gz` / `.zip` + SHA-256 を `amatsubame update --channel stable`（および `--prebuilt`）で直接差し替え、Swift 未導入環境でもワンクリック更新可能にする（現状はソースビルド方式まで実装済み） | 標準/軽量 |
-| **システムトレイ常駐＋クイック呼び出し** | 未着手 | ウィンドウを閉じても裏で API サーバーを維持し、トレイアイコンから再表示・アンロード・終了を操作 | **Neon** |
-| **軽量ローカル RAG（ローカルフォルダ参照）** | 未着手 | 指定フォルダの Markdown / ドキュメントをローカル全文検索し、引用付きで回答 | **Neon** |
+| **構造化出力（`response_format`: `json_object` / `json_schema` 制約付きデコード）** | 高 | `Sources/AmatsubameModel/`, `Sources/AmatsubameServer/` — JSON Schema から軽量 FSM / 許可トークンビットマスクを生成し GPU Top-K 直前で適用することで、エージェントハーネス（`dsh` / Codex / Cline 等）向けに 100% 破損しない JSON / ツール引数を出力 | **Neon** |
+| **Prefill / Vision 中の即時キャンセル応答 & HTTP Keep-Alive 対応** | 高 | `Sources/AmatsubameServer/InferenceEngine.swift`, `HTTPProtocol.swift`, `Qwen4Model.swift` — チャンク・層境界への `CancellationToken` 伝播による長文 Prefill / 画像処理中の即時 GPU 解放と、`Connection: close` 固定から HTTP/1.1 Keep-Alive 対応による Studio モニター定期ポーリングのオーバーヘッド削減 | 標準/軽量 |
+| **非 NVIDIA GPU 向けの列挙・テレメトリ拡張** | 中 | `Sources/AmatsubameServer/GPUPlacement.swift`, `SystemTelemetry.swift`, `VulkanDevice.swift` — `nvidia-smi` に依存せず Vulkan 物理デバイス列挙および `VK_EXT_memory_budget` から直接 UUID / VRAM 容量・使用量を取得するフォールバック経路（Intel Arc / AMD GPU の Studio モニター・GPU 選択対応） | 標準/軽量 |
+| **プリビルドバイナリによる `stable` チャネル自己更新** | 中 | GitHub Releases の `.tar.gz` / `.zip` + SHA-256 を `amatsubame update --channel stable`（および `--prebuilt`）で直接差し替え、Swift 未導入環境でもワンクリック更新可能にする（現状はソースビルド方式まで実装済み） | 標準/軽量 |
+| **システムトレイ常駐＋クイック呼び出し** | 低 | ウィンドウを閉じても裏で API サーバーを維持し、トレイアイコンから再表示・アンロード・終了を操作 | **Neon** |
+| **軽量ローカル RAG（ローカルフォルダ参照）** | 低 | 指定フォルダの Markdown / ドキュメントをローカル全文検索し、引用付きで回答 | **Neon** |
 
 ### X-2. さらなる推論高速化・メモリ最適化（将来検討）
 
-- **【バグ修正兼メモリ半減】GPU `--kv-precision q8`（`int8Block32`）の本格 GPU 実装（Phase 13-2 / PR #125 へ移行・完了）**:
-  - 16B アライン単一バッファ `Q8_0` KV キャッシュ＋全 8 Attention カーネル展開＋永続化を実装完了（KV 本体 `-46.9%`・長文 Decode `f16` 比 `+2.1〜+3.4%` 高速化）。
-- **GatedDeltaNet（30 層）・SparseAttention（10 層）の結合射影を `seqLen >= 2` へ拡大（Phase 13-1 / PR #124 へ移行・完了）**:
-  - `attn_qkv_split_norm_rope`＋`split_columns_vec4`＋`GDN` 結合射影拡大を実装完了（2× GPU `pp4096` `2,057 tok/s` [`llama.cpp` 比 99.4%]・`MTP` GPU `seq=4` `-6.1%`）。
-- **Vision Encoder（27 層 ViT）の 100% GPU 完結化（Phase 13-4 / PR #128 へ移行・完了）**:
-  - 4 本の Baseline シェーダー＋Tensor Core FlashAttention-2＋`linear_f16_coopmat` 4-warp `64×64×32` 刷新により、PCIe 往復 111 回 → 1 回・実機 `mmproj-F16.gguf` `768px` `336.8 ms`・Release `serve` E2E TTFT `297–468 ms` を達成。
 - **Intel Arc（Xe2 / XMX）向け Vulkan 最適化（[docs/performance.md](performance.md) §1.3 実機プロファイル由来・推奨: Neon）**:
   - **CoopMat `8×16×16` タイル対応**: 現状の `supportsCooperativeMatrix16x16x16F16F32` は `16×16×16` 固定のため Intel Xe2（XMX ネイティブ `8×16×16`）で CoopMat が 0 回となり、`pp256` GPU 時間の 52%（`300.5 ms`）を `linear_q8_0_dp4a` が占めている。Specialization Constant 等で `M=8` / `M=16` 双方へ対応し、Prefill 行列積（`Q8_0` / `BF16` / MoE K-Quant）を XMX 化する。
   - **Decode `gqa_attention` のレジスタ削減 / SIMD16 最適化**: Intel Arc B580 で Decode GPU 時間 `20.9 ms` の 22%（`4.63 ms / tok`、10 層）を `gqa_attention` が占めており、SIMD32 時の GRF 半減によるスピルを解消することで Decode `31.3 → 36+ tok/s` 圏を狙う。
-- **`VkPipelineCache` ディスク永続化 ＋ `VkShaderModule` 即時破棄（Phase 13-5 / PR #129 へ移行・完了）**:
-  - `~/.amatsubame/pipeline-cache/` への GPU/ドライバ別 `VkPipelineCache` 永続化（破損キャッシュ自動フォールバック）と `vkCreateComputePipelines` 直後の `VkShaderModule` 即時破棄を実装完了。
 - **長文入力向け BPE トークナイザ $O(N \log N)$・ゼロアロケーション化（推奨: 標準/軽量）**:
   - `ByteLevelBPE.encodeChunkBytes` の反復マージごとの `Array(bytes[start..<end])` ヒープ確保と線形探索（$O(N^2)$）を連結インデックス＋優先度付きキュー（またはスライスハッシュキー）へ置き換え、長大な minified JSON / Base64 / ログ入力時の CPU 詰まりを防ぐ。
 - **MTP `draft=2`（`seq=3` 検証バッチ）の微小丸め分岐調査（推奨: Neon）**: Intel Arc B580 実測で非投機 `64/64` と `MTP draft=3` が完全一致する一方、`draft=2` のみ 15 トークン目で分岐（受諾率 `90.2% → 74.0%`）した要因（`seq=3` vs `seq=4` の演算経路・丸め差）を確認する。
-- **NVIDIA 専用 `VK_NV_cooperative_matrix2` テンソルレイアウト本格対応 / 実行時特化**: 汎用 `VK_KHR_cooperative_matrix` で `pp4096` 96.1% まで到達済みだが、`pp64`〜`pp2048` の残り差を詰める場合の NVIDIA 固有高速経路候補（クロスベンダー保守性とのトレードオフを要検討）。
-- **AMD GPU（RDNA Wave64 等）向け Vulkan Subgroup 最適化・実機検証**: X-1 の非 NVIDIA GPU 列挙と合わせ、AMD RDNA（`subgroupSize == 64`）環境での Subgroup 還元・Split-K FlashDecoding・CoopMat 経路のチューニングとベンチマーク検証。
-- **GPU 間 P2P 直接転送（Vulkan External Memory）**: 連続層分割後の Decode で GPU 間を跨ぐデータは 1 トークンあたり 32 KB × 1 回のみ（ホスト Pinned 経由でも 10 µs 未満）であり、Windows GeForce WDDM 上での複雑性に対して効果が小さいため保留。
-- **Tensor Parallelism（層内分割）**: 1 層あたり AllReduce 2 回（計 80 同期/tok）が PCIe + Windows WDDM で逆効果になりやすいため、大規模バッチ向けとして後回し。
+- **AMD GPU（RDNA Wave64 等）向け Vulkan Subgroup 最適化・実機検証（推奨: Neon）**: X-1 の非 NVIDIA GPU 列挙と合わせ、AMD RDNA（`subgroupSize == 64`）環境での Subgroup 還元・Split-K FlashDecoding・CoopMat 経路のチューニングとベンチマーク検証。
+- **NVIDIA 専用 `VK_NV_cooperative_matrix2` テンソルレイアウト本格対応 / 実行時特化（優先度低）**: 汎用 `VK_KHR_cooperative_matrix` で既に `pp4096` `110.1%`（逆転）・`pp2048` `97.8%` まで到達済みだが、`pp64`（`86.3%`）〜`pp256`（`75.8%`）の残り差を詰める場合の NVIDIA 固有高速経路候補（クロスベンダー保守性とのトレードオフを要検討）。
 - **マルチ GPU クロック制御 / サーマル実態に応じた重み再配分**: Windows WDDM 下の副 GPU クロック制約や異種 GPU の実測ステップ時間に応じて、起動後またはベンチ結果から層境界を自動微調整する拡張。
+- **保留中（現ハードウェア・WDDM 下では費用対効果が低い）**:
+  - **GPU 間 P2P 直接転送（Vulkan External Memory）**: 連続層分割後の Decode で GPU 間を跨ぐデータは 1 トークンあたり 32 KB × 1 回のみ（ホスト Pinned 経由でも 10 µs 未満）のため保留。
+  - **Tensor Parallelism（層内分割）**: 1 層あたり AllReduce 2 回（計 80 同期/tok）が PCIe + Windows WDDM で逆効果になりやすいため、大規模バッチ向けとして後回し。
 
 ### X-3. 対応プラットフォーム・モデル・公式配布拡大
 
@@ -377,11 +368,4 @@ Phase 15 完了後のライブ Studio 動作計測および `AMATSUBAME_GPU_TIMI
    - **Windows 公式ストア / `winget` 配布（将来希望）**: まず `winget` 公式マニフェスト登録（`winget install amatsubame`）を検討し、コード署名・MSIX パッケージング体制が整った段階で **Microsoft Store** 公開も視野に入れる。
    - **macOS 公式ストア / Homebrew Cask 配布（将来希望）**: `MetalBackend` と `.app` バンドル・公証済み `.dmg` が整った段階で Homebrew Cask 配布を行い、将来的に **Mac App Store** 公開（サンドボックス制約下での `NSOpenPanel` / Security-Scoped Bookmarks 設計を含む）も検討する。
 
-### X-4. リファクタリング・保守性・安全性改善
-
-| 項目 | 状態 | 対象・内容 | 推奨モデル |
-| --- | --- | --- | --- |
-| **肥大化したモノリスファイルの責務分割** | 完了（Phase 13-6a / PR #130） | `WebUI.swift`（6 分割・HTML バイト完全一致）、`VulkanBackend.swift`（4 分割）、`VulkanDevice.swift`（4 分割）、`HTTPProtocol.swift`（3 分割）、`Qwen4Model.swift`（3 分割）、`Qwen4SparseMoE.swift`（2 分割）の計 6 モノリスを 22 モジュールへ分割完了 | 標準/軽量（設計は **Neon**） |
-| **`DeviceBuffer` の手動 `defer release` を Swift 6 `~Copyable` / Scoped Arena 化** | 完了（Phase 13-6c / PR #132） | `OwnedBuffer: ~Copyable`・`OwnedTensor: ~Copyable`・`ScratchScope` / `withScratchScope` を `AmatsubameBackend` へ導入し、`Qwen4VisionEncoder` へ適用・単体テストで正常/throw 時の確定的解放と `take()` 所有権移譲を検証（残りのモデル層呼び出し箇所は随時段階移行） | **Neon** |
-| **GLSL シェーダー（133 本）の `#include` 共通化と Spec Constant 整理** | 完了（Phase 13-6b / PR #131） | `Shaders/glsl/common/{kv_cache_unpack,radix_float,kquant_unpack}.glsl` へ共通ヘルパを抽出し 14 シェーダーを `#include` 化、`Shaders/compile.sh` のマニフェストハッシュ対象へ組込完了（Intel Xe2 向け Spec Constant 拡張は X-2 で実施） | **Neon** |
-| **`ComputeBackend` プロトコル（1,488 行）の 2 層分離と `@unchecked Sendable`（46 箇所）整理** | 完了（Phase 13-6c / PR #132） | `CoreComputeBackend`（最小 14 プリミティブ）と `ComputeBackend`（Qwen4/Vision/Sampling 36 演算）＋`ComputeBackend+Defaults.swift` へ 2 層分離し、`LockedBox<Value>` により主要サーバーストア（`APIDebugLogStore` / `AppSettingsStore` / `ResponsesStore` / `MonitorHistoryRecorder`）を素の `Sendable` 化 | **Neon** |
+> **継続的な保守・安全性メモ**: Phase X-4 にあったモノリス分割・GLSL `#include` 共通化・`~Copyable` 所有型導入・`ComputeBackend` 2 層分離は **Phase 13-6（PR #130〜#132）で全完了**しました。残存モデル層への `OwnedTensor` / `ScratchScope` 展開などは、今後の機能追加・リファクタリング時に随時段階適用します。
