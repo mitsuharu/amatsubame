@@ -74,6 +74,11 @@ var targets: [Target] = [
       "AmatsubameBackend",
       "AmatsubameModel",
       "AmatsubameTokenizer",
+    ],
+    linkerSettings: [
+      // Windows のシステムトレイ（Shell_NotifyIconW / RegisterHotKey / ポップアップメニュー / クリップボード）用。
+      .linkedLibrary("user32", .when(platforms: [.windows])),
+      .linkedLibrary("shell32", .when(platforms: [.windows])),
     ]
   ),
   .executableTarget(

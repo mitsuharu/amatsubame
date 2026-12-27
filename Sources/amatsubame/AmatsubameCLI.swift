@@ -101,8 +101,8 @@ struct AmatsubameCLI {
         amatsubame inspect <model-dir-or-gguf> [--ple <engram.gguf>] [--tensors]
         amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--image <img.png>] [--mmproj <mmproj.gguf>] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--adaptive-draft] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--min-p P] [--presence-penalty P] [--frequency-penalty F] [--repetition-penalty R] [--seed S]
         amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--adaptive-draft] [--json]
-        amatsubame serve [model-dir-or-gguf] [--mmproj <mmproj.gguf>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--open|--window] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K]
-        amatsubame app [model-dir-or-gguf] [--mmproj <mmproj.gguf>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--window|--browser|--no-open] [--window-width W] [--window-height H] [--keep-alive] [--gpus all|<uuid1,uuid2>]
+        amatsubame serve [model-dir-or-gguf] [--mmproj <mmproj.gguf>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--open|--window] [--tray] [--tray-hotkey <ctrl+alt+a|none>] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K]
+        amatsubame app [model-dir-or-gguf] [--mmproj <mmproj.gguf>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--window|--browser|--no-open] [--window-width W] [--window-height H] [--keep-alive] [--tray] [--tray-hotkey <ctrl+alt+a|none>] [--gpus all|<uuid1,uuid2>]
         amatsubame dsh-config [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
         amatsubame harness-config [dsh|codex|opencode|continue|aider|cline] [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
         amatsubame update [--channel stable|nightly] [--ref <vX.Y.Z>] [--prebuilt|--source] [--repo <source-repo-dir>]
@@ -668,6 +668,8 @@ struct AmatsubameCLI {
     var windowWidth = 1360
     var windowHeight = 880
     var keepAliveAfterWindowClose = false
+    var trayMode = false
+    var trayHotkeySpec: TrayHotkeySpec? = .defaultQuickLaunch
     var hasEngineOverride = false
     var backendName = "auto"
     var gpuUUIDs: [String]?
@@ -716,6 +718,15 @@ struct AmatsubameCLI {
         if idx < arguments.count, let v = Int(arguments[idx]) { windowHeight = max(480, v) }
       case "--keep-alive":
         keepAliveAfterWindowClose = true
+      case "--tray":
+        trayMode = true
+      case "--tray-hotkey":
+        idx += 1
+        if idx < arguments.count {
+          trayHotkeySpec = try TrayHotkeySpec.parse(arguments[idx])
+        } else {
+          throw TrayHotkeyError.invalidFormat("")
+        }
       case "--backend":
         idx += 1
         if idx < arguments.count {
@@ -939,6 +950,64 @@ struct AmatsubameCLI {
       openBrowserFlag: openBrowserFlag,
       noOpenFlag: noOpenFlag
     )
+
+    if trayMode {
+      server.startInBackground()
+      let apiBaseURL = "http://\(browserHost):\(server.actualPort)/v1"
+      let winConfig = DesktopWindowConfig(
+        url: studioURL,
+        width: windowWidth,
+        height: windowHeight,
+        keepServerAliveAfterWindowClose: true
+      )
+      let openAction: @Sendable () -> Void
+      if launchMode == .browser {
+        openAction = { DesktopWindowLauncher.openInDefaultBrowser(studioURL) }
+      } else {
+        openAction = SystemTrayHost.defaultOpenStudioAction(config: winConfig)
+      }
+      let trayConfig = SystemTrayConfig(
+        studioURL: studioURL,
+        apiBaseURL: apiBaseURL,
+        hotkey: trayHotkeySpec,
+        openWindowOnStart: launchMode != .headless,
+        windowConfig: winConfig
+      )
+      let trayActions = SystemTrayActions(
+        fetchStatus: {
+          SystemTrayStatusSnapshot.from(sessionState: sessionManager.sessionState())
+        },
+        openStudio: openAction,
+        unloadModel: {
+          guard sessionManager.hasLoadedModel else { return false }
+          _ = sessionManager.unloadModel()
+          return true
+        },
+        copyAPIURL: { url in
+          SystemClipboard.copyText(url)
+        },
+        onQuit: {
+          server.stop()
+        }
+      )
+      let outcome = SystemTrayHost.run(config: trayConfig, actions: trayActions)
+      switch outcome {
+      case .exitedByUser:
+        print("amatsubame tray exited — shutting down server.")
+        server.stop()
+      case .fallbackToServerLoop(let reason):
+        print(
+          "  warning: system tray unavailable (\(reason)) — falling back to foreground server loop (press Ctrl+C to stop)."
+        )
+        if trayConfig.openWindowOnStart {
+          openAction()
+        }
+        while true {
+          Thread.sleep(forTimeInterval: 60.0)
+        }
+      }
+      return
+    }
 
     switch launchMode {
     case .window:

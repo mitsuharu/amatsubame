@@ -389,9 +389,9 @@ Phase X から優先度の高い 5 領域を昇格させ、1 項目 = 1 PR で�
 
 ### X-1. アプリ体験・ハードウェア連携の拡張
 
-| 項目 | 優先度目安 | 対象・内容 | 推奨モデル |
-| --- | --- | --- | --- |
-| **システムトレイ常駐＋クイック呼び出し** | 低 | ウィンドウを閉じても裏で API サーバーを維持し、トレイアイコンから再表示・アンロード・終了を操作 | **Neon** |
+- **システムトレイ常駐＋クイック呼び出し**: **完了**（`SystemTrayHost` — Windows Win32 `Shell_NotifyIconW`＋`RegisterHotKey`（既定 `Ctrl+Alt+A`）・Linux Ayatana AppIndicator3 動的 `dlopen`・macOS `NSStatusBar`、`amatsubame app --tray` / `amatsubame serve --tray` / `--tray-hotkey <combo|none>`、右クリックメニューからの状態表示・Studio 再表示・モデルアンロード・API URL コピー・終了、`docs/learn/93-system-tray-residency-and-quick-launch.md`）。
+
+（現在 X-1 の未着手項目はありません。新しい体験・UI 改善案が出たらここへ追記します。）
 
 ### X-2. マルチベンダー GPU 最適化・さらなる推論高速化（将来検討）
 
