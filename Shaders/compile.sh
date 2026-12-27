@@ -183,6 +183,86 @@ for src in "${GLSL_DIR}"/*.comp; do
     done
     continue
   fi
+  if [[ "$name" == "linear_fp4_coopmat" ]]; then
+    for fmt_pair in \
+      "mxfp4:FORMAT_MXFP4" \
+      "nvfp4:FORMAT_NVFP4"
+    do
+      fmt="${fmt_pair%%:*}"
+      macro="${fmt_pair##*:}"
+      for nTile in "" "_m64n32"; do
+        base="linear_${fmt}_coopmat${nTile}"
+        flags=("-D${macro}")
+        if [[ "$nTile" == "_m64n32" ]]; then
+          flags+=("-DTILE_N32")
+        fi
+        if [[ "${CHECK_MODE}" -eq 1 ]]; then
+          target="${TMP_DIR}/${base}.spv"
+        else
+          target="${OUT_DIR}/${base}.spv"
+        fi
+        glslc "${flags[@]}" --target-env=vulkan1.3 -O "${src}" -o "${target}"
+        spirv-val --target-env vulkan1.3 "${target}"
+        if [[ "${CHECK_MODE}" -eq 1 ]]; then
+          committed="${OUT_DIR}/${base}.spv"
+          if [[ ! -f "${committed}" ]]; then
+            echo "Error: Missing committed SPIR-V for ${base}. Run Shaders/compile.sh." >&2
+            exit 1
+          fi
+          spirv-val --target-env vulkan1.3 "${committed}"
+        fi
+        count=$((count + 1))
+      done
+    done
+    continue
+  fi
+  if [[ "$name" == "linear_fp4" || "$name" == "linear_fp4_dp4a" ]]; then
+    is_dp4a=0
+    if [[ "$name" == "linear_fp4_dp4a" ]]; then
+      is_dp4a=1
+    fi
+    for fmt_pair in \
+      "mxfp4:FORMAT_MXFP4" \
+      "nvfp4:FORMAT_NVFP4"
+    do
+      fmt="${fmt_pair%%:*}"
+      macro="${fmt_pair##*:}"
+      if [[ "${is_dp4a}" -eq 1 ]]; then
+        fp4_variants=("" "_id" "_gate_up_id" "_grouped_id" "_gate_up_grouped_id")
+        target_env="vulkan1.3"
+        prefix="linear_${fmt}_dp4a"
+      else
+        fp4_variants=("" "_id")
+        target_env="vulkan1.2"
+        prefix="linear_${fmt}"
+      fi
+      for suffix in "${fp4_variants[@]}"; do
+        base="${prefix}${suffix}"
+        flags=("-D${macro}")
+        if [[ "$suffix" == "_id" ]]; then flags+=(-DEXPERT_ID); fi
+        if [[ "$suffix" == "_gate_up_id" ]]; then flags+=(-DEXPERT_ID -DFUSED_GATE_UP); fi
+        if [[ "$suffix" == "_grouped_id" ]]; then flags+=(-DEXPERT_ID -DGROUPED_TILES); fi
+        if [[ "$suffix" == "_gate_up_grouped_id" ]]; then flags+=(-DEXPERT_ID -DFUSED_GATE_UP -DGROUPED_TILES); fi
+        if [[ "${CHECK_MODE}" -eq 1 ]]; then
+          target="${TMP_DIR}/${base}.spv"
+        else
+          target="${OUT_DIR}/${base}.spv"
+        fi
+        glslc "${flags[@]}" --target-env="${target_env}" -O "${src}" -o "${target}"
+        spirv-val --target-env "${target_env}" "${target}"
+        if [[ "${CHECK_MODE}" -eq 1 ]]; then
+          committed="${OUT_DIR}/${base}.spv"
+          if [[ ! -f "${committed}" ]]; then
+            echo "Error: Missing committed SPIR-V for ${base}. Run Shaders/compile.sh." >&2
+            exit 1
+          fi
+          spirv-val --target-env "${target_env}" "${committed}"
+        fi
+        count=$((count + 1))
+      done
+    done
+    continue
+  fi
   if [[ "$name" == "linear_ultralow" || "$name" == "linear_ultralow_dp4a" ]]; then
     is_dp4a=0
     if [[ "$name" == "linear_ultralow_dp4a" ]]; then

@@ -763,6 +763,8 @@ import Foundation
         || name.hasPrefix("linear_iq3_")
         || name.hasPrefix("linear_tq1_")
         || name.hasPrefix("linear_tq2_")
+        || name.hasPrefix("linear_mxfp4")
+        || name.hasPrefix("linear_nvfp4")
         || name.hasPrefix("linear_f32")
     }
 

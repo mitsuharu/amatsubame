@@ -108,6 +108,12 @@ public enum FastCPUQuantGEMM {
         out: outPtr, outStride: outStride, outCol: outCol, f16: f16
       )
       return true
+    case .ggmlMXFP4, .ggmlNVFP4:
+      dotFP4(
+        format: format, w: weightsRow, inFeatures: inFeatures, x: xPtr, rows: rows,
+        out: outPtr, outStride: outStride, outCol: outCol
+      )
+      return true
     case .none(.float32):
       dotF32(
         w: weightsRow, inFeatures: inFeatures, x: xPtr, rows: rows,
@@ -258,6 +264,8 @@ public enum FastCPUQuantGEMM {
     case .ggmlIQ1M: return 15
     case .ggmlTQ10: return 16
     case .ggmlTQ20: return 17
+    case .ggmlMXFP4: return 18
+    case .ggmlNVFP4: return 19
     default: return 0
     }
   }
@@ -727,7 +735,7 @@ public enum FastCPUQuantGEMM {
     switch format {
     case .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80, .ggmlQ8K,
       .ggmlIQ4NL, .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S,
-      .ggmlIQ1S, .ggmlIQ1M, .ggmlTQ10, .ggmlTQ20,
+      .ggmlIQ1S, .ggmlIQ1M, .ggmlTQ10, .ggmlTQ20, .ggmlMXFP4, .ggmlNVFP4,
       .none(.float32), .none(.float16), .none(.bfloat16):
       return true
     default:
@@ -1094,6 +1102,99 @@ public enum FastCPUQuantGEMM {
 
       default:
         break
+      }
+    }
+    storeAccum(rows: rows, out: out, outStride: outStride, outCol: outCol, a0, a1, a2, a3)
+  }
+
+  private static let fp4LUTAddr: UInt = {
+    let ptr = UnsafeMutablePointer<Float>.allocate(capacity: 16)
+    for i in 0..<16 {
+      ptr[i] = Float(GGMLDequantizer.fp4Values[i])
+    }
+    return UInt(bitPattern: ptr)
+  }()
+
+  private static func dotFP4(
+    format: QuantFormat,
+    w: UnsafePointer<UInt8>,
+    inFeatures: Int,
+    x: UnsafePointer<Float>,
+    rows: Int,
+    out: UnsafeMutablePointer<Float>,
+    outStride: Int,
+    outCol: Int
+  ) {
+    let lut = UnsafePointer<Float>(bitPattern: fp4LUTAddr)!
+    let x1 = rows > 1 ? x.advanced(by: inFeatures) : x
+    let x2 = rows > 2 ? x.advanced(by: 2 * inFeatures) : x
+    let x3 = rows > 3 ? x.advanced(by: 3 * inFeatures) : x
+    var a0: Float = 0
+    var a1: Float = 0
+    var a2: Float = 0
+    var a3: Float = 0
+
+    @inline(__always)
+    func accum8(_ wv: SIMD8<Float>, _ scale: Float, _ kOff: Int) {
+      let ws = wv * scale
+      a0 += (ws * loadSIMD8(x.advanced(by: kOff))).sum()
+      if rows > 1 { a1 += (ws * loadSIMD8(x1.advanced(by: kOff))).sum() }
+      if rows > 2 { a2 += (ws * loadSIMD8(x2.advanced(by: kOff))).sum() }
+      if rows > 3 { a3 += (ws * loadSIMD8(x3.advanced(by: kOff))).sum() }
+    }
+
+    if format == .ggmlMXFP4 {
+      let nb = inFeatures / 32
+      for b in 0..<nb {
+        let blk = w.advanced(by: b * 17)
+        let d = GGMLDequantizer.e8m0ToFP32Half(blk[0])
+        let q = blk.advanced(by: 1)
+        let kBase = b * 32
+        let lo0 = SIMD8<Float>(
+          lut[Int(q[0] & 0x0F)], lut[Int(q[1] & 0x0F)], lut[Int(q[2] & 0x0F)],
+          lut[Int(q[3] & 0x0F)],
+          lut[Int(q[4] & 0x0F)], lut[Int(q[5] & 0x0F)], lut[Int(q[6] & 0x0F)], lut[Int(q[7] & 0x0F)]
+        )
+        let lo1 = SIMD8<Float>(
+          lut[Int(q[8] & 0x0F)], lut[Int(q[9] & 0x0F)], lut[Int(q[10] & 0x0F)],
+          lut[Int(q[11] & 0x0F)],
+          lut[Int(q[12] & 0x0F)], lut[Int(q[13] & 0x0F)], lut[Int(q[14] & 0x0F)],
+          lut[Int(q[15] & 0x0F)]
+        )
+        let hi0 = SIMD8<Float>(
+          lut[Int(q[0] >> 4)], lut[Int(q[1] >> 4)], lut[Int(q[2] >> 4)], lut[Int(q[3] >> 4)],
+          lut[Int(q[4] >> 4)], lut[Int(q[5] >> 4)], lut[Int(q[6] >> 4)], lut[Int(q[7] >> 4)]
+        )
+        let hi1 = SIMD8<Float>(
+          lut[Int(q[8] >> 4)], lut[Int(q[9] >> 4)], lut[Int(q[10] >> 4)], lut[Int(q[11] >> 4)],
+          lut[Int(q[12] >> 4)], lut[Int(q[13] >> 4)], lut[Int(q[14] >> 4)], lut[Int(q[15] >> 4)]
+        )
+        accum8(lo0, d, kBase + 0)
+        accum8(lo1, d, kBase + 8)
+        accum8(hi0, d, kBase + 16)
+        accum8(hi1, d, kBase + 24)
+      }
+    } else {
+      let nb = inFeatures / 64
+      for b in 0..<nb {
+        let blk = w.advanced(by: b * 36)
+        let kBase = b * 64
+        for s in 0..<4 {
+          let d = GGMLDequantizer.ue4m3ToFP32Half(blk[s])
+          let q = blk.advanced(by: 4 + s * 8)
+          let lo = SIMD8<Float>(
+            lut[Int(q[0] & 0x0F)], lut[Int(q[1] & 0x0F)], lut[Int(q[2] & 0x0F)],
+            lut[Int(q[3] & 0x0F)],
+            lut[Int(q[4] & 0x0F)], lut[Int(q[5] & 0x0F)], lut[Int(q[6] & 0x0F)],
+            lut[Int(q[7] & 0x0F)]
+          )
+          let hi = SIMD8<Float>(
+            lut[Int(q[0] >> 4)], lut[Int(q[1] >> 4)], lut[Int(q[2] >> 4)], lut[Int(q[3] >> 4)],
+            lut[Int(q[4] >> 4)], lut[Int(q[5] >> 4)], lut[Int(q[6] >> 4)], lut[Int(q[7] >> 4)]
+          )
+          accum8(lo, d, kBase + s * 16 + 0)
+          accum8(hi, d, kBase + s * 16 + 8)
+        }
       }
     }
     storeAccum(rows: rows, out: out, outStride: outStride, outCol: outCol, a0, a1, a2, a3)

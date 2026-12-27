@@ -1,0 +1,171 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// GGML MXFP4 (type 39: 32 elems / 17B) / NVFP4 (type 40: 64 elems / 36B) Baseline Linear（+ _id）。
+// 32x4 スレッド構成（4 出力列 × 最大 4 入力行、レジスタ E2M1 LUT で共有メモリ不要）。
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  float xData[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint outFeatures;
+  uint inFeatures;
+  uint xOffset;
+  uint wByteOffset;
+  uint yOffset;
+  uint outColStride;
+#ifdef EXPERT_ID
+  uint expertStride;
+  uint inputStride;
+#endif
+} pc;
+
+#define WEIGHT_OFFSET pc.wByteOffset
+#include "linear_expert.glsl"
+
+shared float sReduce[4][32];
+
+#include "common/kquant_unpack.glsl"
+#include "common/fp4_unpack.glsl"
+
+void reduceAndStore(uint subRow, uint laneId, bool validCol, uint row, uint outCol, float val) {
+  if (gl_SubgroupSize == 32u) {
+    float sum = subgroupAdd(val);
+    if (validCol && laneId == 0u) {
+      yData[OUTPUT_BASE + row * pc.outFeatures + outCol] = sum;
+    }
+  } else {
+    sReduce[subRow][laneId] = val;
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+      if (laneId < stride) {
+        sReduce[subRow][laneId] += sReduce[subRow][laneId + stride];
+      }
+      barrier();
+    }
+    if (validCol && laneId == 0u) {
+      yData[OUTPUT_BASE + row * pc.outFeatures + outCol] = sReduce[subRow][0];
+    }
+  }
+}
+
+float dot4WordF32(uint qWord, bool isHi, float d, uint xIdx) {
+  uint s = isHi ? 4u : 0u;
+  float w0 = FP4_LUT_F32[(qWord >> (0u + s)) & 0x0Fu] * d;
+  float w1 = FP4_LUT_F32[(qWord >> (8u + s)) & 0x0Fu] * d;
+  float w2 = FP4_LUT_F32[(qWord >> (16u + s)) & 0x0Fu] * d;
+  float w3 = FP4_LUT_F32[(qWord >> (24u + s)) & 0x0Fu] * d;
+  return w0 * xData[xIdx + 0u] + w1 * xData[xIdx + 1u]
+       + w2 * xData[xIdx + 2u] + w3 * xData[xIdx + 3u];
+}
+
+void main() {
+  uint laneId = gl_LocalInvocationID.x;
+  uint subRow = gl_LocalInvocationID.y;
+  uint colGroup = gl_WorkGroupID.y * pc.outColStride + gl_WorkGroupID.x;
+  uint outCol = colGroup * 4u + subRow;
+  bool validCol = outCol < pc.outFeatures;
+  uint rowBase = INPUT_ROW * 4u;
+  if (rowBase >= pc.rows) {
+    return;
+  }
+  uint rCount = min(4u, pc.rows - rowBase);
+
+  float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+  if (validCol) {
+    uint xBase0 = INPUT_BASE + rowBase * pc.inFeatures;
+#ifdef FORMAT_MXFP4
+    uint numBlocks = pc.inFeatures >> 5u;
+    uint rowBytes = numBlocks * 17u;
+    uint rowBaseByte = WEIGHT_BASE + outCol * rowBytes;
+
+    for (uint b = laneId; b < numBlocks; b += 32u) {
+      uint blk = rowBaseByte + b * 17u;
+      float d = e8m0ToFP32Half(readU8(blk));
+      uint q0 = readU32LE(blk + 1u);
+      uint q1 = readU32LE(blk + 5u);
+      uint q2 = readU32LE(blk + 9u);
+      uint q3 = readU32LE(blk + 13u);
+      uint kBase = b << 5u;
+
+      {
+        uint xi = xBase0 + kBase;
+        acc0 += dot4WordF32(q0, false, d, xi + 0u) + dot4WordF32(q1, false, d, xi + 4u)
+              + dot4WordF32(q2, false, d, xi + 8u) + dot4WordF32(q3, false, d, xi + 12u)
+              + dot4WordF32(q0, true, d, xi + 16u) + dot4WordF32(q1, true, d, xi + 20u)
+              + dot4WordF32(q2, true, d, xi + 24u) + dot4WordF32(q3, true, d, xi + 28u);
+      }
+      if (rCount > 1u) {
+        uint xi = xBase0 + pc.inFeatures + kBase;
+        acc1 += dot4WordF32(q0, false, d, xi + 0u) + dot4WordF32(q1, false, d, xi + 4u)
+              + dot4WordF32(q2, false, d, xi + 8u) + dot4WordF32(q3, false, d, xi + 12u)
+              + dot4WordF32(q0, true, d, xi + 16u) + dot4WordF32(q1, true, d, xi + 20u)
+              + dot4WordF32(q2, true, d, xi + 24u) + dot4WordF32(q3, true, d, xi + 28u);
+      }
+      if (rCount > 2u) {
+        uint xi = xBase0 + 2u * pc.inFeatures + kBase;
+        acc2 += dot4WordF32(q0, false, d, xi + 0u) + dot4WordF32(q1, false, d, xi + 4u)
+              + dot4WordF32(q2, false, d, xi + 8u) + dot4WordF32(q3, false, d, xi + 12u)
+              + dot4WordF32(q0, true, d, xi + 16u) + dot4WordF32(q1, true, d, xi + 20u)
+              + dot4WordF32(q2, true, d, xi + 24u) + dot4WordF32(q3, true, d, xi + 28u);
+      }
+      if (rCount > 3u) {
+        uint xi = xBase0 + 3u * pc.inFeatures + kBase;
+        acc3 += dot4WordF32(q0, false, d, xi + 0u) + dot4WordF32(q1, false, d, xi + 4u)
+              + dot4WordF32(q2, false, d, xi + 8u) + dot4WordF32(q3, false, d, xi + 12u)
+              + dot4WordF32(q0, true, d, xi + 16u) + dot4WordF32(q1, true, d, xi + 20u)
+              + dot4WordF32(q2, true, d, xi + 24u) + dot4WordF32(q3, true, d, xi + 28u);
+      }
+    }
+#else
+    uint numBlocks = pc.inFeatures >> 6u;
+    uint rowBytes = numBlocks * 36u;
+    uint rowBaseByte = WEIGHT_BASE + outCol * rowBytes;
+
+    for (uint b = laneId; b < numBlocks; b += 32u) {
+      uint blk = rowBaseByte + b * 36u;
+      uint kBase = b << 6u;
+      for (uint s = 0u; s < 4u; ++s) {
+        float d = ue4m3ToFP32Half(readU8(blk + s));
+        uint q0 = readU32LE(blk + 4u + s * 8u);
+        uint q1 = readU32LE(blk + 8u + s * 8u);
+        uint kSub = kBase + (s << 4u);
+        {
+          uint xi = xBase0 + kSub;
+          acc0 += dot4WordF32(q0, false, d, xi + 0u) + dot4WordF32(q1, false, d, xi + 4u)
+                + dot4WordF32(q0, true, d, xi + 8u) + dot4WordF32(q1, true, d, xi + 12u);
+        }
+        if (rCount > 1u) {
+          uint xi = xBase0 + pc.inFeatures + kSub;
+          acc1 += dot4WordF32(q0, false, d, xi + 0u) + dot4WordF32(q1, false, d, xi + 4u)
+                + dot4WordF32(q0, true, d, xi + 8u) + dot4WordF32(q1, true, d, xi + 12u);
+        }
+        if (rCount > 2u) {
+          uint xi = xBase0 + 2u * pc.inFeatures + kSub;
+          acc2 += dot4WordF32(q0, false, d, xi + 0u) + dot4WordF32(q1, false, d, xi + 4u)
+                + dot4WordF32(q0, true, d, xi + 8u) + dot4WordF32(q1, true, d, xi + 12u);
+        }
+        if (rCount > 3u) {
+          uint xi = xBase0 + 3u * pc.inFeatures + kSub;
+          acc3 += dot4WordF32(q0, false, d, xi + 0u) + dot4WordF32(q1, false, d, xi + 4u)
+                + dot4WordF32(q0, true, d, xi + 8u) + dot4WordF32(q1, true, d, xi + 12u);
+        }
+      }
+    }
+#endif
+  }
+
+  reduceAndStore(subRow, laneId, validCol, rowBase + 0u, outCol, acc0);
+  if (rCount > 1u) { reduceAndStore(subRow, laneId, validCol, rowBase + 1u, outCol, acc1); }
+  if (rCount > 2u) { reduceAndStore(subRow, laneId, validCol, rowBase + 2u, outCol, acc2); }
+  if (rCount > 3u) { reduceAndStore(subRow, laneId, validCol, rowBase + 3u, outCol, acc3); }
+}

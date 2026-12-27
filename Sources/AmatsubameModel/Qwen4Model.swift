@@ -2,8 +2,6 @@ import AmatsubameBackend
 
 import AmatsubameCore
 
-import AmatsubameWeights
-
 // トークン埋め込みテーブル。
 // - 非量子化重み（Safetensors 等）はバックエンドへ常駐させる。
 // - 量子化 GGUF（Q5_K / Q8_0 等）は、全層 GPU 常駐構成（2× 16 GB 等で空き VRAM が十分ある場合）では
@@ -11,6 +9,8 @@ import AmatsubameWeights
 //   単 GPU ハイブリッドオフロード構成ではスラブ VRAM を削らないようホスト mmap からヒープ確保ゼロで並列展開する。
 
 // Qwen4 テキスト推論デコーダ全体（Embed -> N 層 -> HyperConnectionMixer -> LM Head + 任意 MTP）。
+import AmatsubameWeights
+
 import Dispatch
 
 import Foundation
@@ -156,7 +156,7 @@ public enum TokenEmbeddingTable: Sendable {
     case .ggmlQ80, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlIQ4NL, .ggmlIQ4XS:
       return true
     case .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S,
-      .ggmlQ8K, .ggmlIQ1S, .ggmlIQ1M, .ggmlTQ10, .ggmlTQ20,
+      .ggmlQ8K, .ggmlIQ1S, .ggmlIQ1M, .ggmlTQ10, .ggmlTQ20, .ggmlMXFP4, .ggmlNVFP4,
       .none, .affineQ4, .fp8Block128:
       return false
     }

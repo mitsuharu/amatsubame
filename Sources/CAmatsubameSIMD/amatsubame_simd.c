@@ -1702,6 +1702,118 @@ static void dot_ultralow_q8_k_batch_avx2(
 }
 
 __attribute__((target("avx2,fma,f16c")))
+static inline float e8m0_to_fp32_half_c(uint8_t x) {
+  uint32_t bits = (x < 2) ? (0x00200000u << x) : ((uint32_t)(x - 1u) << 23);
+  float f;
+  memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+
+__attribute__((target("avx2,fma,f16c")))
+static inline float ue4m3_to_fp32_half_c(uint8_t x) {
+  if (x == 0 || x == 0x7Fu) {
+    return 0.0f;
+  }
+  uint32_t exp = (uint32_t)((x >> 3) & 0x0Fu);
+  uint32_t man = (uint32_t)(x & 0x07u);
+  float raw;
+  if (exp == 0) {
+    raw = (float)man * (1.0f / 512.0f);
+  } else {
+    uint32_t bits = ((exp + 120u) << 23) | (man << 20);
+    memcpy(&raw, &bits, sizeof(raw));
+  }
+  return raw * 0.5f;
+}
+
+__attribute__((target("avx2,fma,f16c")))
+static void dot_fp4_q8_k_batch_avx2(
+    int format_id,
+    const uint8_t *w_row,
+    const amatsubame_q8_k_block *const *x_ptrs,
+    int nb,
+    int rows,
+    float *out
+) {
+  static const int8_t kvalues_fp4[16] = {
+      0, 1, 2, 3, 4, 6, 8, 12,
+      0, -1, -2, -3, -4, -6, -8, -12
+  };
+  const __m128i lut128 = _mm_loadu_si128((const __m128i *)kvalues_fp4);
+  const __m256i lut256 = _mm256_broadcastsi128_si256(lut128);
+  const __m128i mask_lo = _mm_set1_epi8(0x0F);
+  const __m256i ones16 = _mm256_set1_epi16(1);
+  memset(out, 0, (size_t)rows * sizeof(float));
+
+  if (format_id == 18) {
+    // MXFP4: 8 ブロック（各 32 要素 = 17 B）で 1 Q8_K スーパーブロック（256 要素）に対応。
+    __m256i w_signed[8];
+    __m256i w_abs[8];
+    float d_sub[8];
+    for (int b = 0; b < nb; ++b) {
+      for (int s = 0; s < 8; ++s) {
+        const uint8_t *blk = w_row + (b * 8 + s) * 17;
+        d_sub[s] = e8m0_to_fp32_half_c(blk[0]);
+        __m128i q16 = _mm_loadu_si128((const __m128i *)(blk + 1));
+        __m128i lo = _mm_and_si128(q16, mask_lo);
+        __m128i hi = _mm_and_si128(_mm_srli_epi16(q16, 4), mask_lo);
+        __m256i w32 = _mm256_shuffle_epi8(lut256, _mm256_set_m128i(hi, lo));
+        w_signed[s] = w32;
+        w_abs[s] = _mm256_sign_epi8(w32, w32);
+      }
+      for (int r = 0; r < rows; ++r) {
+        const amatsubame_q8_k_block *xr = x_ptrs[r] + b;
+        float b_acc = 0.0f;
+        for (int s = 0; s < 8; ++s) {
+          __m256i x32 = _mm256_loadu_si256((const __m256i *)(xr->qs + s * 32));
+          __m256i sq = _mm256_sign_epi8(x32, w_signed[s]);
+          __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(w_abs[s], sq), ones16);
+          b_acc += d_sub[s] * (float)hsum_i32_avx2(p32);
+        }
+        out[r] += xr->d * b_acc;
+      }
+    }
+  } else {
+    // NVFP4: 4 ブロック（各 64 要素 = 36 B = 4 x 16 要素サブブロック）で 1 Q8_K（256 要素）。
+    __m128i w_signed[16];
+    __m128i w_abs[16];
+    float d_sub[16];
+    const __m128i ones16_128 = _mm_set1_epi16(1);
+    for (int b = 0; b < nb; ++b) {
+      for (int nb64 = 0; nb64 < 4; ++nb64) {
+        const uint8_t *blk = w_row + (b * 4 + nb64) * 36;
+        for (int sb = 0; sb < 4; ++sb) {
+          int idx = nb64 * 4 + sb;
+          d_sub[idx] = ue4m3_to_fp32_half_c(blk[sb]);
+          uint64_t q8_u64;
+          memcpy(&q8_u64, blk + 4 + sb * 8, 8);
+          __m128i q8 = _mm_cvtsi64_si128((long long)q8_u64);
+          __m128i lo = _mm_and_si128(q8, mask_lo);
+          __m128i hi = _mm_and_si128(_mm_srli_epi16(q8, 4), mask_lo);
+          __m128i nibs16 = _mm_unpacklo_epi64(lo, hi);
+          __m128i w16 = _mm_shuffle_epi8(lut128, nibs16);
+          w_signed[idx] = w16;
+          w_abs[idx] = _mm_sign_epi8(w16, w16);
+        }
+      }
+      for (int r = 0; r < rows; ++r) {
+        const amatsubame_q8_k_block *xr = x_ptrs[r] + b;
+        float b_acc = 0.0f;
+        for (int s = 0; s < 16; ++s) {
+          __m128i x16 = _mm_loadu_si128((const __m128i *)(xr->qs + s * 16));
+          __m128i sq = _mm_sign_epi8(x16, w_signed[s]);
+          __m128i p32 = _mm_madd_epi16(_mm_maddubs_epi16(w_abs[s], sq), ones16_128);
+          __m128i s1 = _mm_add_epi32(p32, _mm_shuffle_epi32(p32, _MM_SHUFFLE(1, 0, 3, 2)));
+          s1 = _mm_add_epi32(s1, _mm_shuffle_epi32(s1, _MM_SHUFFLE(2, 3, 0, 1)));
+          b_acc += d_sub[s] * (float)_mm_cvtsi128_si32(s1);
+        }
+        out[r] += xr->d * b_acc;
+      }
+    }
+  }
+}
+
+__attribute__((target("avx2,fma,f16c")))
 static inline void dispatch_avx2_dot_batch(
     int format_id,
     const uint8_t *w_row,
@@ -1747,6 +1859,10 @@ static inline void dispatch_avx2_dot_batch(
     case 16:
     case 17:
       dot_ultralow_q8_k_batch_avx2(format_id, w_row, x_ptrs, n_blocks, rows, out_vals);
+      return;
+    case 18:
+    case 19:
+      dot_fp4_q8_k_batch_avx2(format_id, w_row, x_ptrs, n_blocks, rows, out_vals);
       return;
     default:
       memset(out_vals, 0, (size_t)rows * sizeof(float));
