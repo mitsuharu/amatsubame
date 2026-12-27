@@ -180,10 +180,12 @@ import AmatsubameCore
       for format: QuantFormat,
       inFeatures: Int,
       byteOffset: Int,
-      expertStride: Int
+      expertStride: Int,
+      inputByteOffset: Int = 0
     ) -> String? {
       guard device.cooperativeMatrixF16F32Tile16Enabled,
         device.supportsWave32,
+        inputByteOffset.isMultiple(of: 16),
         inFeatures >= 256, inFeatures.isMultiple(of: 256)
       else { return nil }
       switch format {
@@ -201,7 +203,7 @@ import AmatsubameCore
       case .ggmlQ6K:
         return "linear_q6_k_moe"
       case .ggmlIQ4XS:
-        guard byteOffset.isMultiple(of: 4), expertStride.isMultiple(of: 4) else { return nil }
+        guard byteOffset.isMultiple(of: 8), expertStride.isMultiple(of: 8) else { return nil }
         return "linear_iq4_xs_moe"
       case .ggmlIQ2XXS:
         return "linear_iq2_xxs_moe"
@@ -384,7 +386,8 @@ import AmatsubameCore
       if seqLen >= 16, matrix.count <= 256, totalSlots <= 8192,
         let coopBase = coopMatMoEKQuantBaseName(
           for: w.quantFormat, inFeatures: w.inFeatures,
-          byteOffset: w.byteOffset, expertStride: matrix.stride)
+          byteOffset: w.byteOffset, expertStride: matrix.stride,
+          inputByteOffset: input.byteOffset)
       {
         let useTile32 = seqLen >= 128 || totalSlots > 2048
         let (tilesBuf, maxTiles) =
@@ -575,10 +578,12 @@ import AmatsubameCore
         gw.quantFormat == uw.quantFormat,
         let coopBase = coopMatMoEKQuantBaseName(
           for: gw.quantFormat, inFeatures: gw.inFeatures,
-          byteOffset: gw.byteOffset, expertStride: gate.stride),
+          byteOffset: gw.byteOffset, expertStride: gate.stride,
+          inputByteOffset: input.byteOffset),
         coopMatMoEKQuantBaseName(
           for: uw.quantFormat, inFeatures: uw.inFeatures,
-          byteOffset: uw.byteOffset, expertStride: up.stride) != nil
+          byteOffset: uw.byteOffset, expertStride: up.stride,
+          inputByteOffset: input.byteOffset) != nil
       {
         let useTile32 = seqLen >= 128 || totalSlots > 2048
         let (tilesBuf, maxTiles) =
@@ -776,10 +781,12 @@ import AmatsubameCore
         gw.quantFormat == uw.quantFormat,
         let gateCoopBase = coopMatMoEKQuantBaseName(
           for: gw.quantFormat, inFeatures: gw.inFeatures,
-          byteOffset: gw.byteOffset, expertStride: gate.stride),
+          byteOffset: gw.byteOffset, expertStride: gate.stride,
+          inputByteOffset: input.byteOffset),
         coopMatMoEKQuantBaseName(
           for: uw.quantFormat, inFeatures: uw.inFeatures,
-          byteOffset: uw.byteOffset, expertStride: up.stride) != nil,
+          byteOffset: uw.byteOffset, expertStride: up.stride,
+          inputByteOffset: input.byteOffset) != nil,
         let downCoopBase = coopMatMoEKQuantBaseName(
           for: dw.quantFormat, inFeatures: dw.inFeatures,
           byteOffset: dw.byteOffset, expertStride: down.stride)
@@ -1039,10 +1046,12 @@ import AmatsubameCore
         gw.quantFormat == uw.quantFormat,
         let gateCoopBase = coopMatMoEKQuantBaseName(
           for: gw.quantFormat, inFeatures: gw.inFeatures,
-          byteOffset: gw.byteOffset, expertStride: gate.stride),
+          byteOffset: gw.byteOffset, expertStride: gate.stride,
+          inputByteOffset: input.byteOffset),
         coopMatMoEKQuantBaseName(
           for: uw.quantFormat, inFeatures: uw.inFeatures,
-          byteOffset: uw.byteOffset, expertStride: up.stride) != nil,
+          byteOffset: uw.byteOffset, expertStride: up.stride,
+          inputByteOffset: input.byteOffset) != nil,
         let downCoopBase = coopMatMoEKQuantBaseName(
           for: dw.quantFormat, inFeatures: dw.inFeatures,
           byteOffset: dw.byteOffset, expertStride: down.stride)
