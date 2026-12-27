@@ -1,4 +1,5 @@
 import AmatsubameCore
+
 import Foundation
 
 #if canImport(Darwin)
@@ -8,7 +9,6 @@ import Foundation
 #elseif canImport(ucrt)
   import ucrt
 #endif
-
 extension ComputeBackend {
   // MARK: - Qwen4 固有演算の既定参照実装（CPUBackend 等でそのまま利用可能）
 
@@ -851,6 +851,37 @@ extension ComputeBackend {
         }
         z -= config.frequencyPenalty * Float(cnt) + config.presencePenalty
         values[rowBase + tok] = z
+      }
+    }
+    try values.withUnsafeBytes { raw in
+      try upload(raw, to: logits.buffer, offset: logits.byteOffset)
+    }
+  }
+
+  public func applyLogitBitmask(
+    logits: TensorView,
+    allowedBitmask: [UInt32]
+  ) throws {
+    guard logits.shape.rank == 2 else {
+      throw BackendError.shapeMismatch(
+        operation: "applyLogitBitmask",
+        expected: "rank 2",
+        actual: "\(logits.shape)"
+      )
+    }
+    let rows = logits.shape.dimensions[0]
+    let vocabSize = logits.shape.dimensions[1]
+    if rows == 0 || vocabSize == 0 || allowedBitmask.isEmpty { return }
+    var values = try downloadFloat32(logits)
+    let wordCount = allowedBitmask.count
+    for row in 0..<rows {
+      let rowBase = row * vocabSize
+      for tok in 0..<vocabSize {
+        let wordIdx = tok >> 5
+        let allowed = wordIdx < wordCount && ((allowedBitmask[wordIdx] >> (tok & 31)) & 1) != 0
+        if !allowed {
+          values[rowBase + tok] = -1.0e30
+        }
       }
     }
     try values.withUnsafeBytes { raw in

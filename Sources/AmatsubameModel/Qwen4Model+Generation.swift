@@ -1,6 +1,8 @@
 import AmatsubameBackend
-import AmatsubameCore
+
 // Qwen4Model のトークン生成（Greedy / GPU Top-K サンプリング / MTP 投機的デコード）。
+import AmatsubameCore
+
 import Foundation
 
 extension Qwen4Model {
@@ -99,12 +101,13 @@ extension Qwen4Model {
     parameters: SamplingParameters,
     generator: inout SeededGenerator,
     penaltyTokenCounts: [Int: Int] = [:],
+    logitBitmask: [UInt32]? = nil,
     prefillChunkSize: Int? = nil
   ) throws -> Int {
     try parameters.validate()
     let isGreedy = parameters.temperature == 0 || parameters.topK == 1
     let penaltyCfg = parameters.logitPenaltyConfig
-    if isGreedy && (!penaltyCfg.isActive || penaltyTokenCounts.isEmpty) {
+    if isGreedy && (!penaltyCfg.isActive || penaltyTokenCounts.isEmpty) && logitBitmask == nil {
       return try forwardLastTokenGreedy(
         inputIds: inputIds, cache: &cache, prefillChunkSize: prefillChunkSize)
     }
@@ -125,6 +128,7 @@ extension Qwen4Model {
           topKRequest: (isLast && !isGreedy) ? parameters : nil,
           penaltyConfig: isLast ? penaltyCfg : nil,
           penaltyTokenCounts: isLast ? penaltyTokenCounts : [:],
+          logitBitmask: isLast ? logitBitmask : nil,
           skipOutputHead: !isLast,
           hasInFlightPreviousChunk: offset > 0
         )
@@ -152,7 +156,8 @@ extension Qwen4Model {
       greedyArgmaxOnly: isGreedy,
       topKRequest: isGreedy ? nil : parameters,
       penaltyConfig: penaltyCfg,
-      penaltyTokenCounts: penaltyTokenCounts
+      penaltyTokenCounts: penaltyTokenCounts,
+      logitBitmask: logitBitmask
     )
     if isGreedy, let tokenId = detailed.greedyTokenIds.first {
       return tokenId

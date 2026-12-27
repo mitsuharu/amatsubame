@@ -1,11 +1,20 @@
 import AmatsubameCore
-import Foundation
 
 // OpenAI Responses API（POST /v1/responses, GET/DELETE /v1/responses/{id}）の型定義・
 // Chat Completions 変換・SSE イベントスキーマ・有界インメモリストア。
 // OpenAI Codex CLI（wire_api = "responses"）および公式 OpenAI SDK の Responses API 仕様に準拠する。
 
 // MARK: - Request Types
+
+import Foundation
+
+// MARK: - Response Output Types
+
+// MARK: - Streaming SSE Payloads
+
+// MARK: - Request -> ChatCompletionRequest 変換
+
+// MARK: - 有界インメモリ Responses ストア（previous_response_id 連鎖・GET/DELETE 対応）
 
 public struct ResponsesReasoningConfig: Sendable, Codable, Equatable {
   public let effort: String?
@@ -16,7 +25,13 @@ public struct ResponsesReasoningConfig: Sendable, Codable, Equatable {
     self.summary = summary
   }
 }
+public struct ResponsesTextConfig: Sendable, Codable, Equatable {
+  public let format: OpenAIResponseFormat?
 
+  public init(format: OpenAIResponseFormat? = nil) {
+    self.format = format
+  }
+}
 public struct ResponsesTool: Sendable, Codable, Equatable {
   public let type: String
   public let name: String?
@@ -59,7 +74,6 @@ public struct ResponsesTool: Sendable, Codable, Equatable {
     )
   }
 }
-
 public struct ResponsesInputContentPart: Sendable, Codable, Equatable {
   public let type: String?
   public let text: String?
@@ -90,7 +104,6 @@ public struct ResponsesInputContentPart: Sendable, Codable, Equatable {
     }
   }
 }
-
 public struct ResponsesInputItem: Sendable, Codable, Equatable {
   public let type: String?
   public let role: String?
@@ -183,7 +196,6 @@ public struct ResponsesInputItem: Sendable, Codable, Equatable {
     }
   }
 }
-
 public enum ResponsesInput: Sendable, Codable, Equatable {
   case text(String)
   case items([ResponsesInputItem])
@@ -212,7 +224,6 @@ public enum ResponsesInput: Sendable, Codable, Equatable {
     }
   }
 }
-
 public struct ResponsesRequest: Sendable, Codable, Equatable {
   public let model: String?
   public let input: ResponsesInput?
@@ -222,6 +233,7 @@ public struct ResponsesRequest: Sendable, Codable, Equatable {
   public let toolChoice: JSONValue?
   public let parallelToolCalls: Bool?
   public let reasoning: ResponsesReasoningConfig?
+  public let text: ResponsesTextConfig?
   public let maxOutputTokens: Int?
   public let temperature: Float?
   public let topP: Float?
@@ -243,6 +255,7 @@ public struct ResponsesRequest: Sendable, Codable, Equatable {
     case toolChoice = "tool_choice"
     case parallelToolCalls = "parallel_tool_calls"
     case reasoning
+    case text
     case maxOutputTokens = "max_output_tokens"
     case temperature
     case topP = "top_p"
@@ -265,6 +278,7 @@ public struct ResponsesRequest: Sendable, Codable, Equatable {
     toolChoice: JSONValue? = nil,
     parallelToolCalls: Bool? = nil,
     reasoning: ResponsesReasoningConfig? = nil,
+    text: ResponsesTextConfig? = nil,
     maxOutputTokens: Int? = nil,
     temperature: Float? = nil,
     topP: Float? = nil,
@@ -285,6 +299,7 @@ public struct ResponsesRequest: Sendable, Codable, Equatable {
     self.toolChoice = toolChoice
     self.parallelToolCalls = parallelToolCalls
     self.reasoning = reasoning
+    self.text = text
     self.maxOutputTokens = maxOutputTokens
     self.temperature = temperature
     self.topP = topP
@@ -298,9 +313,6 @@ public struct ResponsesRequest: Sendable, Codable, Equatable {
     self.metadata = metadata
   }
 }
-
-// MARK: - Response Output Types
-
 public struct ResponsesTextPart: Sendable, Codable, Equatable {
   public let type: String
   public let text: String
@@ -324,7 +336,6 @@ public struct ResponsesTextPart: Sendable, Codable, Equatable {
     ResponsesTextPart(type: "reasoning_text", text: text, annotations: nil)
   }
 }
-
 public struct ResponsesOutputItem: Sendable, Codable, Equatable {
   public let id: String
   public let type: String
@@ -409,7 +420,6 @@ public struct ResponsesOutputItem: Sendable, Codable, Equatable {
     )
   }
 }
-
 public struct ResponsesInputTokensDetails: Sendable, Codable, Equatable {
   public let cachedTokens: Int
 
@@ -421,7 +431,6 @@ public struct ResponsesInputTokensDetails: Sendable, Codable, Equatable {
     self.cachedTokens = cachedTokens
   }
 }
-
 public struct ResponsesOutputTokensDetails: Sendable, Codable, Equatable {
   public let reasoningTokens: Int
 
@@ -433,7 +442,6 @@ public struct ResponsesOutputTokensDetails: Sendable, Codable, Equatable {
     self.reasoningTokens = reasoningTokens
   }
 }
-
 public struct ResponsesUsage: Sendable, Codable, Equatable {
   public let inputTokens: Int
   public let inputTokensDetails: ResponsesInputTokensDetails
@@ -462,7 +470,6 @@ public struct ResponsesUsage: Sendable, Codable, Equatable {
     self.totalTokens = inputTokens + outputTokens
   }
 }
-
 public struct ResponsesObject: Sendable, Codable, Equatable {
   public let id: String
   public let object: String
@@ -540,7 +547,6 @@ public struct ResponsesObject: Sendable, Codable, Equatable {
     self.usage = usage
   }
 }
-
 public struct DeleteResponseObject: Sendable, Codable, Equatable {
   public let id: String
   public let object: String
@@ -552,9 +558,6 @@ public struct DeleteResponseObject: Sendable, Codable, Equatable {
     self.deleted = deleted
   }
 }
-
-// MARK: - Streaming SSE Payloads
-
 public struct ResponsesLifecycleEvent: Sendable, Codable, Equatable {
   public let type: String
   public let sequenceNumber: Int
@@ -566,7 +569,6 @@ public struct ResponsesLifecycleEvent: Sendable, Codable, Equatable {
     case response
   }
 }
-
 public struct ResponsesOutputItemEvent: Sendable, Codable, Equatable {
   public let type: String
   public let sequenceNumber: Int
@@ -580,7 +582,6 @@ public struct ResponsesOutputItemEvent: Sendable, Codable, Equatable {
     case item
   }
 }
-
 public struct ResponsesContentPartEvent: Sendable, Codable, Equatable {
   public let type: String
   public let sequenceNumber: Int
@@ -598,7 +599,6 @@ public struct ResponsesContentPartEvent: Sendable, Codable, Equatable {
     case part
   }
 }
-
 public struct ResponsesTextDeltaEvent: Sendable, Codable, Equatable {
   public let type: String
   public let sequenceNumber: Int
@@ -618,7 +618,6 @@ public struct ResponsesTextDeltaEvent: Sendable, Codable, Equatable {
     case logprobs
   }
 }
-
 public struct ResponsesTextDoneEvent: Sendable, Codable, Equatable {
   public let type: String
   public let sequenceNumber: Int
@@ -636,7 +635,6 @@ public struct ResponsesTextDoneEvent: Sendable, Codable, Equatable {
     case text
   }
 }
-
 public struct ResponsesSummaryDeltaEvent: Sendable, Codable, Equatable {
   public let type: String
   public let sequenceNumber: Int
@@ -654,7 +652,6 @@ public struct ResponsesSummaryDeltaEvent: Sendable, Codable, Equatable {
     case delta
   }
 }
-
 public struct ResponsesSummaryDoneEvent: Sendable, Codable, Equatable {
   public let type: String
   public let sequenceNumber: Int
@@ -672,7 +669,6 @@ public struct ResponsesSummaryDoneEvent: Sendable, Codable, Equatable {
     case text
   }
 }
-
 public struct ResponsesFunctionCallArgumentsDeltaEvent: Sendable, Codable, Equatable {
   public let type: String
   public let sequenceNumber: Int
@@ -688,7 +684,6 @@ public struct ResponsesFunctionCallArgumentsDeltaEvent: Sendable, Codable, Equat
     case delta
   }
 }
-
 public struct ResponsesFunctionCallArgumentsDoneEvent: Sendable, Codable, Equatable {
   public let type: String
   public let sequenceNumber: Int
@@ -706,9 +701,6 @@ public struct ResponsesFunctionCallArgumentsDoneEvent: Sendable, Codable, Equata
     case arguments
   }
 }
-
-// MARK: - Request -> ChatCompletionRequest 変換
-
 public enum ResponsesRequestConverter {
   public static func convert(
     request: ResponsesRequest,
@@ -850,7 +842,8 @@ public enum ResponsesRequestConverter {
       reasoningEffort: resolvedEffort,
       enableThinking: enableThinking,
       tools: convertedTools,
-      toolChoice: normalizedToolChoice
+      toolChoice: normalizedToolChoice,
+      responseFormat: request.text?.format
     )
   }
 
@@ -882,14 +875,10 @@ public enum ResponsesRequestConverter {
     return items
   }
 }
-
-// MARK: - 有界インメモリ Responses ストア（previous_response_id 連鎖・GET/DELETE 対応）
-
 public struct StoredResponseEntry: Sendable {
   public let response: ResponsesObject
   public let conversationMessages: [OpenAIChatMessage]
 }
-
 public final class ResponsesStore: Sendable {
   private struct State: Sendable {
     var order: [String] = []

@@ -1,6 +1,8 @@
 import AmatsubameBackend
-import AmatsubameCore
+
 // Qwen4Model の順伝播（Prefill・Decode・マルチ GPU パイプライン・Suffix Prefill）。
+import AmatsubameCore
+
 import Foundation
 
 extension Qwen4Model {
@@ -92,6 +94,7 @@ extension Qwen4Model {
     penaltyConfig: LogitPenaltyConfig? = nil,
     penaltyTokenCounts: [Int: Int] = [:],
     penaltyRowAddedTokens: [Int] = [],
+    logitBitmask: [UInt32]? = nil,
     skipOutputHead: Bool = false,
     hasInFlightPreviousChunk: Bool = false,
     embeddingInjections: [VisionEmbeddingInjection] = []
@@ -551,6 +554,10 @@ extension Qwen4Model {
       }
     }
 
+    if let mask = logitBitmask {
+      try backend.applyLogitBitmask(logits: logitsView, allowedBitmask: mask)
+    }
+
     let logits: [Float]
     let greedyTokenIds: [Int]
     let topKResults: [TopKRowResult]
@@ -670,6 +677,7 @@ extension Qwen4Model {
     deferCheckpointMaterialization: Bool = false,
     greedyArgmaxOnly: Bool = false,
     samplingParameters: SamplingParameters? = nil,
+    logitBitmask: [UInt32]? = nil,
     prefillChunkSize: Int? = nil,
     embeddingInjections: [VisionEmbeddingInjection] = []
   ) throws -> PrefillSuffixOutput {
@@ -729,6 +737,7 @@ extension Qwen4Model {
         lastTokenOnly: true,
         greedyArgmaxOnly: isLast && greedyArgmaxOnly,
         topKRequest: isLast ? samplingParameters : nil,
+        logitBitmask: isLast ? logitBitmask : nil,
         skipOutputHead: !isLast,
         hasInFlightPreviousChunk: offset > 0,
         embeddingInjections: chunkInjections

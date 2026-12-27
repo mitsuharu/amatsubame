@@ -1,0 +1,35 @@
+#version 450
+
+// 構造化出力（response_format: json_object / json_schema）向け許可トークンビットマスク適用カーネル。
+// 語彙全体 V（例: 248,320）を 1 bit/token（31 KiB）の uint32 ビットマスクで受け取り、
+// 不許可トークンのロジットを -1.0e30（有限最小値: argmax / topk Safe-Softmax 双方で NaN を起こさず確率 0）へ
+// GPU インプレース上書きすることで、993 KB 全語彙ロジットの CPU 転送を完全に回避する。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer AllowedBitmaskBuf {
+  uint allowedMask[];
+};
+layout(set = 0, binding = 1) buffer LogitsBuf {
+  float logits[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint numRows;
+  uint vocabSize;
+  uint logitsOffset;
+  uint maskWordCount;
+} pc;
+
+void main() {
+  uint tok = gl_GlobalInvocationID.x;
+  uint row = gl_WorkGroupID.y;
+  if (tok >= pc.vocabSize || row >= pc.numRows) {
+    return;
+  }
+  uint wordIdx = tok >> 5u;
+  bool allowed = (wordIdx < pc.maskWordCount)
+    && (((allowedMask[wordIdx] >> (tok & 31u)) & 1u) != 0u);
+  if (!allowed) {
+    logits[pc.logitsOffset + row * pc.vocabSize + tok] = -1.0e30;
+  }
+}
