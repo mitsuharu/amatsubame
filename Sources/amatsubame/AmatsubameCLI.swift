@@ -15,7 +15,6 @@ import Foundation
 #elseif canImport(ucrt)
   import ucrt
 #endif
-
 @main
 struct AmatsubameCLI {
   static func main() {
@@ -102,7 +101,7 @@ struct AmatsubameCLI {
         amatsubame app [model-dir-or-gguf] [--mmproj <mmproj.gguf>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--window|--browser|--no-open] [--window-width W] [--window-height H] [--keep-alive] [--gpus all|<uuid1,uuid2>]
         amatsubame dsh-config [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
         amatsubame harness-config [dsh|codex|opencode|continue|aider|cline] [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
-        amatsubame update [--channel stable|nightly] [--ref <vX.Y.Z>] [--repo <source-repo-dir>]
+        amatsubame update [--channel stable|nightly] [--ref <vX.Y.Z>] [--prebuilt|--source] [--repo <source-repo-dir>]
         amatsubame uninstall [--repo <source-repo-dir>] [--yes]
         amatsubame --version
         amatsubame --help
@@ -1114,9 +1113,15 @@ struct AmatsubameCLI {
     var repoOverride: String?
     var channelOverride: UpdateChannel?
     var targetRef: String?
+    var forcePrebuilt = false
+    var forceSource = false
     var idx = 0
     while idx < arguments.count {
       switch arguments[idx] {
+      case "--prebuilt":
+        forcePrebuilt = true
+      case "--source":
+        forceSource = true
       case "--repo":
         if idx + 1 < arguments.count {
           idx += 1
@@ -1149,6 +1154,34 @@ struct AmatsubameCLI {
     }
 
     let resolvedChannel = channelOverride ?? AppSettingsStore().current().updateChannel
+    let shouldTryPrebuilt =
+      resolvedChannel == .stable
+      && !forceSource
+      && repoOverride == nil
+      && PrebuiltReleasePlatform.current.supportsPrebuiltAsset
+
+    if shouldTryPrebuilt || forcePrebuilt {
+      let installDir =
+        Bundle.main.executableURL?.deletingLastPathComponent()
+        ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+      print("Updating amatsubame via GitHub Releases prebuilt archive (channel: stable)...")
+      do {
+        let res = try PrebuiltReleaseUpdater.performUpdate(
+          tag: targetRef,
+          installDirectory: installDir
+        )
+        print("Updated to \(res.tag) (\(res.assetName))")
+        print("Verified SHA-256: \(res.verifiedSHA256)")
+        print("Install directory: \(res.installDirectory)")
+        return
+      } catch {
+        if forcePrebuilt {
+          throw error
+        }
+        print("Prebuilt direct update unavailable (\(error)); falling back to source update...")
+      }
+    }
+
     let repoRoot = try resolveInstalledRepoRoot(repoOverride: repoOverride)
 
     print("Updating amatsubame (channel: \(resolvedChannel.rawValue))...")

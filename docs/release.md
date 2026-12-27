@@ -73,3 +73,20 @@
 
 - `.github/workflows/release.yml` の Linux / Windows 両スモークテストでは、実際にパッケージングしたスタンドアロンバイナリを実行し、`amatsubame --version` の出力が `amatsubame X.Y.Z`（タグ `vX.Y.Z` から先頭 `v` を除いた値）と完全一致するかを検証します。
 - `AmatsubameCore.swift` の更新を忘れたままタグを打った場合、`publish` ジョブへ進む前にビルドジョブが失敗するため、バージョン不一致バイナリの公開を防げます。
+
+---
+
+## 4. プリビルド直接自己更新と `v1.0.0` パッケージマネージャ配布準備
+
+### 4.1 プリビルド直接置換（`amatsubame update --channel stable`）
+
+- `amatsubame update --channel stable`（または `--prebuilt`）は、GitHub Releases の `SHA256SUMS.txt` と OS 向けアーカイブ（`amatsubame-vX.Y.Z-{linux-x86_64.tar.gz,windows-x86_64.zip}`）を取得し、純 Swift SHA-256 検証後にバイナリとリソースを直接置換します（ソースリポジトリ未導入環境でも動作）。
+- ソースビルド更新を明示したい場合は `--source` または `--repo <dir>`、`--channel nightly` を指定します。
+
+### 4.2 `v1.0.0` 時のパッケージマネージャ配布手順（準備済み・`v1.0.0` で実施）
+
+テンプレートと生成スクリプトは [Packaging/README.md](../Packaging/README.md) に整備済みです。`v1.0.0` リリースで `SHA256SUMS.txt` とアーカイブが公開された後、以下を実行して各チャネルへ配布します。
+
+1. **Ubuntu `.deb`**: `bash Scripts/build-deb.sh --tag v1.0.0 --archive dist/amatsubame-v1.0.0-linux-x86_64.tar.gz --out-dir dist/deb` で `.deb` を生成し、`dpkg -i` で動作確認のうえ GitHub Release / APT リポジトリへ公開。
+2. **Windows `winget`**: `.\Scripts\generate-winget-manifest.ps1 -Version 1.0.0 -Sha256File dist\SHA256SUMS.txt -OutDir dist\winget` で 4 ファイルを生成し、`winget validate` 通過後に `microsoft/winget-pkgs` へ PR 提出。
+3. **Homebrew Tap**: `bash Scripts/generate-homebrew-formula.sh --version 1.0.0 --sha256-file dist/SHA256SUMS.txt --out-file Formula/amatsubame.rb` で Formula を生成し、`mitsuharu/homebrew-tap` へ公開。

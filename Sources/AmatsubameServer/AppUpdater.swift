@@ -1,11 +1,17 @@
 import AmatsubameCore
 import Foundation
 
+// MARK: - アプリ情報 & アップデート API DTO
+
 #if canImport(FoundationNetworking)
   import FoundationNetworking
 #endif
 
-// MARK: - アプリ情報 & アップデート API DTO
+// テスト時に外部通信やプロセス実行を差し替えられるアップデートトランスポートプロトコル。
+
+// MARK: - 本番実装（GitHub Releases API + ローカル Git リポジトリ / Scripts/install.sh --update）
+
+// MARK: - スレッドセーフなアップデート状態マネージャ
 
 public struct AppAboutInfo: Sendable, Codable, Equatable {
   public let name: String
@@ -68,7 +74,6 @@ public struct AppAboutInfo: Sendable, Codable, Equatable {
     self.updateChannel = updateChannel
   }
 }
-
 public struct UpdateCheckResult: Sendable, Codable, Equatable {
   public let channel: UpdateChannel
   public let currentVersion: String
@@ -114,7 +119,6 @@ public struct UpdateCheckResult: Sendable, Codable, Equatable {
     self.releaseURL = releaseURL
   }
 }
-
 public struct UpdateJobState: Sendable, Codable, Equatable {
   public let status: String
   public let startedAtEpochSec: Int?
@@ -148,8 +152,6 @@ public struct UpdateJobState: Sendable, Codable, Equatable {
     self.log = log
   }
 }
-
-// テスト時に外部通信やプロセス実行を差し替えられるアップデートトランスポートプロトコル。
 public protocol AppUpdateTransport: Sendable {
   func resolveInstallRepoRoot() -> String?
   func readCurrentCommit(repoRoot: String) -> String?
@@ -158,9 +160,6 @@ public protocol AppUpdateTransport: Sendable {
     exitCode: Int32, log: String
   )
 }
-
-// MARK: - 本番実装（GitHub Releases API + ローカル Git リポジトリ / Scripts/install.sh --update）
-
 public final class DefaultAppUpdateTransport: AppUpdateTransport, @unchecked Sendable {
   private let installedCommit: String?
 
@@ -352,6 +351,28 @@ public final class DefaultAppUpdateTransport: AppUpdateTransport, @unchecked Sen
     targetRef: String? = nil
   ) -> (exitCode: Int32, log: String) {
     let safeRef = targetRef.flatMap { Self.isValidReleaseTag($0) ? $0 : nil }
+    // ソースリポジトリ未導入（スタンドアロンプリビルド導入）かつ stable チャネル時は
+    // GitHub Releases のプリビルドアーカイブ＋SHA-256 検証で直接置換する。
+    if channel == .stable && repoRoot.isEmpty
+      && PrebuiltReleasePlatform.current.supportsPrebuiltAsset
+    {
+      let installDir =
+        Bundle.main.executableURL?.deletingLastPathComponent()
+        ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+      do {
+        let res = try PrebuiltReleaseUpdater.performUpdate(
+          tag: safeRef,
+          installDirectory: installDir
+        )
+        let log =
+          "Updated \(res.assetName) (\(res.tag)) -> \(res.installDirectory)\n"
+          + "Verified SHA-256: \(res.verifiedSHA256)\n"
+          + "Updated items: \(res.updatedItems.joined(separator: ", "))\n"
+        return (0, log)
+      } catch {
+        return (1, "Prebuilt update failed: \(error)\n")
+      }
+    }
     #if os(Windows)
       let script = URL(fileURLWithPath: repoRoot)
         .appendingPathComponent("Scripts")
@@ -499,9 +520,6 @@ public final class DefaultAppUpdateTransport: AppUpdateTransport, @unchecked Sen
     }
   }
 }
-
-// MARK: - スレッドセーフなアップデート状態マネージャ
-
 public final class AppUpdateManager: @unchecked Sendable {
   public static let shared = AppUpdateManager()
 
@@ -519,11 +537,13 @@ public final class AppUpdateManager: @unchecked Sendable {
   ) -> AppAboutInfo {
     let repoRoot = transport.resolveInstallRepoRoot()
     let commit = repoRoot.flatMap { transport.readCurrentCommit(repoRoot: $0) }
+    let supportsPrebuiltStable =
+      updateChannel == .stable && PrebuiltReleasePlatform.current.supportsPrebuiltAsset
     return AppAboutInfo(
       configPath: configPath,
       installRepoRoot: repoRoot,
       currentCommit: commit,
-      canSelfUpdate: repoRoot != nil,
+      canSelfUpdate: repoRoot != nil || supportsPrebuiltStable,
       updateChannel: updateChannel
     )
   }
@@ -550,11 +570,15 @@ public final class AppUpdateManager: @unchecked Sendable {
     targetRef: String? = nil,
     asyncExecution: Bool = true
   ) -> StartUpdateOutcome {
-    guard let repoRoot = transport.resolveInstallRepoRoot() else {
+    let resolvedRepoRoot = transport.resolveInstallRepoRoot()
+    let canUsePrebuilt =
+      channel == .stable && PrebuiltReleasePlatform.current.supportsPrebuiltAsset
+    if resolvedRepoRoot == nil && !canUsePrebuilt {
       return .unavailable(
         "インストール元リポジトリ情報（~/.amatsubame/install.json）が見つかりません。先に ./Scripts/install.sh を実行してください。"
       )
     }
+    let repoRoot = resolvedRepoRoot ?? ""
 
     lock.lock()
     if jobState.status == "running" {

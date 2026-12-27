@@ -324,7 +324,7 @@ Phase 15 完了後のライブ Studio 動作計測および `AMATSUBAME_GPU_TIMI
 
 ---
 
-## Phase 17: 低量子化（Q2〜Q3 / IQ2〜IQ3 系）対応・実用 API 強化・パッケージ配布基盤（進行中）
+## Phase 17: 低量子化（Q2〜Q3 / IQ2〜IQ3 系）対応・実用 API 強化・パッケージ配布基盤（完了）
 
 省メモリ環境（16〜32 GB RAM・8〜12 GB VRAM）でも `Qwen4-35B-A3B` クラスのモデルを実用稼働させるための **低量子化 GGUF カーネル群（CPU / AVX2 / Vulkan）** を主軸に、エージェント向け構造化出力・サーバー応答性改善・パッケージマネージャ配布基盤（`v1.0.0` 本配布に向けた準備）を段階的に整備するフェーズです。
 
@@ -334,7 +334,13 @@ Phase 15 完了後のライブ Studio 動作計測および `AMATSUBAME_GPU_TIMI
 | **17-2** | 完了 | **低量子化 GGUF 第 2 弾：`IQ2_*` / `IQ3_*`（`IQ2_XXS` / `IQ2_XS` / `IQ2_S` / `IQ3_XXS` / `IQ3_S`）& 実モデル検証** | 公式 `ggml-common.h` 準拠の単一情報源 `amatsubame_iq_grids.c` ＋ 17 KiB GPU 共通 LUT バッファ（`VulkanDevice.iqGridVkBuffer`）・キャリーなし `iqApplySign4x8` により、全 5 形式を CPU / Swift SIMD8 / C AVX2 `Q8_K` / Vulkan 全経路（Baseline / `dp4a` / Indirect MoE Decode 直接 `Q8_1` / Prefill CoopMat16・32）へ一気通貫実装。実モデル `Qwen4-35B-A3B-UD-IQ2_M` が **1× RTX 5060 Ti 16 GB 単機にオフロード 0 で全層常駐**し、**`tg64` `78.96 tok/s`・`d=2048` `70.34 tok/s`・`MTP draft=3` `100.83 tok/s`（64/64 完全一致）・`pp2048` `623.0 tok/s`（`load 4.5 s`）** を達成 | `84-importance-quants-iq2-iq3.md` | **Neon** |
 | **17-3** | 完了 | **構造化出力（`response_format`: `json_object` / `json_schema` 制約付きデコード）** | バイトレベル JSON / JSON Schema PDA（`$defs`/`$ref`・`const`・`enum`・`anyOf`/`oneOf`・厳密 `object`/`required`/`additionalProperties: false`・`array` `minItems`/`maxItems`）・先頭バイト 256 バケット＋`plainStringMask` 高速索引・`<think>...</think>` 透過・GPU インプレース `apply_logit_bitmask.comp`（31 KiB 転送・`-1e30` NaN 防止番兵・全語彙ダウンロードゼロ）を実装し、OpenAI `/v1/chat/completions` (`response_format`) および `/v1/responses` (`text.format`) と事前 HTTP 400 検証を統合 | `85-structured-outputs-and-constrained-decoding.md` | **Neon** |
 | **17-4** | 完了 | **Prefill / Vision 即時キャンセル応答・HTTP/1.1 Keep-Alive・BPE トークナイザ $O(N \log N)$ 高速化** | `InferenceCancellationToken`＋`ModelError.cancelled` を Prefill チャンク／デコーダ層／ViT ブロック境界へ伝播し、`poll`/`WSAPoll`＋`MSG_PEEK` 切断検知で GPU バッファ即解放＆未完キャッシュ非 commit を実現。`HTTPProtocol`/`HTTPServer` を HTTP/1.1 Keep-Alive（`TCP_NODELAY`・アイドル 15 秒・最大 100 要求・SSE は `close` 維持）へ対応し、`ByteLevelBPE.encodeChunkBytes` をゼロアロケーション FNV-1a ハッシュ表＋双方向連結リスト＋最小ヒープによる $O(N \log N)$ 実装へ高速化 | — | 標準/軽量 |
-| **17-5** | 未着手 | **バイナリ配布拡充の準備（プリビルド自己更新 ＋ `winget` / `Homebrew` / Ubuntu `.deb` パッケージ生成・検証基盤）** | `amatsubame update --channel stable` の GitHub Releases プリビルド直接置換（SHA-256 検証付き）に加え、Ubuntu `.deb`・Windows `winget` マニフェスト・`Homebrew` Formula のテンプレート／生成スクリプト／CI 検証を**準備まで**整備する（※ 実際の `winget-pkgs` 登録・Homebrew Tap 公開・APT 配布は **`v1.0.0` リリース時**に実施） | — | 標準/軽量 |
+| **17-5** | 完了 | **バイナリ配布拡充の準備（プリビルド自己更新 ＋ `winget` / `Homebrew` / Ubuntu `.deb` パッケージ生成・検証基盤）** | 純 Swift RFC 6234 SHA-256 検証＋原子的置換（Windows `.old` スワップ・失敗時ロールバック対応）の `PrebuiltReleaseUpdater` を `amatsubame update --channel stable`（`--prebuilt`/`--source`）および `AppUpdateManager` へ統合。加えて Ubuntu `.deb`（`Packaging/deb/`＋`Scripts/build-deb.sh`）・Windows `winget`（`Scripts/generate-winget-manifest.ps1`）・`Homebrew` Formula（`Packaging/homebrew/`＋`Scripts/generate-homebrew-formula.sh`）の生成・検証基盤を**準備まで**整備し、[docs/release.md](release.md) へ手順を記載（※ 実際の `winget-pkgs` 登録・Homebrew Tap 公開・APT 配布は **`v1.0.0` リリース時**に実施） | — | 標準/軽量 |
+
+> **マイルストーン 12 達成（Phase 17 全 5 項目完了 — 低量子化 7 形式・Structured Outputs・Keep-Alive/キャンセル/高速 BPE・配布基盤準備）**:
+> - **低量子化 GGUF 全 7 形式（`Q2_K`/`Q3_K`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`IQ3_XXS`/`IQ3_S`）一気通貫対応**: 実モデル `Qwen4-35B-A3B-UD-IQ2_M` が **1× RTX 5060 Ti 16 GB 単機にオフロード 0 で全層常駐**し、**`tg64` `78.96 tok/s`・`d=2048` `70.34 tok/s`・`MTP draft=3` `100.83 tok/s`（64/64 完全一致）・`pp2048` `623.0 tok/s`** を達成。
+> - **Structured Outputs（`response_format` / `text.format`）**: バイトレベル JSON Schema PDA ＋ GPU インプレースビットマスク（`apply_logit_bitmask.comp`・`-1e30` NaN 防止番兵・全語彙ダウンロードゼロ）＋`<think>` 透過を実装。
+> - **サーバー応答性・トークナイザ基盤**: Prefill/Vision 即時キャンセル（ソケット切断検知＋GPU バッファ即解放）、HTTP/1.1 Keep-Alive、$O(N \log N)$ ゼロアロケーション BPE（64 KiB 単一チャンク 71 ms）を実装。
+> - **配布基盤の準備完了**: `amatsubame update --channel stable` の SHA-256 検証付きプリビルド直接置換と、`v1.0.0` 本配布向けの `.deb` / `winget` / `Homebrew` 生成・テスト基盤を整備完了（外部公開は `v1.0.0` で実施）。
 
 ---
 

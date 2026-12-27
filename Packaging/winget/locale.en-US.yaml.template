@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: mitsuharu.amatsubame
+PackageVersion: {{VERSION}}
+PackageLocale: en-US
+Publisher: mitsuharu
+PublisherUrl: https://github.com/{{REPOSITORY}}
+PublisherSupportUrl: https://github.com/{{REPOSITORY}}/issues
+PackageName: amatsubame
+PackageUrl: https://github.com/{{REPOSITORY}}
+License: MIT
+LicenseUrl: https://github.com/{{REPOSITORY}}/blob/main/LICENSE
+ShortDescription: Local LLM inference engine written from scratch in Swift 6 (Vulkan / CPU)
+Description: amatsubame is a local LLM inference engine built from scratch in Swift 6 with Vulkan Compute, AVX2 hybrid CPU offloading, OpenAI-compatible APIs, and Studio WebUI.
+ReleaseNotesUrl: https://github.com/{{REPOSITORY}}/releases/tag/v{{VERSION}}
+Tags:
+  - llm
+  - ai
+  - vulkan
+  - swift
+  - openai
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

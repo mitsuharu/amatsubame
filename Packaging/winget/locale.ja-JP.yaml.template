@@ -1,0 +1,15 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.6.0.schema.json
+PackageIdentifier: mitsuharu.amatsubame
+PackageVersion: {{VERSION}}
+PackageLocale: ja-JP
+Publisher: mitsuharu
+PublisherUrl: https://github.com/{{REPOSITORY}}
+PublisherSupportUrl: https://github.com/{{REPOSITORY}}/issues
+PackageName: amatsubame
+PackageUrl: https://github.com/{{REPOSITORY}}
+License: MIT
+ShortDescription: Swift 6 製ローカル LLM 推論エンジン（Vulkan / CPU・Studio WebUI 同梱）
+Description: amatsubame は Swift 6 で一から実装したローカル LLM 推論エンジンです。Vulkan Compute 高速推論・OpenAI 互換 API・Studio WebUI を備えます。
+ReleaseNotesUrl: https://github.com/{{REPOSITORY}}/releases/tag/v{{VERSION}}
+ManifestType: locale
+ManifestVersion: 1.6.0
