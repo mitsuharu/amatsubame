@@ -423,12 +423,19 @@ import Foundation
         format: weight.quantFormat,
         byteOffset: weight.byteOffset
       )
-      if (selectedKernel == .cooperativeMatrixQ80
-        || selectedKernel == .cooperativeMatrixQ80Tile64x32
-        || selectedKernel == .cooperativeMatrixQ80Tile32)
-        && !input.byteOffset.isMultiple(of: 16)
-      {
-        selectedKernel = .baselineQ80
+      if !input.byteOffset.isMultiple(of: 16) {
+        switch selectedKernel {
+        case .cooperativeMatrixQ80, .cooperativeMatrixQ80Tile64x32, .cooperativeMatrixQ80Tile32:
+          selectedKernel = .baselineQ80
+        case .cooperativeMatrixQ4K, .cooperativeMatrixQ4KTile64x32:
+          selectedKernel = .baselineQ4K
+        case .cooperativeMatrixQ5K, .cooperativeMatrixQ5KTile64x32:
+          selectedKernel = .baselineQ5K
+        case .cooperativeMatrixQ6K, .cooperativeMatrixQ6KTile64x32:
+          selectedKernel = .baselineQ6K
+        default:
+          break
+        }
       }
 
       // 巨大語彙（lm_head 248,320 等）でも maxComputeWorkGroupCount.x (65535 下限) を超えない 2D 展開。
@@ -608,6 +615,9 @@ import Foundation
         }
 
       case .cooperativeMatrixQ80, .cooperativeMatrixQ80Tile64x32, .cooperativeMatrixQ80Tile32,
+        .cooperativeMatrixQ4K, .cooperativeMatrixQ4KTile64x32,
+        .cooperativeMatrixQ5K, .cooperativeMatrixQ5KTile64x32,
+        .cooperativeMatrixQ6K, .cooperativeMatrixQ6KTile64x32,
         .cooperativeMatrixBF16:
         struct CoopMatBytePC {
           let rows: UInt32
@@ -630,9 +640,15 @@ import Foundation
           wByteOffset: UInt32(weight.byteOffset),
           yOffset: UInt32(output.byteOffset / 4)
         )
-        let tileColDim =
-          (selectedKernel == .cooperativeMatrixQ80Tile32
-            || selectedKernel == .cooperativeMatrixQ80Tile64x32) ? 32 : 64
+        let tileColDim: Int
+        switch selectedKernel {
+        case .cooperativeMatrixQ80Tile32, .cooperativeMatrixQ80Tile64x32,
+          .cooperativeMatrixQ4KTile64x32, .cooperativeMatrixQ5KTile64x32,
+          .cooperativeMatrixQ6KTile64x32:
+          tileColDim = 32
+        default:
+          tileColDim = 64
+        }
         let tileRowDim = (selectedKernel == .cooperativeMatrixQ80Tile32) ? 32 : 64
         try pipe.dispatch3(
           xBuf,

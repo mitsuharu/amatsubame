@@ -362,16 +362,29 @@ AMD Radeon AI PRO R9700 32 GB × 2 実機計測（PR #150・[docs/performance.md
 
 ---
 
+## Phase 19: 次世代量子化（Dense K-Quant CoopMat・1-bit / `Q8_K`・Blackwell FP4）・ローカル RAG・適応マルチ GPU 再配分（進行中）
+
+Phase X から優先度の高い 5 領域を昇格させ、1 項目 = 1 PR で段階的に実装・実機検証するフェーズです。
+
+| 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
+| **19-1** | 完了 | **非 MoE Dense `Q4_K` / `Q5_K` / `Q6_K` の Tensor Core CoopMat GEMM 化** | 1 テンプレート `linear_kquant_coopmat.comp`（64×64 & 64×32・128-bit `uvec4`/`vec4` ロード・2 ウェーブ占有率ゲート）で 6 本の SPIR-V を生成し `VulkanKernelDispatcher` / `VulkanBackend` へ統合。1× RTX 5060 Ti `UD-IQ2_M` で **`pp256` `611.7 → 1,401.3 tok/s`（2.29×）・`pp2048` `623.0 → 1,472.1 tok/s`（2.36×・`-1.90 s`）・`pp64` `407.1 → 560.2 tok/s`（+37.6%）** を達成 | `88-dense-kquant-coopmat-gemm.md` | **Neon** |
+| **19-2** | 予定 | **極低量子化（1-bit 系 `IQ1_S` / `IQ1_M`・Ternary `TQ1_0` / `TQ2_0`）& `Q8_K` 追加 GGUF 型対応** | 公式 `ggml-common.h` 準拠で `Q8_K` (type 15)・`IQ1_S` (19)・`IQ1_M` (29)・`TQ1_0` (34)・`TQ2_0` (35) を `GGUFFile` / `GGMLDequantizer` / `FastCPUQuantGEMM` / Vulkan 全経路へ一気通貫実装 | `89-ultra-low-bit-1bit-ternary-and-q8k-quants.md` | **Neon** |
+| **19-3** | 予定 | **軽量ローカル RAG（ローカルフォルダ全文検索・BM25・引用付き回答＋Studio UI）** | 外部依存ゼロの純 Swift BM25＋日本語バイグラム索引（増分 `mtime` キャッシュ・行番号付きチャンク）・`/api/rag/*` API・チャット自動コンテキスト注入・Studio 引用カード＆フォルダ管理 UI を実装 | `90-local-folder-rag-bm25-and-citations.md` | **Neon** |
+| **19-4** | 予定 | **ネイティブ FP4（`MXFP4` / `E2M1`・Blackwell 向け Capability 判定＆Vulkan / CPU カーネル）** | GGML `MXFP4` (type 39: E8M0 + 32×E2M1)・Blackwell `nativeFP4` Capability 判定・CPU/AVX2 ＆ Vulkan（Baseline / Wave32 `vec4` LUT / CoopMat / Indirect MoE）カーネルを実装し RTX 5060 Ti で実機検証 | `91-mxfp4-e2m1-and-blackwell-native-fp4.md` | **Neon** |
+| **19-5** | 予定 | **マルチ GPU クロック・サーマル実態に応じた動的層境界再配分** | `nvidia-smi` SM クロック／スロットル取得（後方互換維持）・`GPUPlacement` 性能重み付き配置＆実測ステップ時間フィードバックによる層境界最適化（VRAM 制約厳守）を実装 | `92-adaptive-multi-gpu-clock-thermal-rebalancing.md` | **Neon** |
+
+---
+
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜18 と明確に分離し、中長期の未着手候補を領域別に管理するバックログです。
+完了済み Phase 0〜18 および進行中の Phase 19 と明確に分離し、中長期の未着手候補を領域別に管理するバックログです。
 
 ### X-1. アプリ体験・ハードウェア連携の拡張
 
 | 項目 | 優先度目安 | 対象・内容 | 推奨モデル |
 | --- | --- | --- | --- |
 | **システムトレイ常駐＋クイック呼び出し** | 低 | ウィンドウを閉じても裏で API サーバーを維持し、トレイアイコンから再表示・アンロード・終了を操作 | **Neon** |
-| **軽量ローカル RAG（ローカルフォルダ参照）** | 低 | 指定フォルダの Markdown / ドキュメントをローカル全文検索し、引用付きで回答 | **Neon** |
 
 ### X-2. マルチベンダー GPU 最適化・さらなる推論高速化（将来検討）
 
@@ -379,11 +392,9 @@ AMD Radeon AI PRO R9700 32 GB × 2 実機計測（PR #150・[docs/performance.md
   - **CoopMat `8×16×16` タイル対応**: 現状の `supportsCooperativeMatrix16x16x16F16F32` は `16×16×16` 固定のため Intel Xe2（XMX ネイティブ `8×16×16`）で CoopMat が 0 回となり、`pp256` GPU 時間の 52%（`300.5 ms`）を `linear_q8_0_dp4a` が占めている。Specialization Constant 等で `M=8` / `M=16` 双方へ対応し、Prefill 行列積（`Q8_0` / `BF16` / MoE K-Quant）を XMX 化する。
   - **Decode `gqa_attention` のレジスタ削減 / SIMD16 最適化**: Intel Arc B580 で Decode GPU 時間 `20.9 ms` の 22%（`4.63 ms / tok`、10 層）を `gqa_attention` が占めており、SIMD32 時の GRF 半減によるスピルを解消することで Decode `31.3 → 36+ tok/s` 圏を狙う。
   - **MTP `draft=2`（`seq=3` 検証バッチ）の微小丸め分岐調査**: Intel Arc B580 実測で非投機 `64/64` と `MTP draft=3` が完全一致する一方、`draft=2` のみ 15 トークン目で分岐（受諾率 `90.2% → 74.0%`）した要因を確認する。
-- **非 MoE Dense `Q4_K` / `Q5_K` / `Q6_K` の Tensor Core CoopMat GEMM 化（推奨: Neon）**: `UD-IQ2_M` 実測プロファイルで、Dense 射影（`attn_qkv_gate` `Q4_K`・`ssm_out` `Q6_K`・Shared Expert `Q5_K`）が `pp256` GPU 時間の約 61%（`175 ms / 284 ms`）を `dp4a` 経路で消費していることを確認。非 MoE 向け `Q4_K`/`Q5_K`/`Q6_K` CoopMat カーネルを追加することで、標準 K-Quant や `UD-IQ2_M` 系の Prefill を 2〜3 倍高速化できる。
 - **AMD RDNA 4 固有の追加高速化（優先度低〜中・Phase 18 後の残余項目・推奨: Neon）**:
   - `gated_deltanet_step`（`pp2048` `49.9 ms`, 32 WG で 64 CU 半数遊休）の並列度拡張、`VK_EXT_cooperative_matrix_maintenance1`（`KHR_coopmat_m1`）・`shaderFloat8CooperativeMatrix` / `shaderBFloat16CooperativeMatrix` 活用、単 GPU ロード（`9.5 s` ≒ `2.3 GB/s`）の並列ステージング／ReBAR 最適化、および `amatsubame bench` の AMD DPM ブースト立ち上がり安定化（短時間ウォームアップ）。
-- **NVIDIA 専用 `VK_NV_cooperative_matrix2` テンソルレイアウト本格対応 / 実行時特化（優先度低）**: 汎用 `VK_KHR_cooperative_matrix` で既に `pp4096` `110.1%`（逆転）・`pp2048` `97.8%` まで到達済みだが、`pp64`（`86.3%`）〜`pp256`（`75.8%`）の残り差を詰める場合の NVIDIA 固有高速経路候補（クロスベンダー保守性とのトレードオフを要検討）。
-- **マルチ GPU クロック制御 / サーマル実態に応じた重み再配分**: Windows WDDM 下の副 GPU クロック制約や異種 GPU の実測ステップ時間に応じて、起動後またはベンチ結果から層境界を自動微調整する拡張。
+- **NVIDIA 専用 `VK_NV_cooperative_matrix2` テンソルレイアウト本格対応 / 実行時特化（優先度低）**: 汎用 `VK_KHR_cooperative_matrix` で既に `pp4096` `110.1%`（逆転）・`pp2048` `99.6%` まで到達済みだが、`pp64`（`86.3%`）〜`pp256`（`75.8%`）の残り差を詰める場合の NVIDIA 固有高速経路候補（クロスベンダー保守性とのトレードオフを要検討）。
 - **保留中（現ハードウェア・WDDM 下では費用対効果が低い）**:
   - **GPU 間 P2P 直接転送（Vulkan External Memory）**: 連続層分割後の Decode で GPU 間を跨ぐデータは 1 トークンあたり 32 KB × 1 回のみ（ホスト Pinned 経由でも 10 µs 未満）のため保留。
   - **Tensor Parallelism（層内分割）**: 1 層あたり AllReduce 2 回（計 80 同期/tok）が PCIe + Windows WDDM で逆効果になりやすいため、大規模バッチ向けとして後回し。
@@ -395,9 +406,7 @@ AMD Radeon AI PRO R9700 32 GB × 2 実機計測（PR #150・[docs/performance.md
    - **Apple Silicon NEON / Accelerate（`CAmatsubameSIMD` ARM64 経路）**: CPU フォールバックや小規模演算の NEON SIMD 最適化。
    - **ネイティブ配布体験**: macOS `.app` バンドル（添付済みの `amatsubame-macOS-1024.png` / `AppIcon.icns` 適用）、独立ウィンドウ起動、Homebrew Formula / `.dmg` 配布、macOS 向けシステム監視（メモリ・GPU テレメトリ）。
 2. **他モデルアーキテクチャ対応（例: `deepseek41` / DeepSeek v4.1 Flash、Qwen3 等）**: `AmatsubameModel` にモデルグラフ抽象化を導入し、`ModelManager` で自動切替できるように拡張。
-3. **極低量子化（1-bit 系 `IQ1_S` / `IQ1_M`・`TQ1_0` 等）および `Q8_K` 等の追加 GGUF 型対応**: Phase 17 の Q2/Q3/IQ2/IQ3 に続くさらなる省メモリ拡張。
-4. **ネイティブ FP4 経路（RTX 5000 Blackwell 等）**: `Capability` 判定による次世代量子化カーネル自動切替。
-5. **パッケージマネージャ・バイナリ配布（目標方針・実配布は `v1.0.0` 時）**:
+3. **パッケージマネージャ・バイナリ配布（目標方針・実配布は `v1.0.0` 時）**:
    - 商用アプリストア（Microsoft Store / Mac App Store）ではなく、**GitHub Releases のプリビルドバイナリ配布を軸に、主要パッケージマネージャ経由での導入・更新を目標**とする。Phase 17-5 では生成・検証基盤の**準備まで**を整備し、実際の公開・登録は完成度を高めた **`v1.0.0` リリース時**に実施する。
    - **Ubuntu `.deb` パッケージ / APT リポジトリ（PPA）**: `dpkg` / `apt install amatsubame` で依存解決・デスクトップランチャー登録・更新を完結（Phase 17-5 で `.deb` 生成基盤を準備）。
    - **Windows `winget` 配布**: `winget install` による標準導入・更新を目標（Phase 17-5 でマニフェスト生成基盤を準備し、`v1.0.0` で `microsoft/winget-pkgs` へ登録）。

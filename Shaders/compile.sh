@@ -55,6 +55,40 @@ count=0
 for src in "${GLSL_DIR}"/*.comp; do
   [[ -e "${src}" ]] || continue
   name="$(basename "${src}" .comp)"
+  if [[ "$name" == "linear_kquant_coopmat" ]]; then
+    for fmt_pair in \
+      "q4_k:FORMAT_Q4_K" \
+      "q5_k:FORMAT_Q5_K" \
+      "q6_k:FORMAT_Q6_K"
+    do
+      fmt="${fmt_pair%%:*}"
+      macro="${fmt_pair##*:}"
+      for nTile in "" "_m64n32"; do
+        base="linear_${fmt}_coopmat${nTile}"
+        flags=("-D${macro}")
+        if [[ "$nTile" == "_m64n32" ]]; then
+          flags+=("-DTILE_N32")
+        fi
+        if [[ "${CHECK_MODE}" -eq 1 ]]; then
+          target="${TMP_DIR}/${base}.spv"
+        else
+          target="${OUT_DIR}/${base}.spv"
+        fi
+        glslc "${flags[@]}" --target-env=vulkan1.3 -O "${src}" -o "${target}"
+        spirv-val --target-env vulkan1.3 "${target}"
+        if [[ "${CHECK_MODE}" -eq 1 ]]; then
+          committed="${OUT_DIR}/${base}.spv"
+          if [[ ! -f "${committed}" ]]; then
+            echo "Error: Missing committed SPIR-V for ${base}. Run Shaders/compile.sh." >&2
+            exit 1
+          fi
+          spirv-val --target-env vulkan1.3 "${committed}"
+        fi
+        count=$((count + 1))
+      done
+    done
+    continue
+  fi
   if [[ "$name" == "linear_moe_kquant_coopmat" ]]; then
     for fmt_pair in \
       "q2_k:FORMAT_Q2_K" \
