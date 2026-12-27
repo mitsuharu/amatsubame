@@ -383,6 +383,19 @@ Phase X から優先度の高い 5 領域を昇格させ、1 項目 = 1 PR で�
 
 ---
 
+## Phase 20: 汎用 Vulkan Prefill 深掘り高速化 & Blackwell FP4 Decode 融合（進行中）
+
+RTX 5060 Ti 実機プロファイルで残っていた Prefill の明確なボトルネック（細長・高 `K` `Q8_0` 射影、MoE `IQ4_XS` / 入力スカラーロード、GatedDeltaNet 直列再帰）を汎用 `VK_KHR_cooperative_matrix` / Vulkan 1.3 準拠のまま解消し、あわせて他 GPU 環境へ一切悪影響を与えずに Blackwell FP4 Decode 融合経路を整備するフェーズです。
+
+| 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
+| **20-1** | 完了 | **細長・高 `K` `Q8_0` CoopMat への Z 軸 Split-K ＋ 直接 `coopMatStore` 導入** | `linear_q8_0_coopmat32.comp`（`32×32` / `64×32`）へ Z 軸 Split-K（2/4/8 分割＋決定論的 `reduce_splitk_f32`）と 4 要素アライン直接 `coopMatStore` を導入し、`[260×8192]` / `[512×2048]` / `[64×2048]` の SM 遊休と `pp64` の `quantize_q8_1 + dp4a` 落ちを解消。2× RTX 5060 Ti で **`pp64` `579.3 → 797.4 tok/s`（`80.26 ms`, +37.7%・`llama.cpp` 102.4% 逆転）・`pp256` `1,423.6 → 1,536.9 tok/s`（+8.0%）・`pp2048` `2,293.7 → 2,417.3 tok/s`（`847.2 ms`, +5.4%・`llama.cpp` 104.5% 逆転）** を達成 | `94-q80-coopmat-splitk.md` | **Neon** |
+| **20-2** | 予定 | **MoE Prefill CoopMat（`IQ4_XS` 最適化・全形式 `vec4` 入力ロード・LUT 共有メモリ化）** | `linear_moe_kquant_coopmat.comp` の入力 `X` 128-bit `vec4` 化、`IQ4_XS` 共有 LUT＋ロード削減、`pp64〜pp256` MoE 帯域ボトルネックを短縮 | `95-moe-coopmat-vec4-and-iq4xs.md` | **Neon** |
+| **20-3** | 予定 | **GatedDeltaNet Prefill バリア削減・並列化最適化** | `gated_deltanet_step.comp` のトークン毎 4 回 `barrier()`・スカラー読込を削減し、長文 Prefill および多 CU GPU（RDNA 4 等）の GDN 実行時間を短縮 | `96-gated-deltanet-prefill-optimization.md` | **Neon** |
+| **20-4** | 予定 | **Blackwell `MXFP4` / `NVFP4` Decode 融合 MoE カーネル（他 GPU 影響ゼロ）** | `MXFP4` / `NVFP4` 向け融合 `moe_gate_up_q81_dp4a` / `moe_down_reduce_dp4a` を追加（`Q4_K`/`Q8_0` 既存経路・非 Blackwell GPU への影響ゼロを厳守） | `97-fp4-fused-moe-decode.md` | **Neon** |
+
+---
+
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
 完了済み Phase 0〜19 と明確に分離し、中長期の未着手候補を領域別に管理するバックログです。

@@ -30,6 +30,7 @@ layout(push_constant) uniform PushConstants {
   uint xOffset;
   uint wByteOffset;
   uint yOffset;
+  uint splitK;
 } pc;
 
 const uint TILE_STRIDE = 40u;
@@ -57,32 +58,49 @@ void storeSubtile16(
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc,
   uint warpId,
   uint laneId,
+  uint baseOutOffset,
   uint outRow,
   uint outCol
 ) {
   if (outRow >= pc.rows || outCol >= pc.outFeatures) {
     return;
   }
-  coopMatStore(acc, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
-  subgroupMemoryBarrierShared();
-  subgroupBarrier();
-  for (uint e = laneId; e < 256u; e += 32u) {
-    uint lr = e >> 4u;
-    uint lc = e & 15u;
-    uint r = outRow + lr;
-    uint c = outCol + lc;
-    if (r < pc.rows && c < pc.outFeatures) {
-      yData[pc.yOffset + r * pc.outFeatures + c] = sC[warpId][e];
+  if (
+    outRow + 16u <= pc.rows &&
+    outCol + 16u <= pc.outFeatures &&
+    (pc.outFeatures & 3u) == 0u &&
+    (baseOutOffset & 3u) == 0u
+  ) {
+    coopMatStore(
+      acc,
+      yData,
+      baseOutOffset + outRow * pc.outFeatures + outCol,
+      pc.outFeatures,
+      gl_CooperativeMatrixLayoutRowMajor
+    );
+  } else {
+    coopMatStore(acc, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint e = laneId; e < 256u; e += 32u) {
+      uint lr = e >> 4u;
+      uint lc = e & 15u;
+      uint r = outRow + lr;
+      uint c = outCol + lc;
+      if (r < pc.rows && c < pc.outFeatures) {
+        yData[baseOutOffset + r * pc.outFeatures + c] = sC[warpId][e];
+      }
     }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
   }
-  subgroupMemoryBarrierShared();
-  subgroupBarrier();
 }
 
 void main() {
   uint tileCol = gl_WorkGroupID.x * 32u;
   uint tileRow = gl_WorkGroupID.y * TILE_M;
-  if (tileRow >= pc.rows || tileCol >= pc.outFeatures) {
+  uint splitIdx = gl_WorkGroupID.z;
+  if (tileRow >= pc.rows || tileCol >= pc.outFeatures || splitIdx >= pc.splitK) {
     return;
   }
 
@@ -104,6 +122,9 @@ void main() {
 #endif
 
   uint numBlocks = pc.inFeatures >> 5u;
+  uint blocksPerSplit = numBlocks / pc.splitK;
+  uint blkBegin = splitIdx * blocksPerSplit;
+  uint blkEnd = blkBegin + blocksPerSplit;
   uint rowWeightBytes = numBlocks * 34u;
   uint inFeatures4 = pc.inFeatures >> 2u;
   uint xOffset4 = pc.xOffset >> 2u;
@@ -119,7 +140,7 @@ void main() {
   uint wRowBase = pc.wByteOffset + globalN * rowWeightBytes;
   uint sBDstBase = wN * TILE_STRIDE + wQuarter * 8u;
 
-  for (uint blk = 0u; blk < numBlocks; ++blk) {
+  for (uint blk = blkBegin; blk < blkEnd; ++blk) {
     uint kTile4 = blk << 3u;
 
     for (uint iter = 0u; iter < X_VEC4_ITERS; ++iter) {
@@ -194,8 +215,9 @@ void main() {
     barrier();
   }
 
-  storeSubtile16(acc0, warpId, laneId, tileRow + warpRow, tileCol + warpCol);
+  uint baseOutOffset = pc.yOffset + splitIdx * pc.rows * pc.outFeatures;
+  storeSubtile16(acc0, warpId, laneId, baseOutOffset, tileRow + warpRow, tileCol + warpCol);
 #ifdef TILE_M64
-  storeSubtile16(acc1, warpId, laneId, tileRow + warpRow + 16u, tileCol + warpCol);
+  storeSubtile16(acc1, warpId, laneId, baseOutOffset, tileRow + warpRow + 16u, tileCol + warpCol);
 #endif
 }
