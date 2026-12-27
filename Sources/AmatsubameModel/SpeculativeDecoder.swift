@@ -1,9 +1,9 @@
 import AmatsubameBackend
-import AmatsubameCore
+
 // サーバー（Qwen4ChatEngine）の inferenceLock 配下で管理する MTP 投機的ストリーミング状態。
 // GPU 常駐の 1 行隠れ状態（32 KB）と MTP KV キャッシュをマルチターン間で維持し、
 // Greedy（argmaxRows）と確率的サンプリング（GPU topKRows + 疎 Leviathan 棄却サンプリング）の双方に対応する。
-import Foundation
+import AmatsubameCore
 
 // 投機的デコードの検証カーネル（Greedy 完全一致検証 + Leviathan et al. 棄却サンプリング）。
 
@@ -19,6 +19,8 @@ import Foundation
 
 // ドラフト深度ごとの条件付き受諾率 EMA と実測ステップコスト比 C(K) から
 // 期待スループット E(K) / C(K) を最大化する有効ドラフト長 K ∈ {0..maxK} を動的選択する制御器。
+
+import Foundation
 
 public struct SpeculativeConfig: Sendable, Equatable {
   public let draftTokens: Int
@@ -1042,8 +1044,10 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
     parameters: SamplingParameters,
     generator: inout SeededGenerator,
     prefillChunkSize: Int? = nil,
-    embeddingInjections: [VisionEmbeddingInjection] = []
+    embeddingInjections: [VisionEmbeddingInjection] = [],
+    cancellationToken: InferenceCancellationToken? = nil
   ) throws -> SpeculativePrefillResult {
+    try cancellationToken?.throwIfCancelled()
     try parameters.validate()
     guard reusedTokens >= 0 && reusedTokens < promptTokens.count else {
       throw ModelError.invalidInputShape(
@@ -1100,6 +1104,7 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
       var lastOut: Qwen4Model.ForwardDetailedDeviceOutput? = nil
 
       while offset < suffixTokens.count {
+        try cancellationToken?.throwIfCancelled()
         var end = min(offset + chunkLimit, suffixTokens.count)
         var captureAfterChunk = false
         if targetIdx < targets.count {
@@ -1133,7 +1138,8 @@ public final class Qwen4SpeculativeSession: @unchecked Sendable {
           topKRequest: (isLast && !isGreedy) ? parameters : nil,
           skipOutputHead: !isLast,
           hasInFlightPreviousChunk: offset > 0,
-          embeddingInjections: chunkInjections
+          embeddingInjections: chunkInjections,
+          cancellationToken: cancellationToken
         )
         guard let chunkHiddenView = chunkOut.finalHyperHiddenView else {
           throw ModelError.invalidCacheState(

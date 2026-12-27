@@ -1,3 +1,4 @@
+import AmatsubameCore
 import Foundation
 
 #if canImport(Darwin)
@@ -8,6 +9,10 @@ import Foundation
   import WinSDK
 #endif
 
+// Linux (Glibc) / macOS (Darwin) / Windows (WinSDK) のソケット API 差異を吸収する内部ヘルパ。
+
+// 外部依存ゼロのクロスプラットフォーム HTTP/1.1 + SSE サーバー。
+// /health, /v1/models, /v1/chat/completions（stream: true/false）を提供する。
 public enum HTTPServerError: Error, Sendable, Equatable, CustomStringConvertible {
   case bindFailed(host: String, port: UInt16, reason: String)
   case listenFailed(reason: String)
@@ -27,8 +32,6 @@ public enum HTTPServerError: Error, Sendable, Equatable, CustomStringConvertible
     }
   }
 }
-
-// Linux (Glibc) / macOS (Darwin) / Windows (WinSDK) のソケット API 差異を吸収する内部ヘルパ。
 private enum PlatformSocket {
   #if os(Windows)
     typealias Handle = SOCKET
@@ -73,6 +76,82 @@ private enum PlatformSocket {
     #if canImport(Darwin)
       var yes: Int32 = 1
       _ = setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+    #endif
+  }
+
+  static func setNoDelay(_ sock: Handle) {
+    var yes: Int32 = 1
+    #if os(Windows)
+      withUnsafePointer(to: &yes) { ptr in
+        ptr.withMemoryRebound(to: CChar.self, capacity: MemoryLayout<Int32>.size) { cPtr in
+          _ = setsockopt(
+            sock, IPPROTO_TCP.rawValue, TCP_NODELAY, cPtr, Int32(MemoryLayout<Int32>.size))
+        }
+      }
+    #else
+      _ = setsockopt(
+        sock, Int32(IPPROTO_TCP), TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
+    #endif
+  }
+
+  static func setRecvTimeout(_ sock: Handle, seconds: Int) {
+    #if os(Windows)
+      var ms: DWORD = DWORD(max(0, seconds) * 1000)
+      withUnsafePointer(to: &ms) { ptr in
+        ptr.withMemoryRebound(to: CChar.self, capacity: MemoryLayout<DWORD>.size) { cPtr in
+          _ = setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, cPtr, Int32(MemoryLayout<DWORD>.size))
+        }
+      }
+    #else
+      var tv = timeval(tv_sec: seconds, tv_usec: 0)
+      _ = setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    #endif
+  }
+
+  // 非ブロッキングで対向クライアントの TCP FIN / RST を検知する（受信バッファは消費しない）。
+  static func isPeerDisconnected(_ sock: Handle) -> Bool {
+    #if os(Windows)
+      var pfd = WSAPOLLFD(fd: sock, events: Int16(POLLRDNORM), revents: 0)
+      let res = WSAPoll(&pfd, 1, 0)
+      if res < 0 { return true }
+      if res == 0 { return false }
+      if (Int32(pfd.revents) & (POLLHUP | POLLERR | POLLNVAL)) != 0 {
+        return true
+      }
+      if (Int32(pfd.revents) & POLLRDNORM) != 0 {
+        var peekByte: CChar = 0
+        let n = WinSDK.recv(sock, &peekByte, 1, MSG_PEEK)
+        return n <= 0
+      }
+      return false
+    #elseif os(Linux)
+      var pfd = pollfd(fd: sock, events: Int16(POLLIN), revents: 0)
+      let res = Glibc.poll(&pfd, 1, 0)
+      if res < 0 { return true }
+      if res == 0 { return false }
+      if (Int32(pfd.revents) & (POLLHUP | POLLERR | POLLNVAL)) != 0 {
+        return true
+      }
+      if (Int32(pfd.revents) & POLLIN) != 0 {
+        var peekByte: UInt8 = 0
+        let n = Glibc.recv(sock, &peekByte, 1, Int32(MSG_PEEK | MSG_DONTWAIT))
+        return n <= 0
+      }
+      return false
+    #else
+      var pfd = pollfd(fd: sock, events: Int16(POLLIN), revents: 0)
+      let res = Darwin.poll(&pfd, 1, 0)
+      if res < 0 { return true }
+      if res == 0 { return false }
+      if (Int32(pfd.revents) & (POLLHUP | POLLERR | POLLNVAL)) != 0 {
+        return true
+      }
+      if (Int32(pfd.revents) & POLLIN) != 0 {
+        var peekByte: UInt8 = 0
+        let n = Darwin.recv(sock, &peekByte, 1, MSG_PEEK | MSG_DONTWAIT)
+        return n <= 0
+      }
+      return false
     #endif
   }
 
@@ -234,9 +313,6 @@ private enum PlatformSocket {
     #endif
   }
 }
-
-// 外部依存ゼロのクロスプラットフォーム HTTP/1.1 + SSE サーバー。
-// /health, /v1/models, /v1/chat/completions（stream: true/false）を提供する。
 public final class OpenAIHTTPServer: @unchecked Sendable {
   public let host: String
   public let actualPort: UInt16
@@ -291,9 +367,15 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
         continue
       }
       PlatformSocket.setNoSigPipe(client)
+      PlatformSocket.setNoDelay(client)
       let currentRouter = router
-      Thread.detachNewThread {
-        Self.handleClient(socket: client, router: currentRouter)
+      Thread.detachNewThread { [weak self] in
+        let server = self
+        Self.handleClient(
+          socket: client,
+          router: currentRouter,
+          shouldStop: { server?.stopped() ?? true }
+        )
       }
     }
   }
@@ -314,17 +396,102 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
     return isStopped
   }
 
-  private static func handleClient(socket: PlatformSocket.Handle, router: OpenAIRouter) {
+  // HTTP/1.1 Keep-Alive（アイドル 15 秒 / 最大 100 リクエスト）および
+  // Prefill・Vision 実行中の対向ソケット切断検知（InferenceCancellationToken）を行う接続ループ。
+  private static let keepAliveIdleTimeoutSeconds = 15
+  private static let keepAliveMaxRequests = 100
+
+  private static func rewriteResponseHeaderForKeepAlive(
+    _ firstChunk: Data,
+    remainingRequests: Int
+  ) -> (data: Data, keptAlive: Bool) {
+    let headerEndSep = Data("\r\n\r\n".utf8)
+    guard let sepRange = firstChunk.range(of: headerEndSep) else {
+      return (firstChunk, false)
+    }
+    let headerData = firstChunk[..<sepRange.lowerBound]
+    guard let headerStr = String(data: headerData, encoding: .utf8) else {
+      return (firstChunk, false)
+    }
+    let lower = headerStr.lowercased()
+    // SSE ストリームまたは Content-Length 未指定応答はストリーム終端検知のため Connection: close を維持する。
+    if lower.contains("content-type: text/event-stream") || !lower.contains("content-length:") {
+      return (firstChunk, false)
+    }
+    let closeMarker = "\r\nConnection: close"
+    guard let closeRange = headerStr.range(of: closeMarker) else {
+      return (firstChunk, false)
+    }
+    let replacement =
+      "\r\nConnection: keep-alive\r\nKeep-Alive: timeout=\(keepAliveIdleTimeoutSeconds), max=\(remainingRequests)"
+    var updatedHead = headerStr
+    updatedHead.replaceSubrange(closeRange, with: replacement)
+    var out = Data(updatedHead.utf8)
+    out.append(headerEndSep)
+    if sepRange.upperBound < firstChunk.endIndex {
+      out.append(firstChunk[sepRange.upperBound...])
+    }
+    return (out, true)
+  }
+
+  private static func handleClient(
+    socket: PlatformSocket.Handle,
+    router: OpenAIRouter,
+    shouldStop: () -> Bool
+  ) {
     defer { PlatformSocket.shutdownAndClose(socket) }
+    PlatformSocket.setRecvTimeout(socket, seconds: keepAliveIdleTimeoutSeconds)
 
     var buffer = Data()
-    while true {
-      switch HTTPParser.parse(buffer) {
-      case .complete(let request):
-        router.handle(request: request) { chunk in
-          PlatformSocket.sendAll(socket, data: chunk)
+    var handledCount = 0
+
+    while !shouldStop() && handledCount < keepAliveMaxRequests {
+      switch HTTPParser.parseIncremental(buffer) {
+      case .complete(let request, let consumedBytes):
+        if consumedBytes >= buffer.count {
+          buffer.removeAll(keepingCapacity: true)
+        } else {
+          buffer = Data(buffer.dropFirst(consumedBytes))
         }
-        return
+        handledCount += 1
+        let remaining = max(0, keepAliveMaxRequests - handledCount)
+        let allowKeepAlive = request.wantsKeepAlive && remaining > 0 && !shouldStop()
+        var isFirstChunk = true
+        var keptAlive = false
+        var sendFailed = false
+
+        let cancelToken = InferenceCancellationToken(probe: {
+          PlatformSocket.isPeerDisconnected(socket)
+        })
+
+        router.handle(request: request, cancellationToken: cancelToken) { chunk in
+          let outbound: Data
+          if isFirstChunk {
+            isFirstChunk = false
+            if allowKeepAlive {
+              let rewritten = Self.rewriteResponseHeaderForKeepAlive(
+                chunk,
+                remainingRequests: remaining
+              )
+              outbound = rewritten.data
+              keptAlive = rewritten.keptAlive
+            } else {
+              outbound = chunk
+              keptAlive = false
+            }
+          } else {
+            outbound = chunk
+            keptAlive = false
+          }
+          let ok = PlatformSocket.sendAll(socket, data: outbound)
+          if !ok { sendFailed = true }
+          return ok
+        }
+
+        if !keptAlive || sendFailed {
+          return
+        }
+
       case .malformed(let reason):
         let errResp = HTTPResponse(
           statusCode: 400,
@@ -332,8 +499,9 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
           headers: [("Content-Type", "application/json; charset=utf-8")],
           body: (try? JSONEncoder().encode(OpenAIErrorResponse(message: reason))) ?? Data()
         )
-        _ = PlatformSocket.sendAll(socket, data: errResp.serialize())
+        _ = PlatformSocket.sendAll(socket, data: errResp.serialize(keepAlive: false))
         return
+
       case .incomplete:
         guard let chunk = PlatformSocket.recvBytes(socket, maxBytes: 8192), !chunk.isEmpty else {
           return
@@ -366,9 +534,93 @@ public final class OpenAIHTTPServer: @unchecked Sendable {
     }
 
     var response = Data()
+    let headerEnd = Data("\r\n\r\n".utf8)
+    var expectedTotalBytes: Int? = nil
     while let chunk = PlatformSocket.recvBytes(sock, maxBytes: 8192), !chunk.isEmpty {
       response.append(contentsOf: chunk)
+      if expectedTotalBytes == nil, let sep = response.range(of: headerEnd) {
+        let headText = String(decoding: response[..<sep.lowerBound], as: UTF8.self)
+        let lower = headText.lowercased()
+        if !lower.contains("content-type: text/event-stream") {
+          for line in headText.components(separatedBy: "\r\n").dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+              let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+              if k == "content-length",
+                let v = Int(line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces))
+              {
+                expectedTotalBytes = (sep.upperBound - response.startIndex) + v
+                break
+              }
+            }
+          }
+        }
+      }
+      if let total = expectedTotalBytes, response.count >= total {
+        break
+      }
     }
     return response
+  }
+
+  // 1 本の TCP 接続上で複数の HTTP/1.1 Keep-Alive リクエストを連続送受信するテスト用ヘルパ。
+  public static func sendRawHTTPRequestsOnSingleConnection(
+    host: String = "127.0.0.1",
+    port: UInt16,
+    rawRequests: [Data]
+  ) throws -> [Data] {
+    guard let ip = PlatformSocket.parseIPv4(host) else {
+      throw HTTPServerError.invalidAddress(host)
+    }
+    let sock = PlatformSocket.createTCP()
+    guard sock != PlatformSocket.invalid else {
+      throw HTTPServerError.connectFailed(host: host, port: port, reason: "socket() failed.")
+    }
+    defer { PlatformSocket.shutdownAndClose(sock) }
+    PlatformSocket.setRecvTimeout(sock, seconds: 5)
+
+    guard PlatformSocket.connect(sock, ipv4NetworkOrder: ip, port: port) == 0 else {
+      throw HTTPServerError.connectFailed(host: host, port: port, reason: "connect() failed.")
+    }
+
+    var responses: [Data] = []
+    var pending = Data()
+    let headerEnd = Data("\r\n\r\n".utf8)
+
+    for rawReq in rawRequests {
+      guard PlatformSocket.sendAll(sock, data: rawReq) else {
+        throw HTTPServerError.connectFailed(host: host, port: port, reason: "send() failed.")
+      }
+      while true {
+        if let sep = pending.range(of: headerEnd) {
+          let headText = String(decoding: pending[..<sep.lowerBound], as: UTF8.self)
+          var contentLength = 0
+          for line in headText.components(separatedBy: "\r\n").dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+              let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+              if k == "content-length",
+                let v = Int(line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces))
+              {
+                contentLength = v
+              }
+            }
+          }
+          let totalNeeded = (sep.upperBound - pending.startIndex) + contentLength
+          if pending.count >= totalNeeded {
+            responses.append(Data(pending.prefix(totalNeeded)))
+            pending = Data(pending.dropFirst(totalNeeded))
+            break
+          }
+        }
+        guard let chunk = PlatformSocket.recvBytes(sock, maxBytes: 8192), !chunk.isEmpty else {
+          if !pending.isEmpty {
+            responses.append(pending)
+            pending.removeAll()
+          }
+          return responses
+        }
+        pending.append(contentsOf: chunk)
+      }
+    }
+    return responses
   }
 }

@@ -1,11 +1,14 @@
 import AmatsubameCore
+
 import AmatsubameModel
-import Foundation
 
 // OpenAIRouter の /v1/chat/completions および /v1/responses 推論・SSE ストリーミングハンドラ。
+import Foundation
+
 extension OpenAIRouter {
   internal func handleChatCompletions(
     request: HTTPRequest,
+    cancellationToken: InferenceCancellationToken? = nil,
     writeChunk: (Data) -> Bool
   ) {
     if let manager = sessionManager, !manager.hasLoadedModel {
@@ -123,7 +126,10 @@ extension OpenAIRouter {
       }
 
       do {
-        let summary = try engine.streamChatCompletion(request: chatReq) { event in
+        let summary = try engine.streamChatCompletion(
+          request: chatReq,
+          cancellationToken: cancellationToken
+        ) { event in
           let delta = ChatCompletionDelta(
             content: event.contentDelta,
             reasoningContent: event.reasoningDelta,
@@ -188,7 +194,10 @@ extension OpenAIRouter {
     }
 
     do {
-      let summary = try engine.streamChatCompletion(request: chatReq) { _ in true }
+      let summary = try engine.streamChatCompletion(
+        request: chatReq,
+        cancellationToken: cancellationToken
+      ) { _ in true }
       let resp = ChatCompletionResponse(
         id: completionId,
         created: created,
@@ -293,6 +302,7 @@ extension OpenAIRouter {
 
   internal func handleResponses(
     request: HTTPRequest,
+    cancellationToken: InferenceCancellationToken? = nil,
     writeChunk: (Data) -> Bool
   ) {
     if let manager = sessionManager, !manager.hasLoadedModel {
@@ -624,7 +634,10 @@ extension OpenAIRouter {
       }
 
       do {
-        let summary = try engine.streamChatCompletion(request: chatReq) { event in
+        let summary = try engine.streamChatCompletion(
+          request: chatReq,
+          cancellationToken: cancellationToken
+        ) { event in
           if let rDelta = event.reasoningDelta, !rDelta.isEmpty {
             if reasoningOutputIndex == nil {
               let outIdx = nextOutputIndex
@@ -900,7 +913,10 @@ extension OpenAIRouter {
     }
 
     do {
-      let summary = try engine.streamChatCompletion(request: chatReq) { _ in true }
+      let summary = try engine.streamChatCompletion(
+        request: chatReq,
+        cancellationToken: cancellationToken
+      ) { _ in true }
       let finalStatus = (summary.finishReason == "length") ? "incomplete" : "completed"
       let outputItems = ResponsesRequestConverter.buildOutputItems(
         from: summary,

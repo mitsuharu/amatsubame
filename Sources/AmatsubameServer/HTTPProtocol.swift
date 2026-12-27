@@ -1,21 +1,42 @@
+import AmatsubameCore
+
 import Foundation
 
+// 最小 HTTP/1.1 リクエストパーサ（外部依存ゼロ・Keep-Alive パイプライン対応・最大サイズ制限付き）。
+
+// OpenAI 互換 API + Studio モデル管理 API ルーター（HTTP 層とソケット層を分離してユニットテスト容易性を確保）。
 public struct HTTPRequest: Sendable, Equatable {
   public let method: String
   public let path: String
+  public let httpVersion: String
   public let headers: [String: String]
   public let body: Data
 
   public init(
     method: String,
     path: String,
+    httpVersion: String = "HTTP/1.1",
     headers: [String: String] = [:],
     body: Data = Data()
   ) {
     self.method = method
     self.path = path
+    self.httpVersion = httpVersion
     self.headers = headers
     self.body = body
+  }
+
+  // RFC 9112 §9.3: HTTP/1.1 は既定で Keep-Alive（Connection: close 指定時のみ切断）、
+  // HTTP/1.0 は Connection: keep-alive 明示時のみ接続を維持する。
+  public var wantsKeepAlive: Bool {
+    let conn = headers["connection"]?.lowercased() ?? ""
+    if conn.contains("close") {
+      return false
+    }
+    if httpVersion == "HTTP/1.0" {
+      return conn.contains("keep-alive")
+    }
+    return true
   }
 
   public var pathWithoutQuery: String {
@@ -43,7 +64,6 @@ public struct HTTPRequest: Sendable, Equatable {
     return params
   }
 }
-
 public struct HTTPResponse: Sendable, Equatable {
   public let statusCode: Int
   public let statusText: String
@@ -70,7 +90,11 @@ public struct HTTPResponse: Sendable, Equatable {
       && zip(lhs.headers, rhs.headers).allSatisfy { $0.0 == $1.0 && $0.1 == $1.1 }
   }
 
-  public func serialize() -> Data {
+  public func serialize(
+    keepAlive: Bool = false,
+    keepAliveTimeoutSeconds: Int = 15,
+    keepAliveMaxRequests: Int = 100
+  ) -> Data {
     var head = "HTTP/1.1 \(statusCode) \(statusText)\r\n"
     var hasContentLength = false
     for (k, v) in headers {
@@ -80,14 +104,17 @@ public struct HTTPResponse: Sendable, Equatable {
     if !hasContentLength {
       head += "Content-Length: \(body.count)\r\n"
     }
-    head += "Connection: close\r\n\r\n"
+    if keepAlive {
+      head += "Connection: keep-alive\r\n"
+      head += "Keep-Alive: timeout=\(keepAliveTimeoutSeconds), max=\(keepAliveMaxRequests)\r\n\r\n"
+    } else {
+      head += "Connection: close\r\n\r\n"
+    }
     var out = Data(head.utf8)
     out.append(body)
     return out
   }
 }
-
-// 最小 HTTP/1.1 リクエストパーサ（外部依存ゼロ・最大サイズ制限付き）。
 public enum HTTPParser {
   public static let maxHeaderBytes = 64 * 1024
   public static let maxBodyBytes = 16 * 1024 * 1024
@@ -98,7 +125,24 @@ public enum HTTPParser {
     case malformed(String)
   }
 
+  public enum ParseIncrementalResult: Equatable {
+    case incomplete
+    case complete(HTTPRequest, consumedBytes: Int)
+    case malformed(String)
+  }
+
   public static func parse(_ buffer: Data) -> ParseResult {
+    switch parseIncremental(buffer) {
+    case .incomplete:
+      return .incomplete
+    case .complete(let req, _):
+      return .complete(req)
+    case .malformed(let reason):
+      return .malformed(reason)
+    }
+  }
+
+  public static func parseIncremental(_ buffer: Data) -> ParseIncrementalResult {
     let separator = Data("\r\n\r\n".utf8)
     guard let headerEndRange = buffer.range(of: separator) else {
       if buffer.count > maxHeaderBytes {
@@ -121,6 +165,7 @@ public enum HTTPParser {
     }
     let method = String(parts[0]).uppercased()
     let path = String(parts[1])
+    let httpVersion = parts.count >= 3 ? String(parts[2]).uppercased() : "HTTP/1.1"
 
     var headers: [String: String] = [:]
     for line in lines.dropFirst() {
@@ -146,14 +191,24 @@ public enum HTTPParser {
       return .incomplete
     }
 
+    let bodyEnd = bodyStart + contentLength
     let body =
       contentLength > 0
-      ? Data(buffer[bodyStart..<(bodyStart + contentLength)])
+      ? Data(buffer[bodyStart..<bodyEnd])
       : Data()
-    return .complete(HTTPRequest(method: method, path: path, headers: headers, body: body))
+    let consumed = bodyEnd - buffer.startIndex
+    return .complete(
+      HTTPRequest(
+        method: method,
+        path: path,
+        httpVersion: httpVersion,
+        headers: headers,
+        body: body
+      ),
+      consumedBytes: consumed
+    )
   }
 }
-
 public enum SSEFormatter {
   public static let responseHeader: Data = {
     let lines = [
@@ -194,11 +249,9 @@ public enum SSEFormatter {
     return frame
   }
 }
-
 private struct CancelDownloadRequest: Decodable {
   let id: String
 }
-
 private struct RunUpdateRequest: Decodable {
   let channel: String?
   let targetRef: String?
@@ -208,18 +261,14 @@ private struct RunUpdateRequest: Decodable {
     case targetRef = "target_ref"
   }
 }
-
 internal struct UpdateSessionMetadataRequest: Decodable {
   let title: String?
   let pinned: Bool?
 }
-
 internal struct DeleteSessionResponse: Encodable {
   let deleted: Bool
   let id: String
 }
-
-// OpenAI 互換 API + Studio モデル管理 API ルーター（HTTP 層とソケット層を分離してユニットテスト容易性を確保）。
 public struct OpenAIRouter: Sendable {
   public let engine: any ChatInferenceBackend
   public let sessionManager: ModelSessionManager?
@@ -272,6 +321,7 @@ public struct OpenAIRouter: Sendable {
   // writeChunk が false を返した場合はクライアント切断として即座に生成を停止する。
   public func handle(
     request: HTTPRequest,
+    cancellationToken: InferenceCancellationToken? = nil,
     writeChunk: (Data) -> Bool
   ) {
     let path = request.pathWithoutQuery
@@ -909,14 +959,22 @@ public struct OpenAIRouter: Sendable {
         _ = writeChunk(methodNotAllowed("Use POST.").serialize())
         return
       }
-      handleChatCompletions(request: request, writeChunk: writeChunk)
+      handleChatCompletions(
+        request: request,
+        cancellationToken: cancellationToken,
+        writeChunk: writeChunk
+      )
 
     case "/v1/responses":
       guard request.method == "POST" else {
         _ = writeChunk(methodNotAllowed("Use POST.").serialize())
         return
       }
-      handleResponses(request: request, writeChunk: writeChunk)
+      handleResponses(
+        request: request,
+        cancellationToken: cancellationToken,
+        writeChunk: writeChunk
+      )
 
     default:
       if path.hasPrefix("/v1/responses/") {

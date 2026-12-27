@@ -1,7 +1,13 @@
 import AmatsubameBackend
+
 import AmatsubameCore
+
 import AmatsubameWeights
+
 import Foundation
+
+// Qwen4-35B-A3B mmproj-F16.gguf（clip.projector_type = qwen3vl_merger）の実ヘッダおよび
+// llama.cpp `qwen3vl.cpp` / Hugging Face Qwen3-VL ViT 仕様に厳密準拠した Vision Encoder。
 
 #if canImport(Darwin)
   import Darwin
@@ -11,8 +17,7 @@ import Foundation
   import ucrt
 #endif
 
-// Qwen4-35B-A3B mmproj-F16.gguf（clip.projector_type = qwen3vl_merger）の実ヘッダおよび
-// llama.cpp `qwen3vl.cpp` / Hugging Face Qwen3-VL ViT 仕様に厳密準拠した Vision Encoder。
+// MARK: - Qwen4 Vision Encoder (qwen3vl_merger)
 
 public struct Qwen4VisionConfig: Sendable, Codable, Equatable {
   public let imageSize: Int
@@ -113,7 +118,6 @@ public struct Qwen4VisionConfig: Sendable, Codable, Equatable {
     return config
   }
 }
-
 public struct PatchCoord: Sendable, Equatable {
   public let y: Int
   public let x: Int
@@ -123,7 +127,6 @@ public struct PatchCoord: Sendable, Equatable {
     self.x = x
   }
 }
-
 public struct PreprocessedVisionImage: Sendable, Equatable {
   public let resizedWidth: Int
   public let resizedHeight: Int
@@ -136,7 +139,6 @@ public struct PreprocessedVisionImage: Sendable, Equatable {
 
   public var patchCount: Int { gridWidth * gridHeight }
 }
-
 public enum Qwen4ImagePreprocessor {
   // アスペクト比を保ちつつ factor (= patchSize * spatialMergeSize = 32) の倍数へ動的リサイズする。
   public static func smartResizeDimensions(
@@ -295,7 +297,6 @@ public enum Qwen4ImagePreprocessor {
     )
   }
 }
-
 public struct EncodedVisionImage: Sendable, Equatable {
   public let gridWidth: Int
   public let gridHeight: Int
@@ -306,9 +307,6 @@ public struct EncodedVisionImage: Sendable, Equatable {
   // [tokenCount, hiddenSize] row-major float32 embeddings projected into Qwen4 LLM space.
   public let embeddings: [Float]
 }
-
-// MARK: - Qwen4 Vision Encoder (qwen3vl_merger)
-
 public final class Qwen4VisionEncoder: @unchecked Sendable {
   private struct BlockWeights {
     let ln1Weight: TensorView
@@ -600,18 +598,24 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
   public func encode(
     image: RGBImage,
     minPixels: Int? = nil,
-    maxPixels: Int? = nil
+    maxPixels: Int? = nil,
+    cancellationToken: InferenceCancellationToken? = nil
   ) throws -> EncodedVisionImage {
+    try cancellationToken?.throwIfCancelled()
     let pre = Qwen4ImagePreprocessor.preprocess(
       image: image,
       config: config,
       minPixels: minPixels,
       maxPixels: maxPixels
     )
-    return try encodePreprocessed(pre)
+    return try encodePreprocessed(pre, cancellationToken: cancellationToken)
   }
 
-  public func encodePreprocessed(_ pre: PreprocessedVisionImage) throws -> EncodedVisionImage {
+  public func encodePreprocessed(
+    _ pre: PreprocessedVisionImage,
+    cancellationToken: InferenceCancellationToken? = nil
+  ) throws -> EncodedVisionImage {
+    try cancellationToken?.throwIfCancelled()
     let nPos = pre.patchCount
     let embd = config.embeddingLength
     let ffn = config.feedForwardLength
@@ -679,6 +683,7 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
 
       // 2. ViT Transformer Blocks（27 層すべてデバイス常駐、中間 PCIe 往復ゼロ）
       for (blockIdx, block) in blocks.enumerated() {
+        try cancellationToken?.throwIfCancelled()
         try backend.layerNorm(
           input: hiddenView,
           weight: block.ln1Weight,
