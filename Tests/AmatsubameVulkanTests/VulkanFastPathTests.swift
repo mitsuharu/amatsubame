@@ -88,8 +88,9 @@ struct VulkanFastPathTests {
         byteOffset: 34
       ) == .cooperativeMatrixQ80
     )
-    // Q8_0 rows >= 128 かつ高 K 細長形状 (inFeatures >= 2048 かつ tileCount32 >= 16: GDN inProjBA [64x2048] @ rows=256 等)
-    // -> 2 MiB 入力への quantize_q8_1 起動オーバーヘッドを排除するため 32x32 CoopMat 経路を選択
+    // Q8_0 細長高 K 形状（inFeatures >= 2048 かつ rows * outFeatures <= 262_144）:
+    // - GDN inProjBA [64x2048] @ rows=256、HC [260x8192] @ rows=64/256 は
+    //   64x32 タイル（重み再利用 2x）＋ Z 軸 Split-K（4..8 分割）で 64〜144 WG を飽和させる。
     #expect(
       try rtxDispatcher.selectLinearKernel(
         rows: 256,
@@ -97,9 +98,8 @@ struct VulkanFastPathTests {
         inFeatures: 2048,
         format: .ggmlQ80,
         byteOffset: 0
-      ) == .cooperativeMatrixQ80Tile32
+      ) == .cooperativeMatrixQ80Tile64x32
     )
-    // Q8_0 rows < 128 の低占有率形状 (rows=64, [260x8192] -> 18 WG < 32) -> SM 半減を避け 1,040 WG の dp4a へ委譲
     #expect(
       try rtxDispatcher.selectLinearKernel(
         rows: 64,
@@ -107,7 +107,7 @@ struct VulkanFastPathTests {
         inFeatures: 8192,
         format: .ggmlQ80,
         byteOffset: 0
-      ) == .baselineQ80
+      ) == .cooperativeMatrixQ80Tile64x32
     )
     // Q8_0 低 K かつ低占有率形状 (inFeatures < 2048 かつ tileCount32 < 32) -> Baseline Q8_0 経路（dp4a へ委譲）
     #expect(
@@ -119,10 +119,10 @@ struct VulkanFastPathTests {
         byteOffset: 0
       ) == .baselineQ80
     )
-    // Q8_0 2 ウェーブ（64 WG）基準の 3 段階タイル選択:
-    // - rows=256, [512x2048] (shared_expert): 64x64 tileCount=32 (<64) だが 64x32 tileCount=4*16=64 (>=64) -> 64x32 CoopMat 経路
-    // - rows=64, [2048x4096] (o_proj): 64x64 tileCount=32 (<64) だが 64x32 tileCount=1*64=64 (>=64) -> 64x32 CoopMat 経路
-    // - rows=256, [260x8192] (hc_down_inject): 64x32 tileCount=36 (<64) のため 32x32 tileCount=8*9=72 (>=32) -> 32x32 CoopMat 経路
+    // Q8_0 2 ウェーブ（64 WG）＋ Split-K 基準のタイル選択:
+    // - rows=256, [512x2048] (shared_expert): 64x32 tileCount=64 -> 64x32 CoopMat 経路
+    // - rows=64, [2048x4096] (o_proj): 64x32 tileCount=64 -> 64x32 CoopMat 経路
+    // - rows=256, [260x8192] (hc_down_inject): 64x32 tileCount=36 × splitK=4 = 144 WG -> 64x32 CoopMat 経路
     #expect(
       try rtxDispatcher.selectLinearKernel(
         rows: 256,
@@ -148,7 +148,7 @@ struct VulkanFastPathTests {
         inFeatures: 8192,
         format: .ggmlQ80,
         byteOffset: 0
-      ) == .cooperativeMatrixQ80Tile32
+      ) == .cooperativeMatrixQ80Tile64x32
     )
     // FP32 Prefill (routerGate [256x2048] 等) -> 32x32 CoopMat FP32 経路
     #expect(
