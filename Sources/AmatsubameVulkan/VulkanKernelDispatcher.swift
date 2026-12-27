@@ -1,6 +1,6 @@
+// 実行時の DeviceCapabilities と行列形状から最適な Linear カーネル経路を選択するディスパッチャ。
 import AmatsubameBackend
 
-// 実行時の DeviceCapabilities と行列形状から最適な Linear カーネル経路を選択するディスパッチャ。
 import AmatsubameCore
 
 import Foundation
@@ -95,8 +95,7 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
   ) throws -> SelectedLinearKernel {
     switch format {
     case .none(.float32):
-      // Prefill の FP32 重み（MoE routerGate [256x2048] 等）は 32x32x32 CoopMat 経路で
-      // 非タイル linear_f32（1 出力要素/WG）比 15〜50 倍の高速化を行う。
+      // Prefill の FP32 重み（MoE routerGate [256x2048] 等）は 64x32x32 Split-K CoopMat 経路で高速化する。
       if cooperativeMatrixTile16Enabled,
         rows >= 16,
         outFeatures >= 32,
