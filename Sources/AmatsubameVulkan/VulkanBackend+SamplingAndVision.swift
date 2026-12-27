@@ -1,5 +1,7 @@
 import AmatsubameBackend
+
 import AmatsubameCore
+
 import Foundation
 
 #if canImport(Darwin)
@@ -9,7 +11,6 @@ import Foundation
 #elseif canImport(ucrt)
   import ucrt
 #endif
-
 #if canImport(CVulkan)
   import CVulkan
 
@@ -236,6 +237,59 @@ import Foundation
           writeBindingMask: (1 << 1)
         )
       }
+    }
+
+    public func applyLogitBitmask(
+      logits: TensorView,
+      allowedBitmask: [UInt32]
+    ) throws {
+      try requireFloat32(logits, operation: "applyLogitBitmask.logits")
+      guard logits.shape.rank == 2, logits.byteOffset.isMultiple(of: 4) else {
+        throw VulkanError.invalidDispatch(
+          reason: "applyLogitBitmask は 2D テンソルと 4B 整列が必要です")
+      }
+      let rows = logits.shape.dimensions[0]
+      let vocabSize = logits.shape.dimensions[1]
+      guard rows > 0, vocabSize > 0 else { return }
+      let requiredWords = (vocabSize + 31) / 32
+      guard allowedBitmask.count >= requiredWords else {
+        throw VulkanError.invalidDispatch(
+          reason:
+            "applyLogitBitmask のマスク長不足: expected >= \(requiredWords), got \(allowedBitmask.count)"
+        )
+      }
+
+      let maskBytes = requiredWords * MemoryLayout<UInt32>.stride
+      let maskBuf = try persistentScratchBuffer(.logitAllowedBitmask, minBytes: maskBytes)
+      try allowedBitmask.prefix(requiredWords).withUnsafeBytes { raw in
+        try device.upload(raw, to: maskBuf, offset: 0)
+      }
+
+      struct BitmaskPC {
+        let numRows: UInt32
+        let vocabSize: UInt32
+        let logitsOffset: UInt32
+        let maskWordCount: UInt32
+      }
+      let pipe = try pipelines.pipeline(
+        named: "apply_logit_bitmask",
+        bindingCount: 2,
+        pushConstantSize: MemoryLayout<BitmaskPC>.size
+      )
+      let (maskVk, logitsVk) = try device.lookupBuffers(maskBuf, logits.buffer)
+      try pipe.dispatch2(
+        maskVk,
+        logitsVk,
+        pushConstants: BitmaskPC(
+          numRows: UInt32(rows),
+          vocabSize: UInt32(vocabSize),
+          logitsOffset: UInt32(logits.byteOffset / 4),
+          maskWordCount: UInt32(requiredWords)
+        ),
+        groupCountX: UInt32((vocabSize + 255) / 256),
+        groupCountY: UInt32(rows),
+        writeBindingMask: (1 << 1)
+      )
     }
 
     public func layerNorm(

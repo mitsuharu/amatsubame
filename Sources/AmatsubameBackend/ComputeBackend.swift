@@ -1,6 +1,18 @@
 import AmatsubameCore
+
 import Foundation
 
+// 第 2 層（モデル特化・融合カーネルプロトコル）:
+// `CoreComputeBackend`（最小 14 プリミティブ）を継承し、Qwen4 / Vision / Sampling 固有の
+// 融合演算を追加する。すべての追加メソッドは `ComputeBackend+Defaults.swift` に
+// 参照フォールバック実装を持つため、新規バックエンドは `CoreComputeBackend` のみ実装しても
+// 完全動作し、ホットスポットから段階的に GPU カーネル化できる。
+
+// 連続層マルチ GPU で、前段 GPU の実行完了を待つ間に次段 GPU のコマンドバッファを先行記録するための
+// 非同期ダウンロード＋遅延ステージングアップロード拡張プロトコル。
+
+// 超長コンテキスト（totalKVLen > indexerBudget）の Lightning Indexer グループ圧縮・Top-K 選択・
+// スパース GQA Attention を 100% デバイス完結で実行する任意プロトコル。
 public struct TopKRowResult: Sendable, Equatable {
   public let tokenIds: [Int]
   public let logits: [Float]
@@ -14,7 +26,6 @@ public struct TopKRowResult: Sendable, Equatable {
     self.sumExp = sumExp
   }
 }
-
 public struct LogitPenaltyConfig: Sendable, Equatable {
   public let presencePenalty: Float
   public let frequencyPenalty: Float
@@ -34,12 +45,6 @@ public struct LogitPenaltyConfig: Sendable, Equatable {
     presencePenalty != 0.0 || frequencyPenalty != 0.0 || repetitionPenalty != 1.0
   }
 }
-
-// 第 2 層（モデル特化・融合カーネルプロトコル）:
-// `CoreComputeBackend`（最小 14 プリミティブ）を継承し、Qwen4 / Vision / Sampling 固有の
-// 融合演算を追加する。すべての追加メソッドは `ComputeBackend+Defaults.swift` に
-// 参照フォールバック実装を持つため、新規バックエンドは `CoreComputeBackend` のみ実装しても
-// 完全動作し、ホットスポットから段階的に GPU カーネル化できる。
 public protocol ComputeBackend: CoreComputeBackend {
   func elementwiseScale(input: TensorView, scale: Float, output: TensorView) throws
   func elementwiseAddScaled(
@@ -292,6 +297,13 @@ public protocol ComputeBackend: CoreComputeBackend {
     config: LogitPenaltyConfig
   ) throws
 
+  // 構造化出力（json_object / json_schema）向けに、許可トークンビットマスク（1 bit/token）で
+  // 不許可トークンのロジットを有限最小値（-1.0e30）へインプレース上書きする。
+  func applyLogitBitmask(
+    logits: TensorView,
+    allowedBitmask: [UInt32]
+  ) throws
+
   func splitLastDim(
     input: TensorView,
     firstCols: Int,
@@ -370,9 +382,6 @@ public protocol ComputeBackend: CoreComputeBackend {
   // 指定範囲をデバイス上でゼロ初期化する（VulkanBackend は vkCmdFillBuffer で PCIe 転送ゼロ実行）。
   func clearBuffer(_ buffer: DeviceBuffer, offset: Int, byteCount: Int) throws
 }
-
-// 連続層マルチ GPU で、前段 GPU の実行完了を待つ間に次段 GPU のコマンドバッファを先行記録するための
-// 非同期ダウンロード＋遅延ステージングアップロード拡張プロトコル。
 public protocol AsyncStageHandoffBackend: ComputeBackend {
   func beginAsyncStageDownload(from view: TensorView) throws -> (any Sendable)?
   func recordDeferredStageUpload(
@@ -387,15 +396,11 @@ public protocol AsyncStageHandoffBackend: ComputeBackend {
   func clearPendingDeferredUpload()
   func submitDeferredStageNonBlocking() throws
 }
-
 extension AsyncStageHandoffBackend {
   public func submitDeferredStageNonBlocking() throws {
     try kickPendingWork()
   }
 }
-
-// 超長コンテキスト（totalKVLen > indexerBudget）の Lightning Indexer グループ圧縮・Top-K 選択・
-// スパース GQA Attention を 100% デバイス完結で実行する任意プロトコル。
 public protocol DeviceSparseAttentionBackend: ComputeBackend {
   func poolIndexerKeyGroups(
     rawKeys: DeviceBuffer,

@@ -2,15 +2,15 @@ import AmatsubameBackend
 
 import AmatsubameCore
 
-import AmatsubameModel
-
 // ストリーミング生成の 1 ステップ分の出力イベント。
-import AmatsubameTokenizer
+import AmatsubameModel
 
 // HTTP ルーターと推論モデルを疎結合にするプロトコル（テストでは Mock で差し替え可能）。
 
 // Qwen4Model + BPETokenizer + Qwen4ChatEncoder を統合する本番チャット推論エンジン。
 // 複数 HTTP 接続からの同時推論要求をロックで直列化し、KV / SSM キャッシュの競合を防ぐ。
+import AmatsubameTokenizer
+
 import Foundation
 
 public struct GenerationEvent: Sendable, Equatable {
@@ -109,7 +109,33 @@ extension ChatInferenceBackend {
       repetitionPenalty: request.repetitionPenalty ?? 1.0,
       seed: request.seed ?? 42
     ).validate()
+    _ = try compileStructuredOutputConstraint(request.responseFormat)
     return effort
+  }
+
+  internal static func compileStructuredOutputConstraint(
+    _ responseFormat: OpenAIResponseFormat?
+  ) throws -> StructuredOutputConstraint? {
+    guard let rf = responseFormat else { return nil }
+    switch rf.type {
+    case "text":
+      return nil
+    case "json_object":
+      return .jsonObject
+    case "json_schema":
+      guard let schemaVal = rf.jsonSchema?.schema else {
+        throw ModelError.invalidSamplingParameter(
+          "response_format with type 'json_schema' requires 'json_schema.schema'."
+        )
+      }
+      let data = try JSONEncoder().encode(schemaVal)
+      let node = try JSONSchemaCompiler.compile(jsonData: data)
+      return .jsonSchema(node)
+    default:
+      throw ModelError.invalidSamplingParameter(
+        "Unsupported response_format.type '\(rf.type)'. Supported values: text, json_object, json_schema."
+      )
+    }
   }
 
   public func metricsSnapshot() -> ServerMetricsSnapshot {
@@ -132,6 +158,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
   private let visionInputCache = VisionInputCache()
   private let speculativeSettingsProvider: @Sendable () -> (enabled: Bool, draftTokens: Int)
   private var speculativeSession: Qwen4SpeculativeSession?
+  private var cachedConstrainedVocabIndex: ConstrainedVocabIndex?
   private let chatEncoder = Qwen4ChatEncoder()
   private let inferenceLock = NSLock()
   private let metricsLock = NSLock()
@@ -227,6 +254,34 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
   public func visionCacheStats() -> (hits: UInt64, misses: UInt64, entryCount: Int, byteCount: Int)
   {
     visionInputCache.stats()
+  }
+
+  // inferenceLock 内で初回のみ構築する語彙ビットマスク索引（248K 語彙でも数 ms・約 10 MB で再利用）。
+  private func resolveConstrainedVocabIndex() -> ConstrainedVocabIndex {
+    if let existing = cachedConstrainedVocabIndex {
+      return existing
+    }
+    let index: ConstrainedVocabIndex
+    if let tokenizer {
+      let vocab = max(model.config.vocabSize, tokenizer.vocabSize)
+      index = ConstrainedVocabIndex(
+        vocabSize: vocab,
+        specialTokenIds: Set(tokenizer.specialTokenIds.keys),
+        bytesForToken: { id in tokenizer.rankToBytes[id] }
+      )
+    } else {
+      let vocab = max(model.config.vocabSize, 1)
+      index = ConstrainedVocabIndex(
+        vocabSize: vocab,
+        specialTokenIds: [],
+        bytesForToken: { id in
+          guard id >= 0 && id < 256 else { return nil }
+          return [UInt8(id)]
+        }
+      )
+    }
+    cachedConstrainedVocabIndex = index
+    return index
   }
 
   public func metricsSnapshot() -> ServerMetricsSnapshot {
@@ -358,6 +413,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
     onEvent: (GenerationEvent) throws -> Bool
   ) throws -> GenerationSummary {
     let effort = try Self.validateBaseChatRequest(request)
+    let structuredConstraint = try Self.compileStructuredOutputConstraint(request.responseFormat)
 
     let toolsDisabled = (request.toolChoice == .string("none"))
     let activeTools: [OpenAITool] = toolsDisabled ? [] : (request.tools ?? [])
@@ -700,10 +756,28 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       }
     let specConfig = speculativeSettingsProvider()
     let activeDraftTokens = min(max(1, specConfig.draftTokens), 16)
+    // Structured Outputs（文法制約デコード）中は 1 トークンごとに FSA 状態とビットマスクを更新するため MTP を一時無効化する。
     let useSpeculative =
       specConfig.enabled
       && speculativeSession != nil
       && maxNewTokens > 1
+      && structuredConstraint == nil
+
+    var constraintSession: JSONConstraintSession? = nil
+    if let structuredConstraint {
+      let vocabIndex = resolveConstrainedVocabIndex()
+      let thinkOpenId = tokenizer?.specialTokens[Qwen4ChatEncoder.thinkOpen]
+      let thinkCloseId = tokenizer?.specialTokens[Qwen4ChatEncoder.thinkClose]
+      constraintSession = JSONConstraintSession(
+        constraint: structuredConstraint,
+        vocabIndex: vocabIndex,
+        stopTokenIds: stopIds,
+        thinkOpenTokenId: thinkOpenId,
+        thinkCloseTokenId: thinkCloseId,
+        allowLeadingThinkBlock: !startsInsideThink && thinkOpenId != nil && thinkCloseId != nil,
+        startsInsideThinkBlock: startsInsideThink
+      )
+    }
 
     let nextToken: Int
     let capturedPrefillCheckpoints: [(tokenCount: Int, snapshot: Qwen4StepStateSnapshot)]
@@ -723,6 +797,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
       capturedPrefillCheckpoints = specPrefill.capturedCheckpoints
     } else {
       speculativeSession?.invalidate()
+      let firstBitmask = constraintSession?.allowedTokenBitmask()
       let prefillOut = try model.forwardPrefillSuffix(
         suffixTokens: suffixTokens,
         cache: &cache,
@@ -731,6 +806,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
         deferCheckpointMaterialization: true,
         greedyArgmaxOnly: isGreedy,
         samplingParameters: isGreedy ? nil : params,
+        logitBitmask: firstBitmask,
         embeddingInjections: suffixVisionInjections
       )
       capturedPrefillCheckpoints = prefillOut.capturedCheckpoints
@@ -749,6 +825,7 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
           generator: &rng
         )
       }
+      constraintSession?.advance(tokenId: nextToken)
     }
     let ttftMs = max(0, (ProcessInfo.processInfo.systemUptime - prefillStart) * 1000.0)
     let prefillTPS = ttftMs > 0 ? (Double(suffixTokens.count) / (ttftMs / 1000.0)) : 0
@@ -890,7 +967,8 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
           var currentToken = nextToken
           while keepGoing && completionTokens < maxNewTokens {
             let fedToken = currentToken
-            if isGreedy && !hasPenalties {
+            let stepBitmask = constraintSession?.allowedTokenBitmask()
+            if isGreedy && !hasPenalties && stepBitmask == nil {
               currentToken = try model.forwardLastTokenGreedy(inputIds: [fedToken], cache: &cache)
             } else {
               currentToken = try model.forwardLastTokenSampled(
@@ -898,9 +976,11 @@ public final class Qwen4ChatEngine: ChatInferenceBackend, @unchecked Sendable {
                 cache: &cache,
                 parameters: params,
                 generator: &rng,
-                penaltyTokenCounts: generatedCounts
+                penaltyTokenCounts: generatedCounts,
+                logitBitmask: stepBitmask
               )
             }
+            constraintSession?.advance(tokenId: currentToken)
             if hasPenalties {
               generatedCounts[currentToken, default: 0] += 1
             }

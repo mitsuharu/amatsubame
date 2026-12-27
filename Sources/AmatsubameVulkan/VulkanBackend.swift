@@ -91,6 +91,7 @@ import Foundation
     private var splitKPartialOutScratch: (buffer: DeviceBuffer, capacity: Int)?
     private var splitKPartialLSEScratch: (buffer: DeviceBuffer, capacity: Int)?
     private var logitPenaltyPairsScratch: (buffer: DeviceBuffer, capacity: Int)?
+    private var logitAllowedBitmaskScratch: (buffer: DeviceBuffer, capacity: Int)?
 
     deinit {
       scratchLock.lock()
@@ -100,12 +101,14 @@ import Foundation
         splitKPartialOutScratch?.buffer,
         splitKPartialLSEScratch?.buffer,
         logitPenaltyPairsScratch?.buffer,
+        logitAllowedBitmaskScratch?.buffer,
       ]
       sparseScoresScratch = nil
       sparseSelectedScratch = nil
       splitKPartialOutScratch = nil
       splitKPartialLSEScratch = nil
       logitPenaltyPairsScratch = nil
+      logitAllowedBitmaskScratch = nil
       scratchLock.unlock()
       for b in bufs.compactMap({ $0 }) {
         device.releaseBuffer(b)
@@ -118,6 +121,7 @@ import Foundation
       case splitKPartialOut
       case splitKPartialLSE
       case logitPenaltyPairs
+      case logitAllowedBitmask
     }
 
     internal func persistentScratchBuffer(
@@ -133,6 +137,7 @@ import Foundation
       case .splitKPartialOut: current = splitKPartialOutScratch
       case .splitKPartialLSE: current = splitKPartialLSEScratch
       case .logitPenaltyPairs: current = logitPenaltyPairsScratch
+      case .logitAllowedBitmask: current = logitAllowedBitmaskScratch
       }
       if let current, current.capacity >= needed {
         scratchLock.unlock()
@@ -159,6 +164,9 @@ import Foundation
       case .logitPenaltyPairs:
         old = logitPenaltyPairsScratch?.buffer
         logitPenaltyPairsScratch = (newBuf, needed)
+      case .logitAllowedBitmask:
+        old = logitAllowedBitmaskScratch?.buffer
+        logitAllowedBitmaskScratch = (newBuf, needed)
       }
       scratchLock.unlock()
       if let old {

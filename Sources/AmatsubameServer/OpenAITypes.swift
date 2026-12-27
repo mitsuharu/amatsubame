@@ -1,9 +1,15 @@
-import Foundation
-
 // OpenAI API 互換エンドポイント（/health, /v1/models, /v1/chat/completions）および
 // DeepSeek Harness (`dsh`) のツール呼び出し・マルチパートコンテンツ・思考履歴再生に対応した型定義。
 
 // JSON Schema や tool_choice など任意構造の JSON を Sendable + Codable に扱う値型。
+import Foundation
+
+// MARK: - OpenAI Tools / Function Calling スキーマ
+
+// MARK: - Structured Outputs（response_format: text / json_object / json_schema）
+
+// MARK: - Chat Messages（String / null / マルチパート配列すべてを安全にデコード）
+
 public enum JSONValue: Sendable, Equatable, Codable {
   case null
   case bool(Bool)
@@ -71,7 +77,6 @@ public enum JSONValue: Sendable, Equatable, Codable {
     return text
   }
 }
-
 public struct HealthResponse: Sendable, Codable, Equatable {
   public let status: String
   public let model: String
@@ -83,7 +88,6 @@ public struct HealthResponse: Sendable, Codable, Equatable {
     self.backend = backend
   }
 }
-
 public struct ModelCard: Sendable, Codable, Equatable {
   public let id: String
   public let object: String
@@ -109,7 +113,6 @@ public struct ModelCard: Sendable, Codable, Equatable {
     self.ownedBy = ownedBy
   }
 }
-
 public struct ModelListResponse: Sendable, Codable, Equatable {
   public let object: String
   public let data: [ModelCard]
@@ -119,9 +122,6 @@ public struct ModelListResponse: Sendable, Codable, Equatable {
     self.data = data
   }
 }
-
-// MARK: - OpenAI Tools / Function Calling スキーマ
-
 public struct OpenAIFunctionDefinition: Sendable, Codable, Equatable {
   public let name: String
   public let description: String?
@@ -140,7 +140,6 @@ public struct OpenAIFunctionDefinition: Sendable, Codable, Equatable {
     self.strict = strict
   }
 }
-
 public struct OpenAITool: Sendable, Codable, Equatable {
   public let type: String
   public let function: OpenAIFunctionDefinition
@@ -165,7 +164,6 @@ public struct OpenAITool: Sendable, Codable, Equatable {
     return text
   }
 }
-
 public struct OpenAIFunctionCall: Sendable, Codable, Equatable {
   public let name: String
   public let arguments: String
@@ -175,7 +173,6 @@ public struct OpenAIFunctionCall: Sendable, Codable, Equatable {
     self.arguments = arguments
   }
 }
-
 public struct OpenAIToolCall: Sendable, Codable, Equatable {
   public let id: String
   public let type: String
@@ -187,7 +184,6 @@ public struct OpenAIToolCall: Sendable, Codable, Equatable {
     self.function = function
   }
 }
-
 public struct OpenAIFunctionCallDelta: Sendable, Codable, Equatable {
   public let name: String?
   public let arguments: String?
@@ -197,7 +193,6 @@ public struct OpenAIFunctionCallDelta: Sendable, Codable, Equatable {
     self.arguments = arguments
   }
 }
-
 public struct OpenAIToolCallDelta: Sendable, Codable, Equatable {
   public let index: Int
   public let id: String?
@@ -216,7 +211,6 @@ public struct OpenAIToolCallDelta: Sendable, Codable, Equatable {
     self.function = function
   }
 }
-
 public struct OpenAIStreamOptions: Sendable, Codable, Equatable {
   public let includeUsage: Bool?
 
@@ -228,13 +222,74 @@ public struct OpenAIStreamOptions: Sendable, Codable, Equatable {
     self.includeUsage = includeUsage
   }
 }
+public struct OpenAIJSONSchemaConfig: Sendable, Codable, Equatable {
+  public let name: String?
+  public let description: String?
+  public let schema: JSONValue?
+  public let strict: Bool?
 
-// MARK: - Chat Messages（String / null / マルチパート配列すべてを安全にデコード）
+  public init(
+    name: String? = nil,
+    description: String? = nil,
+    schema: JSONValue? = nil,
+    strict: Bool? = nil
+  ) {
+    self.name = name
+    self.description = description
+    self.schema = schema
+    self.strict = strict
+  }
+}
+public struct OpenAIResponseFormat: Sendable, Codable, Equatable {
+  public let type: String
+  public let jsonSchema: OpenAIJSONSchemaConfig?
 
+  enum CodingKeys: String, CodingKey {
+    case type
+    case jsonSchema = "json_schema"
+    // OpenAI Responses API の text.format はフラットに name/description/schema/strict を持つ。
+    case name
+    case description
+    case schema
+    case strict
+  }
+
+  public init(type: String, jsonSchema: OpenAIJSONSchemaConfig? = nil) {
+    self.type = type
+    self.jsonSchema = jsonSchema
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    self.type = try container.decode(String.self, forKey: .type)
+    if let nested = try container.decodeIfPresent(OpenAIJSONSchemaConfig.self, forKey: .jsonSchema)
+    {
+      self.jsonSchema = nested
+    } else if container.contains(.schema) || container.contains(.name) {
+      let name = try container.decodeIfPresent(String.self, forKey: .name)
+      let desc = try container.decodeIfPresent(String.self, forKey: .description)
+      let schema = try container.decodeIfPresent(JSONValue.self, forKey: .schema)
+      let strict = try container.decodeIfPresent(Bool.self, forKey: .strict)
+      self.jsonSchema = OpenAIJSONSchemaConfig(
+        name: name,
+        description: desc,
+        schema: schema,
+        strict: strict
+      )
+    } else {
+      self.jsonSchema = nil
+    }
+  }
+
+  public func encode(to encoder: any Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(type, forKey: .type)
+    try container.encodeIfPresent(jsonSchema, forKey: .jsonSchema)
+  }
+}
 private struct OpenAIImageURLObject: Decodable {
   let url: String?
 }
-
 private struct OpenAIContentPart: Decodable {
   let type: String?
   let text: String?
@@ -259,7 +314,6 @@ private struct OpenAIContentPart: Decodable {
     }
   }
 }
-
 public struct OpenAIChatMessage: Sendable, Codable, Equatable {
   public let role: String
   public let content: String
@@ -349,7 +403,6 @@ public struct OpenAIChatMessage: Sendable, Codable, Equatable {
     try container.encodeIfPresent(name, forKey: .name)
   }
 }
-
 public struct ChatCompletionRequest: Sendable, Codable, Equatable {
   public let model: String?
   public let messages: [OpenAIChatMessage]
@@ -370,6 +423,7 @@ public struct ChatCompletionRequest: Sendable, Codable, Equatable {
   public let enableThinking: Bool?
   public let tools: [OpenAITool]?
   public let toolChoice: JSONValue?
+  public let responseFormat: OpenAIResponseFormat?
 
   enum CodingKeys: String, CodingKey {
     case model
@@ -391,6 +445,7 @@ public struct ChatCompletionRequest: Sendable, Codable, Equatable {
     case enableThinking = "enable_thinking"
     case tools
     case toolChoice = "tool_choice"
+    case responseFormat = "response_format"
   }
 
   public var resolvedMaxTokens: Int? {
@@ -416,7 +471,8 @@ public struct ChatCompletionRequest: Sendable, Codable, Equatable {
     reasoningEffort: String? = nil,
     enableThinking: Bool? = nil,
     tools: [OpenAITool]? = nil,
-    toolChoice: JSONValue? = nil
+    toolChoice: JSONValue? = nil,
+    responseFormat: OpenAIResponseFormat? = nil
   ) {
     self.model = model
     self.messages = messages
@@ -437,6 +493,7 @@ public struct ChatCompletionRequest: Sendable, Codable, Equatable {
     self.enableThinking = enableThinking
     self.tools = tools
     self.toolChoice = toolChoice
+    self.responseFormat = responseFormat
   }
 
   public init(from decoder: any Decoder) throws {
@@ -470,9 +527,12 @@ public struct ChatCompletionRequest: Sendable, Codable, Equatable {
     self.enableThinking = try container.decodeIfPresent(Bool.self, forKey: .enableThinking)
     self.tools = try container.decodeIfPresent([OpenAITool].self, forKey: .tools)
     self.toolChoice = try container.decodeIfPresent(JSONValue.self, forKey: .toolChoice)
+    self.responseFormat = try container.decodeIfPresent(
+      OpenAIResponseFormat.self,
+      forKey: .responseFormat
+    )
   }
 }
-
 public struct PromptTokensDetails: Sendable, Codable, Equatable {
   public let cachedTokens: Int
 
@@ -484,7 +544,6 @@ public struct PromptTokensDetails: Sendable, Codable, Equatable {
     self.cachedTokens = cachedTokens
   }
 }
-
 public struct TokenUsage: Sendable, Codable, Equatable {
   public let promptTokens: Int
   public let completionTokens: Int
@@ -505,7 +564,6 @@ public struct TokenUsage: Sendable, Codable, Equatable {
     self.promptTokensDetails = cachedTokens.map { PromptTokensDetails(cachedTokens: $0) }
   }
 }
-
 public struct ChatCompletionChoice: Sendable, Codable, Equatable {
   public let index: Int
   public let message: OpenAIChatMessage
@@ -523,7 +581,6 @@ public struct ChatCompletionChoice: Sendable, Codable, Equatable {
     self.finishReason = finishReason
   }
 }
-
 public struct ChatCompletionResponse: Sendable, Codable, Equatable {
   public let id: String
   public let object: String
@@ -548,7 +605,6 @@ public struct ChatCompletionResponse: Sendable, Codable, Equatable {
     self.usage = usage
   }
 }
-
 public struct ChatCompletionDelta: Sendable, Codable, Equatable {
   public let role: String?
   public let content: String?
@@ -574,7 +630,6 @@ public struct ChatCompletionDelta: Sendable, Codable, Equatable {
     self.toolCalls = toolCalls
   }
 }
-
 public struct ChatCompletionChunkChoice: Sendable, Codable, Equatable {
   public let index: Int
   public let delta: ChatCompletionDelta
@@ -592,7 +647,6 @@ public struct ChatCompletionChunkChoice: Sendable, Codable, Equatable {
     self.finishReason = finishReason
   }
 }
-
 public struct ChatCompletionChunk: Sendable, Codable, Equatable {
   public let id: String
   public let object: String
@@ -617,7 +671,6 @@ public struct ChatCompletionChunk: Sendable, Codable, Equatable {
     self.usage = usage
   }
 }
-
 public struct OpenAIErrorDetail: Sendable, Codable, Equatable {
   public let message: String
   public let type: String
@@ -629,7 +682,6 @@ public struct OpenAIErrorDetail: Sendable, Codable, Equatable {
     self.code = code
   }
 }
-
 public struct OpenAIErrorResponse: Sendable, Codable, Equatable {
   public let error: OpenAIErrorDetail
 
