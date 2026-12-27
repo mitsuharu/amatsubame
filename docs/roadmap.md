@@ -362,23 +362,30 @@ AMD Radeon AI PRO R9700 32 GB × 2 実機計測（PR #150・[docs/performance.md
 
 ---
 
-## Phase 19: 次世代量子化（Dense K-Quant CoopMat・1-bit / `Q8_K`・Blackwell FP4）・ローカル RAG・適応マルチ GPU 再配分（進行中）
+## Phase 19: 次世代量子化（Dense K-Quant CoopMat・1-bit / `Q8_K`・Blackwell FP4）・ローカル RAG・適応マルチ GPU 再配分（完了・PR #159〜#163）
 
-Phase X から優先度の高い 5 領域を昇格させ、1 項目 = 1 PR で段階的に実装・実機検証するフェーズです。
+Phase X から優先度の高い 5 領域を昇格させ、1 項目 = 1 PR で段階的に実装・実機検証を完了したフェーズです。
 
 | 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
-| **19-1** | 完了 | **非 MoE Dense `Q4_K` / `Q5_K` / `Q6_K` の Tensor Core CoopMat GEMM 化** | 1 テンプレート `linear_kquant_coopmat.comp`（64×64 & 64×32・128-bit `uvec4`/`vec4` ロード・2 ウェーブ占有率ゲート）で 6 本の SPIR-V を生成し `VulkanKernelDispatcher` / `VulkanBackend` へ統合。1× RTX 5060 Ti `UD-IQ2_M` で **`pp256` `611.7 → 1,401.3 tok/s`（2.29×）・`pp2048` `623.0 → 1,472.1 tok/s`（2.36×・`-1.90 s`）・`pp64` `407.1 → 560.2 tok/s`（+37.6%）** を達成 | `88-dense-kquant-coopmat-gemm.md` | **Neon** |
-| **19-2** | 完了 | **極低量子化（1-bit 系 `IQ1_S` / `IQ1_M`・Ternary `TQ1_0` / `TQ2_0`）& `Q8_K` 追加 GGUF 型対応** | 公式 `ggml-common.h` 準拠で `Q8_K` (type 15)・`IQ1_S` (19)・`IQ1_M` (29)・`TQ1_0` (34)・`TQ2_0` (35) を `GGUFFile` / `GGMLDequantizer` / `FastCPUQuantGEMM`（Swift SIMD8＋C AVX2 `Q8_K`）/ Vulkan 全経路（33 KiB 共有 LUT バッファ・Baseline / `dp4a` / Indirect MoE 35 本の SPIR-V）へ一気通貫実装し、Tier 1/3 数値一致テストを確立 | `89-ultra-low-bit-1bit-ternary-and-q8k-quants.md` | **Neon** |
-| **19-3** | 完了 | **軽量ローカル RAG（ローカルフォルダ全文検索・BM25・引用付き回答＋Studio UI）** | 外部依存ゼロの純 Swift `LocalRAGStore`（Okapi BM25＋日英バイグラム/識別子分割・増分 `mtime` キャッシュ・シンボリックリンク脱出防御・行番号付きチャンク）・`/api/rag/*` API・`/v1/chat/completions` & `/v1/responses` 自動コンテキスト注入＆構造化 `citations`・Studio サイドバー管理パネル＆引用カードを実装 | `90-local-folder-rag-bm25-and-citations.md` | **Neon** |
-| **19-4** | 完了 | **ネイティブ FP4（`MXFP4` / `NVFP4`・Blackwell `VK_EXT_shader_ocp_microscaling_types` 判定＆Vulkan / CPU カーネル）** | GGML `MXFP4` (type 39: 17 B, E8M0 + 32×E2M1)・`NVFP4` (type 40: 36 B, 4×UE4M3 + 64×E2M1) を全経路へ実装。Blackwell `VK_EXT_shader_ocp_microscaling_types` 検出で `nativeFP4` Capability を有効化し、AVX2 `vpshufb`・Vulkan Baseline / `dp4a` / Indirect MoE / Tensor Core 64×64・64×32 CoopMat（18 本の SPIR-V）を RTX 5060 Ti 実機（Validation Layer 有効）で検証完了 | `91-mxfp4-e2m1-and-blackwell-native-fp4.md` | **Neon** |
-| **19-5** | 予定 | **マルチ GPU クロック・サーマル実態に応じた動的層境界再配分** | `nvidia-smi` SM クロック／スロットル取得（後方互換維持）・`GPUPlacement` 性能重み付き配置＆実測ステップ時間フィードバックによる層境界最適化（VRAM 制約厳守）を実装 | `92-adaptive-multi-gpu-clock-thermal-rebalancing.md` | **Neon** |
+| **19-1** | 完了（PR #159） | **非 MoE Dense `Q4_K` / `Q5_K` / `Q6_K` の Tensor Core CoopMat GEMM 化** | 1 テンプレート `linear_kquant_coopmat.comp`（64×64 & 64×32・128-bit `uvec4`/`vec4` ロード・2 ウェーブ占有率ゲート）で 6 本の SPIR-V を生成し `VulkanKernelDispatcher` / `VulkanBackend` へ統合。1× RTX 5060 Ti `UD-IQ2_M` で **`pp256` `611.7 → 1,401.3 tok/s`（2.29×）・`pp2048` `623.0 → 1,472.1 tok/s`（2.36×・`-1.90 s`）・`pp64` `407.1 → 560.2 tok/s`（+37.6%）** を達成 | `88-dense-kquant-coopmat-gemm.md` | **Neon** |
+| **19-2** | 完了（PR #160） | **極低量子化（1-bit 系 `IQ1_S` / `IQ1_M`・Ternary `TQ1_0` / `TQ2_0`）& `Q8_K` 追加 GGUF 型対応** | 公式 `ggml-common.h` 準拠で `Q8_K` (type 15)・`IQ1_S` (19)・`IQ1_M` (29)・`TQ1_0` (34)・`TQ2_0` (35) を `GGUFFile` / `GGMLDequantizer` / `FastCPUQuantGEMM`（Swift SIMD8＋C AVX2 `Q8_K`）/ Vulkan 全経路（33 KiB 共有 LUT バッファ・Baseline / `dp4a` / Indirect MoE 35 本の SPIR-V）へ一気通貫実装し、Tier 1/3 数値一致テストを確立 | `89-ultra-low-bit-1bit-ternary-and-q8k-quants.md` | **Neon** |
+| **19-3** | 完了（PR #161） | **軽量ローカル RAG（ローカルフォルダ全文検索・BM25・引用付き回答＋Studio UI）** | 外部依存ゼロの純 Swift `LocalRAGStore`（Okapi BM25＋日英バイグラム/識別子分割・増分 `mtime` キャッシュ・シンボリックリンク脱出防御・行番号付きチャンク）・`/api/rag/*` API・`/v1/chat/completions` & `/v1/responses` 自動コンテキスト注入＆構造化 `citations`・Studio サイドバー管理パネル＆引用カードを実装・ブラウザ実機確認完了 | `90-local-folder-rag-bm25-and-citations.md` | **Neon** |
+| **19-4** | 完了（PR #162） | **ネイティブ FP4（`MXFP4` / `NVFP4`・Blackwell `VK_EXT_shader_ocp_microscaling_types` 判定＆Vulkan / CPU カーネル）** | GGML `MXFP4` (type 39: 17 B, E8M0 + 32×E2M1)・`NVFP4` (type 40: 36 B, 4×UE4M3 + 64×E2M1) を全経路へ実装。Blackwell `VK_EXT_shader_ocp_microscaling_types` 検出で `nativeFP4` Capability を有効化し、AVX2 `vpshufb`・Vulkan Baseline / `dp4a` / Indirect MoE / Tensor Core 64×64・64×32 CoopMat（18 本の SPIR-V）を RTX 5060 Ti 実機（Validation Layer 有効）で検証完了 | `91-mxfp4-e2m1-and-blackwell-native-fp4.md` | **Neon** |
+| **19-5** | 完了 | **マルチ GPU クロック・サーマル実態に応じた動的層境界再配分** | `nvidia-smi` 12 列（SM クロック・最大クロック・NVML スロットル理由 `0xEC`、旧 7/8/9 列後方互換・アイドル P8 保護）・`GPUHardwareMetrics.effectivePerformanceScore`・`GPUPlacement` 性能重み付き配置＆実測ステップ時間フィードバック用 **Minimax DP（`rebalanceForMeasuredTimings`・VRAM 制約厳守）** を実装 | `92-adaptive-multi-gpu-clock-thermal-rebalancing.md` | **Neon** |
+
+> **マイルストーン 14 達成（Phase 19 全 5 項目完了 — 次世代量子化・ローカル RAG・Blackwell FP4・適応マルチ GPU）**:
+> - **Dense K-Quant CoopMat GEMM（PR #159）**: 1× RTX 5060 Ti `UD-IQ2_M` で **`pp2048` `623.0 → 1,472.1 tok/s`（2.36×・`-1.90 s`）・`pp256` `611.7 → 1,401.3 tok/s`（2.29×）** を達成。
+> - **極低量子化 1-bit / Ternary / `Q8_K`（PR #160）**: `Q8_K`・`IQ1_S`・`IQ1_M`・`TQ1_0`・`TQ2_0` の 5 形式を CPU / AVX2 / Vulkan 全経路（35 本の SPIR-V・33 KiB LUT 統合）へ一気通貫対応。
+> - **軽量ローカル RAG（PR #161）**: 外部依存ゼロの純 Swift BM25＋日英バイグラム索引・増分 `mtime` キャッシュ・`/api/rag/*`・チャット自動注入＆引用カード・Studio サイドバー UI を実装（`docs/learn` 91 files / 568 chunks 実機ブラウザ確認済）。
+> - **OCP Microscaling FP4 & Blackwell `nativeFP4`（PR #162）**: `MXFP4`（type 39）・`NVFP4`（type 40）と RTX 5060 Ti 実機 `VK_EXT_shader_ocp_microscaling_types` 検出・Tensor Core CoopMat / `dp4a` / AVX2（18 本の SPIR-V、計 301 本）を Validation Layer 有効で検証完了。
+> - **適応マルチ GPU クロック/サーマル再配分（PR #163）**: `nvidia-smi` 12 列拡張（アイドル P8 保護）＋実測時間ベースの大域最適 Minimax DP 層境界再配分（VRAM 上限厳守）を実装。
 
 ---
 
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜18 および進行中の Phase 19 と明確に分離し、中長期の未着手候補を領域別に管理するバックログです。
+完了済み Phase 0〜19 と明確に分離し、中長期の未着手候補を領域別に管理するバックログです。
 
 ### X-1. アプリ体験・ハードウェア連携の拡張
 
