@@ -169,6 +169,92 @@ struct QuantDequantTests {
     #expect(abs(y3k[128] - 2.0) < 1e-4)
   }
 
+  @Test("IQ2_XXS・IQ2_XS・IQ2_S・IQ3_XXS・IQ3_S のグリッド LUT 展開が公式 GGML 仕様と一致する")
+  func importanceQuantSuperBlocksExact() throws {
+    let d1 = Float16Bits(1.0).bitPattern
+    let dmHalf = Float16Bits(0.5).bitPattern
+    // 1. IQ2_XXS (66B): d=1.0, ib32=0: aux0 byte0=0 (grid[0]=0x0808080808080808 -> all 8),
+    //    aux1 = (3 << 28) | 1 (sc=3 -> db = 1.0*(0.5+3)*0.25 = 0.875, s7=1 -> ksigns[1]=129 -> bit0,bit7 負)
+    //    y[0] = -7.0, y[1] = +7.0, y[7] = -7.0
+    var iq2xxs = [UInt8](repeating: 0, count: 66)
+    iq2xxs[0] = UInt8(d1 & 0xFF)
+    iq2xxs[1] = UInt8(d1 >> 8)
+    let aux1XXS: UInt32 = (3 << 28) | 1
+    iq2xxs[6] = UInt8(aux1XXS & 0xFF)
+    iq2xxs[7] = UInt8((aux1XXS >> 8) & 0xFF)
+    iq2xxs[8] = UInt8((aux1XXS >> 16) & 0xFF)
+    iq2xxs[9] = UInt8((aux1XXS >> 24) & 0xFF)
+    let y2xxs = try iq2xxs.withUnsafeBytes { raw in
+      try GGMLDequantizer.dequantizeRow(bytes: raw, elementCount: 256, format: .ggmlIQ2XXS)
+    }
+    #expect(abs(y2xxs[0] - (-7.0)) < 1e-4)
+    #expect(abs(y2xxs[1] - 7.0) < 1e-4)
+    #expect(abs(y2xxs[7] - (-7.0)) < 1e-4)
+
+    // 2. IQ2_XS (74B): d=1.0, scales[0]=(1<<4)|3 (db0=0.875, db1=0.375),
+    //    qs[0] = (1 << 9) | 0 (grid[0]=all 8, s7=1 -> bit0,bit7 負) -> y[0]=-7.0, y[1]=+7.0
+    var iq2xs = [UInt8](repeating: 0, count: 74)
+    iq2xs[0] = UInt8(d1 & 0xFF)
+    iq2xs[1] = UInt8(d1 >> 8)
+    let q0XS: UInt16 = (1 << 9) | 0
+    iq2xs[2] = UInt8(q0XS & 0xFF)
+    iq2xs[3] = UInt8(q0XS >> 8)
+    iq2xs[66] = (1 << 4) | 3
+    let y2xs = try iq2xs.withUnsafeBytes { raw in
+      try GGMLDequantizer.dequantizeRow(bytes: raw, elementCount: 256, format: .ggmlIQ2XS)
+    }
+    #expect(abs(y2xs[0] - (-7.0)) < 1e-4)
+    #expect(abs(y2xs[1] - 7.0) < 1e-4)
+    #expect(abs(y2xs[16] - 3.0) < 1e-4)
+
+    // 3. IQ2_S (82B): d=1.0, scales[0]=(2<<4)|3 (db0=0.875, db1=0.625), signs[0]=0b0000_0010 (bit1 負)
+    //    qs[0]=0, qh[0]=0 -> grid[0]=all 8 -> y[0]=+7.0, y[1]=-7.0, y[16]=+5.0
+    var iq2s = [UInt8](repeating: 0, count: 82)
+    iq2s[0] = UInt8(d1 & 0xFF)
+    iq2s[1] = UInt8(d1 >> 8)
+    iq2s[34] = 0b0000_0010
+    iq2s[74] = (2 << 4) | 3
+    let y2s = try iq2s.withUnsafeBytes { raw in
+      try GGMLDequantizer.dequantizeRow(bytes: raw, elementCount: 256, format: .ggmlIQ2S)
+    }
+    #expect(abs(y2s[0] - 7.0) < 1e-4)
+    #expect(abs(y2s[1] - (-7.0)) < 1e-4)
+    #expect(abs(y2s[16] - 5.0) < 1e-4)
+
+    // 4. IQ3_XXS (98B): d=1.0, aux32=(1<<28)|1 (db = 1.0*(0.5+1)*0.5 = 0.75, ksigns[1]=129 -> bit0,bit7 負)
+    //    qs[0]=0, qs[1]=0 (iq3xxs_grid[0]=0x04040404 -> all 4) -> y[0]=-3.0, y[1]=+3.0, y[7]=-3.0
+    var iq3xxs = [UInt8](repeating: 0, count: 98)
+    iq3xxs[0] = UInt8(d1 & 0xFF)
+    iq3xxs[1] = UInt8(d1 >> 8)
+    let aux3XXS: UInt32 = (1 << 28) | 1
+    iq3xxs[66] = UInt8(aux3XXS & 0xFF)
+    iq3xxs[67] = UInt8((aux3XXS >> 8) & 0xFF)
+    iq3xxs[68] = UInt8((aux3XXS >> 16) & 0xFF)
+    iq3xxs[69] = UInt8((aux3XXS >> 24) & 0xFF)
+    let y3xxs = try iq3xxs.withUnsafeBytes { raw in
+      try GGMLDequantizer.dequantizeRow(bytes: raw, elementCount: 256, format: .ggmlIQ3XXS)
+    }
+    #expect(abs(y3xxs[0] - (-3.0)) < 1e-4)
+    #expect(abs(y3xxs[1] - 3.0) < 1e-4)
+    #expect(abs(y3xxs[7] - (-3.0)) < 1e-4)
+
+    // 5. IQ3_S (110B): d=0.5, scales[0]=(2<<4)|1 (db1=0.5*(1+2*1)=1.5, db2=0.5*(1+2*2)=2.5),
+    //    qs[0]=1 (iq3s_grid[1]=0x01010103 -> [3,1,1,1]), signs[0]=0b0000_0001 (bit0 負)
+    //    y[0] = -4.5, y[1] = +1.5, y[32] = +2.5
+    var iq3s = [UInt8](repeating: 0, count: 110)
+    iq3s[0] = UInt8(dmHalf & 0xFF)
+    iq3s[1] = UInt8(dmHalf >> 8)
+    iq3s[2] = 1
+    iq3s[74] = 0b0000_0001
+    iq3s[106] = (2 << 4) | 1
+    let y3s = try iq3s.withUnsafeBytes { raw in
+      try GGMLDequantizer.dequantizeRow(bytes: raw, elementCount: 256, format: .ggmlIQ3S)
+    }
+    #expect(abs(y3s[0] - (-4.5)) < 1e-4)
+    #expect(abs(y3s[1] - 1.5) < 1e-4)
+    #expect(abs(y3s[32] - 2.5) < 1e-4)
+  }
+
   @Test("IQ4_XS スーパーブロック展開が GGML ビット仕様（136B / 256要素）と一致する")
   func iq4xsSuperBlockExact() throws {
     // 136 バイト構成: d(2B) + scales_h(2B) + scales_l(4B) + qs(128B)
@@ -217,7 +303,8 @@ struct QuantDequantTests {
     }
 
     let formats: [QuantFormat] = [
-      .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80, .ggmlIQ4NL,
+      .ggmlIQ4XS, .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S,
+      .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80, .ggmlIQ4NL,
       .none(.float32), .none(.float16), .none(.bfloat16),
     ]
 
@@ -349,7 +436,8 @@ struct QuantDequantTests {
   )
   func testFastCPUMoEBatchAVX2Parity() throws {
     let formats: [QuantFormat] = [
-      .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80,
+      .ggmlIQ4XS, .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S,
+      .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80,
     ]
     let hiddenSize = 256
     let interSize = 256

@@ -1,12 +1,16 @@
 import AmatsubameBackend
+
 import AmatsubameCore
+
 import Foundation
 
+// 物理デバイスの選択優先ポリシー。
 #if canImport(CVulkan)
   import CVulkan
 #endif
 
-// 物理デバイスの選択優先ポリシー。
+// 検出された Vulkan 物理デバイスの詳細情報（Capability 判定結果を含む）。
+
 public enum VulkanDevicePreference: Sendable, Equatable {
   // Discrete GPU > Integrated GPU > Virtual GPU > CPU（Lavapipe）の順で自動選択する。
   case automatic
@@ -16,8 +20,6 @@ public enum VulkanDevicePreference: Sendable, Equatable {
   // デバイス名の部分一致（大文字小文字無視）で選択する（例: "RTX 4070", "llvmpipe"）。
   case nameContains(String)
 }
-
-// 検出された Vulkan 物理デバイスの詳細情報（Capability 判定結果を含む）。
 public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
   public let index: Int
   public let uuid: String?
@@ -63,7 +65,6 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     self.transferQueueFamilyIndex = transferQueueFamilyIndex
   }
 }
-
 #if canImport(CVulkan)
 
   // Vulkan インスタンス・物理/論理デバイス・キュー・メモリ確保を管理する中核クラス。
@@ -110,6 +111,8 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
 
     internal let transferQueueLock: NSLock
     internal let queueLock = NSLock()
+    private let iqGridLock = NSLock()
+    private var iqGridBufferCache: (buffer: DeviceBuffer, vkBuffer: VkBuffer)? = nil
     internal let profiling: Bool
     internal let gpuTimingEnabled =
       ProcessInfo.processInfo.environment["AMATSUBAME_GPU_TIMING"] == "1"
@@ -487,6 +490,37 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       self.dirtyWriteBuffers.reserveCapacity(32)
       self.slotTouchedBuffers[0].reserveCapacity(64)
       self.slotTouchedBuffers[1].reserveCapacity(64)
+    }
+
+    // IQ2_* / IQ3_* 全 5 形式の公式グリッド LUT（17,408 B）を遅延アップロードし VkBuffer を返す。
+    // 実体は allocations へ登録されるため deinit 時に自動解放される。
+    internal func iqGridVkBuffer() throws -> VkBuffer {
+      iqGridLock.lock()
+      if let cached = iqGridBufferCache {
+        iqGridLock.unlock()
+        return cached.vkBuffer
+      }
+      iqGridLock.unlock()
+
+      let packed = GGMLDequantizer.iqGridPackedU32
+      let byteCount = packed.count * MemoryLayout<UInt32>.stride
+      let buf = try allocateBuffer(bytes: byteCount, usage: .weights)
+      do {
+        try upload(UnsafeRawBufferPointer(packed), to: buf, offset: 0)
+        let vkBuf = try lookupAllocation(for: buf).buffer
+        iqGridLock.lock()
+        if let existing = iqGridBufferCache {
+          iqGridLock.unlock()
+          releaseBuffer(buf)
+          return existing.vkBuffer
+        }
+        iqGridBufferCache = (buf, vkBuf)
+        iqGridLock.unlock()
+        return vkBuf
+      } catch {
+        releaseBuffer(buf)
+        throw error
+      }
     }
 
     deinit {

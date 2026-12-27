@@ -1,8 +1,8 @@
-import CAmatsubameSIMD
-
 // ゼロコピー・ゼロアロケーション・ゼロ ARC 競合の SIMD8 融合量子化デクォンタイズ＋内積エンジン。
 // 静的 LUT を非管理生ポインタ（UnsafePointer<Float>）として保持し、並列ワーカー内で一切の
 // Swift Array retain/release（コア間キャッシュライン競合）を発生させずに DDR 帯域を引き出す。
+import CAmatsubameSIMD
+
 import Foundation
 
 public enum FastCPUQuantGEMM {
@@ -93,6 +93,12 @@ public enum FastCPUQuantGEMM {
       dotIQ4NL(
         w: weightsRow, inFeatures: inFeatures, x: xPtr, rows: rows,
         out: outPtr, outStride: outStride, outCol: outCol, f16: f16, lut: iq4nl
+      )
+      return true
+    case .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S:
+      dotIQ23(
+        format: format, w: weightsRow, inFeatures: inFeatures, x: xPtr, rows: rows,
+        out: outPtr, outStride: outStride, outCol: outCol, f16: f16
       )
       return true
     case .none(.float32):
@@ -235,6 +241,11 @@ public enum FastCPUQuantGEMM {
     case .ggmlQ80: return 5
     case .ggmlQ2K: return 6
     case .ggmlQ3K: return 7
+    case .ggmlIQ2XXS: return 8
+    case .ggmlIQ2XS: return 9
+    case .ggmlIQ2S: return 10
+    case .ggmlIQ3XXS: return 11
+    case .ggmlIQ3S: return 12
     default: return 0
     }
   }
@@ -703,6 +714,7 @@ public enum FastCPUQuantGEMM {
   private static func isSupported(_ format: QuantFormat) -> Bool {
     switch format {
     case .ggmlIQ4XS, .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ80, .ggmlIQ4NL,
+      .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S,
       .none(.float32), .none(.float16), .none(.bfloat16):
       return true
     default:
@@ -723,6 +735,152 @@ public enum FastCPUQuantGEMM {
   @inline(__always)
   private static func readU16(_ ptr: UnsafePointer<UInt8>, at offset: Int) -> Int {
     Int(ptr[offset]) | (Int(ptr[offset + 1]) << 8)
+  }
+
+  @inline(__always)
+  private static func readU32(_ ptr: UnsafePointer<UInt8>, at offset: Int) -> UInt32 {
+    UInt32(ptr[offset])
+      | (UInt32(ptr[offset + 1]) << 8)
+      | (UInt32(ptr[offset + 2]) << 16)
+      | (UInt32(ptr[offset + 3]) << 24)
+  }
+
+  @inline(__always)
+  private static func decodeSignedGrid8(_ g64: UInt64, signs: UInt8) -> SIMD8<Float> {
+    @inline(__always)
+    func lane(_ j: Int) -> Float {
+      let mag = Float((g64 >> (j * 8)) & 0xFF)
+      return (signs & UInt8(1 << j)) != 0 ? -mag : mag
+    }
+    return SIMD8<Float>(
+      lane(0), lane(1), lane(2), lane(3),
+      lane(4), lane(5), lane(6), lane(7)
+    )
+  }
+
+  private static func dotIQ23(
+    format: QuantFormat,
+    w: UnsafePointer<UInt8>,
+    inFeatures: Int,
+    x: UnsafePointer<Float>,
+    rows: Int,
+    out: UnsafeMutablePointer<Float>,
+    outStride: Int,
+    outCol: Int,
+    f16: UnsafePointer<Float>
+  ) {
+    let nb = inFeatures / 256
+    let ksigns = amatsubame_ksigns_iq2xs_ptr()!
+    let g2xxs = amatsubame_iq2xxs_grid_ptr()!
+    let g2xs = amatsubame_iq2xs_grid_ptr()!
+    let g2s = amatsubame_iq2s_grid_ptr()!
+    let g3xxs = amatsubame_iq3xxs_grid_ptr()!
+    let g3s = amatsubame_iq3s_grid_ptr()!
+
+    let x1 = rows > 1 ? x.advanced(by: inFeatures) : x
+    let x2 = rows > 2 ? x.advanced(by: 2 * inFeatures) : x
+    let x3 = rows > 3 ? x.advanced(by: 3 * inFeatures) : x
+    var a0: Float = 0
+    var a1: Float = 0
+    var a2: Float = 0
+    var a3: Float = 0
+
+    @inline(__always)
+    func accum8(_ wv: SIMD8<Float>, _ scale: Float, _ kOff: Int) {
+      let ws = wv * scale
+      a0 += (ws * loadSIMD8(x.advanced(by: kOff))).sum()
+      if rows > 1 { a1 += (ws * loadSIMD8(x1.advanced(by: kOff))).sum() }
+      if rows > 2 { a2 += (ws * loadSIMD8(x2.advanced(by: kOff))).sum() }
+      if rows > 3 { a3 += (ws * loadSIMD8(x3.advanced(by: kOff))).sum() }
+    }
+
+    for b in 0..<nb {
+      let kBlock = b * 256
+      switch format {
+      case .ggmlIQ2XXS:
+        let blk = w.advanced(by: b * 66)
+        let d = f16[readU16(blk, at: 0)]
+        for ib32 in 0..<8 {
+          let aux0 = readU32(blk, at: 2 + ib32 * 8)
+          let aux1 = readU32(blk, at: 6 + ib32 * 8)
+          let db = d * (0.5 + Float(aux1 >> 28)) * 0.25
+          for l in 0..<4 {
+            let g64 = g2xxs[Int((aux0 >> (l * 8)) & 0xFF)]
+            let signs = ksigns[Int((aux1 >> (7 * l)) & 127)]
+            accum8(decodeSignedGrid8(g64, signs: signs), db, kBlock + ib32 * 32 + l * 8)
+          }
+        }
+      case .ggmlIQ2XS:
+        let blk = w.advanced(by: b * 74)
+        let d = f16[readU16(blk, at: 0)]
+        for ib32 in 0..<8 {
+          let scb = blk[66 + ib32]
+          let db0 = d * (0.5 + Float(scb & 0x0F)) * 0.25
+          let db1 = d * (0.5 + Float(scb >> 4)) * 0.25
+          for l in 0..<4 {
+            let q16 = readU16(blk, at: 2 + (4 * ib32 + l) * 2)
+            let g64 = g2xs[q16 & 511]
+            let signs = ksigns[q16 >> 9]
+            accum8(
+              decodeSignedGrid8(g64, signs: signs),
+              l < 2 ? db0 : db1,
+              kBlock + ib32 * 32 + l * 8
+            )
+          }
+        }
+      case .ggmlIQ2S:
+        let blk = w.advanced(by: b * 82)
+        let d = f16[readU16(blk, at: 0)]
+        for ib32 in 0..<8 {
+          let scb = blk[74 + ib32]
+          let db0 = d * (0.5 + Float(scb & 0x0F)) * 0.25
+          let db1 = d * (0.5 + Float(scb >> 4)) * 0.25
+          let qh = UInt32(blk[66 + ib32])
+          for l in 0..<4 {
+            let qLo = UInt32(blk[2 + ib32 * 4 + l])
+            let g64 = g2s[Int(qLo | ((qh << (8 - 2 * l)) & 0x300))]
+            let signs = blk[34 + ib32 * 4 + l]
+            accum8(
+              decodeSignedGrid8(g64, signs: signs),
+              l < 2 ? db0 : db1,
+              kBlock + ib32 * 32 + l * 8
+            )
+          }
+        }
+      case .ggmlIQ3XXS:
+        let blk = w.advanced(by: b * 98)
+        let d = f16[readU16(blk, at: 0)]
+        for ib32 in 0..<8 {
+          let aux32 = readU32(blk, at: 66 + ib32 * 4)
+          let db = d * (0.5 + Float(aux32 >> 28)) * 0.5
+          for l in 0..<4 {
+            let g1 = UInt64(g3xxs[Int(blk[2 + ib32 * 8 + 2 * l + 0])])
+            let g2 = UInt64(g3xxs[Int(blk[2 + ib32 * 8 + 2 * l + 1])])
+            let signs = ksigns[Int((aux32 >> (7 * l)) & 127)]
+            accum8(decodeSignedGrid8(g1 | (g2 << 32), signs: signs), db, kBlock + ib32 * 32 + l * 8)
+          }
+        }
+      case .ggmlIQ3S:
+        let blk = w.advanced(by: b * 110)
+        let d = f16[readU16(blk, at: 0)]
+        for ib32 in 0..<8 {
+          let scb = blk[106 + (ib32 >> 1)]
+          let db = d * Float(1 + 2 * Int((ib32 & 1) != 0 ? (scb >> 4) : (scb & 0x0F)))
+          let qh = UInt32(blk[66 + ib32])
+          for l in 0..<4 {
+            let q0 = UInt32(blk[2 + ib32 * 8 + 2 * l + 0])
+            let q1 = UInt32(blk[2 + ib32 * 8 + 2 * l + 1])
+            let g1 = UInt64(g3s[Int(q0 | ((qh << (8 - 2 * l)) & 256))])
+            let g2 = UInt64(g3s[Int(q1 | ((qh << (7 - 2 * l)) & 256))])
+            let signs = blk[74 + ib32 * 4 + l]
+            accum8(decodeSignedGrid8(g1 | (g2 << 32), signs: signs), db, kBlock + ib32 * 32 + l * 8)
+          }
+        }
+      default:
+        break
+      }
+    }
+    storeAccum(rows: rows, out: out, outStride: outStride, outCol: outCol, a0, a1, a2, a3)
   }
 
   @inline(__always)

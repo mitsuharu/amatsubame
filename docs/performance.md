@@ -62,6 +62,21 @@
 
 *(注 C: Phase 15-4（PR #141: `!isIndirect` K-Quant `rows = 1..3` `dp4a` 解放 ＋ 256 MiB アリーナ単位の間接スラブバッチ MoE [`forwardOffloadedMoEDecode` 融合 Shared/Gate+Up/Down+Reduce & `dispatchResidentArenaPrefillBatches` CoopMat] ＋ Router 先行による GPU/CPU 完全重複、`evictions == 0`・新規シェーダー追加 0・追加 VRAM 0 B）により、オフロード層の VRAM スラブヒット Expert で従来発生していた 1 Expert ずつの `gatherRows` + `quantize_q8_1` + スカラー K-Quant GEMV + `scatterAdd` を一掃しました。その結果、1× 16 GB フル（`0..<18` 層常駐 + `1,854 slabs`）で **`pp64` `292.4 → 516.6 tok/s`（+76.7%, `llama.cpp` 比 9.08×）・`pp256` `541.6 → 903.8 tok/s`（+66.9%, 5.39×）・`pp2048` `587.8 → 976.3 tok/s`（+66.1%, 2.86×）・`tg64` `52.41 → 57.02 tok/s`（+8.8%, 121.2%; `q8` KV でも `45.02 → 57.32 tok/s`, +27.3%）・`tg16 @ d=2048` `46.48 → 50.40 tok/s`（140.8%）**、さらに **12 GB 相当シミュレート（`--vram-budget 11500`・`0..<8` 層常駐 + `1,776 slabs`）** でも **`pp64` `233.6 → 351.4 tok/s`（+50.4%）・`pp256` `407.7 → 558.4 tok/s`（+37.0%）・`pp2048` `471.5 → 668.4 tok/s`（+41.8%, `-1.28 s`）・`tg64` `40.15 → 42.70 tok/s`（+6.4%）・`tg16 @ d=2048` `40.13 tok/s`** へさらなる飛躍を達成しました。)*
 
+#### (C) 1× RTX 5060 Ti 16 GB — 低量子化実モデル `Qwen4-35B-A3B-UD-IQ2_M` 単機全層常駐実測（Phase 17-2・2026-12-27）
+
+- **対象モデル**: `unsloth/Qwen4-35B-A3B-GGUF`（`UD-IQ2_M`、2 分割 GGUF 計 24.79 GB・MoE Expert に `IQ3_XXS`×72 / `IQ3_S`×32 / `IQ2_S`×16、GPU 本体 ~13.3 GB が **1× 16 GB VRAM へオフロード 0 で全 40 層＋MTP 常駐**）
+- **条件**: Release ビルド、診断用環境変数すべて解除、`f16` KV、`--gpus 0`（`--gpus all` 時も自動単 GPU 配置）
+
+| 指標（1× RTX 5060 Ti 16 GB・`f16` KV） | `UD-IQ2_M`（オフロード 0・全 40 層常駐） | *(参考)* `UD-Q4_K_M`（1× 16 GB ハイブリッド） | **単機 16 GB での効果** |
+| --- | ---: | ---: | --- |
+| **モデルロード時間** | **`4.49–4.57 s`** *(Host RSS `14.3–14.5 GiB`)* | `3.25–3.29 s` *(Host RSS `22+ GiB`)* | 単機 16 GB へ全層常駐・RAM 消費大幅減 |
+| **Prefill `pp64`** | **`407.1 tok/s`** (`157.2 ms`) | `525.2–555.1 tok/s` | — *(Dense 射影が `Q4_K`/`Q6_K` `dp4a`)* |
+| **Prefill `pp256`** | **`611.7 tok/s`** (`418.5 ms`) | `934.7 tok/s` | — *(将来の Dense K-Quant CoopMat 伸び代大)* |
+| **Prefill `pp2048`** | **`623.0 tok/s`** (`3,287.5 ms`) | `1,028.6 tok/s` | — |
+| **Decode `tg64 @ d=64`** | **`78.96 tok/s`** (`12.66 ms/tok`) | `57.02 tok/s` | **+38.5%（単機で 2× GPU 通常版に肉薄!!）** |
+| **長文 Decode `tg16 @ d=2048`** | **`70.34 tok/s`** (`14.22 ms/tok`) | `50.93 tok/s` | **+38.1%** |
+| **Decode MTP `draft=3` (`pp64`)** | **`100.83 tok/s`** (`9.92 ms/tok`, `64/64` 完全一致) | `82.81 tok/s` | **+21.8%（単機 16 GB で 35B 100 tok/s 突破!!）** |
+
 #### Phase 9〜11 完了時点の総括（Vulkan 同士比較とハードウェア理論限界への到達状況）
 
 1. **2× GPU Decode は GDDR7 理論帯域の天井圏（Vulkan 上限近傍）へ到達**:

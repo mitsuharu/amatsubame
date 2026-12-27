@@ -598,7 +598,8 @@ import Foundation
           groupCountZ: groupsZ
         )
 
-      case .baselineQ80, .baselineIQ4XS, .baselineQ2K, .baselineQ3K, .baselineQ4K, .baselineQ5K,
+      case .baselineQ80, .baselineIQ4XS, .baselineIQ2XXS, .baselineIQ2XS, .baselineIQ2S,
+        .baselineIQ3XXS, .baselineIQ3S, .baselineQ2K, .baselineQ3K, .baselineQ4K, .baselineQ5K,
         .baselineQ6K:
         struct LinearQuantPC {
           let rows: UInt32
@@ -627,11 +628,6 @@ import Foundation
           let tiledGroupsX = UInt32(tiledColStride)
           let tiledGroupsY = UInt32((colGroups + tiledColStride - 1) / tiledColStride)
           let tiledGroupsZ = UInt32((rows + 3) / 4)
-          let pipe = try pipelines.pipeline(
-            named: dp4aName,
-            bindingCount: 3,
-            pushConstantSize: MemoryLayout<LinearQuantPC>.size
-          )
           let pc = LinearQuantPC(
             rows: UInt32(rows),
             outFeatures: UInt32(outFeatures),
@@ -641,15 +637,40 @@ import Foundation
             yOffset: UInt32(output.byteOffset / 4),
             outColStride: UInt32(tiledColStride)
           )
-          try pipe.dispatch3(
-            qAlloc.buffer,
-            wBuf,
-            yBuf,
-            pushConstants: pc,
-            groupCountX: tiledGroupsX,
-            groupCountY: tiledGroupsY,
-            groupCountZ: tiledGroupsZ
-          )
+          if selectedKernel.usesIQGridBuffer {
+            let iqGridVk = try device.iqGridVkBuffer()
+            let pipe = try pipelines.pipeline(
+              named: dp4aName,
+              bindingCount: 4,
+              pushConstantSize: MemoryLayout<LinearQuantPC>.size
+            )
+            try pipe.dispatch4(
+              qAlloc.buffer,
+              wBuf,
+              yBuf,
+              iqGridVk,
+              pushConstants: pc,
+              groupCountX: tiledGroupsX,
+              groupCountY: tiledGroupsY,
+              groupCountZ: tiledGroupsZ,
+              writeBindingMask: (1 << 2)
+            )
+          } else {
+            let pipe = try pipelines.pipeline(
+              named: dp4aName,
+              bindingCount: 3,
+              pushConstantSize: MemoryLayout<LinearQuantPC>.size
+            )
+            try pipe.dispatch3(
+              qAlloc.buffer,
+              wBuf,
+              yBuf,
+              pushConstants: pc,
+              groupCountX: tiledGroupsX,
+              groupCountY: tiledGroupsY,
+              groupCountZ: tiledGroupsZ
+            )
+          }
         } else if selectedKernel == .baselineQ80,
           (1...4).contains(rows),
           rows == 1 ? outFeatures >= 128 : outFeatures >= 4,
@@ -770,11 +791,6 @@ import Foundation
           let pipeName =
             (selectedKernel == .baselineQ80 && input.byteOffset.isMultiple(of: 16))
             ? "linear_q8_0_vec4" : selectedKernel.rawValue
-          let pipe = try pipelines.pipeline(
-            named: pipeName,
-            bindingCount: 3,
-            pushConstantSize: MemoryLayout<LinearQuantPC>.size
-          )
           let pc = LinearQuantPC(
             rows: UInt32(rows),
             outFeatures: UInt32(outFeatures),
@@ -784,17 +800,44 @@ import Foundation
             yOffset: UInt32(output.byteOffset / 4),
             outColStride: UInt32(tiledColStride)
           )
-          try pipe.dispatch3(
-            xBuf,
-            wBuf,
-            yBuf,
-            pushConstants: pc,
-            groupCountX: tiledGroupsX,
-            groupCountY: tiledGroupsY,
-            groupCountZ: tiledGroupsZ,
-            timingLabel: device.isGPUTimingEnabled
-              ? "\(pipeName)[\(outFeatures)x\(inDim)]" : nil
-          )
+          if selectedKernel.usesIQGridBuffer {
+            let iqGridVk = try device.iqGridVkBuffer()
+            let pipe = try pipelines.pipeline(
+              named: pipeName,
+              bindingCount: 4,
+              pushConstantSize: MemoryLayout<LinearQuantPC>.size
+            )
+            try pipe.dispatch4(
+              xBuf,
+              wBuf,
+              yBuf,
+              iqGridVk,
+              pushConstants: pc,
+              groupCountX: tiledGroupsX,
+              groupCountY: tiledGroupsY,
+              groupCountZ: tiledGroupsZ,
+              writeBindingMask: (1 << 2),
+              timingLabel: device.isGPUTimingEnabled
+                ? "\(pipeName)[\(outFeatures)x\(inDim)]" : nil
+            )
+          } else {
+            let pipe = try pipelines.pipeline(
+              named: pipeName,
+              bindingCount: 3,
+              pushConstantSize: MemoryLayout<LinearQuantPC>.size
+            )
+            try pipe.dispatch3(
+              xBuf,
+              wBuf,
+              yBuf,
+              pushConstants: pc,
+              groupCountX: tiledGroupsX,
+              groupCountY: tiledGroupsY,
+              groupCountZ: tiledGroupsZ,
+              timingLabel: device.isGPUTimingEnabled
+                ? "\(pipeName)[\(outFeatures)x\(inDim)]" : nil
+            )
+          }
         }
 
       case .baselineIQ4NL:
@@ -1071,7 +1114,9 @@ import Foundation
       case .ggmlIQ4XS: mode = 8
       case .ggmlQ2K: mode = 9
       case .ggmlQ3K: mode = 10
-      case .none, .affineQ4, .fp8Block128: mode = nil
+      case .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S,
+        .none, .affineQ4, .fp8Block128:
+        mode = nil
       }
 
       guard let resolvedMode = mode else {

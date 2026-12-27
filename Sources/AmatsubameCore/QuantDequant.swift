@@ -1,11 +1,21 @@
-// GGML 各量子化ブロック（Q8_0 / Q4_K / Q5_K / Q6_K / IQ4_NL）および Affine Q4 の
+// GGML 各量子化ブロック（Q8_0 / Q2_K..Q6_K / IQ2_* / IQ3_* / IQ4_NL / IQ4_XS）および Affine Q4 の
 // 純 Swift デクォンタイズ・エンコード実装（ggml/src/ggml-quants.c の仕様に厳密準拠）。
+import CAmatsubameSIMD
+
 public enum GGMLDequantizer {
   // 公式 ggml-common.h の kvalues_iq4nl（非線形 4-bit 量子化ルックアップテーブル）
   public static let iq4nlValues: [Int8] = [
     -127, -104, -83, -65, -49, -35, -22, -10,
     1, 13, 25, 38, 53, 69, 89, 113,
   ]
+
+  // Vulkan GPU 共通 LUT バッファ（17,408 B = 4,352 u32）向けの単一情報源スライス。
+  public static var iqGridPackedU32: UnsafeBufferPointer<UInt32> {
+    UnsafeBufferPointer(
+      start: amatsubame_iq_grid_packed_u32_ptr(),
+      count: amatsubame_iq_grid_packed_u32_count()
+    )
+  }
 
   public static func dequantizeRow(
     bytes: UnsafeRawBufferPointer,
@@ -60,6 +70,16 @@ public enum GGMLDequantizer {
       dequantizeFP8E4M3(bytes: bytes, count: elementCount, into: out)
     case .ggmlIQ4XS:
       dequantizeIQ4XS(bytes: bytes, count: elementCount, into: out)
+    case .ggmlIQ2XXS:
+      dequantizeIQ2XXS(bytes: bytes, count: elementCount, into: out)
+    case .ggmlIQ2XS:
+      dequantizeIQ2XS(bytes: bytes, count: elementCount, into: out)
+    case .ggmlIQ2S:
+      dequantizeIQ2S(bytes: bytes, count: elementCount, into: out)
+    case .ggmlIQ3XXS:
+      dequantizeIQ3XXS(bytes: bytes, count: elementCount, into: out)
+    case .ggmlIQ3S:
+      dequantizeIQ3S(bytes: bytes, count: elementCount, into: out)
     }
   }
 
@@ -538,6 +558,192 @@ public enum GGMLDequantizer {
           let packed = bytes[qOff + j]
           out[yOff + j] = dl * Float(iq4nlValues[Int(packed & 0x0F)])
           out[yOff + j + 16] = dl * Float(iq4nlValues[Int(packed >> 4)])
+        }
+      }
+    }
+  }
+
+  private static func dequantizeIQ2XXS(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: UnsafeMutablePointer<Float>
+  ) {
+    // GGML block_iq2_xxs: 256 要素 = 66B [d: f16(2B), qs: u16[32](64B)]
+    let gridPtr = amatsubame_iq2xxs_grid_ptr()!
+    let ksigns = amatsubame_ksigns_iq2xs_ptr()!
+    let blockCount = count / 256
+    for b in 0..<blockCount {
+      let base = b * 66
+      let d = Float16Bits(bitPattern: readUInt16LE(bytes, at: base)).floatValue
+      var yIdx = b * 256
+      for ib32 in 0..<8 {
+        let qOff = base + 2 + ib32 * 8
+        let aux0 = readUInt32LE(bytes, at: qOff)
+        let aux1 = readUInt32LE(bytes, at: qOff + 4)
+        let db = d * (0.5 + Float(aux1 >> 28)) * 0.25
+        for l in 0..<4 {
+          let gIdx = Int((aux0 >> (l * 8)) & 0xFF)
+          let gVal = gridPtr[gIdx]
+          let signs = ksigns[Int((aux1 >> (7 * l)) & 127)]
+          for j in 0..<8 {
+            let mag = Float((gVal >> (j * 8)) & 0xFF)
+            let sgn: Float = (signs & UInt8(1 << j)) != 0 ? -1.0 : 1.0
+            out[yIdx + j] = db * mag * sgn
+          }
+          yIdx += 8
+        }
+      }
+    }
+  }
+
+  private static func dequantizeIQ2XS(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: UnsafeMutablePointer<Float>
+  ) {
+    // GGML block_iq2_xs: 256 要素 = 74B [d: f16(2B), qs: u16[32](64B), scales: u8[8](8B)]
+    let gridPtr = amatsubame_iq2xs_grid_ptr()!
+    let ksigns = amatsubame_ksigns_iq2xs_ptr()!
+    let blockCount = count / 256
+    for b in 0..<blockCount {
+      let base = b * 74
+      let d = Float16Bits(bitPattern: readUInt16LE(bytes, at: base)).floatValue
+      var yIdx = b * 256
+      for ib32 in 0..<8 {
+        let scByte = bytes[base + 66 + ib32]
+        let db0 = d * (0.5 + Float(scByte & 0x0F)) * 0.25
+        let db1 = d * (0.5 + Float(scByte >> 4)) * 0.25
+        for l in 0..<4 {
+          let q16 = readUInt16LE(bytes, at: base + 2 + (4 * ib32 + l) * 2)
+          let gVal = gridPtr[Int(q16 & 511)]
+          let signs = ksigns[Int(q16 >> 9)]
+          let db = (l < 2) ? db0 : db1
+          for j in 0..<8 {
+            let mag = Float((gVal >> (j * 8)) & 0xFF)
+            let sgn: Float = (signs & UInt8(1 << j)) != 0 ? -1.0 : 1.0
+            out[yIdx + j] = db * mag * sgn
+          }
+          yIdx += 8
+        }
+      }
+    }
+  }
+
+  private static func dequantizeIQ2S(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: UnsafeMutablePointer<Float>
+  ) {
+    // GGML block_iq2_s: 256 要素 = 82B [d: f16(2B), qs: u8[64](64B), qh: u8[8](8B), scales: u8[8](8B)]
+    let gridPtr = amatsubame_iq2s_grid_ptr()!
+    let blockCount = count / 256
+    for b in 0..<blockCount {
+      let base = b * 82
+      let d = Float16Bits(bitPattern: readUInt16LE(bytes, at: base)).floatValue
+      let qsBase = base + 2
+      let signsBase = base + 2 + 32
+      let qhBase = base + 66
+      let scBase = base + 74
+      var yIdx = b * 256
+      for ib32 in 0..<8 {
+        let scByte = bytes[scBase + ib32]
+        let db0 = d * (0.5 + Float(scByte & 0x0F)) * 0.25
+        let db1 = d * (0.5 + Float(scByte >> 4)) * 0.25
+        let qh = UInt32(bytes[qhBase + ib32])
+        for l in 0..<4 {
+          let dl = (l < 2) ? db0 : db1
+          let qLo = UInt32(bytes[qsBase + ib32 * 4 + l])
+          let gIdx = Int(qLo | ((qh << (8 - 2 * l)) & 0x300))
+          let gVal = gridPtr[gIdx]
+          let signs = bytes[signsBase + ib32 * 4 + l]
+          for j in 0..<8 {
+            let mag = Float((gVal >> (j * 8)) & 0xFF)
+            let sgn: Float = (signs & UInt8(1 << j)) != 0 ? -1.0 : 1.0
+            out[yIdx + j] = dl * mag * sgn
+          }
+          yIdx += 8
+        }
+      }
+    }
+  }
+
+  private static func dequantizeIQ3XXS(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: UnsafeMutablePointer<Float>
+  ) {
+    // GGML block_iq3_xxs: 256 要素 = 98B [d: f16(2B), qs: u8[64](64B), scales_and_signs: u8[32](32B)]
+    let gridPtr = amatsubame_iq3xxs_grid_ptr()!
+    let ksigns = amatsubame_ksigns_iq2xs_ptr()!
+    let blockCount = count / 256
+    for b in 0..<blockCount {
+      let base = b * 98
+      let d = Float16Bits(bitPattern: readUInt16LE(bytes, at: base)).floatValue
+      let qsBase = base + 2
+      let ssBase = base + 2 + 64
+      var yIdx = b * 256
+      for ib32 in 0..<8 {
+        let aux32 = readUInt32LE(bytes, at: ssBase + ib32 * 4)
+        let db = d * (0.5 + Float(aux32 >> 28)) * 0.5
+        for l in 0..<4 {
+          let signs = ksigns[Int((aux32 >> (7 * l)) & 127)]
+          let g1 = gridPtr[Int(bytes[qsBase + ib32 * 8 + 2 * l + 0])]
+          let g2 = gridPtr[Int(bytes[qsBase + ib32 * 8 + 2 * l + 1])]
+          for j in 0..<4 {
+            let m1 = Float((g1 >> (j * 8)) & 0xFF)
+            let s1: Float = (signs & UInt8(1 << j)) != 0 ? -1.0 : 1.0
+            out[yIdx + j] = db * m1 * s1
+            let m2 = Float((g2 >> (j * 8)) & 0xFF)
+            let s2: Float = (signs & UInt8(1 << (j + 4))) != 0 ? -1.0 : 1.0
+            out[yIdx + j + 4] = db * m2 * s2
+          }
+          yIdx += 8
+        }
+      }
+    }
+  }
+
+  private static func dequantizeIQ3S(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: UnsafeMutablePointer<Float>
+  ) {
+    // GGML block_iq3_s: 256 要素 = 110B
+    // [d: f16(2B), qs: u8[64](64B), qh: u8[8](8B), signs: u8[32](32B), scales: u8[4](4B)]
+    let gridPtr = amatsubame_iq3s_grid_ptr()!
+    let blockCount = count / 256
+    for b in 0..<blockCount {
+      let base = b * 110
+      let d = Float16Bits(bitPattern: readUInt16LE(bytes, at: base)).floatValue
+      let qsBase = base + 2
+      let qhBase = base + 66
+      let signsBase = base + 74
+      let scBase = base + 106
+      var yIdx = b * 256
+      for ibPair in 0..<4 {
+        let scByte = bytes[scBase + ibPair]
+        let db1 = d * Float(1 + 2 * Int(scByte & 0x0F))
+        let db2 = d * Float(1 + 2 * Int(scByte >> 4))
+        for half in 0..<2 {
+          let ib32 = ibPair * 2 + half
+          let db = (half == 0) ? db1 : db2
+          let qh = UInt32(bytes[qhBase + ib32])
+          for l in 0..<4 {
+            let q0 = UInt32(bytes[qsBase + ib32 * 8 + 2 * l + 0])
+            let q1 = UInt32(bytes[qsBase + ib32 * 8 + 2 * l + 1])
+            let g1 = gridPtr[Int(q0 | ((qh << (8 - 2 * l)) & 256))]
+            let g2 = gridPtr[Int(q1 | ((qh << (7 - 2 * l)) & 256))]
+            let signs = bytes[signsBase + ib32 * 4 + l]
+            for j in 0..<4 {
+              let m1 = Float((g1 >> (j * 8)) & 0xFF)
+              let s1: Float = (signs & UInt8(1 << j)) != 0 ? -1.0 : 1.0
+              out[yIdx + j] = db * m1 * s1
+              let m2 = Float((g2 >> (j * 8)) & 0xFF)
+              let s2: Float = (signs & UInt8(1 << (j + 4))) != 0 ? -1.0 : 1.0
+              out[yIdx + j + 4] = db * m2 * s2
+            }
+            yIdx += 8
+          }
         }
       }
     }

@@ -62,7 +62,12 @@ for src in "${GLSL_DIR}"/*.comp; do
       "q4_k:FORMAT_Q4_K" \
       "q5_k:FORMAT_Q5_K" \
       "q6_k:FORMAT_Q6_K" \
-      "iq4_xs:FORMAT_IQ4_XS"
+      "iq4_xs:FORMAT_IQ4_XS" \
+      "iq2_xxs:FORMAT_IQ2_XXS" \
+      "iq2_xs:FORMAT_IQ2_XS" \
+      "iq2_s:FORMAT_IQ2_S" \
+      "iq3_xxs:FORMAT_IQ3_XXS" \
+      "iq3_s:FORMAT_IQ3_S"
     do
       fmt="${fmt_pair%%:*}"
       macro="${fmt_pair##*:}"
@@ -70,6 +75,9 @@ for src in "${GLSL_DIR}"/*.comp; do
         for mTile in "" "32"; do
           base="linear_${fmt}_moe${mode}_coopmat${mTile}"
           flags=("-D${macro}")
+          if [[ "$fmt" == iq2_* || "$fmt" == iq3_* ]]; then
+            flags+=("-DUSE_IQ_GRID")
+          fi
           if [[ "$mode" == "_gate_up" ]]; then
             flags+=("-DFUSED_GATE_UP")
           fi
@@ -108,17 +116,26 @@ for src in "${GLSL_DIR}"/*.comp; do
       "q4_k:FORMAT_Q4_K" \
       "q5_k:FORMAT_Q5_K" \
       "q6_k:FORMAT_Q6_K" \
-      "iq4_xs:FORMAT_IQ4_XS"
+      "iq4_xs:FORMAT_IQ4_XS" \
+      "iq2_xxs:FORMAT_IQ2_XXS" \
+      "iq2_xs:FORMAT_IQ2_XS" \
+      "iq2_s:FORMAT_IQ2_S" \
+      "iq3_xxs:FORMAT_IQ3_XXS" \
+      "iq3_s:FORMAT_IQ3_S"
     do
       fmt="${fmt_pair%%:*}"
       macro="${fmt_pair##*:}"
       base="linear_${fmt}_${suffix_name}"
+      flags=("-D${macro}")
+      if [[ "$fmt" == iq2_* || "$fmt" == iq3_* ]]; then
+        flags+=("-DUSE_IQ_GRID")
+      fi
       if [[ "${CHECK_MODE}" -eq 1 ]]; then
         target="${TMP_DIR}/${base}.spv"
       else
         target="${OUT_DIR}/${base}.spv"
       fi
-      glslc "-D${macro}" --target-env=vulkan1.3 -O "${src}" -o "${target}"
+      glslc "${flags[@]}" --target-env=vulkan1.3 -O "${src}" -o "${target}"
       spirv-val --target-env vulkan1.3 "${target}"
       if [[ "${CHECK_MODE}" -eq 1 ]]; then
         committed="${OUT_DIR}/${base}.spv"
@@ -129,6 +146,56 @@ for src in "${GLSL_DIR}"/*.comp; do
         spirv-val --target-env vulkan1.3 "${committed}"
       fi
       count=$((count + 1))
+    done
+    continue
+  fi
+  if [[ "$name" == "linear_iq" || "$name" == "linear_iq_dp4a" ]]; then
+    is_dp4a=0
+    if [[ "$name" == "linear_iq_dp4a" ]]; then
+      is_dp4a=1
+    fi
+    for fmt_pair in \
+      "iq2_xxs:FORMAT_IQ2_XXS" \
+      "iq2_xs:FORMAT_IQ2_XS" \
+      "iq2_s:FORMAT_IQ2_S" \
+      "iq3_xxs:FORMAT_IQ3_XXS" \
+      "iq3_s:FORMAT_IQ3_S"
+    do
+      fmt="${fmt_pair%%:*}"
+      macro="${fmt_pair##*:}"
+      if [[ "${is_dp4a}" -eq 1 ]]; then
+        iq_variants=("" "_id" "_gate_up_id" "_grouped_id" "_gate_up_grouped_id")
+        target_env="vulkan1.3"
+        prefix="linear_${fmt}_dp4a"
+      else
+        iq_variants=("" "_id")
+        target_env="vulkan1.2"
+        prefix="linear_${fmt}"
+      fi
+      for suffix in "${iq_variants[@]}"; do
+        base="${prefix}${suffix}"
+        flags=("-D${macro}")
+        if [[ "$suffix" == "_id" ]]; then flags+=(-DEXPERT_ID); fi
+        if [[ "$suffix" == "_gate_up_id" ]]; then flags+=(-DEXPERT_ID -DFUSED_GATE_UP); fi
+        if [[ "$suffix" == "_grouped_id" ]]; then flags+=(-DEXPERT_ID -DGROUPED_TILES); fi
+        if [[ "$suffix" == "_gate_up_grouped_id" ]]; then flags+=(-DEXPERT_ID -DFUSED_GATE_UP -DGROUPED_TILES); fi
+        if [[ "${CHECK_MODE}" -eq 1 ]]; then
+          target="${TMP_DIR}/${base}.spv"
+        else
+          target="${OUT_DIR}/${base}.spv"
+        fi
+        glslc "${flags[@]}" --target-env="${target_env}" -O "${src}" -o "${target}"
+        spirv-val --target-env "${target_env}" "${target}"
+        if [[ "${CHECK_MODE}" -eq 1 ]]; then
+          committed="${OUT_DIR}/${base}.spv"
+          if [[ ! -f "${committed}" ]]; then
+            echo "Error: Missing committed SPIR-V for ${base}. Run Shaders/compile.sh." >&2
+            exit 1
+          fi
+          spirv-val --target-env "${target_env}" "${committed}"
+        fi
+        count=$((count + 1))
+      done
     done
     continue
   fi
