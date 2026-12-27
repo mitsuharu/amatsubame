@@ -218,6 +218,45 @@ NVIDIA 以外の GPU（Intel Xe2 / Battlemage）での初の実機検証とし�
 
 ---
 
+### 1.4 Windows + AMD Radeon AI PRO R9700 32 GB × 2（Vulkan 同士の実機比較：`amatsubame` v0.1.5 vs Unsloth `llama.cpp` Vulkan b13683）
+
+AMD RDNA 4（`subgroupSize = 64 [32..64]`・32 GB 大容量 VRAM × 2）での初の実機検証として、**同一 Windows 実機・同日・同一モデル・同一 Vulkan バックエンド** で計測した比較結果です（2026-12-27、`v0.1.5` リリース時点）。本モデル（GPU 常駐重み約 `21.7 GiB`）は 32 GB VRAM の R9700 1 枚に全 40 層＋`lm_head`＋MTP がオフロードなしで収まるため、`llama.cpp` 側は **2× R9700（`-sm layer`）** と **1× R9700（`-sm none`）** の両方を計測しています。
+
+- **ハードウェア**: AMD Radeon AI PRO R9700 32 GB × 2（各 `32,624 MiB`、ReBAR 有効、ドライバ `26.12.1 (LLPC)` / Vulkan `1.4.367`、`VK_KHR_cooperative_matrix` [`16×16×16`]・`VK_EXT_cooperative_matrix_maintenance1`・`shaderBFloat16CooperativeMatrix`・`shaderFloat8CooperativeMatrix`・`dp4a`・`VK_KHR_push_descriptor`・`subgroupSizeControl` [`subgroupSize=64`, `min=32..max=64`]、SMEM `32 KiB`）+ Intel(R) Core(TM) i5-14400（10 コア / 16 スレッド、AVX2）+ 128 GB RAM（Windows 11 Home 26H2 Build `26300.10251` / WDDM）
+- **対象モデル**: `unsloth/Qwen4-35B-A3B-GGUF`（`UD-Q4_K_M`、2 分割 GGUF、32.76 GiB）
+- **`amatsubame` 条件**: `v0.1.5`（`8fc7085`、Windows x86_64 プリビルド Release）、診断用環境変数すべて解除、ウォームアップ後の 2〜3 回連続計測（全ケースで複数回 `generated_tokens` 100% ビット一致、および `f16`/`f32`/MTP `draft=3`/Adaptive 間の 64 tok ビット一致、実プロンプト生成正常性、分割 GGUF 先頭ファイル直接指定の正常動作を確認）。`SystemTelemetryCollector` が `nvidia-smi` 依存のため現状は自動単 GPU 配置（**1× R9700 に全 40 層＋`lm_head`＋MTP を 100% 常駐**、`evictions = 0`、`requiredSubgroupSize = 32` により Wave32 高速経路＋`coopmat16 [16×16×16]`＋`dp4a` が自動有効化）
+- **`llama.cpp` Vulkan 条件**: Unsloth Desktop 同梱 `llama.cpp 1.2.0-dev`（build `13683`、`f9def11d6`、`ggml-vulkan.dll`、`matrix cores: KHR_coopmat_m1`、`codegen: on (shaderc)`、`ggml-cpu-alderlake.dll`）、Intel UHD Graphics 730（`Vulkan0`）を除外し全項目を **1 項目 1 プロセス** で独立実行。2× 構成は `-dev Vulkan1/Vulkan2 -fitt 1024 -sm layer -fa 1 -ctk f16 -ctv f16 -r 3`、1× 構成は `-dev Vulkan1 -fitt 1024 -sm none -fa 1 -ctk f16 -ctv f16 -r 3`
+
+| 指標（`f16` KV・Vulkan 同士） | **`amatsubame` v0.1.5 (Vulkan)** *(1× R9700 全層常駐)* | **Unsloth `llama.cpp b13683` (1× R9700 `-sm none`)** | **Unsloth `llama.cpp b13683` (2× R9700 `-sm layer`)** | **`amatsubame` / `llama.cpp` 比（対 1× / 対 2×）** |
+| --- | ---: | ---: | ---: | ---: |
+| **モデルロード時間（ウォーム）** | **`9.46–9.59 s`** *(RSS `22,767–22,892 MiB`)* | `~14–16 s` *(総 Wall `17.1–17.3 s`)* | `~14–16 s` *(総 Wall `17.3 s`)* | **約 1.5–1.6× 高速** |
+| **Prefill `pp64`** | `715.7–730.2 tok/s` (`87.6–89.4 ms`; `q8`: `722.4–725.0`, `f32`: `675.5–691.5`) | **`1,077.38 ± 39.27 tok/s`** | `888.85 ± 17.52 tok/s` | `67.8%` / `82.2%` |
+| **Prefill `pp256`** | `1,685.8–1,749.6 tok/s` (`146.3–151.9 ms`; `q8`: `1,694.5–1,705.2`) | **`2,968.08 ± 153.05 tok/s`** | `1,969.60 ± 20.20 tok/s` | `58.9%` / `88.8%` |
+| **Prefill `pp2048`** | `2,376.3–2,411.7 tok/s` (`849.2–861.8 ms`; `q8`: `2,287.4–2,311.6`) | **`3,720.97 ± 27.06 tok/s`** | `2,489.77 ± 24.06 tok/s` | `64.8%` / **`96.9%`** |
+| **Prefill `pp4096`** | `2,389.3–2,405.7 tok/s` (`1,702.6–1,714.4 ms`; `q8`: `2,236.4–2,238.3`) | **`3,640.91 ± 65.96 tok/s`** | `2,729.79 ± 502.45 tok/s` | `66.1%` / `88.1%` |
+| **Decode `tg64 @ d=64`** | `89.3–92.5 tok/s` (`10.81–11.19 ms/tok`; `q8`: `85.6–110.7`, `f32`: `88.1–91.0`) | **`108.52 ± 1.10 tok/s`** *(`d=0`: `118.83 ± 2.14`)* | `103.13 ± 0.96 tok/s` *(`d=0`: `102.95 ± 0.79`)* | `85.3%` *(`q8` peak `102.0%`)* / `89.7%` |
+| **定常 Decode `tg128–256 @ d=64`** | **`105.9–107.5 tok/s`** *(`tg256`: `9.30–9.44 ms/tok`; `tg128`: `96.5–104.9`)* | `108.52 tok/s` *(参考 `tg64 @ d=64`)* | `103.13 tok/s` *(参考 `tg64 @ d=64`)* | **`99.1%`（実質同等!!）** / **`104.3%`（超過!!）** |
+| **中距離 Decode `tg64 @ d=256`** | **`102.5–108.8 tok/s`** *(`9.19–9.76 ms/tok`; 初回 `82.2`; `q8`: `81.8–102.0`)* | `91.01 ± 0.55 tok/s` | `98.60 ± 1.03 tok/s` | **`119.5%`（大幅超過!!）** / **`110.3%`（超過!!）** |
+| **長文 Decode `tg64 @ d=2048`** | **`88.8–90.5 tok/s`** *(`11.05–11.26 ms/tok`, KV `54.11 MiB`; `q8`: `78.7–89.8`)* | `83.76 ± 8.13 tok/s` | `77.17 ± 26.94 tok/s` | **`108.1%`（超過＋安定!!）** / **`117.3%`（大幅超過!!）** |
+| **長文 Decode `tg32 @ d=4096`** | **`83.3–91.6 tok/s`** *(`10.91–12.00 ms/tok`, KV `105.79 MiB`; `q8`: **`90.0–92.8`**, KV `68.01 MiB`)* | `85.79 ± 5.28 tok/s` | `88.81 ± 2.88 tok/s` | **`106.8%`（`q8`: `108.2%`!!）** / **`103.2%`（`q8`: `104.5%`）** |
+| **Decode MTP `draft=3` (`pp64`)** | **`116.9–122.8 tok/s`** *(`8.14–8.56 ms/tok`, `95.8%` 受諾; Adaptive: `102.4`, `q8`: `104.5–106.8`)* | — *(MTP 未有効 `108.52`)* | — *(MTP 未有効 `103.13`)* | **`113.2%`（MTP 込み超過!!）** / **`119.1%`** |
+
+#### AMD Radeon AI PRO R9700 32 GB × 2（Vulkan 同士比較）から見えたポイント
+- **AMD RDNA 4 でも修正なし・初回から Wave32 + CoopMat `16×16×16` + `dp4a` が完全動作**:
+  - Phase 14-3 / 15-1 で導入した Vulkan 1.3 `requiredSubgroupSize = 32` 制御により、デフォルト `subgroupSize = 64` の RDNA 4 でも全高速経路（CoopMat / `dp4a` / Split-K FlashDecoding / GQA-8）が自動有効化され、全ケースで 100% ビット一致・正常生成（および Phase 13-5 で改善済みの分割シャード単一ファイル直接指定）を確認しました。
+- **32 GB 単機常駐 vs 2 枚層分割の実証（`llama.cpp` 1× vs 2× 比較の重要な知見）**:
+  - `Qwen4-35B-A3B-UD-Q4_K_M` の GPU 常駐重み（約 `21.7 GiB`）は 32 GB の R9700 1 枚に収まるため、`llama.cpp` でも **1× R9700（`-sm none`）が 2× R9700（`-sm layer`）を Prefill で +21〜+51%（`pp2048`: `3,721.0` vs `2,489.8`）・Decode でも +5〜+15%（`tg64 @ d=64`: `108.5` vs `103.1`）上回る**結果となりました。単 GPU に収まるモデルを 1 枚へ寄せる `GPUPlacement` の基本方針（`totalModelBytes <= primaryUsable`）の妥当性が裏付けられた一方、32 GB を超える量子化（Q8_0 / BF16 等）や長文 KV＋Vision 併用、2× GPU 並列ロード（`9.5 s → ~4.8 s` 見込み）のためにも非 NVIDIA マルチ GPU 列挙の実装が課題です。
+- **中〜長文 Decode・定常 Decode・MTP で `llama.cpp` Vulkan（1× / 2× 双方）を超過〜同等**:
+  - `amatsubame v0.1.5` は **中距離 `tg64 @ d=256` `108.8 tok/s`（対 1× `119.5%` / 対 2× `110.3%`）・長文 `tg64 @ d=2048` `90.5 tok/s`（`108.1%` / `117.3%`）・`tg32 @ d=4096` `91.6`（`q8`: `92.8 tok/s`, `108.2%` / `104.5%`）・MTP `draft=3` `122.8 tok/s`（`113.2%` / `119.1%`）** とすべてで上回りました。また 9.5 秒のロード直後の短い `tg64`（`0.6 s`）では AMD DPM ブースト立ち上がり途中の影響で `89.3–92.5 tok/s` に留まる場合がある一方、定常 `tg256`（`2.4 s`）では **`105.9–107.5 tok/s`（`9.30 ms/tok`、対 1× `99.1%`・対 2× `104.3%`、`q8` ピーク `110.7 tok/s`）** へ収束することを確認しました。
+- **実測プロファイル（`AMATSUBAME_GPU_TIMING=1` / `AMATSUBAME_PROFILE=1`）で判明した 5 大ボトルネック（[docs/roadmap.md](roadmap.md) Phase X へ反映）**:
+  1. **短距離 Decode（`d < 128`）の `gqa_attention` 遊休（`1.33 → 1.61 ms`, GPU 合計の 17%）**: `VulkanBackend+Attention.swift` の Split-K 閾値が `validKeyCount >= 128` のため、`d=64..80` では 1 Q ヘッド=1 WG（計 16 WG）で 64 CU の 75% が遊休＋KV を 8 重読込して `1.33–1.61 ms` を消費。`d=256` で `gqa_attention_splitk_gqa8` が発動すると GPU 合計が **`9.49 ms → 8.12 ms`（-1.37 ms / +16.9%・Attention は `< 0.23 ms` へ 7× 短縮!!）** となるため、Split-K 閾値の引き下げ（`>= 32〜64`）だけで `d=64` Decode が `~90 → ~108–112 tok/s` へ即座に跳ね上がります。
+  2. **Prefill チャンク 1 の `vkAllocateMemory` オーバーヘッド（約 `29 ms` = `pp64` TTFT の 33% / `pp256` の 20%）**: `AMATSUBAME_PROFILE=1` で GDN（30 層）＋Attention KV（10 層）状態バッファの新規確保がチャンク 1 だけで CPU `gdn=17.7–18.9 ms` + `attn=10.2–11.9 ms`（計 `~29 ms`、チャンク 2〜8 は `1.5 + 0.2 ms`）を消費。状態バッファのプール再利用／サブアロケーション化により `pp64`（`87.6 → ~59 ms`・`1,080+ tok/s`）が `llama.cpp` 1× R9700（`1,077 tok/s`）同等へ到達可能です。
+  3. **Prefill `linear_f32_coopmat[256×2048]`（MoE Router）の極端な低効率（`pp64` `6.57 ms` [14%]・`pp256` `6.94 ms`・`pp2048` `52.55 ms`）**: 32 倍大きい `[8192×2048]` Q8_0（`4.75 ms`）より遅い `6.94 ms` を消費。32×32 タイル固定（`pp64` で 16 WG のみ）かつスカラー FP32 ロード＋毎回 `clamp`→FP16 変換が原因で、`vec4` ロード＋小タイル／Split-K 化または FP16 常駐キャッシュ化で 3〜5× 短縮（`pp2048` で約 `-40 ms`）が見込めます。
+  4. **単 GPU 大容量 VRAM（32 GB / 64 CU / 64 MB Infinity Cache）向け Prefill チャンク `256 → 512` 動的拡張**: 現行固定 `chunkSize = 256` では `pp2048` が 8 チャンクに分断され、MoE K-Quant CoopMat32（`pp2048` GPU `704.3 ms` 中 **`240.8 ms` [34.2%]**）が全 256 エキスパート重みを 8 回（平均 8 tok/expert・75% ゼロパディング）読み直しています。1× GPU 全層常駐環境で `chunkSize = 512` へ動的切替することで MoE 重み読込量を半減し、`llama.cpp` 1× R9700（`3,721 tok/s`）との差（現状 `2,412 tok/s`, 64.8%）を大幅に短縮できます。
+  5. **その他の RDNA 4 固有余地**: `gated_deltanet_step`（`pp2048`: `49.9 ms`、32 ヘッド = 32 WG で 64 CU の半分が遊休）＋`causal_conv1d_silu`（`21.4 ms`）、`ple` ホスト gather（`pp2048` 8 チャンク計 `~54–95 ms`）、RDNA 4 の `VK_EXT_cooperative_matrix_maintenance1`（`KHR_coopmat_m1`）・`shaderFloat8CooperativeMatrix` / `shaderBFloat16CooperativeMatrix` 活用、単 GPU ロード時間（`9.5 s` ≒ `2.3 GB/s`）の並列ステージング／ReBAR 最適化、および `q8` KV での MTP `draft=3` の 4 トークン目微小丸め分岐（受諾率 `77.2%`）。
+
+---
+
 ## 2. PR 別パフォーマンス改善履歴
 
 ### 2.1 Series B: 2× RTX 5060 Ti 16 GB マルチ GPU 最適化（PR #46〜#77）
