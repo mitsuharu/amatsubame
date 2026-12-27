@@ -1,0 +1,313 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_integer_dot_product : enable
+
+// GGML MXFP4 / NVFP4 ハードウェア dp4a カーネル
+// （通常 / _id / _gate_up_id / _grouped_id / _gate_up_grouped_id）。
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QuantInputBuf {
+  uint xQ8[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint outFeatures;
+  uint inFeatures;
+  uint xBlockOffset;
+  uint wByteOffset;
+  uint yOffset;
+  uint outColStride;
+#ifdef EXPERT_ID
+  uint expertStride;
+  uint inputStride;
+#endif
+#ifdef FUSED_GATE_UP
+  uint upByteOffset;
+  uint upExpertStride;
+#endif
+} pc;
+
+#include "linear_expert_dp4a.glsl"
+
+shared float sReduce[4][32];
+#ifdef FUSED_GATE_UP
+shared float sReduceUp[4][32];
+#endif
+
+#include "common/kquant_unpack.glsl"
+
+#ifdef FUSED_GATE_UP
+uint readUpU8(uint byteIdx) {
+  return (wUpU32[byteIdx >> 2u] >> ((byteIdx & 3u) * 8u)) & 0xFFu;
+}
+
+uint readUpU32LE(uint byteIdx) {
+  uint wordIdx = byteIdx >> 2u;
+  uint shift = (byteIdx & 3u) * 8u;
+  uint lo = wUpU32[wordIdx];
+  if (shift == 0u) {
+    return lo;
+  }
+  return (lo >> shift) | (wUpU32[wordIdx + 1u] << (32u - shift));
+}
+#endif
+
+#include "common/fp4_unpack.glsl"
+
+void reduceAndStore(uint subRow, uint laneId, bool validCol, uint row, uint outCol,
+                    float val
+#ifdef FUSED_GATE_UP
+                    , float valUp
+#endif
+) {
+  if (gl_SubgroupSize == 32u) {
+    float sum = subgroupAdd(val);
+#ifdef FUSED_GATE_UP
+    float sumUp = subgroupAdd(valUp);
+    if (validCol && laneId == 0u) {
+      yData[DP4A_Y_BASE + row * pc.outFeatures + outCol] = (sum / (1.0 + exp(-sum))) * sumUp;
+    }
+#else
+    if (validCol && laneId == 0u) {
+      yData[DP4A_Y_BASE + row * pc.outFeatures + outCol] = sum;
+    }
+#endif
+  } else {
+    sReduce[subRow][laneId] = val;
+#ifdef FUSED_GATE_UP
+    sReduceUp[subRow][laneId] = valUp;
+#endif
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+      if (laneId < stride) {
+        sReduce[subRow][laneId] += sReduce[subRow][laneId + stride];
+#ifdef FUSED_GATE_UP
+        sReduceUp[subRow][laneId] += sReduceUp[subRow][laneId + stride];
+#endif
+      }
+      barrier();
+    }
+    if (validCol && laneId == 0u) {
+#ifdef FUSED_GATE_UP
+      float g = sReduce[subRow][0];
+      yData[DP4A_Y_BASE + row * pc.outFeatures + outCol] = (g / (1.0 + exp(-g))) * sReduceUp[subRow][0];
+#else
+      yData[DP4A_Y_BASE + row * pc.outFeatures + outCol] = sReduce[subRow][0];
+#endif
+    }
+  }
+}
+
+void main() {
+  uint laneId = gl_LocalInvocationID.x;
+  uint subRow = gl_LocalInvocationID.y;
+  uint colGroup = gl_WorkGroupID.y * pc.outColStride + gl_WorkGroupID.x;
+  uint outCol = colGroup * 4u + subRow;
+  bool validCol = outCol < pc.outFeatures;
+
+#ifdef FORMAT_MXFP4
+  uint numBlocks = pc.inFeatures >> 5u;
+  uint rowBytes = numBlocks * 17u;
+#else
+  uint numBlocks = pc.inFeatures >> 6u;
+  uint rowBytes = numBlocks * 36u;
+#endif
+
+#ifdef GROUPED_TILES
+  uint tileIdx = gl_WorkGroupID.z;
+  if (tileIdx >= tiles[0]) {
+    return;
+  }
+  uint tileOff = (tileIdx + 1u) * 8u;
+  uint expertId = tiles[tileOff + 0u];
+  uint rCount = tiles[tileOff + 1u];
+  uint rowBaseByte = pc.wByteOffset + expertId * pc.expertStride + outCol * rowBytes;
+#ifdef FUSED_GATE_UP
+  uint upRowBaseByte = pc.upByteOffset + expertId * pc.upExpertStride + outCol * rowBytes;
+#endif
+  uint qRowWords = pc.inputStride & 0x00FFFFFFu;
+  uint topK = (pc.inputStride >> 24u) & 0x7Fu;
+  bool perSlot = (pc.inputStride & 0x80000000u) != 0u;
+  uint yRow[4];
+  uint xBase[4];
+  for (uint r = 0u; r < 4u; ++r) {
+    uint flatSlot = (r < rCount) ? tiles[tileOff + 2u + r] : 0u;
+    yRow[r] = flatSlot;
+    uint xIdx = perSlot ? flatSlot : (flatSlot / topK);
+    xBase[r] = xIdx * qRowWords;
+  }
+#else
+  uint rowBase = DP4A_INPUT_ROW * 4u;
+  if (rowBase >= pc.rows) {
+    return;
+  }
+  uint rCount = min(4u, pc.rows - rowBase);
+  uint rowBaseByte = DP4A_W_BASE + outCol * rowBytes;
+#ifdef FUSED_GATE_UP
+  uint upRowBaseByte = DP4A_WUP_BASE + outCol * rowBytes;
+#endif
+  uint qRowWords = (pc.inFeatures >> 5u) * 10u;
+  uint yRow[4];
+  uint xBase[4];
+  for (uint r = 0u; r < 4u; ++r) {
+    yRow[r] = rowBase + r;
+    xBase[r] = DP4A_X_BASE + (rowBase + r) * qRowWords;
+  }
+#endif
+
+  float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+#ifdef FUSED_GATE_UP
+  float accUp[4] = float[4](0.0, 0.0, 0.0, 0.0);
+#endif
+
+  if (validCol) {
+#ifdef FORMAT_MXFP4
+    for (uint b = laneId; b < numBlocks; b += 32u) {
+      uint blk = rowBaseByte + b * 17u;
+      float d = e8m0ToFP32Half(readU8(blk));
+      uint q0 = readU32LE(blk + 1u);
+      uint q1 = readU32LE(blk + 5u);
+      uint q2 = readU32LE(blk + 9u);
+      uint q3 = readU32LE(blk + 13u);
+      int w0 = fp4Pack4NibblesToI8x4(q0, false);
+      int w1 = fp4Pack4NibblesToI8x4(q1, false);
+      int w2 = fp4Pack4NibblesToI8x4(q2, false);
+      int w3 = fp4Pack4NibblesToI8x4(q3, false);
+      int w4 = fp4Pack4NibblesToI8x4(q0, true);
+      int w5 = fp4Pack4NibblesToI8x4(q1, true);
+      int w6 = fp4Pack4NibblesToI8x4(q2, true);
+      int w7 = fp4Pack4NibblesToI8x4(q3, true);
+
+#ifdef FUSED_GATE_UP
+      uint blkU = upRowBaseByte + b * 17u;
+      float dU = e8m0ToFP32Half(readUpU8(blkU));
+      uint uq0 = readUpU32LE(blkU + 1u);
+      uint uq1 = readUpU32LE(blkU + 5u);
+      uint uq2 = readUpU32LE(blkU + 9u);
+      uint uq3 = readUpU32LE(blkU + 13u);
+      int uw0 = fp4Pack4NibblesToI8x4(uq0, false);
+      int uw1 = fp4Pack4NibblesToI8x4(uq1, false);
+      int uw2 = fp4Pack4NibblesToI8x4(uq2, false);
+      int uw3 = fp4Pack4NibblesToI8x4(uq3, false);
+      int uw4 = fp4Pack4NibblesToI8x4(uq0, true);
+      int uw5 = fp4Pack4NibblesToI8x4(uq1, true);
+      int uw6 = fp4Pack4NibblesToI8x4(uq2, true);
+      int uw7 = fp4Pack4NibblesToI8x4(uq3, true);
+#endif
+
+      uint subOff = b * 10u;
+      for (uint r = 0u; r < rCount; ++r) {
+        uint xb = xBase[r] + subOff;
+        float dx = uintBitsToFloat(xQ8[xb]);
+        int x0 = int(xQ8[xb + 2u]);
+        int x1 = int(xQ8[xb + 3u]);
+        int x2 = int(xQ8[xb + 4u]);
+        int x3 = int(xQ8[xb + 5u]);
+        int x4 = int(xQ8[xb + 6u]);
+        int x5 = int(xQ8[xb + 7u]);
+        int x6 = int(xQ8[xb + 8u]);
+        int x7 = int(xQ8[xb + 9u]);
+        int dp = dotPacked4x8EXT(w0, x0) + dotPacked4x8EXT(w1, x1)
+               + dotPacked4x8EXT(w2, x2) + dotPacked4x8EXT(w3, x3)
+               + dotPacked4x8EXT(w4, x4) + dotPacked4x8EXT(w5, x5)
+               + dotPacked4x8EXT(w6, x6) + dotPacked4x8EXT(w7, x7);
+        acc[r] += (d * dx) * float(dp);
+#ifdef FUSED_GATE_UP
+        int dpU = dotPacked4x8EXT(uw0, x0) + dotPacked4x8EXT(uw1, x1)
+                + dotPacked4x8EXT(uw2, x2) + dotPacked4x8EXT(uw3, x3)
+                + dotPacked4x8EXT(uw4, x4) + dotPacked4x8EXT(uw5, x5)
+                + dotPacked4x8EXT(uw6, x6) + dotPacked4x8EXT(uw7, x7);
+        accUp[r] += (dU * dx) * float(dpU);
+#endif
+      }
+    }
+#else
+    for (uint b = laneId; b < numBlocks; b += 32u) {
+      uint blk = rowBaseByte + b * 36u;
+#ifdef FUSED_GATE_UP
+      uint blkU = upRowBaseByte + b * 36u;
+#endif
+      for (uint h = 0u; h < 2u; ++h) {
+        uint s0 = h * 2u;
+        uint s1 = s0 + 1u;
+        float d0 = ue4m3ToFP32Half(readU8(blk + s0));
+        float d1 = ue4m3ToFP32Half(readU8(blk + s1));
+        uint q00 = readU32LE(blk + 4u + s0 * 8u);
+        uint q01 = readU32LE(blk + 8u + s0 * 8u);
+        uint q10 = readU32LE(blk + 4u + s1 * 8u);
+        uint q11 = readU32LE(blk + 8u + s1 * 8u);
+        int w0 = fp4Pack4NibblesToI8x4(q00, false);
+        int w1 = fp4Pack4NibblesToI8x4(q01, false);
+        int w2 = fp4Pack4NibblesToI8x4(q00, true);
+        int w3 = fp4Pack4NibblesToI8x4(q01, true);
+        int w4 = fp4Pack4NibblesToI8x4(q10, false);
+        int w5 = fp4Pack4NibblesToI8x4(q11, false);
+        int w6 = fp4Pack4NibblesToI8x4(q10, true);
+        int w7 = fp4Pack4NibblesToI8x4(q11, true);
+
+#ifdef FUSED_GATE_UP
+        float d0U = ue4m3ToFP32Half(readUpU8(blkU + s0));
+        float d1U = ue4m3ToFP32Half(readUpU8(blkU + s1));
+        uint uq00 = readUpU32LE(blkU + 4u + s0 * 8u);
+        uint uq01 = readUpU32LE(blkU + 8u + s0 * 8u);
+        uint uq10 = readUpU32LE(blkU + 4u + s1 * 8u);
+        uint uq11 = readUpU32LE(blkU + 8u + s1 * 8u);
+        int uw0 = fp4Pack4NibblesToI8x4(uq00, false);
+        int uw1 = fp4Pack4NibblesToI8x4(uq01, false);
+        int uw2 = fp4Pack4NibblesToI8x4(uq00, true);
+        int uw3 = fp4Pack4NibblesToI8x4(uq01, true);
+        int uw4 = fp4Pack4NibblesToI8x4(uq10, false);
+        int uw5 = fp4Pack4NibblesToI8x4(uq11, false);
+        int uw6 = fp4Pack4NibblesToI8x4(uq10, true);
+        int uw7 = fp4Pack4NibblesToI8x4(uq11, true);
+#endif
+
+        uint subOff = (b * 2u + h) * 10u;
+        for (uint r = 0u; r < rCount; ++r) {
+          uint xb = xBase[r] + subOff;
+          float dx = uintBitsToFloat(xQ8[xb]);
+          int x0 = int(xQ8[xb + 2u]);
+          int x1 = int(xQ8[xb + 3u]);
+          int x2 = int(xQ8[xb + 4u]);
+          int x3 = int(xQ8[xb + 5u]);
+          int x4 = int(xQ8[xb + 6u]);
+          int x5 = int(xQ8[xb + 7u]);
+          int x6 = int(xQ8[xb + 8u]);
+          int x7 = int(xQ8[xb + 9u]);
+          int dp0 = dotPacked4x8EXT(w0, x0) + dotPacked4x8EXT(w1, x1)
+                  + dotPacked4x8EXT(w2, x2) + dotPacked4x8EXT(w3, x3);
+          int dp1 = dotPacked4x8EXT(w4, x4) + dotPacked4x8EXT(w5, x5)
+                  + dotPacked4x8EXT(w6, x6) + dotPacked4x8EXT(w7, x7);
+          acc[r] += dx * (d0 * float(dp0) + d1 * float(dp1));
+#ifdef FUSED_GATE_UP
+          int dp0U = dotPacked4x8EXT(uw0, x0) + dotPacked4x8EXT(uw1, x1)
+                   + dotPacked4x8EXT(uw2, x2) + dotPacked4x8EXT(uw3, x3);
+          int dp1U = dotPacked4x8EXT(uw4, x4) + dotPacked4x8EXT(uw5, x5)
+                   + dotPacked4x8EXT(uw6, x6) + dotPacked4x8EXT(uw7, x7);
+          accUp[r] += dx * (d0U * float(dp0U) + d1U * float(dp1U));
+#endif
+        }
+      }
+    }
+#endif
+  }
+
+#ifdef FUSED_GATE_UP
+  reduceAndStore(subRow, laneId, validCol, yRow[0], outCol, acc[0], accUp[0]);
+  if (rCount > 1u) { reduceAndStore(subRow, laneId, validCol, yRow[1], outCol, acc[1], accUp[1]); }
+  if (rCount > 2u) { reduceAndStore(subRow, laneId, validCol, yRow[2], outCol, acc[2], accUp[2]); }
+  if (rCount > 3u) { reduceAndStore(subRow, laneId, validCol, yRow[3], outCol, acc[3], accUp[3]); }
+#else
+  reduceAndStore(subRow, laneId, validCol, yRow[0], outCol, acc[0]);
+  if (rCount > 1u) { reduceAndStore(subRow, laneId, validCol, yRow[1], outCol, acc[1]); }
+  if (rCount > 2u) { reduceAndStore(subRow, laneId, validCol, yRow[2], outCol, acc[2]); }
+  if (rCount > 3u) { reduceAndStore(subRow, laneId, validCol, yRow[3], outCol, acc[3]); }
+#endif
+}

@@ -1,6 +1,6 @@
+// Qwen4SparseMoE のエキスパート単体実行・DMA オフロード・CPU AVX2 ハイブリッド計算ヘルパ。
 import AmatsubameBackend
 
-// Qwen4SparseMoE のエキスパート単体実行・DMA オフロード・CPU AVX2 ハイブリッド計算ヘルパ。
 import AmatsubameCore
 
 import AmatsubameWeights
@@ -492,7 +492,7 @@ extension Qwen4SparseMoE {
     switch format {
     case .ggmlQ2K, .ggmlQ3K, .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ8K, .ggmlIQ4XS,
       .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S,
-      .ggmlIQ1S, .ggmlIQ1M, .ggmlTQ10, .ggmlTQ20:
+      .ggmlIQ1S, .ggmlIQ1M, .ggmlTQ10, .ggmlTQ20, .ggmlMXFP4, .ggmlNVFP4:
       return true
     default:
       return false

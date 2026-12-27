@@ -17,6 +17,8 @@ public enum SelectedLinearKernel: String, Sendable, Hashable, CaseIterable {
   case baselineIQ1M = "linear_iq1_m"
   case baselineTQ10 = "linear_tq1_0"
   case baselineTQ20 = "linear_tq2_0"
+  case baselineMXFP4 = "linear_mxfp4"
+  case baselineNVFP4 = "linear_nvfp4"
   case baselineIQ2XXS = "linear_iq2_xxs"
   case baselineIQ2XS = "linear_iq2_xs"
   case baselineIQ2S = "linear_iq2_s"
@@ -42,8 +44,11 @@ public enum SelectedLinearKernel: String, Sendable, Hashable, CaseIterable {
   case cooperativeMatrixBF16 = "linear_bf16_coopmat"
   // Tier 2: FP8 E4M3 128x128 ブロック量子化カーネル
   case fp8Block128 = "linear_fp8_block128"
-  // Tier 3: 将来のネイティブ FP4（Blackwell 世代等）向け拡張予約スロット
-  case nativeFP4Reserved = "linear_fp4_reserved"
+  // Tier 3: OCP Microscaling FP4 (MXFP4 / NVFP4) Tensor Core CoopMat GEMM（Blackwell 世代含む全 CoopMat 環境）
+  case cooperativeMatrixMXFP4 = "linear_mxfp4_coopmat"
+  case cooperativeMatrixMXFP4Tile64x32 = "linear_mxfp4_coopmat_m64n32"
+  case cooperativeMatrixNVFP4 = "linear_nvfp4_coopmat"
+  case cooperativeMatrixNVFP4Tile64x32 = "linear_nvfp4_coopmat_m64n32"
 
   public var usesIQGridBuffer: Bool {
     switch self {
@@ -74,30 +79,35 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
     case .baselineIQ1M: return 7
     case .baselineTQ10: return 8
     case .baselineTQ20: return 9
-    case .baselineIQ2XXS: return 10
-    case .baselineIQ2XS: return 11
-    case .baselineIQ2S: return 12
-    case .baselineIQ3XXS: return 13
-    case .baselineIQ3S: return 14
-    case .baselineQ2K: return 15
-    case .baselineQ3K: return 16
-    case .baselineQ4K: return 17
-    case .baselineQ5K: return 18
-    case .baselineQ6K: return 19
-    case .cooperativeMatrixF16: return 20
-    case .cooperativeMatrixF32: return 21
-    case .cooperativeMatrixQ80: return 22
-    case .cooperativeMatrixQ80Tile64x32: return 23
-    case .cooperativeMatrixQ80Tile32: return 24
-    case .cooperativeMatrixQ4K: return 25
-    case .cooperativeMatrixQ4KTile64x32: return 26
-    case .cooperativeMatrixQ5K: return 27
-    case .cooperativeMatrixQ5KTile64x32: return 28
-    case .cooperativeMatrixQ6K: return 29
-    case .cooperativeMatrixQ6KTile64x32: return 30
-    case .cooperativeMatrixBF16: return 31
-    case .fp8Block128: return 32
-    case .nativeFP4Reserved: return 33
+    case .baselineMXFP4: return 10
+    case .baselineNVFP4: return 11
+    case .baselineIQ2XXS: return 12
+    case .baselineIQ2XS: return 13
+    case .baselineIQ2S: return 14
+    case .baselineIQ3XXS: return 15
+    case .baselineIQ3S: return 16
+    case .baselineQ2K: return 17
+    case .baselineQ3K: return 18
+    case .baselineQ4K: return 19
+    case .baselineQ5K: return 20
+    case .baselineQ6K: return 21
+    case .cooperativeMatrixF16: return 22
+    case .cooperativeMatrixF32: return 23
+    case .cooperativeMatrixQ80: return 24
+    case .cooperativeMatrixQ80Tile64x32: return 25
+    case .cooperativeMatrixQ80Tile32: return 26
+    case .cooperativeMatrixQ4K: return 27
+    case .cooperativeMatrixQ4KTile64x32: return 28
+    case .cooperativeMatrixQ5K: return 29
+    case .cooperativeMatrixQ5KTile64x32: return 30
+    case .cooperativeMatrixQ6K: return 31
+    case .cooperativeMatrixQ6KTile64x32: return 32
+    case .cooperativeMatrixBF16: return 33
+    case .fp8Block128: return 34
+    case .cooperativeMatrixMXFP4: return 35
+    case .cooperativeMatrixMXFP4Tile64x32: return 36
+    case .cooperativeMatrixNVFP4: return 37
+    case .cooperativeMatrixNVFP4Tile64x32: return 38
     }
   }
 
@@ -206,6 +216,30 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
 
     case .ggmlTQ20:
       return .baselineTQ20
+
+    case .ggmlMXFP4:
+      if cooperativeMatrixTile16Enabled,
+        rows >= 16,
+        outFeatures >= 32,
+        inFeatures >= 32,
+        inFeatures % 32 == 0
+      {
+        let tileCount64 = ((rows + 63) / 64) * ((outFeatures + 63) / 64)
+        return tileCount64 >= 64 ? .cooperativeMatrixMXFP4 : .cooperativeMatrixMXFP4Tile64x32
+      }
+      return .baselineMXFP4
+
+    case .ggmlNVFP4:
+      if cooperativeMatrixTile16Enabled,
+        rows >= 16,
+        outFeatures >= 32,
+        inFeatures >= 64,
+        inFeatures % 64 == 0
+      {
+        let tileCount64 = ((rows + 63) / 64) * ((outFeatures + 63) / 64)
+        return tileCount64 >= 64 ? .cooperativeMatrixNVFP4 : .cooperativeMatrixNVFP4Tile64x32
+      }
+      return .baselineNVFP4
 
     case .ggmlIQ2XXS:
       return .baselineIQ2XXS

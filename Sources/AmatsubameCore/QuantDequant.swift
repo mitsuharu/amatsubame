@@ -10,6 +10,41 @@ public enum GGMLDequantizer {
     1, 13, 25, 38, 53, 69, 89, 113,
   ]
 
+  // 公式 OCP Microscaling FP4 (E2M1) の 2 倍整数テーブル（MXFP4 / NVFP4 共通）
+  public static let fp4Values: [Int8] = [
+    0, 1, 2, 3, 4, 6, 8, 12,
+    0, -1, -2, -3, -4, -6, -8, -12,
+  ]
+
+  // 公式 ggml_e8m0_to_fp32_half: E8M0 スケール × 0.5（kvalues_fp4 の 2 倍表現に対応）。
+  @inline(__always)
+  public static func e8m0ToFP32Half(_ x: UInt8) -> Float {
+    if x < 2 {
+      return Float(bitPattern: UInt32(0x0020_0000) << UInt32(x))
+    }
+    return Float(bitPattern: UInt32(x - 1) << 23)
+  }
+
+  // 公式 ggml_ue4m3_to_fp32: 符号なし E4M3（bias=7）× 0.5（kvalues_fp4 の 2 倍表現に対応）。
+  @inline(__always)
+  public static func ue4m3ToFP32Half(_ x: UInt8) -> Float {
+    if x == 0 || x == 0x7F {
+      return 0.0
+    }
+    let exp = Int((x >> 3) & 0x0F)
+    let man = Int(x & 0x07)
+    let raw: Float
+    if exp == 0 {
+      raw = Float(man) * Float(1.0 / 512.0)  // ldexp(man, -9)
+    } else {
+      // (1 + man/8) * 2^(exp - 7) を IEEE-754 FP32 ビット構成で厳密表現
+      let fp32Exp = UInt32(exp - 7 + 127)
+      let fp32Bits = (fp32Exp << 23) | (UInt32(man) << 20)
+      raw = Float(bitPattern: fp32Bits)
+    }
+    return raw * 0.5
+  }
+
   // Vulkan GPU 共通 LUT バッファ（17,408 B = 4,352 u32）向けの単一情報源スライス。
   public static var iqGridPackedU32: UnsafeBufferPointer<UInt32> {
     UnsafeBufferPointer(
@@ -91,6 +126,10 @@ public enum GGMLDequantizer {
       dequantizeTQ10(bytes: bytes, count: elementCount, into: out)
     case .ggmlTQ20:
       dequantizeTQ20(bytes: bytes, count: elementCount, into: out)
+    case .ggmlMXFP4:
+      dequantizeMXFP4(bytes: bytes, count: elementCount, into: out)
+    case .ggmlNVFP4:
+      dequantizeNVFP4(bytes: bytes, count: elementCount, into: out)
     }
   }
 
@@ -969,6 +1008,46 @@ public enum GGMLDequantizer {
             out[yIdx] = Float(q - 1) * d
             yIdx += 1
           }
+        }
+      }
+    }
+  }
+
+  private static func dequantizeMXFP4(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: UnsafeMutablePointer<Float>
+  ) {
+    let nb = count / 32
+    for b in 0..<nb {
+      let base = b * 17
+      let d = e8m0ToFP32Half(bytes[base])
+      let yBase = b * 32
+      for j in 0..<16 {
+        let q = bytes[base + 1 + j]
+        out[yBase + j] = Float(fp4Values[Int(q & 0x0F)]) * d
+        out[yBase + j + 16] = Float(fp4Values[Int(q >> 4)]) * d
+      }
+    }
+  }
+
+  private static func dequantizeNVFP4(
+    bytes: UnsafeRawBufferPointer,
+    count: Int,
+    into out: UnsafeMutablePointer<Float>
+  ) {
+    let nb = count / 64
+    for b in 0..<nb {
+      let base = b * 36
+      let yBlock = b * 64
+      for s in 0..<4 {
+        let d = ue4m3ToFP32Half(bytes[base + s])
+        let qBase = base + 4 + s * 8
+        let ySub = yBlock + s * 16
+        for j in 0..<8 {
+          let q = bytes[qBase + j]
+          out[ySub + j] = Float(fp4Values[Int(q & 0x0F)]) * d
+          out[ySub + j + 8] = Float(fp4Values[Int(q >> 4)]) * d
         }
       }
     }

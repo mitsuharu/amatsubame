@@ -1,5 +1,7 @@
 import AmatsubameBackend
+
 import AmatsubameCore
+
 import Foundation
 
 #if canImport(CVulkan)
@@ -191,11 +193,13 @@ import Foundation
       let supportsBFloat16 = extensions.contains("VK_KHR_shader_bfloat16")
       let supportsCoopMatrix = extensions.contains("VK_KHR_cooperative_matrix")
       let supportsFloat8 = extensions.contains("VK_EXT_shader_float8")
-      let supportsFloat4 = false
+      // RTX 5000 Blackwell 世代等が公開する公式 OCP Microscaling FP4/E8M0 拡張を検出する。
+      let supportsFloat4 = extensions.contains("VK_EXT_shader_ocp_microscaling_types")
 
-      // 将来のネイティブ FP4（Blackwell 世代等）対応時に .nativeFP4 判定を追加する。
       let maxTier: KernelTier
-      if supportsFloat8 {
+      if supportsFloat4 {
+        maxTier = .nativeFP4
+      } else if supportsFloat8 {
         maxTier = .nativeFP8
       } else if supportsCoopMatrix {
         maxTier = .cooperativeMatrix

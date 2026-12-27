@@ -93,6 +93,12 @@ import AmatsubameCore
       case .baselineTQ20:
         guard inFeatures % 256 == 0 else { return nil }
         return "linear_tq2_0_dp4a"
+      case .baselineMXFP4:
+        guard inFeatures % 32 == 0 else { return nil }
+        return "linear_mxfp4_dp4a"
+      case .baselineNVFP4:
+        guard inFeatures % 64 == 0 else { return nil }
+        return "linear_nvfp4_dp4a"
       case .baselineQ2K:
         guard inFeatures % 256 == 0, byteOffset % 4 == 0, expertStride % 4 == 0 else { return nil }
         return "linear_q2_k_dp4a"

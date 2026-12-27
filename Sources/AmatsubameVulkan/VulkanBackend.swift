@@ -618,6 +618,8 @@ import Foundation
         .cooperativeMatrixQ4K, .cooperativeMatrixQ4KTile64x32,
         .cooperativeMatrixQ5K, .cooperativeMatrixQ5KTile64x32,
         .cooperativeMatrixQ6K, .cooperativeMatrixQ6KTile64x32,
+        .cooperativeMatrixMXFP4, .cooperativeMatrixMXFP4Tile64x32,
+        .cooperativeMatrixNVFP4, .cooperativeMatrixNVFP4Tile64x32,
         .cooperativeMatrixBF16:
         struct CoopMatBytePC {
           let rows: UInt32
@@ -644,7 +646,8 @@ import Foundation
         switch selectedKernel {
         case .cooperativeMatrixQ80Tile32, .cooperativeMatrixQ80Tile64x32,
           .cooperativeMatrixQ4KTile64x32, .cooperativeMatrixQ5KTile64x32,
-          .cooperativeMatrixQ6KTile64x32:
+          .cooperativeMatrixQ6KTile64x32,
+          .cooperativeMatrixMXFP4Tile64x32, .cooperativeMatrixNVFP4Tile64x32:
           tileColDim = 32
         default:
           tileColDim = 64
@@ -700,7 +703,8 @@ import Foundation
         )
 
       case .baselineQ80, .baselineQ8K, .baselineIQ4XS, .baselineIQ1S, .baselineIQ1M,
-        .baselineTQ10, .baselineTQ20, .baselineIQ2XXS, .baselineIQ2XS, .baselineIQ2S,
+        .baselineTQ10, .baselineTQ20, .baselineMXFP4, .baselineNVFP4,
+        .baselineIQ2XXS, .baselineIQ2XS, .baselineIQ2S,
         .baselineIQ3XXS, .baselineIQ3S, .baselineQ2K, .baselineQ3K, .baselineQ4K, .baselineQ5K,
         .baselineQ6K:
         struct LinearQuantPC {
@@ -1029,9 +1033,6 @@ import Foundation
           groupCountY: groupsY,
           groupCountZ: groupsZ
         )
-
-      case .nativeFP4Reserved:
-        throw BackendError.unsupportedQuantFormat(operation: "linear", format: weight.quantFormat)
       }
 
       dispatcher.recordDispatch(selectedKernel)
@@ -1216,7 +1217,7 @@ import Foundation
       case .ggmlIQ4XS: mode = 8
       case .ggmlQ2K: mode = 9
       case .ggmlQ3K: mode = 10
-      case .ggmlQ8K, .ggmlIQ1S, .ggmlIQ1M, .ggmlTQ10, .ggmlTQ20,
+      case .ggmlQ8K, .ggmlIQ1S, .ggmlIQ1M, .ggmlTQ10, .ggmlTQ20, .ggmlMXFP4, .ggmlNVFP4,
         .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S,
         .none, .affineQ4, .fp8Block128:
         mode = nil

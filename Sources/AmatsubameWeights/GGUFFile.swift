@@ -304,6 +304,8 @@ public final class GGUFFile: Sendable {
     case 30: return .none(.bfloat16)
     case 34: return .ggmlTQ10
     case 35: return .ggmlTQ20
+    case 39: return .ggmlMXFP4
+    case 40: return .ggmlNVFP4
     default:
       throw WeightsError.unsupportedGGMLType(tensor: tensorName, rawType: rawType)
     }
@@ -332,6 +334,8 @@ public final class GGUFFile: Sendable {
     case .none(.bfloat16): return 30
     case .ggmlTQ10: return 34
     case .ggmlTQ20: return 35
+    case .ggmlMXFP4: return 39
+    case .ggmlNVFP4: return 40
     default:
       throw AmatsubameError.unsupportedDType(format.displayName)
     }
