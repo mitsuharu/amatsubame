@@ -92,6 +92,7 @@ import Foundation
     private var splitKPartialLSEScratch: (buffer: DeviceBuffer, capacity: Int)?
     private var logitPenaltyPairsScratch: (buffer: DeviceBuffer, capacity: Int)?
     private var logitAllowedBitmaskScratch: (buffer: DeviceBuffer, capacity: Int)?
+    private var f32CoopMatSplitKScratch: (buffer: DeviceBuffer, capacity: Int)?
 
     deinit {
       scratchLock.lock()
@@ -102,6 +103,7 @@ import Foundation
         splitKPartialLSEScratch?.buffer,
         logitPenaltyPairsScratch?.buffer,
         logitAllowedBitmaskScratch?.buffer,
+        f32CoopMatSplitKScratch?.buffer,
       ]
       sparseScoresScratch = nil
       sparseSelectedScratch = nil
@@ -109,6 +111,7 @@ import Foundation
       splitKPartialLSEScratch = nil
       logitPenaltyPairsScratch = nil
       logitAllowedBitmaskScratch = nil
+      f32CoopMatSplitKScratch = nil
       scratchLock.unlock()
       for b in bufs.compactMap({ $0 }) {
         device.releaseBuffer(b)
@@ -122,6 +125,7 @@ import Foundation
       case splitKPartialLSE
       case logitPenaltyPairs
       case logitAllowedBitmask
+      case f32CoopMatSplitK
     }
 
     internal func persistentScratchBuffer(
@@ -138,6 +142,7 @@ import Foundation
       case .splitKPartialLSE: current = splitKPartialLSEScratch
       case .logitPenaltyPairs: current = logitPenaltyPairsScratch
       case .logitAllowedBitmask: current = logitAllowedBitmaskScratch
+      case .f32CoopMatSplitK: current = f32CoopMatSplitKScratch
       }
       if let current, current.capacity >= needed {
         scratchLock.unlock()
@@ -167,6 +172,9 @@ import Foundation
       case .logitAllowedBitmask:
         old = logitAllowedBitmaskScratch?.buffer
         logitAllowedBitmaskScratch = (newBuf, needed)
+      case .f32CoopMatSplitK:
+        old = f32CoopMatSplitKScratch?.buffer
+        f32CoopMatSplitKScratch = (newBuf, needed)
       }
       scratchLock.unlock()
       if let old {
@@ -504,31 +512,100 @@ import Foundation
           let xOffset: UInt32
           let wOffset: UInt32
           let yOffset: UInt32
+          let splitK: UInt32
         }
+        let gx = (outFeatures + 31) / 32
+        let gy = (rows + 63) / 64
+        let baseWGs = gx * gy
+        let totalElems = rows * outFeatures
+        // 小〜中 WG 数かつ出力がコンパクト（例: MoE Router [64..256, 256]）な場合は
+        // K 軸を 2〜8 分割して 64〜128 WG へ引き上げ、RDNA 4 (64 CU) / RTX (36+ SM) を飽和させる。
+        var splitK = 1
+        if totalElems <= 262_144 && baseWGs < 128 {
+          let desired = max(1, (128 + baseWGs - 1) / max(1, baseWGs))
+          for candidate in [8, 4, 2] {
+            if desired >= candidate, inDim >= candidate * 64, inDim.isMultiple(of: candidate * 32) {
+              splitK = candidate
+              break
+            }
+          }
+        }
+
         let pipe = try pipelines.pipeline(
           named: selectedKernel.rawValue,
           bindingCount: 3,
           pushConstantSize: MemoryLayout<CoopMatF32PC>.size
         )
-        let pc = CoopMatF32PC(
-          rows: UInt32(rows),
-          outFeatures: UInt32(outFeatures),
-          inFeatures: UInt32(inDim),
-          xOffset: UInt32(input.byteOffset / 4),
-          wOffset: UInt32(weight.byteOffset / 4),
-          yOffset: UInt32(output.byteOffset / 4)
-        )
-        try pipe.dispatch3(
-          xBuf,
-          wBuf,
-          yBuf,
-          pushConstants: pc,
-          groupCountX: UInt32((outFeatures + 31) / 32),
-          groupCountY: UInt32((rows + 31) / 32),
-          groupCountZ: 1,
-          timingLabel: device.isGPUTimingEnabled
-            ? "\(selectedKernel.rawValue)[\(outFeatures)x\(inDim)]" : nil
-        )
+        if splitK == 1 {
+          let pc = CoopMatF32PC(
+            rows: UInt32(rows),
+            outFeatures: UInt32(outFeatures),
+            inFeatures: UInt32(inDim),
+            xOffset: UInt32(input.byteOffset / 4),
+            wOffset: UInt32(weight.byteOffset / 4),
+            yOffset: UInt32(output.byteOffset / 4),
+            splitK: 1
+          )
+          try pipe.dispatch3(
+            xBuf,
+            wBuf,
+            yBuf,
+            pushConstants: pc,
+            groupCountX: UInt32(gx),
+            groupCountY: UInt32(gy),
+            groupCountZ: 1,
+            timingLabel: device.isGPUTimingEnabled
+              ? "\(selectedKernel.rawValue)[\(outFeatures)x\(inDim)]" : nil
+          )
+        } else {
+          let partialBuf = try persistentScratchBuffer(
+            .f32CoopMatSplitK,
+            minBytes: splitK * totalElems * MemoryLayout<Float>.stride
+          )
+          let (partialVk, _) = try device.lookupBuffers(partialBuf, output.buffer)
+          let pc = CoopMatF32PC(
+            rows: UInt32(rows),
+            outFeatures: UInt32(outFeatures),
+            inFeatures: UInt32(inDim),
+            xOffset: UInt32(input.byteOffset / 4),
+            wOffset: UInt32(weight.byteOffset / 4),
+            yOffset: 0,
+            splitK: UInt32(splitK)
+          )
+          try pipe.dispatch3(
+            xBuf,
+            wBuf,
+            partialVk,
+            pushConstants: pc,
+            groupCountX: UInt32(gx),
+            groupCountY: UInt32(gy),
+            groupCountZ: UInt32(splitK),
+            timingLabel: device.isGPUTimingEnabled
+              ? "\(selectedKernel.rawValue)_sk\(splitK)[\(outFeatures)x\(inDim)]" : nil
+          )
+          struct ReduceSplitKPC {
+            let totalElements: UInt32
+            let splitK: UInt32
+            let yOffset: UInt32
+          }
+          let reducePipe = try pipelines.pipeline(
+            named: "reduce_splitk_f32",
+            bindingCount: 2,
+            pushConstantSize: MemoryLayout<ReduceSplitKPC>.size
+          )
+          try reducePipe.dispatch2(
+            partialVk,
+            yBuf,
+            pushConstants: ReduceSplitKPC(
+              totalElements: UInt32(totalElems),
+              splitK: UInt32(splitK),
+              yOffset: UInt32(output.byteOffset / 4)
+            ),
+            groupCountX: UInt32((totalElems + 255) / 256),
+            writeBindingMask: (1 << 1),
+            timingLabel: device.isGPUTimingEnabled ? "reduce_splitk_f32" : nil
+          )
+        }
 
       case .cooperativeMatrixQ80, .cooperativeMatrixQ80Tile64x32, .cooperativeMatrixQ80Tile32,
         .cooperativeMatrixBF16:

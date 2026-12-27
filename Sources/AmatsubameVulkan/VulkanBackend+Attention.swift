@@ -1,5 +1,7 @@
 import AmatsubameBackend
+
 import AmatsubameCore
+
 import Foundation
 
 #if canImport(Darwin)
@@ -9,7 +11,6 @@ import Foundation
 #elseif canImport(ucrt)
   import ucrt
 #endif
-
 #if canImport(CVulkan)
   import CVulkan
 
@@ -61,31 +62,38 @@ import Foundation
 
       // FP32 は float 単位(/4)、FP16 は f16 単位(/2)、Q8_0 は uint32 単位(/4) オフセット。
       let kvOffsetDivisor = kvIsF16 ? 2 : 4
-      // 中〜長コンテキスト Decode（seqLen == 1, validKeyCount >= 128）では 1 Q ヘッド=1 WG（計 16 WG）だと
-      // 全 SM（例: 36 SM）を使い切れず KV 8 回重複読込で落ち込む（pp256/tg64 の谷）ため、
-      // KV 軸を並列分割しつつ GQA-8 共有 SMEM で KV 読込を 1/8 に削減する 2 段階 Split-K FlashDecoding を使用する。
+      // 短〜長コンテキスト Decode（seqLen == 1）で Split-K FlashDecoding を使用する。
+      // GQA-8 共有 SMEM 経路（FP16 / Q8_0 KV, headDim == 256, 8 Q / 1 KV）は validKeyCount >= 32 から即座に有効化し、
+      // d=32..127 で汎用 gqa_attention（1 Q ヘッド=1 WG・KV 8 重読込）へ落ちて R9700 (64 CU) や RTX 5060 Ti で
+      // 0.86〜1.61 ms/tok を消費していたボトルネックを解消する。
       // subgroupSize == 32（NVIDIA / AMD RDNA Wave32 / Intel Arc）限定で有効化し、非 Wave32 環境（Lavapipe 等）は
       // 共有メモリ版の汎用 gqa_attention へ安全にフォールバックする。
       let validKeyCount = min(pastLen + 1, totalKVLen)
-      if seqLen == 1, validKeyCount >= 128,
+      let canUseGQA8SplitK =
+        (kvIsF16 || kvIsQ8)
+        && headDim == 256
+        && numKVHeads > 0
+        && numQHeads == numKVHeads * 8
+        && q.byteOffset.isMultiple(of: 16)
+        && k.byteOffset.isMultiple(of: 16)
+        && v.byteOffset.isMultiple(of: 16)
+      if seqLen == 1,
+        canUseGQA8SplitK ? validKeyCount >= 32 : validKeyCount >= 128,
         device.supportsWave32,
         headDim <= 256, headDim.isMultiple(of: 2),
         k.byteOffset.isMultiple(of: 4), v.byteOffset.isMultiple(of: 4)
       {
-        let useGQA8SplitK =
-          (kvIsF16 || kvIsQ8)
-          && headDim == 256
-          && numKVHeads > 0
-          && numQHeads == numKVHeads * 8
-          && q.byteOffset.isMultiple(of: 16)
-          && k.byteOffset.isMultiple(of: 16)
-          && v.byteOffset.isMultiple(of: 16)
+        let useGQA8SplitK = canUseGQA8SplitK
         let numSplits: Int
         if useGQA8SplitK {
-          numSplits =
-            validKeyCount >= 512
-            ? min(32, max(8, validKeyCount / 64))
-            : max(4, (validKeyCount + 31) / 32)
+          if validKeyCount >= 512 {
+            numSplits = min(32, max(8, validKeyCount / 64))
+          } else if validKeyCount >= 128 {
+            numSplits = max(4, (validKeyCount + 31) / 32)
+          } else {
+            // 短距離（d=32..127）は TILE_KV=16 に合わせて分割し、d=64 で 4 分割（8 WG × 8 warp）とする。
+            numSplits = min(8, max(2, (validKeyCount + 15) / 16))
+          }
         } else {
           numSplits = min(32, max(4, (validKeyCount + 63) / 64))
         }

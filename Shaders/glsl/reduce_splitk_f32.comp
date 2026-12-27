@@ -1,0 +1,29 @@
+#version 450
+
+// Split-K CoopMat 出力 partial[splitK, totalElements] を決定論的順序で総和して yData へ書き戻す。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer PartialBuf {
+  float partialData[];
+};
+layout(set = 0, binding = 1) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint totalElements;
+  uint splitK;
+  uint yOffset;
+} pc;
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= pc.totalElements) {
+    return;
+  }
+  float acc = 0.0;
+  for (uint s = 0u; s < pc.splitK; ++s) {
+    acc += partialData[s * pc.totalElements + idx];
+  }
+  yData[pc.yOffset + idx] = acc;
+}
