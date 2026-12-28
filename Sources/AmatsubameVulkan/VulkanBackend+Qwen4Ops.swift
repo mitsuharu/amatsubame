@@ -637,6 +637,111 @@ import Foundation
       let stateAlloc = try device.lookupAllocation(for: state.buffer)
       let outAlloc = try device.lookupAllocation(for: output.buffer)
 
+      // Prefill（seqLen >= 32）・headKDim == headVDim == 128・CoopMat16 + Wave32 環境では
+      // WY 表現による Chunkwise Parallel GatedDeltaNet（C = 32）を起動し、
+      // 逐次トークンループを 32× 削減（pp256: 256 ステップ -> 8 チャンク）しつつ Tensor Core 化する。
+      if seqLen >= 32,
+        headKDim == 128,
+        headVDim == 128,
+        device.cooperativeMatrixF16F32Tile16Enabled,
+        device.supportsWave32
+      {
+        let numChunks = (seqLen + 31) / 32
+        let totalChunks = numVHeads * numChunks
+        let packedHalfBytes = totalChunks * 13_312 * 2
+        let uBytes = totalChunks * 4_096 * 4
+        let decayBytes = totalChunks * 4
+
+        let packedHalfBuf = try allocate(bytes: packedHalfBytes, usage: .storage)
+        defer { release(packedHalfBuf) }
+        let uBuf = try allocate(bytes: uBytes, usage: .storage)
+        defer { release(uBuf) }
+        let decayBuf = try allocate(bytes: decayBytes, usage: .storage)
+        defer { release(decayBuf) }
+
+        let (packedVk, uVk, decayVk) = try device.lookupBuffers(packedHalfBuf, uBuf, decayBuf)
+
+        struct ChunkPrepPC {
+          let seqLen: UInt32
+          let numKHeads: UInt32
+          let numVHeads: UInt32
+          let headKDim: UInt32
+          let headVDim: UInt32
+          let qScale: Float
+          let tiledKeyHeads: UInt32
+          let rawAOffset: UInt32
+          let rawBOffset: UInt32
+          let convOffset: UInt32
+          let numChunks: UInt32
+        }
+        let prepPipe = try pipelines.pipeline(
+          named: "gated_deltanet_chunk_prep_coopmat",
+          bindingCount: 8,
+          pushConstantSize: MemoryLayout<ChunkPrepPC>.size
+        )
+        let prepPC = ChunkPrepPC(
+          seqLen: UInt32(seqLen),
+          numKHeads: UInt32(numKHeads),
+          numVHeads: UInt32(numVHeads),
+          headKDim: UInt32(headKDim),
+          headVDim: UInt32(headVDim),
+          qScale: 1.0 / sqrtf(Float(headKDim)),
+          tiledKeyHeads: tiledKeyHeads ? 1 : 0,
+          rawAOffset: UInt32(rawA.byteOffset / 4),
+          rawBOffset: UInt32(rawB.byteOffset / 4),
+          convOffset: UInt32(convOut.byteOffset / 4),
+          numChunks: UInt32(numChunks)
+        )
+        try prepPipe.dispatch(
+          buffers: [
+            convAlloc.buffer,
+            aAlloc.buffer,
+            bAlloc.buffer,
+            aLogAlloc.buffer,
+            dtAlloc.buffer,
+            packedVk,
+            uVk,
+            decayVk,
+          ],
+          pushConstants: prepPC,
+          groupCountX: UInt32(numVHeads),
+          groupCountY: UInt32(numChunks),
+          writeBindingMask: (1 << 5) | (1 << 6) | (1 << 7)
+        )
+
+        struct ChunkStatePC {
+          let seqLen: UInt32
+          let numVHeads: UInt32
+          let headVDim: UInt32
+          let outOffset: UInt32
+          let numChunks: UInt32
+        }
+        let statePipe = try pipelines.pipeline(
+          named: "gated_deltanet_chunk_state_coopmat",
+          bindingCount: 5,
+          pushConstantSize: MemoryLayout<ChunkStatePC>.size
+        )
+        let statePC = ChunkStatePC(
+          seqLen: UInt32(seqLen),
+          numVHeads: UInt32(numVHeads),
+          headVDim: UInt32(headVDim),
+          outOffset: UInt32(output.byteOffset / 4),
+          numChunks: UInt32(numChunks)
+        )
+        try statePipe.dispatch5(
+          packedVk,
+          uVk,
+          decayVk,
+          stateAlloc.buffer,
+          outAlloc.buffer,
+          pushConstants: statePC,
+          groupCountX: UInt32(numVHeads),
+          groupCountY: UInt32(headVDim / 32),
+          writeBindingMask: (1 << 3) | (1 << 4)
+        )
+        return
+      }
+
       struct DeltaNetPC {
         let seqLen: UInt32
         let numKHeads: UInt32
