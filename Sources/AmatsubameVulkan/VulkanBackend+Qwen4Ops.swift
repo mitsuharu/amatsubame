@@ -283,12 +283,11 @@ import Foundation
         return
       }
 
-      // Decode（seqLen == 1）の Q8_0 重みでは scaledSilu + up 射影 + sigmoid * normed 平均を
-      // 1 カーネルへ完全融合する。seqLen >= 2（MTP 検証バッチ等）では 7 バリアを伴う 4warp よりも
-      // バリア 0 の linear_q8_0_vec4 経路の方が GPU 実行時間で優位（Phase 22-4 A/B 実測確認済）。
+      // Decode（seqLen == 1）および MTP 検証バッチ（seqLen = 2..4, STREAM_PARALLEL 単一バリア重み共有）の
+      // Q8_0 重みでは scaledSilu + up 射影 + sigmoid * normed 平均を 1 カーネルへ完全融合する。
       let useStreamParallel = (hcCount == 4 && inDim == 256)
       let useFusedHCUp =
-        seqLen == 1
+        (seqLen == 1 || (useStreamParallel && (2...4).contains(seqLen)))
         && upWeight.quantFormat == .ggmlQ80
         && device.supportsWave32
         && inDim >= 64
