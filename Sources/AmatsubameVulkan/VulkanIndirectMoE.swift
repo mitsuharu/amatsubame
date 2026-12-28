@@ -260,6 +260,81 @@ import AmatsubameCore
       return true
     }
 
+    // 事前 Q8_1 量子化済み qBuf から非 Q8_0 Shared Expert（Q4_K / Q5_K）の
+    // Gate + Up + SiLU-Mul を 1 ディスパッチへ融合し、毎層の sGate/sUp 中間バッファ・
+    // Up 分離ディスパッチ・siluMul バリアを完全撤廃する。
+    internal func tryFusedSharedGateUpDp4a(
+      qBuf: DeviceBuffer,
+      rows: Int,
+      gate: MatrixWeightView,
+      up: MatrixWeightView,
+      output: TensorView
+    ) throws -> Bool {
+      guard device.integerDotProduct4x8Enabled,
+        gate.quantFormat == up.quantFormat,
+        gate.outFeatures == up.outFeatures,
+        gate.inFeatures == up.inFeatures,
+        gate.inFeatures >= 256,
+        gate.inFeatures.isMultiple(of: 256),
+        gate.outFeatures >= 64,
+        gate.byteOffset.isMultiple(of: 4),
+        up.byteOffset.isMultiple(of: 4),
+        output.byteOffset.isMultiple(of: 4)
+      else {
+        return false
+      }
+      let pipeName: String
+      let kernel: SelectedLinearKernel
+      switch gate.quantFormat {
+      case .ggmlQ4K:
+        pipeName = "linear_q4_k_dp4a_gate_up"
+        kernel = .baselineQ4K
+      case .ggmlQ5K:
+        pipeName = "linear_q5_k_dp4a_gate_up"
+        kernel = .baselineQ5K
+      default:
+        return false
+      }
+      struct FusedDenseDp4aPC {
+        let rows, outFeatures, inFeatures, xOffset, wByteOffset, yOffset, outColStride: UInt32
+        let upByteOffset: UInt32
+      }
+      let colGroups = (gate.outFeatures + 3) / 4
+      let tiledColStride = min(colGroups, 32768)
+      let tiledGroupsX = UInt32(tiledColStride)
+      let tiledGroupsY = UInt32((colGroups + tiledColStride - 1) / tiledColStride)
+      let tiledGroupsZ = UInt32((rows + 3) / 4)
+      let pc = FusedDenseDp4aPC(
+        rows: UInt32(rows),
+        outFeatures: UInt32(gate.outFeatures),
+        inFeatures: UInt32(gate.inFeatures),
+        xOffset: 0,
+        wByteOffset: UInt32(gate.byteOffset),
+        yOffset: UInt32(output.byteOffset / 4),
+        outColStride: UInt32(tiledColStride),
+        upByteOffset: UInt32(up.byteOffset)
+      )
+      let (qVk, gVk, yVk, uVk) = try device.lookupBuffers(
+        qBuf, gate.buffer, output.buffer, up.buffer)
+      let pipe = try pipelines.pipeline(
+        named: pipeName,
+        bindingCount: 4,
+        pushConstantSize: MemoryLayout<FusedDenseDp4aPC>.size
+      )
+      try pipe.dispatch4(
+        qVk, gVk, yVk, uVk,
+        pushConstants: pc,
+        groupCountX: tiledGroupsX,
+        groupCountY: tiledGroupsY,
+        groupCountZ: tiledGroupsZ,
+        writeBindingMask: (1 << 2),
+        timingLabel: device.isGPUTimingEnabled
+          ? "\(pipeName)[\(gate.outFeatures)x\(gate.inFeatures)]" : nil
+      )
+      dispatcher.recordDispatch(kernel)
+      return true
+    }
+
     private func coopMatMoEKQuantBaseName(
       for format: QuantFormat,
       inFeatures: Int,
@@ -1676,6 +1751,7 @@ import AmatsubameCore
         if let g = sGateFallback { release(g.buffer) }
         if let u = sUpFallback { release(u.buffer) }
       }
+      var sharedActReady = useFusedSharedGateUp
       if useFusedSharedGateUp {
         struct SharedGateUpPC {
           let rows, outFeatures, inFeatures, xOffset, gateByteOffset, upByteOffset, yOffset: UInt32
@@ -1704,6 +1780,10 @@ import AmatsubameCore
           timingLabel: device.isGPUTimingEnabled
             ? "linear_q8_0_gate_up_silu_vec4[\(sharedInter)x\(hiddenSize)]" : nil
         )
+      } else if try tryFusedSharedGateUpDp4a(
+        qBuf: qHidden, rows: 1, gate: sharedGateProj, up: sharedUpProj, output: sAct)
+      {
+        sharedActReady = true
       } else {
         let sGate = try allocateTensor(shape: try TensorShape([1, sharedInter]))
         sGateFallback = sGate
@@ -1727,7 +1807,7 @@ import AmatsubameCore
       defer { release(packed) }
       let sOut = try allocateTensor(shape: hiddenStates.shape)
       defer { release(sOut.buffer) }
-      if useFusedSharedGateUp {
+      if sharedActReady {
         try linear(input: sAct, weight: sharedDownProj, output: sOut)
       } else if let sGate = sGateFallback, let sUp = sUpFallback {
         try siluMul(gate: sGate, up: sUp, output: sAct)
@@ -1740,7 +1820,7 @@ import AmatsubameCore
         bytes: topK * (routedInter / 32) * 40, usage: .storage)
       defer { device.releaseBuffer(qActBuf) }
 
-      if !useFusedSharedGateUp {
+      if !sharedActReady {
         try linear(input: sAct, weight: sharedDownProj, output: sOut)
       }
       struct GateUpQ81PC {
@@ -2048,6 +2128,7 @@ import AmatsubameCore
         if let g = sGateFallback { release(g.buffer) }
         if let u = sUpFallback { release(u.buffer) }
       }
+      var sharedActReady = useFusedSharedGateUp
       if useFusedSharedGateUp {
         struct SharedGateUpPC {
           let rows, outFeatures, inFeatures, xOffset, gateByteOffset, upByteOffset, yOffset: UInt32
@@ -2076,6 +2157,10 @@ import AmatsubameCore
           timingLabel: device.isGPUTimingEnabled
             ? "linear_q8_0_gate_up_silu_vec4[\(sharedInter)x\(hiddenSize)]" : nil
         )
+      } else if try tryFusedSharedGateUpDp4a(
+        qBuf: qInBuf, rows: seqLen, gate: sharedGateProj, up: sharedUpProj, output: sAct)
+      {
+        sharedActReady = true
       } else {
         let sGate = try allocateTensor(shape: try TensorShape([seqLen, sharedInter]))
         sGateFallback = sGate
@@ -2128,7 +2213,7 @@ import AmatsubameCore
           // 撤廃し、さらに seq=1 Decode と数値完全一致（ビット一致）も保証する。
           let sOut = try allocateTensor(shape: hiddenStates.shape)
           defer { release(sOut.buffer) }
-          if useFusedSharedGateUp {
+          if sharedActReady {
             try linear(input: sAct, weight: sharedDownProj, output: sOut)
           } else if let sGate = sGateFallback, let sUp = sUpFallback {
             try siluMul(gate: sGate, up: sUp, output: sAct)
@@ -2140,7 +2225,7 @@ import AmatsubameCore
           let qActBuf = try device.allocateBuffer(
             bytes: totalSlots * (gw.outFeatures / 32) * 40, usage: .storage)
           defer { device.releaseBuffer(qActBuf) }
-          if !useFusedSharedGateUp {
+          if !sharedActReady {
             try linear(input: sAct, weight: sharedDownProj, output: sOut)
           }
           struct GateUpQ81PC {
@@ -2243,7 +2328,7 @@ import AmatsubameCore
           return accumView
         }
 
-        if useFusedSharedGateUp {
+        if sharedActReady {
           try linear(input: sAct, weight: sharedDownProj, output: accumView)
         } else if let sGate = sGateFallback, let sUp = sUpFallback {
           try siluMul(gate: sGate, up: sUp, output: sAct)

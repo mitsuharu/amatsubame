@@ -40,7 +40,11 @@ uint dp4aInputOffset() {
 #endif
 
 #ifdef FUSED_GATE_UP
+#if defined(GROUPED_TILES) || defined(EXPERT_ID)
 layout(set = 0, binding = 4) readonly buffer UpWeightBuf { uint wUpU32[]; };
+#else
+layout(set = 0, binding = 3) readonly buffer UpWeightBuf { uint wUpU32[]; };
+#endif
 #ifdef GROUPED_TILES
 #define DP4A_WUP_BASE (pc.upByteOffset + expertId * pc.upExpertStride)
 #elif defined(EXPERT_ID)

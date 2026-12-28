@@ -31,7 +31,9 @@ layout(push_constant) uniform PushConstants {
 #endif
 #ifdef FUSED_GATE_UP
   uint upByteOffset;
+#ifdef EXPERT_ID
   uint upExpertStride;
+#endif
 #endif
 } pc;
 
@@ -139,7 +141,7 @@ void main() {
   float acc3 = 0.0;
 #ifdef FUSED_GATE_UP
   float accUp0 = 0.0;
-#ifdef GROUPED_TILES
+#if !defined(EXPERT_ID) || defined(GROUPED_TILES)
   float accUp1 = 0.0;
   float accUp2 = 0.0;
   float accUp3 = 0.0;
@@ -316,7 +318,7 @@ void main() {
           }
         }
 
-#if defined(FUSED_GATE_UP) && defined(GROUPED_TILES)
+#if defined(FUSED_GATE_UP) && (!defined(EXPERT_ID) || defined(GROUPED_TILES))
         uint uWord = wUpRowWord + b * 36u;
         vec2 dmU = unpackHalf2x16(wUpU32[uWord]);
         uint sc1U, m1RawU, sc2U, m2RawU;
@@ -366,7 +368,7 @@ void main() {
 
 #ifdef FUSED_GATE_UP
   reduceAndStore(subRow, laneId, validCol, yRow0, outCol, acc0, accUp0);
-#ifdef GROUPED_TILES
+#if !defined(EXPERT_ID) || defined(GROUPED_TILES)
   if (rCount > 1u) {
     reduceAndStore(subRow, laneId, validCol, yRow1, outCol, acc1, accUp1);
   }
