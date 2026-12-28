@@ -141,6 +141,33 @@ for src in "${GLSL_DIR}"/*.comp; do
     done
     continue
   fi
+  if [[ "$name" == "linear_shared_gate_up_q81_dp4a" ]]; then
+    for fmt_pair in \
+      "q4_k:FORMAT_Q4_K" \
+      "q5_k:FORMAT_Q5_K"
+    do
+      fmt="${fmt_pair%%:*}"
+      macro="${fmt_pair##*:}"
+      base="linear_${fmt}_shared_gate_up_q81_dp4a"
+      if [[ "${CHECK_MODE}" -eq 1 ]]; then
+        target="${TMP_DIR}/${base}.spv"
+      else
+        target="${OUT_DIR}/${base}.spv"
+      fi
+      glslc -D"${macro}" --target-env=vulkan1.3 -O "${src}" -o "${target}"
+      spirv-val --target-env vulkan1.3 "${target}"
+      if [[ "${CHECK_MODE}" -eq 1 ]]; then
+        committed="${OUT_DIR}/${base}.spv"
+        if [[ ! -f "${committed}" ]]; then
+          echo "Error: Missing committed SPIR-V for ${base}. Run Shaders/compile.sh." >&2
+          exit 1
+        fi
+        spirv-val --target-env vulkan1.3 "${committed}"
+      fi
+      count=$((count + 1))
+    done
+    continue
+  fi
   if [[ "$name" == "linear_moe_gate_up_q81_dp4a" || "$name" == "linear_moe_down_reduce_dp4a" ]]; then
     suffix_name="moe_gate_up_q81_dp4a"
     if [[ "$name" == "linear_moe_down_reduce_dp4a" ]]; then

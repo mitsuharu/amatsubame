@@ -885,6 +885,7 @@ import Foundation
         || name.hasPrefix("linear_mxfp4")
         || name.hasPrefix("linear_nvfp4")
         || name.hasPrefix("linear_f32")
+        || name == "linear_bf16_f16_vec4"
     }
 
     init(device: VulkanDevice, cacheDirectory: URL? = nil) {
