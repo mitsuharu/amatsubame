@@ -1835,5 +1835,80 @@ import Foundation
       )
     }
 
+    public func makeDraftQ4KWeight(
+      from weight: MatrixWeightView,
+      minFreeVRAMMarginBytes: UInt64
+    ) throws -> MatrixWeightView? {
+      guard device.integerDotProduct4x8Enabled,
+        device.supportsWave32,
+        weight.outFeatures > 0,
+        weight.inFeatures > 0,
+        weight.inFeatures.isMultiple(of: 256)
+      else {
+        return nil
+      }
+      let mode: UInt32
+      switch weight.quantFormat {
+      case .ggmlQ80: mode = 0
+      case .ggmlQ6K: mode = 1
+      case .none(.float16): mode = 2
+      case .none(.bfloat16): mode = 3
+      default:
+        return nil
+      }
+      let numSuperBlocks = (weight.outFeatures * weight.inFeatures) / 256
+      guard numSuperBlocks > 0, numSuperBlocks <= Int(UInt32.max) else { return nil }
+      let dstBytes = numSuperBlocks * 144
+      let usedBytes = device.currentAllocatedBytes
+      let requiredTotal = usedBytes &+ UInt64(dstBytes) &+ minFreeVRAMMarginBytes
+      guard device.capabilities.vramBytes >= requiredTotal else {
+        return nil
+      }
+      let dstBuf = try allocate(bytes: dstBytes, usage: .weights)
+      do {
+        let srcAlloc = try device.lookupAllocation(for: weight.buffer)
+        let dstAlloc = try device.lookupAllocation(for: dstBuf)
+        let totalWGs = (numSuperBlocks + 15) / 16
+        let groupsX = min(totalWGs, 32768)
+        let groupsY = (totalWGs + groupsX - 1) / groupsX
+        struct QuantToQ4KPC {
+          let numSuperBlocks: UInt32
+          let srcByteOffset: UInt32
+          let dstWordOffset: UInt32
+          let mode: UInt32
+          let groupsX: UInt32
+        }
+        let pipe = try pipelines.pipeline(
+          named: "quantize_to_q4_k",
+          bindingCount: 2,
+          pushConstantSize: MemoryLayout<QuantToQ4KPC>.size
+        )
+        try pipe.dispatch2(
+          srcAlloc.buffer,
+          dstAlloc.buffer,
+          pushConstants: QuantToQ4KPC(
+            numSuperBlocks: UInt32(numSuperBlocks),
+            srcByteOffset: UInt32(weight.byteOffset),
+            dstWordOffset: 0,
+            mode: mode,
+            groupsX: UInt32(groupsX)
+          ),
+          groupCountX: UInt32(groupsX),
+          groupCountY: UInt32(groupsY),
+          groupCountZ: 1,
+          writeBindingMask: (1 << 1)
+        )
+        return try MatrixWeightView(
+          buffer: dstBuf,
+          outFeatures: weight.outFeatures,
+          inFeatures: weight.inFeatures,
+          quantFormat: .ggmlQ4K
+        )
+      } catch {
+        release(dstBuf)
+        throw error
+      }
+    }
+
   }
 #endif

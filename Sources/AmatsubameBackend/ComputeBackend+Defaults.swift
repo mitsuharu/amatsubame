@@ -1833,4 +1833,11 @@ extension ComputeBackend {
       throw error
     }
   }
+
+  public func makeDraftQ4KWeight(
+    from weight: MatrixWeightView,
+    minFreeVRAMMarginBytes: UInt64
+  ) throws -> MatrixWeightView? {
+    nil
+  }
 }

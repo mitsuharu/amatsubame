@@ -920,7 +920,9 @@ import Foundation
               pushConstants: pc,
               groupCountX: tiledGroupsX,
               groupCountY: tiledGroupsY,
-              groupCountZ: tiledGroupsZ
+              groupCountZ: tiledGroupsZ,
+              timingLabel: device.isGPUTimingEnabled
+                ? "\(dp4aName)[\(outFeatures)x\(inDim)]" : nil
             )
           }
         } else if selectedKernel == .baselineQ80,
