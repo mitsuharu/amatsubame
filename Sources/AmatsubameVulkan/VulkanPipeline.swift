@@ -861,7 +861,7 @@ import Foundation
         || name.hasPrefix("gated_deltanet_step")
         || name.hasPrefix("gdn_rmsnorm_silu_mul")
         || name.hasPrefix("hc_stream_inject_rmsnorm")
-        || name.hasPrefix("hc_up_sigmoid_mul_mean_q8_0")
+        || name.hasPrefix("hc_up_sigmoid_mul_mean_")
         || name.hasPrefix("indexer_score_groups_vec4")
         || name.hasPrefix("indexer_select_groups")
         || name.hasPrefix("rmsnorm")

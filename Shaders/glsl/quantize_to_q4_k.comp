@@ -17,7 +17,7 @@ layout(push_constant) uniform PushConstants {
   uint numSuperBlocks;
   uint srcByteOffset;
   uint dstWordOffset;
-  uint mode; // 0 = Q8_0, 1 = Q6_K, 2 = F16, 3 = BF16
+  uint mode; // 0 = Q8_0, 1 = Q6_K, 2 = F16, 3 = BF16, 4 = Q5_K
   uint groupsX;
 } pc;
 
@@ -80,13 +80,44 @@ void main() {
         vals[w * 2u + 0u] = v.x;
         vals[w * 2u + 1u] = v.y;
       }
-    } else {
+    } else if (pc.mode == 3u) {
       // BF16: 64 B / 32 要素
       uint blkByte = pc.srcByteOffset + (sbIdx * 8u + sub) * 64u;
       for (uint w = 0u; w < 16u; ++w) {
         uint p = readU32LE(blkByte + w * 4u);
         vals[w * 2u + 0u] = uintBitsToFloat((p & 0xFFFFu) << 16u);
         vals[w * 2u + 1u] = uintBitsToFloat(p & 0xFFFF0000u);
+      }
+    } else {
+      // Q5_K: 176 B / 256 要素（d 2B, dmin 2B, scales 12B, qh 32B, qs 128B）
+      uint base = pc.srcByteOffset + sbIdx * 176u;
+      vec2 dm5 = unpackHalf2x16(readU32LE(base));
+      uint s0 = readU32LE(base + 4u);
+      uint s1 = readU32LE(base + 8u);
+      uint s2 = readU32LE(base + 12u);
+      uint subPair = sub >> 1u;
+      bool isHi = (sub & 1u) != 0u;
+      uint sh = (subPair & 1u) << 4u;
+      uint s0a = (s0 >> sh) & 0xFFu;
+      uint s0b = (s0 >> (sh + 8u)) & 0xFFu;
+      uint s1a = (s1 >> sh) & 0xFFu;
+      uint s1b = (s1 >> (sh + 8u)) & 0xFFu;
+      uint pA = (s2 >> sh) & 0xFFu;
+      uint pB = (s2 >> (sh + 8u)) & 0xFFu;
+      bool hiPair = (subPair >= 2u);
+      uint sc1 = hiPair ? ((pA & 0x0Fu) | ((s0a & 0xC0u) >> 2u)) : (s0a & 63u);
+      uint m1  = hiPair ? ((pA >> 4u)   | ((s1a & 0xC0u) >> 2u)) : (s1a & 63u);
+      uint sc2 = hiPair ? ((pB & 0x0Fu) | ((s0b & 0xC0u) >> 2u)) : (s0b & 63u);
+      uint m2  = hiPair ? ((pB >> 4u)   | ((s1b & 0xC0u) >> 2u)) : (s1b & 63u);
+      float d5 = dm5.x * float(isHi ? sc2 : sc1);
+      float m5 = dm5.y * float(isHi ? m2 : m1);
+      uint qhBase = base + 16u;
+      uint qsBase = base + 48u + subPair * 32u;
+      uint nibShift = isHi ? 4u : 0u;
+      for (uint l = 0u; l < 32u; ++l) {
+        uint ql = (readU8(qsBase + l) >> nibShift) & 0x0Fu;
+        uint qh = ((readU8(qhBase + l) >> sub) & 1u) << 4u;
+        vals[l] = d5 * float(ql | qh) - m5;
       }
     }
 

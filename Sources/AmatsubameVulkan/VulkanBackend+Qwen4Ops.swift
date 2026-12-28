@@ -223,6 +223,66 @@ import Foundation
       }
       if seqLen == 0 || hiddenSize == 0 { return }
 
+      // Decode（seqLen == 1）の Q6_K（hcCount == 4, inDim == 256: UD-IQ2_M 等で 81 回/tok）も
+      // 4 ワープ並列の単一カーネルへ完全融合し、scaledSilu / quantize_q8_1 / 中間バッファ / post を撤廃する。
+      let useFusedHCUpQ6K =
+        seqLen == 1
+        && upWeight.quantFormat == .ggmlQ6K
+        && hcCount == 4
+        && inDim == 256
+        && device.supportsWave32
+        && downInput.byteOffset.isMultiple(of: 4)
+        && normed.byteOffset.isMultiple(of: 4)
+        && output.byteOffset.isMultiple(of: 4)
+      if useFusedHCUpQ6K {
+        let (xBuf, wBuf, nBuf, yBuf) = try device.lookupBuffers(
+          downInput.buffer,
+          upWeight.buffer,
+          normed.buffer,
+          output.buffer
+        )
+        struct HCUpQ6KPC {
+          let seqLen: UInt32
+          let hcCount: UInt32
+          let hiddenSize: UInt32
+          let inFeatures: UInt32
+          let xOffset: UInt32
+          let wByteOffset: UInt32
+          let normedOffset: UInt32
+          let yOffset: UInt32
+          let downScale: Float
+        }
+        let pipe = try pipelines.pipeline(
+          named: "hc_up_sigmoid_mul_mean_q6_k",
+          bindingCount: 4,
+          pushConstantSize: MemoryLayout<HCUpQ6KPC>.size
+        )
+        try pipe.dispatch4(
+          xBuf,
+          wBuf,
+          nBuf,
+          yBuf,
+          pushConstants: HCUpQ6KPC(
+            seqLen: UInt32(seqLen),
+            hcCount: UInt32(hcCount),
+            hiddenSize: UInt32(hiddenSize),
+            inFeatures: UInt32(inDim),
+            xOffset: UInt32(downInput.byteOffset / 4),
+            wByteOffset: UInt32(upWeight.byteOffset),
+            normedOffset: UInt32(normed.byteOffset / 4),
+            yOffset: UInt32(output.byteOffset / 4),
+            downScale: downScale
+          ),
+          groupCountX: UInt32((hiddenSize + 1) / 2),
+          groupCountY: UInt32(seqLen),
+          writeBindingMask: (1 << 3),
+          timingLabel: device.isGPUTimingEnabled
+            ? "hc_up_sigmoid_mul_mean_q6_k[\(hcWidth)x\(inDim)]" : nil
+        )
+        dispatcher.recordDispatch(.baselineQ6K)
+        return
+      }
+
       // Decode（seqLen == 1）の Q8_0 重みでは scaledSilu + up 射影 + sigmoid * normed 平均を
       // 1 カーネルへ完全融合する。seqLen >= 2（MTP 検証バッチ等）では 7 バリアを伴う 4warp よりも
       // バリア 0 の linear_q8_0_vec4 経路の方が GPU 実行時間で優位（Phase 22-4 A/B 実測確認済）。
@@ -1853,6 +1913,7 @@ import Foundation
       case .ggmlQ6K: mode = 1
       case .none(.float16): mode = 2
       case .none(.bfloat16): mode = 3
+      case .ggmlQ5K: mode = 4
       default:
         return nil
       }

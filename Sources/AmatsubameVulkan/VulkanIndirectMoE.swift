@@ -177,6 +177,89 @@ import AmatsubameCore
       }
     }
 
+    // 既に quantizeInputQ81 済みのバッファ qBuf を再利用して非間接 dp4a 線形射影を実行する。
+    // 非 Q8_0 Shared Expert（UD-IQ2_M の Q5_K 等）で同一 hiddenStates の三重 Q8_1 量子化を排除する。
+    internal func tryLinearPreQuantizedQ81(
+      qBuf: DeviceBuffer,
+      rows: Int,
+      weight: MatrixWeightView,
+      output: TensorView
+    ) throws -> Bool {
+      let kernel = try dispatcher.selectLinearKernel(
+        rows: rows,
+        outFeatures: weight.outFeatures,
+        inFeatures: weight.inFeatures,
+        format: weight.quantFormat,
+        byteOffset: weight.byteOffset
+      )
+      guard
+        let dp4aName = dp4aLinearKernelName(
+          for: kernel,
+          rows: rows,
+          outFeatures: weight.outFeatures,
+          inFeatures: weight.inFeatures,
+          byteOffset: weight.byteOffset,
+          expertStride: 0,
+          isIndirect: false
+        )
+      else {
+        return false
+      }
+      struct LinearQuantPC {
+        let rows, outFeatures, inFeatures, xOffset, wByteOffset, yOffset, outColStride: UInt32
+      }
+      let colGroups = (weight.outFeatures + 3) / 4
+      let tiledColStride = min(colGroups, 32768)
+      let tiledGroupsX = UInt32(tiledColStride)
+      let tiledGroupsY = UInt32((colGroups + tiledColStride - 1) / tiledColStride)
+      let tiledGroupsZ = UInt32((rows + 3) / 4)
+      let pc = LinearQuantPC(
+        rows: UInt32(rows),
+        outFeatures: UInt32(weight.outFeatures),
+        inFeatures: UInt32(weight.inFeatures),
+        xOffset: 0,
+        wByteOffset: UInt32(weight.byteOffset),
+        yOffset: UInt32(output.byteOffset / 4),
+        outColStride: UInt32(tiledColStride)
+      )
+      let (qVk, wVk, yVk) = try device.lookupBuffers(qBuf, weight.buffer, output.buffer)
+      if kernel.usesIQGridBuffer {
+        let iqGridVk = try device.iqGridVkBuffer()
+        let pipe = try pipelines.pipeline(
+          named: dp4aName,
+          bindingCount: 4,
+          pushConstantSize: MemoryLayout<LinearQuantPC>.size
+        )
+        try pipe.dispatch4(
+          qVk, wVk, yVk, iqGridVk,
+          pushConstants: pc,
+          groupCountX: tiledGroupsX,
+          groupCountY: tiledGroupsY,
+          groupCountZ: tiledGroupsZ,
+          writeBindingMask: (1 << 2),
+          timingLabel: device.isGPUTimingEnabled
+            ? "\(dp4aName)[\(weight.outFeatures)x\(weight.inFeatures)]" : nil
+        )
+      } else {
+        let pipe = try pipelines.pipeline(
+          named: dp4aName,
+          bindingCount: 3,
+          pushConstantSize: MemoryLayout<LinearQuantPC>.size
+        )
+        try pipe.dispatch3(
+          qVk, wVk, yVk,
+          pushConstants: pc,
+          groupCountX: tiledGroupsX,
+          groupCountY: tiledGroupsY,
+          groupCountZ: tiledGroupsZ,
+          timingLabel: device.isGPUTimingEnabled
+            ? "\(dp4aName)[\(weight.outFeatures)x\(weight.inFeatures)]" : nil
+        )
+      }
+      dispatcher.recordDispatch(kernel)
+      return true
+    }
+
     private func coopMatMoEKQuantBaseName(
       for format: QuantFormat,
       inFeatures: Int,
@@ -1544,6 +1627,11 @@ import AmatsubameCore
       } else {
         try linear(input: hiddenStates, weight: routerGate, output: routerLogits)
       }
+      if !useDualRouterSharedGate {
+        try linear(input: hiddenStates, weight: sharedExpertGate, output: sGateRaw)
+      }
+      let qHidden = try quantizeInputQ81(input: hiddenStates, rows: 1, inDim: hiddenSize)
+      defer { device.releaseBuffer(qHidden) }
       var sGateFallback: TensorView? = nil
       var sUpFallback: TensorView? = nil
       defer {
@@ -1583,14 +1671,17 @@ import AmatsubameCore
         sGateFallback = sGate
         let sUp = try allocateTensor(shape: try TensorShape([1, sharedInter]))
         sUpFallback = sUp
-        try linear(input: hiddenStates, weight: sharedGateProj, output: sGate)
-        try linear(input: hiddenStates, weight: sharedUpProj, output: sUp)
+        if !(try tryLinearPreQuantizedQ81(
+          qBuf: qHidden, rows: 1, weight: sharedGateProj, output: sGate))
+        {
+          try linear(input: hiddenStates, weight: sharedGateProj, output: sGate)
+        }
+        if !(try tryLinearPreQuantizedQ81(
+          qBuf: qHidden, rows: 1, weight: sharedUpProj, output: sUp))
+        {
+          try linear(input: hiddenStates, weight: sharedUpProj, output: sUp)
+        }
       }
-      if !useDualRouterSharedGate {
-        try linear(input: hiddenStates, weight: sharedExpertGate, output: sGateRaw)
-      }
-      let qHidden = try quantizeInputQ81(input: hiddenStates, rows: 1, inDim: hiddenSize)
-      defer { device.releaseBuffer(qHidden) }
 
       // Wave 2（バリア 1）:
       //   融合 Shared Gate+Up+SiLU 時は sAct が完了済みのため sharedDownProj と moe_topk を並列実行。
@@ -1911,6 +2002,8 @@ import AmatsubameCore
         try linear(input: hiddenStates, weight: sharedExpertGate, output: sGateRaw)
       }
 
+      let qInBuf = try quantizeInputQ81(input: hiddenStates, rows: seqLen, inDim: gw.inFeatures)
+      defer { device.releaseBuffer(qInBuf) }
       var sGateFallback: TensorView? = nil
       var sUpFallback: TensorView? = nil
       defer {
@@ -1950,11 +2043,17 @@ import AmatsubameCore
         sGateFallback = sGate
         let sUp = try allocateTensor(shape: try TensorShape([seqLen, sharedInter]))
         sUpFallback = sUp
-        try linear(input: hiddenStates, weight: sharedGateProj, output: sGate)
-        try linear(input: hiddenStates, weight: sharedUpProj, output: sUp)
+        if !(try tryLinearPreQuantizedQ81(
+          qBuf: qInBuf, rows: seqLen, weight: sharedGateProj, output: sGate))
+        {
+          try linear(input: hiddenStates, weight: sharedGateProj, output: sGate)
+        }
+        if !(try tryLinearPreQuantizedQ81(
+          qBuf: qInBuf, rows: seqLen, weight: sharedUpProj, output: sUp))
+        {
+          try linear(input: hiddenStates, weight: sharedUpProj, output: sUp)
+        }
       }
-      let qInBuf = try quantizeInputQ81(input: hiddenStates, rows: seqLen, inDim: gw.inFeatures)
-      defer { device.releaseBuffer(qInBuf) }
 
       // Wave 2: sharedDownProj と moeRouterTopK を並列実行。
       let packed = try allocate(bytes: seqLen * 8 * topK, usage: .storage)
