@@ -2,7 +2,7 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_shader_subgroup_basic : require
-#ifdef FORMAT_IQ4_XS
+#if defined(FORMAT_IQ4_XS) || defined(FORMAT_IQ3_XXS) || defined(FORMAT_IQ3_S) || defined(FORMAT_IQ2_S)
 #extension GL_KHR_shader_subgroup_shuffle : require
 #endif
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -118,6 +118,14 @@ shared uvec2 sIqGrid[256];
 shared uvec2 sIqGrid[512];
 #elif defined(FORMAT_IQ2_S)
 shared uvec2 sIqGrid[1024];
+#elif defined(FORMAT_IQ2_S)
+    // IQ2_S の qs[0..31] と signs[0..31] を wHalf=0/1 で分担して read4U32LE 連読し subgroupShuffleXor で交換する。
+    uint iq2Q0 = 0u, iq2Q1 = 0u, iq2Q2 = 0u, iq2Q3 = 0u;
+    uint iq2S0 = 0u, iq2S1 = 0u, iq2S2 = 0u, iq2S3 = 0u;
+#ifdef FUSED_GATE_UP
+    uint iq2Q0U = 0u, iq2Q1U = 0u, iq2Q2U = 0u, iq2Q3U = 0u;
+    uint iq2S0U = 0u, iq2S1U = 0u, iq2S2U = 0u, iq2S3U = 0u;
+#endif
 #elif defined(FORMAT_IQ3_XXS)
 shared uint sIqGrid[256];
 #elif defined(FORMAT_IQ3_S)
@@ -314,7 +322,7 @@ uint readU32LE(uint byteIdx) {
   return (lo >> shift) | (wU32[wordIdx + 1u] << (32u - shift));
 }
 
-#if defined(FORMAT_Q6_K) || defined(FORMAT_IQ3_XXS)
+#if defined(FORMAT_Q6_K) || defined(FORMAT_IQ3_XXS) || defined(FORMAT_IQ3_S) || defined(FORMAT_IQ2_S)
 void read4U32LE(uint byteIdx, out uint r0, out uint r1, out uint r2, out uint r3) {
   uint wordIdx = byteIdx >> 2u;
   uint rem = byteIdx & 3u;
@@ -363,7 +371,7 @@ uint readUpU32LE(uint byteIdx) {
   return (lo >> shift) | (wUpU32[wordIdx + 1u] << (32u - shift));
 }
 
-#if defined(FORMAT_Q6_K) || defined(FORMAT_IQ3_XXS)
+#if defined(FORMAT_Q6_K) || defined(FORMAT_IQ3_XXS) || defined(FORMAT_IQ3_S) || defined(FORMAT_IQ2_S)
 void readUp4U32LE(uint byteIdx, out uint r0, out uint r1, out uint r2, out uint r3) {
   uint wordIdx = byteIdx >> 2u;
   uint rem = byteIdx & 3u;
@@ -592,6 +600,14 @@ void main() {
   for (uint i = tid; i < 1024u; i += 128u) {
     sIqGrid[i] = uvec2(iqGridU32[1536u + (i << 1u)], iqGridU32[1536u + (i << 1u) + 1u]);
   }
+#elif defined(FORMAT_IQ2_S)
+    // IQ2_S の qs[0..31] と signs[0..31] を wHalf=0/1 で分担して read4U32LE 連読し subgroupShuffleXor で交換する。
+    uint iq2Q0 = 0u, iq2Q1 = 0u, iq2Q2 = 0u, iq2Q3 = 0u;
+    uint iq2S0 = 0u, iq2S1 = 0u, iq2S2 = 0u, iq2S3 = 0u;
+#ifdef FUSED_GATE_UP
+    uint iq2Q0U = 0u, iq2Q1U = 0u, iq2Q2U = 0u, iq2Q3U = 0u;
+    uint iq2S0U = 0u, iq2S1U = 0u, iq2S2U = 0u, iq2S3U = 0u;
+#endif
 #elif defined(FORMAT_IQ3_XXS)
   for (uint i = tid; i < 256u; i += 128u) {
     sIqGrid[i] = iqGridU32[3584u + i];
@@ -980,12 +996,28 @@ void main() {
     float cachedDSc2U = 0.0;
     float cachedDMin2U = 0.0;
 #endif
+#elif defined(FORMAT_IQ2_S)
+    // IQ2_S の qs[0..31] と signs[0..31] を wHalf=0/1 で分担して read4U32LE 連読し subgroupShuffleXor で交換する。
+    uint iq2Q0 = 0u, iq2Q1 = 0u, iq2Q2 = 0u, iq2Q3 = 0u;
+    uint iq2S0 = 0u, iq2S1 = 0u, iq2S2 = 0u, iq2S3 = 0u;
+#ifdef FUSED_GATE_UP
+    uint iq2Q0U = 0u, iq2Q1U = 0u, iq2Q2U = 0u, iq2Q3U = 0u;
+    uint iq2S0U = 0u, iq2S1U = 0u, iq2S2U = 0u, iq2S3U = 0u;
+#endif
 #elif defined(FORMAT_IQ3_XXS)
-    // IQ3_XXS の aux[0..31]（32B）を 4 サブブロック分まとめて read4U32LE（5 ワード連読）で先読みし、
-    // 非整列 2 ワード読込を 16 回 -> 10 回（-37.5%）へ削減する。
+    // IQ3_XXS の aux[0..31]（32B）および qs[0..63]（64B）を 4 サブブロック単位で read4U32LE 連読し、
+    // 隣接レーン（wHalf=0/1）間で subgroupShuffleXor 交換して非整列 2 ワード読込とロード遅延を大幅削減する。
     uint iq3Aux0 = 0u, iq3Aux1 = 0u, iq3Aux2 = 0u, iq3Aux3 = 0u;
+    uint iq3Q0 = 0u, iq3Q1 = 0u, iq3Q2 = 0u, iq3Q3 = 0u;
 #ifdef FUSED_GATE_UP
     uint iq3Aux0U = 0u, iq3Aux1U = 0u, iq3Aux2U = 0u, iq3Aux3U = 0u;
+    uint iq3Q0U = 0u, iq3Q1U = 0u, iq3Q2U = 0u, iq3Q3U = 0u;
+#endif
+#elif defined(FORMAT_IQ3_S)
+    // IQ3_S の qs[0..63]（64B）も 4 サブブロック単位で read4U32LE + subgroupShuffleXor 連読化する。
+    uint iq3Q0 = 0u, iq3Q1 = 0u, iq3Q2 = 0u, iq3Q3 = 0u;
+#ifdef FUSED_GATE_UP
+    uint iq3Q0U = 0u, iq3Q1U = 0u, iq3Q2U = 0u, iq3Q3U = 0u;
 #endif
 #elif defined(FORMAT_IQ4_XS)
     // 2 サブブロック（32B 連続）を偶数 sub でまとめて読み込み、L2 32B セクタ利用率を 50% -> 100% へ引き上げる。
@@ -1028,12 +1060,34 @@ void main() {
       if (validN) {
 #ifdef USE_IQ_GRID
 #if defined(FORMAT_IQ2_S)
+        uint iq2Lane = sub & 3u;
+        if (iq2Lane == 0u) {
+          uint baseOff = (wHalf == 0u)
+            ? (sbByte + 2u + (sub << 2u))
+            : (sbByte + 34u + (sub << 2u));
+          uint t0, t1, t2, t3;
+          read4U32LE(baseOff, t0, t1, t2, t3);
+          uint o0 = subgroupShuffleXor(t0, 1u);
+          uint o1 = subgroupShuffleXor(t1, 1u);
+          uint o2 = subgroupShuffleXor(t2, 1u);
+          uint o3 = subgroupShuffleXor(t3, 1u);
+          iq2Q0 = (wHalf == 0u) ? t0 : o0;
+          iq2Q1 = (wHalf == 0u) ? t1 : o1;
+          iq2Q2 = (wHalf == 0u) ? t2 : o2;
+          iq2Q3 = (wHalf == 0u) ? t3 : o3;
+          iq2S0 = (wHalf == 0u) ? o0 : t0;
+          iq2S1 = (wHalf == 0u) ? o1 : t1;
+          iq2S2 = (wHalf == 0u) ? o2 : t2;
+          iq2S3 = (wHalf == 0u) ? o3 : t3;
+        }
         uint qh = (((sub < 4u) ? iqQh0 : iqQh1) >> ((sub & 3u) << 3u)) & 0xFFu;
         uint scByte = (((sub < 4u) ? iqSc0 : iqSc1) >> ((sub & 3u) << 3u)) & 0xFFu;
         uint scNib = (wHalf == 0u) ? (scByte & 0x0Fu) : (scByte >> 4u);
         float sc = d * (0.5 + float(scNib)) * 0.25;
-        uint q16 = readU16LE(sbByte + 2u + (sub << 2u) + (wHalf << 1u));
-        uint s16 = readU16LE(sbByte + 34u + (sub << 2u) + (wHalf << 1u));
+        uint q32w = (iq2Lane == 0u) ? iq2Q0 : ((iq2Lane == 1u) ? iq2Q1 : ((iq2Lane == 2u) ? iq2Q2 : iq2Q3));
+        uint s32w = (iq2Lane == 0u) ? iq2S0 : ((iq2Lane == 1u) ? iq2S1 : ((iq2Lane == 2u) ? iq2S2 : iq2S3));
+        uint q16 = (wHalf == 0u) ? (q32w & 0xFFFFu) : (q32w >> 16u);
+        uint s16 = (wHalf == 0u) ? (s32w & 0xFFFFu) : (s32w >> 16u);
         uint sh0 = 8u - (wHalf << 2u);
         uint sh1 = 6u - (wHalf << 2u);
         uvec2 g0 = sIqGrid[(q16 & 0xFFu) | ((qh << sh0) & 0x300u)];
@@ -1045,12 +1099,33 @@ void main() {
         store4IQSignedScaled(sBDstBase + 8u,  iqApplySign4x8(g1.x, signs1),       sc);
         store4IQSignedScaled(sBDstBase + 12u, iqApplySign4x8(g1.y, signs1 >> 4u), sc);
 #ifdef FUSED_GATE_UP
+        if (iq2Lane == 0u) {
+          uint baseOffU = (wHalf == 0u)
+            ? (sbUpByte + 2u + (sub << 2u))
+            : (sbUpByte + 34u + (sub << 2u));
+          uint t0U, t1U, t2U, t3U;
+          readUp4U32LE(baseOffU, t0U, t1U, t2U, t3U);
+          uint o0U = subgroupShuffleXor(t0U, 1u);
+          uint o1U = subgroupShuffleXor(t1U, 1u);
+          uint o2U = subgroupShuffleXor(t2U, 1u);
+          uint o3U = subgroupShuffleXor(t3U, 1u);
+          iq2Q0U = (wHalf == 0u) ? t0U : o0U;
+          iq2Q1U = (wHalf == 0u) ? t1U : o1U;
+          iq2Q2U = (wHalf == 0u) ? t2U : o2U;
+          iq2Q3U = (wHalf == 0u) ? t3U : o3U;
+          iq2S0U = (wHalf == 0u) ? o0U : t0U;
+          iq2S1U = (wHalf == 0u) ? o1U : t1U;
+          iq2S2U = (wHalf == 0u) ? o2U : t2U;
+          iq2S3U = (wHalf == 0u) ? o3U : t3U;
+        }
         uint qhU = (((sub < 4u) ? iqQh0U : iqQh1U) >> ((sub & 3u) << 3u)) & 0xFFu;
         uint scByteU = (((sub < 4u) ? iqSc0U : iqSc1U) >> ((sub & 3u) << 3u)) & 0xFFu;
         uint scNibU = (wHalf == 0u) ? (scByteU & 0x0Fu) : (scByteU >> 4u);
         float scU = dU * (0.5 + float(scNibU)) * 0.25;
-        uint q16U = readUpU16LE(sbUpByte + 2u + (sub << 2u) + (wHalf << 1u));
-        uint s16U = readUpU16LE(sbUpByte + 34u + (sub << 2u) + (wHalf << 1u));
+        uint q32wU = (iq2Lane == 0u) ? iq2Q0U : ((iq2Lane == 1u) ? iq2Q1U : ((iq2Lane == 2u) ? iq2Q2U : iq2Q3U));
+        uint s32wU = (iq2Lane == 0u) ? iq2S0U : ((iq2Lane == 1u) ? iq2S1U : ((iq2Lane == 2u) ? iq2S2U : iq2S3U));
+        uint q16U = (wHalf == 0u) ? (q32wU & 0xFFFFu) : (q32wU >> 16u);
+        uint s16U = (wHalf == 0u) ? (s32wU & 0xFFFFu) : (s32wU >> 16u);
         uvec2 g0U = sIqGrid[(q16U & 0xFFu) | ((qhU << sh0) & 0x300u)];
         uvec2 g1U = sIqGrid[(q16U >> 8u) | ((qhU << sh1) & 0x300u)];
         uint signs0U = s16U & 0xFFu;
@@ -1060,14 +1135,32 @@ void main() {
         store4IQSignedScaledUp(sBDstBase + 8u,  iqApplySign4x8(g1U.x, signs1U),       scU);
         store4IQSignedScaledUp(sBDstBase + 12u, iqApplySign4x8(g1U.y, signs1U >> 4u), scU);
 #endif
+#elif defined(FORMAT_IQ2_S)
+    // IQ2_S の qs[0..31] と signs[0..31] を wHalf=0/1 で分担して read4U32LE 連読し subgroupShuffleXor で交換する。
+    uint iq2Q0 = 0u, iq2Q1 = 0u, iq2Q2 = 0u, iq2Q3 = 0u;
+    uint iq2S0 = 0u, iq2S1 = 0u, iq2S2 = 0u, iq2S3 = 0u;
+#ifdef FUSED_GATE_UP
+    uint iq2Q0U = 0u, iq2Q1U = 0u, iq2Q2U = 0u, iq2Q3U = 0u;
+    uint iq2S0U = 0u, iq2S1U = 0u, iq2S2U = 0u, iq2S3U = 0u;
+#endif
 #elif defined(FORMAT_IQ3_XXS)
         uint auxLane = sub & 3u;
         if (auxLane == 0u) {
           read4U32LE(sbByte + 66u + (sub << 2u), iq3Aux0, iq3Aux1, iq3Aux2, iq3Aux3);
+          uint qt0, qt1, qt2, qt3;
+          read4U32LE(sbByte + 2u + (sub << 3u) + (wHalf << 4u), qt0, qt1, qt2, qt3);
+          uint sendA = (wHalf == 0u) ? qt1 : qt0;
+          uint sendB = (wHalf == 0u) ? qt3 : qt2;
+          uint recvA = subgroupShuffleXor(sendA, 1u);
+          uint recvB = subgroupShuffleXor(sendB, 1u);
+          iq3Q0 = (wHalf == 0u) ? qt0 : recvA;
+          iq3Q1 = (wHalf == 0u) ? qt2 : recvB;
+          iq3Q2 = (wHalf == 0u) ? recvA : qt1;
+          iq3Q3 = (wHalf == 0u) ? recvB : qt3;
         }
         uint aux32 = (auxLane == 0u) ? iq3Aux0 : ((auxLane == 1u) ? iq3Aux1 : ((auxLane == 2u) ? iq3Aux2 : iq3Aux3));
         float sc = d * (0.5 + float(aux32 >> 28u)) * 0.5;
-        uint q32 = readU32LE(sbByte + 2u + (sub << 3u) + (wHalf << 2u));
+        uint q32 = (auxLane == 0u) ? iq3Q0 : ((auxLane == 1u) ? iq3Q1 : ((auxLane == 2u) ? iq3Q2 : iq3Q3));
         uint gLo0 = sIqGrid[q32 & 0xFFu];
         uint gHi0 = sIqGrid[(q32 >> 8u) & 0xFFu];
         uint gLo1 = sIqGrid[(q32 >> 16u) & 0xFFu];
@@ -1082,10 +1175,20 @@ void main() {
 #ifdef FUSED_GATE_UP
         if (auxLane == 0u) {
           readUp4U32LE(sbUpByte + 66u + (sub << 2u), iq3Aux0U, iq3Aux1U, iq3Aux2U, iq3Aux3U);
+          uint qt0U, qt1U, qt2U, qt3U;
+          readUp4U32LE(sbUpByte + 2u + (sub << 3u) + (wHalf << 4u), qt0U, qt1U, qt2U, qt3U);
+          uint sendAU = (wHalf == 0u) ? qt1U : qt0U;
+          uint sendBU = (wHalf == 0u) ? qt3U : qt2U;
+          uint recvAU = subgroupShuffleXor(sendAU, 1u);
+          uint recvBU = subgroupShuffleXor(sendBU, 1u);
+          iq3Q0U = (wHalf == 0u) ? qt0U : recvAU;
+          iq3Q1U = (wHalf == 0u) ? qt2U : recvBU;
+          iq3Q2U = (wHalf == 0u) ? recvAU : qt1U;
+          iq3Q3U = (wHalf == 0u) ? recvBU : qt3U;
         }
         uint aux32U = (auxLane == 0u) ? iq3Aux0U : ((auxLane == 1u) ? iq3Aux1U : ((auxLane == 2u) ? iq3Aux2U : iq3Aux3U));
         float scU = dU * (0.5 + float(aux32U >> 28u)) * 0.5;
-        uint q32U = readUpU32LE(sbUpByte + 2u + (sub << 3u) + (wHalf << 2u));
+        uint q32U = (auxLane == 0u) ? iq3Q0U : ((auxLane == 1u) ? iq3Q1U : ((auxLane == 2u) ? iq3Q2U : iq3Q3U));
         uint gLo0U = sIqGrid[q32U & 0xFFu];
         uint gHi0U = sIqGrid[(q32U >> 8u) & 0xFFu];
         uint gLo1U = sIqGrid[(q32U >> 16u) & 0xFFu];
@@ -1098,11 +1201,24 @@ void main() {
         store4IQSignedScaledUp(sBDstBase + 12u, iqApplySign4x8(gHi1U, signs1U >> 4u), scU);
 #endif
 #elif defined(FORMAT_IQ3_S)
+        uint qLane = sub & 3u;
+        if (qLane == 0u) {
+          uint qt0, qt1, qt2, qt3;
+          read4U32LE(sbByte + 2u + (sub << 3u) + (wHalf << 4u), qt0, qt1, qt2, qt3);
+          uint sendA = (wHalf == 0u) ? qt1 : qt0;
+          uint sendB = (wHalf == 0u) ? qt3 : qt2;
+          uint recvA = subgroupShuffleXor(sendA, 1u);
+          uint recvB = subgroupShuffleXor(sendB, 1u);
+          iq3Q0 = (wHalf == 0u) ? qt0 : recvA;
+          iq3Q1 = (wHalf == 0u) ? qt2 : recvB;
+          iq3Q2 = (wHalf == 0u) ? recvA : qt1;
+          iq3Q3 = (wHalf == 0u) ? recvB : qt3;
+        }
         uint scNib = (iqSc32 >> (sub << 2u)) & 0x0Fu;
         float sc = d * float(1u + (scNib << 1u));
         uint qh = (((sub < 4u) ? iqQh0 : iqQh1) >> ((sub & 3u) << 3u)) & 0xFFu;
         uint qh4 = (wHalf == 0u) ? qh : (qh >> 4u);
-        uint q32 = readU32LE(sbByte + 2u + (sub << 3u) + (wHalf << 2u));
+        uint q32 = (qLane == 0u) ? iq3Q0 : ((qLane == 1u) ? iq3Q1 : ((qLane == 2u) ? iq3Q2 : iq3Q3));
         uint s16 = readU16LE(sbByte + 74u + (sub << 2u) + (wHalf << 1u));
         uint gLo0 = sIqGrid[(q32 & 0xFFu) | ((qh4 & 1u) << 8u)];
         uint gHi0 = sIqGrid[((q32 >> 8u) & 0xFFu) | ((qh4 & 2u) << 7u)];
@@ -1115,11 +1231,23 @@ void main() {
         store4IQSignedScaled(sBDstBase + 8u,  iqApplySign4x8(gLo1, signs1),       sc);
         store4IQSignedScaled(sBDstBase + 12u, iqApplySign4x8(gHi1, signs1 >> 4u), sc);
 #ifdef FUSED_GATE_UP
+        if (qLane == 0u) {
+          uint qt0U, qt1U, qt2U, qt3U;
+          readUp4U32LE(sbUpByte + 2u + (sub << 3u) + (wHalf << 4u), qt0U, qt1U, qt2U, qt3U);
+          uint sendAU = (wHalf == 0u) ? qt1U : qt0U;
+          uint sendBU = (wHalf == 0u) ? qt3U : qt2U;
+          uint recvAU = subgroupShuffleXor(sendAU, 1u);
+          uint recvBU = subgroupShuffleXor(sendBU, 1u);
+          iq3Q0U = (wHalf == 0u) ? qt0U : recvAU;
+          iq3Q1U = (wHalf == 0u) ? qt2U : recvBU;
+          iq3Q2U = (wHalf == 0u) ? recvAU : qt1U;
+          iq3Q3U = (wHalf == 0u) ? recvBU : qt3U;
+        }
         uint scNibU = (iqSc32U >> (sub << 2u)) & 0x0Fu;
         float scU = dU * float(1u + (scNibU << 1u));
         uint qhU = (((sub < 4u) ? iqQh0U : iqQh1U) >> ((sub & 3u) << 3u)) & 0xFFu;
         uint qh4U = (wHalf == 0u) ? qhU : (qhU >> 4u);
-        uint q32U = readUpU32LE(sbUpByte + 2u + (sub << 3u) + (wHalf << 2u));
+        uint q32U = (qLane == 0u) ? iq3Q0U : ((qLane == 1u) ? iq3Q1U : ((qLane == 2u) ? iq3Q2U : iq3Q3U));
         uint s16U = readUpU16LE(sbUpByte + 74u + (sub << 2u) + (wHalf << 1u));
         uint gLo0U = sIqGrid[(q32U & 0xFFu) | ((qh4U & 1u) << 8u)];
         uint gHi0U = sIqGrid[((q32U >> 8u) & 0xFFu) | ((qh4U & 2u) << 7u)];

@@ -36,6 +36,7 @@ layout(push_constant) uniform PushConstants {
   uint xOffset;
   uint wByteOffset;
   uint yOffset;
+  uint splitK;
 } pc;
 
 // Q6_K は ql/qh 読込が重いため BK=64（TILE_STRIDE=72、read4U32LE 5 ワード連読＋qh 4× 再利用＋バリア半減）を採用。
@@ -61,7 +62,8 @@ void storeSubtile(
   uint warpId,
   uint laneId,
   uint outRow,
-  uint outCol
+  uint outCol,
+  uint yBase
 ) {
   if (outRow >= pc.rows || outCol >= pc.outFeatures) {
     return;
@@ -70,12 +72,12 @@ void storeSubtile(
     outRow + 16u <= pc.rows &&
     outCol + 16u <= pc.outFeatures &&
     (pc.outFeatures & 3u) == 0u &&
-    (pc.yOffset & 3u) == 0u
+    (yBase & 3u) == 0u
   ) {
     coopMatStore(
       acc,
       yData,
-      pc.yOffset + outRow * pc.outFeatures + outCol,
+      yBase + outRow * pc.outFeatures + outCol,
       pc.outFeatures,
       gl_CooperativeMatrixLayoutRowMajor
     );
@@ -89,7 +91,7 @@ void storeSubtile(
       uint r = outRow + lr;
       uint c = outCol + lc;
       if (r < pc.rows && c < pc.outFeatures) {
-        yData[pc.yOffset + r * pc.outFeatures + c] = sC[warpId][e];
+        yData[yBase + r * pc.outFeatures + c] = sC[warpId][e];
       }
     }
     subgroupMemoryBarrierShared();
@@ -233,6 +235,12 @@ void main() {
 #endif
 
   uint numSuperBlocks = pc.inFeatures >> 8u;
+  uint splitK = max(1u, pc.splitK);
+  uint splitIdx = gl_WorkGroupID.z;
+  uint sbPerSplit = (numSuperBlocks + splitK - 1u) / splitK;
+  uint sbStart = splitIdx * sbPerSplit;
+  uint sbEnd = min(numSuperBlocks, sbStart + sbPerSplit);
+  uint yBase = pc.yOffset + splitIdx * (pc.rows * pc.outFeatures);
   uint inFeatures4 = pc.inFeatures >> 2u;
   uint xOffset4 = pc.xOffset >> 2u;
 
@@ -262,7 +270,7 @@ void main() {
   uint wRowByte = pc.wByteOffset + globalN * rowWeightBytes;
 #endif
 
-  for (uint sb = 0u; sb < numSuperBlocks; ++sb) {
+  for (uint sb = sbStart; sb < sbEnd; ++sb) {
 #ifdef FORMAT_Q4_K
     uint bVec4 = wRowVec4 + sb * 9u;
     vec2 dm = vec2(0.0);
@@ -473,10 +481,10 @@ void main() {
 #endif
   }
 
-  storeSubtile(acc00, warpId, laneId, tileRow + warpRow, tileCol + warpCol);
-  storeSubtile(acc10, warpId, laneId, tileRow + warpRow + 16u, tileCol + warpCol);
+  storeSubtile(acc00, warpId, laneId, tileRow + warpRow, tileCol + warpCol, yBase);
+  storeSubtile(acc10, warpId, laneId, tileRow + warpRow + 16u, tileCol + warpCol, yBase);
 #ifndef TILE_N32
-  storeSubtile(acc01, warpId, laneId, tileRow + warpRow, tileCol + warpCol + 16u);
-  storeSubtile(acc11, warpId, laneId, tileRow + warpRow + 16u, tileCol + warpCol + 16u);
+  storeSubtile(acc01, warpId, laneId, tileRow + warpRow, tileCol + warpCol + 16u, yBase);
+  storeSubtile(acc11, warpId, laneId, tileRow + warpRow + 16u, tileCol + warpCol + 16u, yBase);
 #endif
 }

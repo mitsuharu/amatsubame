@@ -388,6 +388,41 @@ import Foundation
       )
     }
 
+    private func dispatchReduceSplitK(
+      partialVk: VkBuffer,
+      yBuf: VkBuffer,
+      totalElems: Int,
+      splitK: Int,
+      yFloatOffset: Int
+    ) throws {
+      struct ReduceSplitKPC {
+        let totalElements: UInt32
+        let splitK: UInt32
+        let yOffset: UInt32
+      }
+      let useVec4 = totalElems.isMultiple(of: 4) && yFloatOffset.isMultiple(of: 4)
+      let count = useVec4 ? (totalElems / 4) : totalElems
+      let offset = useVec4 ? (yFloatOffset / 4) : yFloatOffset
+      let pipeName = useVec4 ? "reduce_splitk_f32_vec4" : "reduce_splitk_f32"
+      let reducePipe = try pipelines.pipeline(
+        named: pipeName,
+        bindingCount: 2,
+        pushConstantSize: MemoryLayout<ReduceSplitKPC>.size
+      )
+      try reducePipe.dispatch2(
+        partialVk,
+        yBuf,
+        pushConstants: ReduceSplitKPC(
+          totalElements: UInt32(count),
+          splitK: UInt32(splitK),
+          yOffset: UInt32(offset)
+        ),
+        groupCountX: UInt32((count + 255) / 256),
+        writeBindingMask: (1 << 1),
+        timingLabel: device.isGPUTimingEnabled ? pipeName : nil
+      )
+    }
+
     public func linear(
       input: TensorView,
       weight: MatrixWeightView,
@@ -632,27 +667,12 @@ import Foundation
             timingLabel: device.isGPUTimingEnabled
               ? "\(selectedKernel.rawValue)_sk\(splitK)[\(outFeatures)x\(inDim)]" : nil
           )
-          struct ReduceSplitKPC {
-            let totalElements: UInt32
-            let splitK: UInt32
-            let yOffset: UInt32
-          }
-          let reducePipe = try pipelines.pipeline(
-            named: "reduce_splitk_f32",
-            bindingCount: 2,
-            pushConstantSize: MemoryLayout<ReduceSplitKPC>.size
-          )
-          try reducePipe.dispatch2(
-            partialVk,
-            yBuf,
-            pushConstants: ReduceSplitKPC(
-              totalElements: UInt32(totalElems),
-              splitK: UInt32(splitK),
-              yOffset: UInt32(output.byteOffset / 4)
-            ),
-            groupCountX: UInt32((totalElems + 255) / 256),
-            writeBindingMask: (1 << 1),
-            timingLabel: device.isGPUTimingEnabled ? "reduce_splitk_f32" : nil
+          try dispatchReduceSplitK(
+            partialVk: partialVk,
+            yBuf: yBuf,
+            totalElems: totalElems,
+            splitK: splitK,
+            yFloatOffset: output.byteOffset / 4
           )
         }
 
@@ -738,34 +758,117 @@ import Foundation
             timingLabel: device.isGPUTimingEnabled
               ? "\(selectedKernel.rawValue)_sk\(splitK)[\(outFeatures)x\(inDim)]" : nil
           )
-          struct ReduceSplitKPC {
-            let totalElements: UInt32
-            let splitK: UInt32
-            let yOffset: UInt32
-          }
-          let reducePipe = try pipelines.pipeline(
-            named: "reduce_splitk_f32",
-            bindingCount: 2,
-            pushConstantSize: MemoryLayout<ReduceSplitKPC>.size
+          try dispatchReduceSplitK(
+            partialVk: partialVk,
+            yBuf: yBuf,
+            totalElems: totalElems,
+            splitK: splitK,
+            yFloatOffset: output.byteOffset / 4
           )
-          try reducePipe.dispatch2(
-            partialVk,
+        }
+
+      case .cooperativeMatrixQ4K, .cooperativeMatrixQ4KTile64x32,
+        .cooperativeMatrixQ5K, .cooperativeMatrixQ5KTile64x32,
+        .cooperativeMatrixQ6K, .cooperativeMatrixQ6KTile64x32:
+        struct CoopMatKQuantSplitKPC {
+          let rows: UInt32
+          let outFeatures: UInt32
+          let inFeatures: UInt32
+          let xOffset: UInt32
+          let wByteOffset: UInt32
+          let yOffset: UInt32
+          let splitK: UInt32
+        }
+        let tileColDim: Int
+        switch selectedKernel {
+        case .cooperativeMatrixQ4KTile64x32, .cooperativeMatrixQ5KTile64x32,
+          .cooperativeMatrixQ6KTile64x32:
+          tileColDim = 32
+        default:
+          tileColDim = 64
+        }
+        let gx = (outFeatures + tileColDim - 1) / tileColDim
+        let gy = (rows + 63) / 64
+        let baseWGs = gx * gy
+        let totalElems = rows * outFeatures
+        let numSuperBlocks = inDim / 256
+        // 低ビットモデルの短文 Prefill（例: pp64 の [512x2048] Q5_K・[2048x4096] Q6_K・[4096x2048] Q4_K）は
+        // Z 軸 Split-K（2..8 分割、1 スプリットあたり >= 2 スーパーブロック）で 64〜128 WG へ引き上げて SM を飽和させる。
+        // pp256 以降（rows > 64）で既に baseWGs >= 64 を満たす場合は reduce_splitk の追加トラフィックを避ける。
+        var splitK = 1
+        if totalElems <= 262_144 && (baseWGs < 64 || (baseWGs < 128 && rows <= 64))
+          && numSuperBlocks >= 4
+        {
+          let desired = max(1, (128 + baseWGs - 1) / max(1, baseWGs))
+          for candidate in [8, 4, 2] {
+            if desired >= candidate, numSuperBlocks >= candidate * 2 {
+              splitK = candidate
+              break
+            }
+          }
+        }
+        let pipe = try pipelines.pipeline(
+          named: selectedKernel.rawValue,
+          bindingCount: 3,
+          pushConstantSize: MemoryLayout<CoopMatKQuantSplitKPC>.size
+        )
+        if splitK == 1 {
+          let pc = CoopMatKQuantSplitKPC(
+            rows: UInt32(rows),
+            outFeatures: UInt32(outFeatures),
+            inFeatures: UInt32(inDim),
+            xOffset: UInt32(input.byteOffset / 4),
+            wByteOffset: UInt32(weight.byteOffset),
+            yOffset: UInt32(output.byteOffset / 4),
+            splitK: 1
+          )
+          try pipe.dispatch3(
+            xBuf,
+            wBuf,
             yBuf,
-            pushConstants: ReduceSplitKPC(
-              totalElements: UInt32(totalElems),
-              splitK: UInt32(splitK),
-              yOffset: UInt32(output.byteOffset / 4)
-            ),
-            groupCountX: UInt32((totalElems + 255) / 256),
-            writeBindingMask: (1 << 1),
-            timingLabel: device.isGPUTimingEnabled ? "reduce_splitk_f32" : nil
+            pushConstants: pc,
+            groupCountX: UInt32(gx),
+            groupCountY: UInt32(gy),
+            groupCountZ: 1,
+            timingLabel: device.isGPUTimingEnabled
+              ? "\(selectedKernel.rawValue)[\(outFeatures)x\(inDim)]" : nil
+          )
+        } else {
+          let partialBuf = try persistentScratchBuffer(
+            .f32CoopMatSplitK,
+            minBytes: splitK * totalElems * MemoryLayout<Float>.stride
+          )
+          let (partialVk, _) = try device.lookupBuffers(partialBuf, output.buffer)
+          let pc = CoopMatKQuantSplitKPC(
+            rows: UInt32(rows),
+            outFeatures: UInt32(outFeatures),
+            inFeatures: UInt32(inDim),
+            xOffset: UInt32(input.byteOffset / 4),
+            wByteOffset: UInt32(weight.byteOffset),
+            yOffset: 0,
+            splitK: UInt32(splitK)
+          )
+          try pipe.dispatch3(
+            xBuf,
+            wBuf,
+            partialVk,
+            pushConstants: pc,
+            groupCountX: UInt32(gx),
+            groupCountY: UInt32(gy),
+            groupCountZ: UInt32(splitK),
+            timingLabel: device.isGPUTimingEnabled
+              ? "\(selectedKernel.rawValue)_sk\(splitK)[\(outFeatures)x\(inDim)]" : nil
+          )
+          try dispatchReduceSplitK(
+            partialVk: partialVk,
+            yBuf: yBuf,
+            totalElems: totalElems,
+            splitK: splitK,
+            yFloatOffset: output.byteOffset / 4
           )
         }
 
       case .cooperativeMatrixQ80,
-        .cooperativeMatrixQ4K, .cooperativeMatrixQ4KTile64x32,
-        .cooperativeMatrixQ5K, .cooperativeMatrixQ5KTile64x32,
-        .cooperativeMatrixQ6K, .cooperativeMatrixQ6KTile64x32,
         .cooperativeMatrixMXFP4, .cooperativeMatrixMXFP4Tile64x32,
         .cooperativeMatrixNVFP4, .cooperativeMatrixNVFP4Tile64x32,
         .cooperativeMatrixBF16:
@@ -792,9 +895,7 @@ import Foundation
         )
         let tileColDim: Int
         switch selectedKernel {
-        case .cooperativeMatrixQ4KTile64x32, .cooperativeMatrixQ5KTile64x32,
-          .cooperativeMatrixQ6KTile64x32,
-          .cooperativeMatrixMXFP4Tile64x32, .cooperativeMatrixNVFP4Tile64x32:
+        case .cooperativeMatrixMXFP4Tile64x32, .cooperativeMatrixNVFP4Tile64x32:
           tileColDim = 32
         default:
           tileColDim = 64
