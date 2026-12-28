@@ -1,0 +1,132 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+
+// Wave32 専用 1 ワープ・バリア 0 の高速 MoE Softmax + Top-K カーネル（numExperts <= 256, topK <= 16）。
+// 従来の local_size_x=256 版で毎層 ~90 回発生していた barrier() と 10 回のグローバル再読込を全廃し、
+// 各レーンが最大 8 要素をレジスタへ 1 回だけ読み込んで subgroupMax / subgroupAdd / subgroupMin で完結させる。
+// NaN 除外・同値時の最小インデックス優先タイブレーク・全 NaN フォールバックは moe_topk.comp と完全同一。
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer LogitsBuf {
+  float logitsData[];
+};
+layout(set = 0, binding = 1) writeonly buffer OutPackedBuf {
+  uint outPacked[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint numExperts;
+  uint topK;
+  uint normalizeWeights;
+  uint logitsOffset;
+} pc;
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= pc.seqLen) {
+    return;
+  }
+  uint tid = gl_LocalInvocationID.x;
+  uint base = pc.logitsOffset + row * pc.numExperts;
+  float negInf = uintBitsToFloat(0xFF800000u);
+
+  // 1. 単一グローバル読込＋数値安定化用の行内最大値
+  float vals[8];
+  uint validMask = 0u;
+  uint availMask = 0u;
+  float localMax = -3.402823466e38;
+  for (uint i = 0u; i < 8u; ++i) {
+    uint e = tid + (i << 5u);
+    if (e < pc.numExperts) {
+      availMask |= (1u << i);
+      float v = logitsData[base + e];
+      vals[i] = v;
+      if (!isnan(v)) {
+        validMask |= (1u << i);
+        localMax = max(localMax, v);
+      }
+    } else {
+      vals[i] = negInf;
+    }
+  }
+  float maxVal = subgroupMax(localMax);
+
+  // 2. Softmax 分母 sum(exp(x - maxVal)) をレジスタから直接集計
+  float localSum = 0.0;
+  for (uint i = 0u; i < 8u; ++i) {
+    if ((validMask & (1u << i)) != 0u) {
+      localSum += exp(vals[i] - maxVal);
+    }
+  }
+  float sumExp = subgroupAdd(localSum);
+  float invSum = (sumExp > 0.0) ? (1.0 / sumExp) : 0.0;
+
+  // 3. Top-K 選択（バリア 0: subgroupMax で最大値、subgroupMin で最小インデックスを決定）
+  uint pickedIdx[16];
+  float pickedProb[16];
+  uint kLimit = min(pc.topK, min(pc.numExperts, 16u));
+  for (uint k = 0u; k < kLimit; ++k) {
+    bool hasCand = (validMask != 0u);
+    float bestVal = negInf;
+    uint bestIdx = 0xFFFFFFFFu;
+    if (hasCand) {
+      for (uint i = 0u; i < 8u; ++i) {
+        if ((validMask & (1u << i)) != 0u) {
+          float v = vals[i];
+          uint e = tid + (i << 5u);
+          if (bestIdx == 0xFFFFFFFFu || v > bestVal) {
+            bestVal = v;
+            bestIdx = e;
+          }
+        }
+      }
+    }
+
+    if (subgroupAny(hasCand)) {
+      float winVal = subgroupMax(hasCand ? bestVal : negInf);
+      uint candIdx = (hasCand && bestVal == winVal) ? bestIdx : 0xFFFFFFFFu;
+      uint picked = subgroupMin(candIdx);
+      if ((picked & 31u) == tid) {
+        uint bit = 1u << (picked >> 5u);
+        validMask &= ~bit;
+        availMask &= ~bit;
+      }
+      if (tid == 0u) {
+        pickedIdx[k] = picked;
+        pickedProb[k] = exp(winVal - maxVal) * invSum;
+      }
+    } else {
+      // 全残余要素が NaN の場合でも、未選択の最小有効インデックスへフォールバックし重み 0 を付与
+      uint candIdx = (availMask != 0u) ? (tid + (uint(findLSB(availMask)) << 5u)) : 0xFFFFFFFFu;
+      uint picked = subgroupMin(candIdx);
+      if ((picked & 31u) == tid) {
+        availMask &= ~(1u << (picked >> 5u));
+      }
+      if (tid == 0u) {
+        pickedIdx[k] = (picked == 0xFFFFFFFFu) ? 0u : picked;
+        pickedProb[k] = 0.0;
+      }
+    }
+  }
+
+  // 4. 任意正規化とパック出力: [idx_0..k-1, floatBitsToUint(weight_0..k-1)]
+  if (tid == 0u) {
+    float normScale = 1.0;
+    if (pc.normalizeWeights != 0u) {
+      float sumW = 0.0;
+      for (uint k = 0u; k < kLimit; ++k) {
+        sumW += pickedProb[k];
+      }
+      if (sumW > 0.0) {
+        normScale = 1.0 / sumW;
+      }
+    }
+    uint outBase = row * (2u * pc.topK);
+    for (uint k = 0u; k < kLimit; ++k) {
+      outPacked[outBase + k] = pickedIdx[k];
+      outPacked[outBase + pc.topK + k] = floatBitsToUint(pickedProb[k] * normScale);
+    }
+  }
+}

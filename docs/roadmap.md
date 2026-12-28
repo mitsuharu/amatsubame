@@ -402,20 +402,24 @@ RTX 5060 Ti 実機プロファイルで残っていた Prefill の明確なボ�
 
 ---
 
+## Phase 21: 実機プロファイル由来の汎用 Vulkan 追加高速化（進行中）
+
+Phase 20 完了時点の `AMATSUBAME_GPU_TIMING=1` / `AMATSUBAME_PROFILE=1` 実測で特定した 4 つのボトルネックを、クロスベンダー Vulkan 1.3 のまま 1 項目 = 1 PR で解消していくフェーズです。
+
+| 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
+| **21-1** | 完了 | **Decode MoE ルーター刷新（`moe_topk_warp` バリア 0 化 ＋ 4 ワープ `linear_f32_vec4` & Dual Router 融合）** | `moe_topk_warp.comp`（Wave32 1 ワープ・`barrier()` 0 回・レジスタ保持・`subgroupMin` 厳密タイブレーク、`0.51 → < 0.08 ms`）と `linear_f32_vec4.comp`（4 ワープ/列 28.4 ワープ/SM・`LDG.E.128` 2 回先発行・MTP 4 行重み共有）および Decode Wave 1 `routerGate + sharedExpertGate` 融合 `linear_f32_vec4_dual`（-40 ディスパッチ/tok）を実装。2× RTX 5060 Ti で **`tg64` `85.76 → 87.39 tok/s`（`11.44 ms/tok`, `llama.cpp` 比 103.2%）・`MTP d=3` `130.97 → 140.67 tok/s`（140 tok/s 突破!!・64/64 一致）・`pp64` `827.4 tok/s`（106.3%）** を達成 | `98-fast-moe-router-and-warp-topk.md` | **Neon** |
+| **21-2** | 予定 | **Decode `Q8_0 [260×8192]` 並列度拡張 & GPU 0 `submits=2→1` 検証・統合** | `linear_q8_0_vec1_2col_vec4[260×8192]`（130 WG 止まり）の K 並列度向上と、2× GPU Decode 時の GPU 0 早期 kick（`submits=2 waits=2`）の A/B 最適化 | `99-decode-narrow-q80-and-submit-tuning.md` | **Neon** |
+| **21-3** | 予定 | **MoE Prefill CoopMat の `M=16/32` 適応選択 & `vkCmdDispatchIndirect` 化** | `pp256`（平均 8 行/Expert）での `TILE_M32` 過剰レジスタ／SMEM 消費と `maxTiles = 312` 空ディスパッチを解消し、`pp256` 逆転（1,900+ tok/s）および `pp2048` 3,000+ tok/s 突破を狙う | `100-moe-coopmat-adaptive-m-and-indirect-dispatch.md` | **Neon** |
+| **21-4** | 予定 | **2× GPU Prefill 負荷均衡・`hc_stream_inject_rmsnorm_vec4` 軽量化・2 GPU 並列モデルアップロード** | `pp256` の GPU 0/1 偏り分析・`hc_stream_inject_rmsnorm_vec4` 最適化・起動時 2 GPU 並列転送高速化 | `101-hc-inject-balance-and-parallel-load.md` | **Neon** |
+
+---
+
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜20 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
+完了済み Phase 0〜20・進行中 Phase 21 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
 
-### X-1. 汎用 Vulkan 追加高速化候補（次期 Phase 21 候補・RTX / RDNA 4 / Arc 共通・推奨: Neon）
-
-Phase 20 完了時点の実機プロファイル（`AMATSUBAME_GPU_TIMING=1`）で新たに特定した、汎用 Vulkan 1.3 のまま全 GPU 環境で効果が期待できる高速化候補です。
-
-- **Decode MoE ルーター刷新（`moe_topk` 1 ワープ・バリア 0 化 ＋ `linear_f32` `vec4` 化 / Router 融合）**: 2× RTX 5060 Ti Decode で `moe_topk`（`0.51 ms/tok`・90+ `barrier()`/層）と `linear_f32`（`0.56 ms/tok`・スカラー読込・帯域効率 34%）が合計 `1.07 ms/tok` を占有。Wave32 レジスタ保持＋Subgroup Top-8 化および 128-bit `vec4` 化／Router 融合により `-0.7〜-0.8 ms/tok`（Decode 90+ tok/s 圏、MTP 検証高速化）を狙う。
-- **Decode `Q8_0 [260×8192]` 並列度拡張 & GPU 0 `submits=2→1` 統合**: `linear_q8_0_vec1_2col_vec4[260×8192]`（`0.79 ms/tok`・130 WG 止まり）の `K` 並列化（`-0.25〜-0.35 ms/tok`）および GPU 0 側の余剰 1 回 WDDM submit/wait 解消（`-0.15〜-0.3 ms/tok`）。
-- **MoE Prefill CoopMat の `M=16/32` 適応選択 & `vkCmdDispatchIndirect` 化**: `pp256`（平均 8 行/Expert）での `TILE_M32` 過剰レジスタ／SMEM 消費と `maxTiles = 312` 空ディスパッチを解消し、`pp256` `1,900–2,000+ tok/s`（全 4 Prefill 長で `llama.cpp` Vulkan 完全超過）および `pp2048` `3,000+ tok/s` 突破を狙う。
-- **2× GPU Prefill 負荷均衡・`hc_stream_inject_rmsnorm_vec4` 軽量化・2 GPU 並列モデルアップロード**: `pp256` での GPU 0（`107 ms`・`IQ4_XS` 8 層込み）vs GPU 1（`62 ms`）の偏り緩和、および起動時ロード（`4.5 s`）の 2 GPU 並列アップロード高速化。
-
-### X-2. ベンダー固有 GPU 最適化・研究項目（対象実機検証要 / 優先度低）
+### X-1. ベンダー固有 GPU 最適化・研究項目（対象実機検証要 / 優先度低）
 
 - **Intel Arc（Xe2 / XMX）向け Vulkan 最適化（[docs/performance.md](performance.md) §1.3 実機プロファイル由来・Arc 実機検証が必要・推奨: Neon）**:
   - **CoopMat `8×16×16` タイル対応**: 現状の `supportsCooperativeMatrix16x16x16F16F32` は `16×16×16` 固定のため Intel Xe2（XMX ネイティブ `8×16×16`）で CoopMat が 0 回となり、`pp256` GPU 時間の 52%（`300.5 ms`）を `linear_q8_0_dp4a` が占めている。Specialization Constant 等で `M=8` / `M=16` 双方へ対応し、Prefill 行列積（`Q8_0` / `BF16` / MoE K-Quant）を XMX 化する。
@@ -428,7 +432,7 @@ Phase 20 完了時点の実機プロファイル（`AMATSUBAME_GPU_TIMING=1`）�
   - **GPU 間 P2P 直接転送（Vulkan External Memory）**: 連続層分割後の Decode で GPU 間を跨ぐデータは 1 トークンあたり 32 KB × 1 回のみ（ホスト Pinned 経由でも 10 µs 未満）のため保留。
   - **Tensor Parallelism（層内分割）**: 1 層あたり AllReduce 2 回（計 80 同期/tok）が PCIe + Windows WDDM で逆効果になりやすいため、大規模バッチ向けとして後回し。
 
-### X-3. 対応プラットフォーム・モデル・配布拡大
+### X-2. 対応プラットフォーム・モデル・配布拡大
 
 1. **macOS 完全対応（Apple Silicon / Metal — 後続フェーズ）**:
    - **`MetalBackend` 実装**: `ComputeBackend` プロトコル準拠の Metal Compute シェーダー（RMSNorm / RoPE / GatedDeltaNet / Sparse Attention / 量子化 GEMV・GEMM / `simdgroup_matrix`）を実装し、Apple Silicon の Unified Memory（GPU/CPU ゼロコピー共有）を活かした高速推論に対応。

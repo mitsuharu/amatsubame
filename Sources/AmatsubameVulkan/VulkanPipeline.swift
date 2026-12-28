@@ -748,6 +748,7 @@ import Foundation
         || name.hasPrefix("indexer_select_groups")
         || name.hasPrefix("rmsnorm")
         || name.hasPrefix("quantize_q8_")
+        || name.hasPrefix("moe_topk_warp")
         || name.hasPrefix("topk_rows_stage")
         || name.hasPrefix("vision_bidirectional_attn")
         || name.hasPrefix("linear_q8_0")

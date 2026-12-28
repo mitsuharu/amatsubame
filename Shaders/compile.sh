@@ -244,6 +244,7 @@ for src in "${GLSL_DIR}"/*.comp; do
         base="${prefix}${suffix}"
         flags=("-D${macro}")
         if [[ "$suffix" == "_id" ]]; then flags+=(-DEXPERT_ID); fi
+    if [[ "$suffix" == "_dual" ]]; then flags+=(-DDUAL_SHARED_GATE); fi
         if [[ "$suffix" == "_gate_up_id" ]]; then flags+=(-DEXPERT_ID -DFUSED_GATE_UP); fi
         if [[ "$suffix" == "_grouped_id" ]]; then flags+=(-DEXPERT_ID -DGROUPED_TILES); fi
         if [[ "$suffix" == "_gate_up_grouped_id" ]]; then flags+=(-DEXPERT_ID -DFUSED_GATE_UP -DGROUPED_TILES); fi
@@ -295,6 +296,7 @@ for src in "${GLSL_DIR}"/*.comp; do
         flags=("-D${macro}")
         if [[ "$fmt" == iq1_* ]]; then flags+=(-DUSE_IQ_GRID); fi
         if [[ "$suffix" == "_id" ]]; then flags+=(-DEXPERT_ID); fi
+    if [[ "$suffix" == "_dual" ]]; then flags+=(-DDUAL_SHARED_GATE); fi
         if [[ "$suffix" == "_gate_up_id" ]]; then flags+=(-DEXPERT_ID -DFUSED_GATE_UP); fi
         if [[ "$suffix" == "_grouped_id" ]]; then flags+=(-DEXPERT_ID -DGROUPED_TILES); fi
         if [[ "$suffix" == "_gate_up_grouped_id" ]]; then flags+=(-DEXPERT_ID -DFUSED_GATE_UP -DGROUPED_TILES); fi
@@ -345,6 +347,7 @@ for src in "${GLSL_DIR}"/*.comp; do
         base="${prefix}${suffix}"
         flags=("-D${macro}")
         if [[ "$suffix" == "_id" ]]; then flags+=(-DEXPERT_ID); fi
+    if [[ "$suffix" == "_dual" ]]; then flags+=(-DDUAL_SHARED_GATE); fi
         if [[ "$suffix" == "_gate_up_id" ]]; then flags+=(-DEXPERT_ID -DFUSED_GATE_UP); fi
         if [[ "$suffix" == "_grouped_id" ]]; then flags+=(-DEXPERT_ID -DGROUPED_TILES); fi
         if [[ "$suffix" == "_gate_up_grouped_id" ]]; then flags+=(-DEXPERT_ID -DFUSED_GATE_UP -DGROUPED_TILES); fi
@@ -371,6 +374,7 @@ for src in "${GLSL_DIR}"/*.comp; do
   variants=("")
   case "$name" in
     linear_f32|linear_q2_k|linear_q3_k|linear_q4_k|linear_q5_k|linear_q6_k|linear_iq4_nl|linear_iq4_xs) variants+=("_id") ;;
+    linear_f32_vec4) variants+=("_dual") ;;
     linear_q8_0) variants+=("_id" "_vec4") ;;
     linear_q8_0_vec1) variants+=("_vec4") ;;
     linear_q8_0_vec1_2col_vec4) variants+=("_r4") ;;
@@ -386,6 +390,7 @@ for src in "${GLSL_DIR}"/*.comp; do
     base="$name$suffix"
     flags=()
     if [[ "$suffix" == "_id" ]]; then flags+=(-DEXPERT_ID); fi
+    if [[ "$suffix" == "_dual" ]]; then flags+=(-DDUAL_SHARED_GATE); fi
     if [[ "$suffix" == "_vec4" ]]; then
       if [[ "$name" == "rmsnorm" || "$name" == "hc_stream_inject_rmsnorm" || "$name" == "elementwise_unary" || "$name" == "elementwise_binary" ]]; then
         flags+=(-DVEC4_IO)

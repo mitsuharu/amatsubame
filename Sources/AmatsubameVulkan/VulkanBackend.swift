@@ -1,7 +1,5 @@
 import AmatsubameBackend
-
 import AmatsubameCore
-
 import Foundation
 
 #if canImport(Darwin)
@@ -454,6 +452,38 @@ import Foundation
           let wOffset: UInt32
           let yOffset: UInt32
           let outColStride: UInt32
+        }
+        if device.supportsWave32,
+          inDim >= 16,
+          inDim.isMultiple(of: 4),
+          input.byteOffset.isMultiple(of: 16),
+          weight.byteOffset.isMultiple(of: 16),
+          output.byteOffset.isMultiple(of: 4)
+        {
+          let pipe = try pipelines.pipeline(
+            named: "linear_f32_vec4",
+            bindingCount: 3,
+            pushConstantSize: MemoryLayout<LinearPC>.size
+          )
+          let pc = LinearPC(
+            rows: UInt32(rows),
+            outFeatures: UInt32(outFeatures),
+            inFeatures: UInt32(inDim / 4),
+            xOffset: UInt32(input.byteOffset / 16),
+            wOffset: UInt32(weight.byteOffset / 16),
+            yOffset: UInt32(output.byteOffset / 4),
+            outColStride: UInt32(outColStride)
+          )
+          try pipe.dispatch3(
+            xBuf,
+            wBuf,
+            yBuf,
+            pushConstants: pc,
+            groupCountX: groupsX,
+            groupCountY: groupsY,
+            groupCountZ: UInt32((rows + 3) / 4)
+          )
+          break
         }
         let pipe = try pipelines.pipeline(
           named: selectedKernel.rawValue,

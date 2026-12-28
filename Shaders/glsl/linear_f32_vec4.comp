@@ -1,0 +1,196 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Wave32 向け 128-bit vec4 FP32 線形変換 Y = X * W^T（4 ワープ / 出力列・高 SM 占有率）。
+// - 1 WG（128 スレッド = 4 ワープ）が 1 出力列を担当するため、MoE Router [256×2048] でも
+//   256 WG = 1,024 ワープ（36 SM あたり 28.4 ワープ/SM）で GDDR7 帯域を飽和させる。
+// - xData4 / wData4 を真の 128-bit LDG.E.128（vec4）で 2 回先発行し、
+//   rows = 2..4（MTP 検証バッチ等）では 1 回の重み読込を最大 4 行で共有する。
+// - DUAL_SHARED_GATE 定義時は outCol == pc.outFeatures の追加 1 WG で shared_expert_gate [1×K] を
+//   同一ディスパッチ内で同時算出し、毎層 1 WG 起動（40 ディスパッチ/tok）を撤廃する。
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf4 {
+  vec4 xData4[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf4 {
+  vec4 wData4[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+#ifdef DUAL_SHARED_GATE
+layout(set = 0, binding = 3) readonly buffer SharedWeightBuf4 {
+  vec4 wShared4[];
+};
+layout(set = 0, binding = 4) writeonly buffer SharedOutputBuf {
+  float yShared[];
+};
+#endif
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint outFeatures;
+  uint inFeatures4;
+  uint xOffset4;
+  uint wOffset4;
+  uint yOffset;
+  uint outColStride;
+#ifdef DUAL_SHARED_GATE
+  uint wSharedOffset4;
+  uint ySharedOffset;
+#endif
+} pc;
+
+shared float sWarpSums[4][4];
+
+void main() {
+  uint outCol = gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride;
+  uint rowBase = gl_WorkGroupID.z * 4u;
+#ifdef DUAL_SHARED_GATE
+  bool isShared = (outCol == pc.outFeatures);
+  if (outCol > pc.outFeatures || rowBase >= pc.rows) {
+    return;
+  }
+#else
+  if (outCol >= pc.outFeatures || rowBase >= pc.rows) {
+    return;
+  }
+#endif
+
+  uint tid = gl_LocalInvocationID.x;
+  uint laneId = tid & 31u;
+  uint warpId = tid >> 5u;
+  uint rCount = min(4u, pc.rows - rowBase);
+
+#ifdef DUAL_SHARED_GATE
+  if (isShared) {
+    uint wSBase = pc.wSharedOffset4;
+    if (rCount == 1u) {
+      uint xBase0 = pc.xOffset4 + rowBase * pc.inFeatures4;
+      float acc0 = 0.0;
+      float acc1 = 0.0;
+      uint k4 = tid;
+      for (; k4 + 128u < pc.inFeatures4; k4 += 256u) {
+        acc0 += dot(xData4[xBase0 + k4], wShared4[wSBase + k4]);
+        acc1 += dot(xData4[xBase0 + k4 + 128u], wShared4[wSBase + k4 + 128u]);
+      }
+      if (k4 < pc.inFeatures4) {
+        acc0 += dot(xData4[xBase0 + k4], wShared4[wSBase + k4]);
+      }
+      float warpSum = subgroupAdd(acc0 + acc1);
+      if (laneId == 0u) {
+        sWarpSums[0][warpId] = warpSum;
+      }
+      barrier();
+      if (tid == 0u) {
+        yShared[pc.ySharedOffset + rowBase] =
+          (sWarpSums[0][0] + sWarpSums[0][1]) + (sWarpSums[0][2] + sWarpSums[0][3]);
+      }
+      return;
+    }
+    uint xBase0 = pc.xOffset4 + rowBase * pc.inFeatures4;
+    uint xBase1 = xBase0 + pc.inFeatures4;
+    uint xBase2 = xBase1 + pc.inFeatures4;
+    uint xBase3 = xBase2 + pc.inFeatures4;
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    for (uint k4 = tid; k4 < pc.inFeatures4; k4 += 128u) {
+      vec4 wv = wShared4[wSBase + k4];
+      acc0 += dot(xData4[xBase0 + k4], wv);
+      acc1 += dot(xData4[xBase1 + k4], wv);
+      if (rCount >= 3u) acc2 += dot(xData4[xBase2 + k4], wv);
+      if (rCount == 4u) acc3 += dot(xData4[xBase3 + k4], wv);
+    }
+    float ws0 = subgroupAdd(acc0);
+    float ws1 = subgroupAdd(acc1);
+    if (laneId == 0u) { sWarpSums[0][warpId] = ws0; sWarpSums[1][warpId] = ws1; }
+    if (rCount >= 3u) {
+      float ws2 = subgroupAdd(acc2);
+      if (laneId == 0u) sWarpSums[2][warpId] = ws2;
+    }
+    if (rCount == 4u) {
+      float ws3 = subgroupAdd(acc3);
+      if (laneId == 0u) sWarpSums[3][warpId] = ws3;
+    }
+    barrier();
+    if (tid < rCount) {
+      yShared[pc.ySharedOffset + rowBase + tid] =
+        (sWarpSums[tid][0] + sWarpSums[tid][1]) + (sWarpSums[tid][2] + sWarpSums[tid][3]);
+    }
+    return;
+  }
+#endif
+
+  uint wBase = pc.wOffset4 + outCol * pc.inFeatures4;
+
+  if (rCount == 1u) {
+    uint xBase0 = pc.xOffset4 + rowBase * pc.inFeatures4;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    uint k4 = tid;
+    for (; k4 + 128u < pc.inFeatures4; k4 += 256u) {
+      vec4 x0 = xData4[xBase0 + k4];
+      vec4 w0 = wData4[wBase + k4];
+      vec4 x1 = xData4[xBase0 + k4 + 128u];
+      vec4 w1 = wData4[wBase + k4 + 128u];
+      acc0 += dot(x0, w0);
+      acc1 += dot(x1, w1);
+    }
+    if (k4 < pc.inFeatures4) {
+      acc0 += dot(xData4[xBase0 + k4], wData4[wBase + k4]);
+    }
+    float warpSum = subgroupAdd(acc0 + acc1);
+    if (laneId == 0u) {
+      sWarpSums[0][warpId] = warpSum;
+    }
+    barrier();
+    if (tid == 0u) {
+      yData[pc.yOffset + rowBase * pc.outFeatures + outCol] =
+        (sWarpSums[0][0] + sWarpSums[0][1]) + (sWarpSums[0][2] + sWarpSums[0][3]);
+    }
+    return;
+  }
+
+  uint xBase0 = pc.xOffset4 + rowBase * pc.inFeatures4;
+  uint xBase1 = xBase0 + pc.inFeatures4;
+  uint xBase2 = xBase1 + pc.inFeatures4;
+  uint xBase3 = xBase2 + pc.inFeatures4;
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+  float acc2 = 0.0;
+  float acc3 = 0.0;
+  for (uint k4 = tid; k4 < pc.inFeatures4; k4 += 128u) {
+    vec4 wv = wData4[wBase + k4];
+    acc0 += dot(xData4[xBase0 + k4], wv);
+    acc1 += dot(xData4[xBase1 + k4], wv);
+    if (rCount >= 3u) {
+      acc2 += dot(xData4[xBase2 + k4], wv);
+    }
+    if (rCount == 4u) {
+      acc3 += dot(xData4[xBase3 + k4], wv);
+    }
+  }
+  float ws0 = subgroupAdd(acc0);
+  float ws1 = subgroupAdd(acc1);
+  if (laneId == 0u) {
+    sWarpSums[0][warpId] = ws0;
+    sWarpSums[1][warpId] = ws1;
+  }
+  if (rCount >= 3u) {
+    float ws2 = subgroupAdd(acc2);
+    if (laneId == 0u) {
+      sWarpSums[2][warpId] = ws2;
+    }
+  }
+  if (rCount == 4u) {
+    float ws3 = subgroupAdd(acc3);
+    if (laneId == 0u) {
+      sWarpSums[3][warpId] = ws3;
+    }
+  }
+  barrier();
+  if (tid < rCount) {
+    yData[pc.yOffset + (rowBase + tid) * pc.outFeatures + outCol] =
+      (sWarpSums[tid][0] + sWarpSums[tid][1]) + (sWarpSums[tid][2] + sWarpSums[tid][3]);
+  }
+}
