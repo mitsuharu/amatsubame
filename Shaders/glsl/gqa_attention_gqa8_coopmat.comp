@@ -1,0 +1,635 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// VK_KHR_cooperative_matrix（Tensor Core 16x16x16 FP16 -> FP32 累積）版
+// GQA 8-Head Causal Prefill FlashAttention-2 カーネル（headDim == 256, gqaGroup == 8, Wave32 専用）。
+//
+// 設計（Split-D 4-Warp 構造、総共有メモリ 25.6 KiB <= 32 KiB 厳守、ローカルメモリスピルゼロ）:
+// - 4 Warp (128 threads) が headDim=256 を 64 次元ずつ分担（warpId = 0..3 -> d = warpId*64 .. +64）。
+// - Dense 経路: 1 WG = 2 連続クエリトークン × 8 GQA ヘッド = 16 行（KV 読込量を gqa8 比さらに 1/2、計 1/16 へ圧縮）。
+// - Sparse 経路 (-DSPARSE_ATTN): 1 WG = 1 クエリトークン × 8 GQA ヘッド（0..7 行使用、8..15 行は 0 パディング）。
+//   compressRatio == 16 の高速経路では Bc=32 (= 2 グループ) につき selectedGroups を 2 回だけ読み除算を撤廃。
+// - Bc = 32 キーを 1 タイルとし、16.5 KiB の共有バッファ sKV を K と V で時分割再利用する。
+// - S = Q * K^T (16x32) および dO = P * V (16x64/warp) を両方 Tensor Core MMA で実行し、
+//   Online Softmax は Bc=32 == Wave32 レーン幅を活かして subgroupMax / subgroupAdd 各 1 命令で完結する。
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf {
+  vec4 qData4[];
+};
+layout(set = 0, binding = 1) readonly buffer KBuf {
+  uvec4 kU4[];
+};
+layout(set = 0, binding = 2) readonly buffer VBuf {
+  uvec4 vU4[];
+};
+#ifdef SPARSE_ATTN
+layout(set = 0, binding = 3) readonly buffer SelectedGroupsBuf {
+  uint selectedGroups[];
+};
+layout(set = 0, binding = 4) writeonly buffer OutBuf {
+  vec4 outData4[];
+};
+#else
+layout(set = 0, binding = 3) writeonly buffer OutBuf {
+  vec4 outData4[];
+};
+#endif
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint totalKVLen;
+  uint pastLen;
+  uint numQHeads;
+  uint numKVHeads;
+  uint headDim;
+  uint qOffset;
+  uint kOffset;
+  uint vOffset;
+  uint outOffset;
+  float scale;
+  uint kvIsF16;
+#ifdef SPARSE_ATTN
+  uint compressRatio;
+  uint groupBudget;
+#endif
+} pc;
+
+// stride=264 (528 B = 16B 倍数) で共有メモリバンク衝突を回避する。
+const uint D_STRIDE = 264u;
+
+// 共有メモリ内訳:
+//   sKV:    32 * 264 * 2 B = 16,896 B (K と V で時分割共有)
+//   sS:     4 * 512  * 4 B =  8,192 B (前半: 各ワープの部分 S 16x32 / 後半: dO 16x16 出力タイル再利用)
+//   sP:     16 * 32  * 2 B =  1,024 B (Online Softmax 後の FP16 重み P)
+//   sAlpha + sLFinal:           128 B
+//   合計:                    26,240 B (= 25.625 KiB < 32 KiB)
+shared float16_t sKV[32u * D_STRIDE];
+shared float sS[4][512];
+shared float16_t sP[512];
+shared float sAlpha[16];
+shared float sLFinal[16];
+
+#ifdef SPARSE_ATTN
+uint resolveSparseKeyIdx(uint sIdx, uint groupTokens, uint tailStart, uint selBase) {
+  if (sIdx < groupTokens) {
+    uint gSlot = sIdx / pc.compressRatio;
+    uint gRem = sIdx - gSlot * pc.compressRatio;
+    return selectedGroups[selBase + gSlot] * pc.compressRatio + gRem;
+  }
+  return tailStart + (sIdx - groupTokens);
+}
+#endif
+
+// 指定バッファ（K または V）から最大 32 キー分の 256 次元を sKV へ 128-bit コアレス協調ロードする。
+// 各ワープ (4 ワープ) が 8 キー（tk = warpId, warpId+4, ..., warpId+28）を順次ロードし、
+// 各レーン (0..31) が 8 要素（128-bit uvec4 = FP16×8、または Q8_0 8 要素）を担当する。
+void loadKVTileK(
+  uint tileLen,
+  uint kvHead,
+  uint kVecOffset,
+  uint tileStart,
+#ifdef SPARSE_ATTN
+  uint groupTokens,
+  uint tailStart,
+  uint selBase,
+  bool fastGroup16,
+  uint g0,
+  uint g1,
+#endif
+  uint warpId,
+  uint laneId
+) {
+  for (uint step = 0u; step < 8u; ++step) {
+    uint tk = step * 4u + warpId;
+    uint dstBase = tk * D_STRIDE + (laneId << 3u);
+    if (tk < tileLen) {
+#ifdef SPARSE_ATTN
+      uint kIdx;
+      if (fastGroup16) {
+        kIdx = ((tk < 16u) ? g0 : g1) * 16u + (tk & 15u);
+      } else {
+        kIdx = resolveSparseKeyIdx(tileStart + tk, groupTokens, tailStart, selBase);
+      }
+#else
+      uint kIdx = tileStart + tk;
+#endif
+#ifdef KV_Q8
+      uint kvRow = (kIdx * pc.numKVHeads + kvHead) * 17u;
+      uvec4 qv = kU4[kVecOffset + kvRow + (laneId >> 1u)];
+      uint w0 = ((laneId & 1u) == 0u) ? qv.x : qv.z;
+      uint w1 = ((laneId & 1u) == 0u) ? qv.y : qv.w;
+      uint blk = laneId >> 2u;
+      vec2 sp = unpackHalf2x16(kU4[kVecOffset + kvRow + 16u][blk >> 1u]);
+      float sc = ((blk & 1u) == 0u) ? sp.x : sp.y;
+      int iw0 = int(w0);
+      int iw1 = int(w1);
+      sKV[dstBase + 0u] = float16_t(sc * float(bitfieldExtract(iw0, 0, 8)));
+      sKV[dstBase + 1u] = float16_t(sc * float(bitfieldExtract(iw0, 8, 8)));
+      sKV[dstBase + 2u] = float16_t(sc * float(bitfieldExtract(iw0, 16, 8)));
+      sKV[dstBase + 3u] = float16_t(sc * float(bitfieldExtract(iw0, 24, 8)));
+      sKV[dstBase + 4u] = float16_t(sc * float(bitfieldExtract(iw1, 0, 8)));
+      sKV[dstBase + 5u] = float16_t(sc * float(bitfieldExtract(iw1, 8, 8)));
+      sKV[dstBase + 6u] = float16_t(sc * float(bitfieldExtract(iw1, 16, 8)));
+      sKV[dstBase + 7u] = float16_t(sc * float(bitfieldExtract(iw1, 24, 8)));
+#else
+      uint kvRow = (kIdx * pc.numKVHeads + kvHead) * 32u;
+      uvec4 kv = kU4[kVecOffset + kvRow + laneId];
+      f16vec2 p0 = unpackFloat2x16(kv.x);
+      f16vec2 p1 = unpackFloat2x16(kv.y);
+      f16vec2 p2 = unpackFloat2x16(kv.z);
+      f16vec2 p3 = unpackFloat2x16(kv.w);
+      sKV[dstBase + 0u] = p0.x;
+      sKV[dstBase + 1u] = p0.y;
+      sKV[dstBase + 2u] = p1.x;
+      sKV[dstBase + 3u] = p1.y;
+      sKV[dstBase + 4u] = p2.x;
+      sKV[dstBase + 5u] = p2.y;
+      sKV[dstBase + 6u] = p3.x;
+      sKV[dstBase + 7u] = p3.y;
+#endif
+    } else {
+      sKV[dstBase + 0u] = float16_t(0.0);
+      sKV[dstBase + 1u] = float16_t(0.0);
+      sKV[dstBase + 2u] = float16_t(0.0);
+      sKV[dstBase + 3u] = float16_t(0.0);
+      sKV[dstBase + 4u] = float16_t(0.0);
+      sKV[dstBase + 5u] = float16_t(0.0);
+      sKV[dstBase + 6u] = float16_t(0.0);
+      sKV[dstBase + 7u] = float16_t(0.0);
+    }
+  }
+}
+
+void loadKVTileV(
+  uint tileLen,
+  uint kvHead,
+  uint vVecOffset,
+  uint tileStart,
+#ifdef SPARSE_ATTN
+  uint groupTokens,
+  uint tailStart,
+  uint selBase,
+  bool fastGroup16,
+  uint g0,
+  uint g1,
+#endif
+  uint warpId,
+  uint laneId
+) {
+  for (uint step = 0u; step < 8u; ++step) {
+    uint tk = step * 4u + warpId;
+    uint dstBase = tk * D_STRIDE + (laneId << 3u);
+    if (tk < tileLen) {
+#ifdef SPARSE_ATTN
+      uint kIdx;
+      if (fastGroup16) {
+        kIdx = ((tk < 16u) ? g0 : g1) * 16u + (tk & 15u);
+      } else {
+        kIdx = resolveSparseKeyIdx(tileStart + tk, groupTokens, tailStart, selBase);
+      }
+#else
+      uint kIdx = tileStart + tk;
+#endif
+#ifdef KV_Q8
+      uint kvRow = (kIdx * pc.numKVHeads + kvHead) * 17u;
+      uvec4 qv = vU4[vVecOffset + kvRow + (laneId >> 1u)];
+      uint w0 = ((laneId & 1u) == 0u) ? qv.x : qv.z;
+      uint w1 = ((laneId & 1u) == 0u) ? qv.y : qv.w;
+      uint blk = laneId >> 2u;
+      vec2 sp = unpackHalf2x16(vU4[vVecOffset + kvRow + 16u][blk >> 1u]);
+      float sc = ((blk & 1u) == 0u) ? sp.x : sp.y;
+      int iw0 = int(w0);
+      int iw1 = int(w1);
+      sKV[dstBase + 0u] = float16_t(sc * float(bitfieldExtract(iw0, 0, 8)));
+      sKV[dstBase + 1u] = float16_t(sc * float(bitfieldExtract(iw0, 8, 8)));
+      sKV[dstBase + 2u] = float16_t(sc * float(bitfieldExtract(iw0, 16, 8)));
+      sKV[dstBase + 3u] = float16_t(sc * float(bitfieldExtract(iw0, 24, 8)));
+      sKV[dstBase + 4u] = float16_t(sc * float(bitfieldExtract(iw1, 0, 8)));
+      sKV[dstBase + 5u] = float16_t(sc * float(bitfieldExtract(iw1, 8, 8)));
+      sKV[dstBase + 6u] = float16_t(sc * float(bitfieldExtract(iw1, 16, 8)));
+      sKV[dstBase + 7u] = float16_t(sc * float(bitfieldExtract(iw1, 24, 8)));
+#else
+      uint kvRow = (kIdx * pc.numKVHeads + kvHead) * 32u;
+      uvec4 vv = vU4[vVecOffset + kvRow + laneId];
+      f16vec2 p0 = unpackFloat2x16(vv.x);
+      f16vec2 p1 = unpackFloat2x16(vv.y);
+      f16vec2 p2 = unpackFloat2x16(vv.z);
+      f16vec2 p3 = unpackFloat2x16(vv.w);
+      sKV[dstBase + 0u] = p0.x;
+      sKV[dstBase + 1u] = p0.y;
+      sKV[dstBase + 2u] = p1.x;
+      sKV[dstBase + 3u] = p1.y;
+      sKV[dstBase + 4u] = p2.x;
+      sKV[dstBase + 5u] = p2.y;
+      sKV[dstBase + 6u] = p3.x;
+      sKV[dstBase + 7u] = p3.y;
+#endif
+    } else {
+      sKV[dstBase + 0u] = float16_t(0.0);
+      sKV[dstBase + 1u] = float16_t(0.0);
+      sKV[dstBase + 2u] = float16_t(0.0);
+      sKV[dstBase + 3u] = float16_t(0.0);
+      sKV[dstBase + 4u] = float16_t(0.0);
+      sKV[dstBase + 5u] = float16_t(0.0);
+      sKV[dstBase + 6u] = float16_t(0.0);
+      sKV[dstBase + 7u] = float16_t(0.0);
+    }
+  }
+}
+
+void main() {
+  uint kvHead = gl_WorkGroupID.x;
+#ifdef SPARSE_ATTN
+  uint qBase = gl_WorkGroupID.y;
+  if (kvHead >= pc.numKVHeads || qBase >= pc.seqLen) {
+    return;
+  }
+#else
+  uint qBase = gl_WorkGroupID.y * 2u;
+  if (kvHead >= pc.numKVHeads || qBase >= pc.seqLen) {
+    return;
+  }
+#endif
+
+  uint laneId = gl_LocalInvocationID.x;
+  uint warpId = gl_LocalInvocationID.y; // 0..3 -> d = warpId*64 .. +64
+  uint dBase = warpId * 64u;
+  uint qVecOffset = pc.qOffset >> 2u;
+  uint outVecOffset = pc.outOffset >> 2u;
+#ifdef KV_Q8
+  uint kVecOffset = pc.kOffset >> 2u;
+  uint vVecOffset = pc.vOffset >> 2u;
+#else
+  uint kVecOffset = pc.kOffset >> 3u;
+  uint vVecOffset = pc.vOffset >> 3u;
+#endif
+
+  // 1. Q[16, 256] を一時的に sKV の先頭 16 行へ 128-bit vec4 ロードし、
+  //    各ワープが自分の 64 次元分（matQ0..matQ3）を Tensor Core レジスタへ常駐保持する。
+  //    16 行 × 64 vec4 = 1,024 vec4 を 128 スレッドで 8 反復（各スレッド 8 vec4 = 32 要素）。
+  uint tid = warpId * 32u + laneId;
+  for (uint step = 0u; step < 8u; ++step) {
+    uint idx = step * 128u + tid;
+    uint r = idx >> 6u;       // 0..15
+    uint vCol = idx & 63u;    // 0..63 (vec4 index along headDim=256)
+    uint dst = r * D_STRIDE + (vCol << 2u);
+#ifdef SPARSE_ATTN
+    bool validRow = (r < 8u);
+    uint qIdx = qBase;
+    uint qHead = kvHead * 8u + r;
+#else
+    uint tokOff = r >> 3u;
+    uint qIdx = qBase + tokOff;
+    bool validRow = (qIdx < pc.seqLen);
+    uint qHead = kvHead * 8u + (r & 7u);
+#endif
+    vec4 qv = vec4(0.0);
+    if (validRow) {
+      qv = clamp(
+        qData4[qVecOffset + (qIdx * pc.numQHeads + qHead) * 64u + vCol],
+        vec4(-65504.0),
+        vec4(65504.0)
+      );
+    }
+    sKV[dst + 0u] = float16_t(qv.x);
+    sKV[dst + 1u] = float16_t(qv.y);
+    sKV[dst + 2u] = float16_t(qv.z);
+    sKV[dst + 3u] = float16_t(qv.w);
+  }
+  barrier();
+
+  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matQ0;
+  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matQ1;
+  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matQ2;
+  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matQ3;
+  coopMatLoad(matQ0, sKV, dBase + 0u, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(matQ1, sKV, dBase + 16u, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(matQ2, sKV, dBase + 32u, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(matQ3, sKV, dBase + 48u, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  barrier();
+
+  // 出力 O[16, 64] / warp を FP32 レジスタに常駐（各レーン myRow=laneId&15, 8 列×4 ブロック = 32 float）。
+  uint myRow = laneId & 15u;
+  uint myColOff = (laneId >> 4u) * 8u;
+  vec4 o0a = vec4(0.0), o0b = vec4(0.0);
+  vec4 o1a = vec4(0.0), o1b = vec4(0.0);
+  vec4 o2a = vec4(0.0), o2b = vec4(0.0);
+  vec4 o3a = vec4(0.0), o3b = vec4(0.0);
+
+  // Online Softmax 状態:
+  // - Dense: 4 ワープ × 4 行 = 全 16 行（warpId が行 warpId*4 + 0..3 を担当、全 32 レーンが 32 キーを並列処理）
+  // - Sparse: 4 ワープ × 2 行 = 全 8 行（warpId が行 warpId*2 + 0..1 を担当）
+#ifdef SPARSE_ATTN
+  float mRow0 = -1e30, mRow1 = -1e30;
+  float lRow0 = 0.0, lRow1 = 0.0;
+  uint validTokens = min(pc.pastLen + qBase + 1u, pc.totalKVLen);
+  uint completeGroups = validTokens / pc.compressRatio;
+  uint numSelectedGroups = min(pc.groupBudget, completeGroups);
+  uint groupTokens = numSelectedGroups * pc.compressRatio;
+  uint tailStart = completeGroups * pc.compressRatio;
+  uint loopLimit = groupTokens + (validTokens - tailStart);
+  uint selBase = qBase * pc.groupBudget;
+#else
+  float mRow[4];
+  float lRow[4];
+  uint rowValidKeys[4];
+  for (uint rr = 0u; rr < 4u; ++rr) {
+    mRow[rr] = -1e30;
+    lRow[rr] = 0.0;
+    uint r = warpId * 4u + rr;
+    uint qIdx = qBase + (r >> 3u);
+    rowValidKeys[rr] = (qIdx < pc.seqLen) ? min(pc.pastLen + qIdx + 1u, pc.totalKVLen) : 0u;
+  }
+  uint maxTokIdx = min(qBase + 1u, pc.seqLen - 1u);
+  uint loopLimit = min(pc.pastLen + maxTokIdx + 1u, pc.totalKVLen);
+#endif
+
+  float log2Scale = pc.scale * 1.4426950408889634;
+
+  for (uint tileStart = 0u; tileStart < loopLimit; tileStart += 32u) {
+    uint tileLen = min(32u, loopLimit - tileStart);
+#ifdef SPARSE_ATTN
+    bool fastGroup16 = (pc.compressRatio == 16u) && (tileStart + 32u <= groupTokens);
+    uint g0 = 0u;
+    uint g1 = 0u;
+    if (fastGroup16) {
+      uint gSlot0 = tileStart >> 4u;
+      g0 = selectedGroups[selBase + gSlot0];
+      g1 = selectedGroups[selBase + gSlot0 + 1u];
+    }
+#endif
+
+    // 2. K タイル [32, 256] を sKV へロード。
+    loadKVTileK(
+      tileLen, kvHead, kVecOffset, tileStart,
+#ifdef SPARSE_ATTN
+      groupTokens, tailStart, selBase, fastGroup16, g0, g1,
+#endif
+      warpId, laneId
+    );
+    barrier();
+
+    // 3. Tensor Core で部分 S_w = Q_w * K_w^T (16 x 32) を算出して sS[warpId] へ書き出し。
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sAcc0 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sAcc1 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matK0;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matK1;
+
+    coopMatLoad(matK0, sKV, dBase + 0u, D_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(matK1, sKV, 16u * D_STRIDE + dBase + 0u, D_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+    sAcc0 = coopMatMulAdd(matQ0, matK0, sAcc0);
+    sAcc1 = coopMatMulAdd(matQ0, matK1, sAcc1);
+
+    coopMatLoad(matK0, sKV, dBase + 16u, D_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(matK1, sKV, 16u * D_STRIDE + dBase + 16u, D_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+    sAcc0 = coopMatMulAdd(matQ1, matK0, sAcc0);
+    sAcc1 = coopMatMulAdd(matQ1, matK1, sAcc1);
+
+    coopMatLoad(matK0, sKV, dBase + 32u, D_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(matK1, sKV, 16u * D_STRIDE + dBase + 32u, D_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+    sAcc0 = coopMatMulAdd(matQ2, matK0, sAcc0);
+    sAcc1 = coopMatMulAdd(matQ2, matK1, sAcc1);
+
+    coopMatLoad(matK0, sKV, dBase + 48u, D_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(matK1, sKV, 16u * D_STRIDE + dBase + 48u, D_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+    sAcc0 = coopMatMulAdd(matQ3, matK0, sAcc0);
+    sAcc1 = coopMatMulAdd(matQ3, matK1, sAcc1);
+
+    coopMatStore(sAcc0, sS[warpId], 0u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(sAcc1, sS[warpId], 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    // 4. Online Softmax（全 4 ワープ並列、各レーン laneId がキー c=0..31 を担当し subgroupMax/Add 1 命令で完結）。
+#ifdef SPARSE_ATTN
+    bool validKey = (laneId < tileLen);
+    {
+      uint r0 = warpId * 2u;
+      uint idx0 = r0 * 32u + laneId;
+      float s0 = validKey
+        ? ((sS[0][idx0] + sS[1][idx0]) + (sS[2][idx0] + sS[3][idx0])) * log2Scale
+        : -1e30;
+      float tmax0 = subgroupMax(s0);
+      float newM0 = max(mRow0, tmax0);
+      float alpha0 = (newM0 > -1e29) ? exp2(mRow0 - newM0) : 1.0;
+      float p0 = (validKey && newM0 > -1e29) ? exp2(s0 - newM0) : 0.0;
+      float rsum0 = subgroupAdd(p0);
+      sP[idx0] = float16_t(p0);
+      mRow0 = newM0;
+      lRow0 = lRow0 * alpha0 + rsum0;
+      if (laneId == 0u) {
+        sAlpha[r0] = alpha0;
+      }
+
+      uint r1 = r0 + 1u;
+      uint idx1 = r1 * 32u + laneId;
+      float s1 = validKey
+        ? ((sS[0][idx1] + sS[1][idx1]) + (sS[2][idx1] + sS[3][idx1])) * log2Scale
+        : -1e30;
+      float tmax1 = subgroupMax(s1);
+      float newM1 = max(mRow1, tmax1);
+      float alpha1 = (newM1 > -1e29) ? exp2(mRow1 - newM1) : 1.0;
+      float p1 = (validKey && newM1 > -1e29) ? exp2(s1 - newM1) : 0.0;
+      float rsum1 = subgroupAdd(p1);
+      sP[idx1] = float16_t(p1);
+      mRow1 = newM1;
+      lRow1 = lRow1 * alpha1 + rsum1;
+      if (laneId == 0u) {
+        sAlpha[r1] = alpha1;
+      }
+
+      // パディング行 8..15 の sP を 0 埋め（初回タイルのみで良いがコスト軽微なため一括書込）。
+      uint padIdx0 = (r0 + 8u) * 32u + laneId;
+      uint padIdx1 = (r1 + 8u) * 32u + laneId;
+      sP[padIdx0] = float16_t(0.0);
+      sP[padIdx1] = float16_t(0.0);
+    }
+#else
+    for (uint rr = 0u; rr < 4u; ++rr) {
+      uint r = warpId * 4u + rr;
+      uint idx = r * 32u + laneId;
+      bool validKey = (tileStart + laneId) < rowValidKeys[rr];
+      float s = validKey
+        ? ((sS[0][idx] + sS[1][idx]) + (sS[2][idx] + sS[3][idx])) * log2Scale
+        : -1e30;
+      float tmax = subgroupMax(s);
+      float newM = max(mRow[rr], tmax);
+      float alpha = (newM > -1e29) ? exp2(mRow[rr] - newM) : 1.0;
+      float p = (validKey && newM > -1e29) ? exp2(s - newM) : 0.0;
+      float rsum = subgroupAdd(p);
+      sP[idx] = float16_t(p);
+      mRow[rr] = newM;
+      lRow[rr] = lRow[rr] * alpha + rsum;
+      if (laneId == 0u) {
+        sAlpha[r] = alpha;
+      }
+    }
+#endif
+
+    // 5. K は完全に消費済みのため、同じ sKV 領域へ V タイル [32, 256] をロード（barrier 1 回で sP と sKV 双方を同期）。
+    //    ※ ステップ 3 の完了をステップ 4 前の barrier() が保証しているため、ステップ 4 と V ロードの間はバリア不要！
+    loadKVTileV(
+      tileLen, kvHead, vVecOffset, tileStart,
+#ifdef SPARSE_ATTN
+      groupTokens, tailStart, selBase, fastGroup16, g0, g1,
+#endif
+      warpId, laneId
+    );
+    barrier();
+
+    // 6. Tensor Core で dO = P * V (16x32 * 32x64/warp) を 4 個の 16x16 タイルで計算し、FP32 レジスタへ累積。
+    //    sS[warpId] の先頭 256 要素を各ワープ専用の一時書き出しバッファとして再利用（追加 SMEM 0 B）。
+    float alpha = sAlpha[myRow];
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matP0;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matP1;
+    coopMatLoad(matP0, sP, 0u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(matP1, sP, 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+
+    uint tileRowBase = myRow * 16u + myColOff;
+
+    // dBlock 0
+    {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matV0;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matV1;
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> dO =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+      coopMatLoad(matV0, sKV, dBase + 0u, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(matV1, sKV, 16u * D_STRIDE + dBase + 0u, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      dO = coopMatMulAdd(matP0, matV0, dO);
+      dO = coopMatMulAdd(matP1, matV1, dO);
+      coopMatStore(dO, sS[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+      o0a = o0a * alpha + vec4(
+        sS[warpId][tileRowBase + 0u], sS[warpId][tileRowBase + 1u],
+        sS[warpId][tileRowBase + 2u], sS[warpId][tileRowBase + 3u]);
+      o0b = o0b * alpha + vec4(
+        sS[warpId][tileRowBase + 4u], sS[warpId][tileRowBase + 5u],
+        sS[warpId][tileRowBase + 6u], sS[warpId][tileRowBase + 7u]);
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+    }
+
+    // dBlock 1
+    {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matV0;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matV1;
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> dO =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+      coopMatLoad(matV0, sKV, dBase + 16u, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(matV1, sKV, 16u * D_STRIDE + dBase + 16u, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      dO = coopMatMulAdd(matP0, matV0, dO);
+      dO = coopMatMulAdd(matP1, matV1, dO);
+      coopMatStore(dO, sS[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+      o1a = o1a * alpha + vec4(
+        sS[warpId][tileRowBase + 0u], sS[warpId][tileRowBase + 1u],
+        sS[warpId][tileRowBase + 2u], sS[warpId][tileRowBase + 3u]);
+      o1b = o1b * alpha + vec4(
+        sS[warpId][tileRowBase + 4u], sS[warpId][tileRowBase + 5u],
+        sS[warpId][tileRowBase + 6u], sS[warpId][tileRowBase + 7u]);
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+    }
+
+    // dBlock 2
+    {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matV0;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matV1;
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> dO =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+      coopMatLoad(matV0, sKV, dBase + 32u, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(matV1, sKV, 16u * D_STRIDE + dBase + 32u, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      dO = coopMatMulAdd(matP0, matV0, dO);
+      dO = coopMatMulAdd(matP1, matV1, dO);
+      coopMatStore(dO, sS[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+      o2a = o2a * alpha + vec4(
+        sS[warpId][tileRowBase + 0u], sS[warpId][tileRowBase + 1u],
+        sS[warpId][tileRowBase + 2u], sS[warpId][tileRowBase + 3u]);
+      o2b = o2b * alpha + vec4(
+        sS[warpId][tileRowBase + 4u], sS[warpId][tileRowBase + 5u],
+        sS[warpId][tileRowBase + 6u], sS[warpId][tileRowBase + 7u]);
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+    }
+
+    // dBlock 3
+    {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matV0;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matV1;
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> dO =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+      coopMatLoad(matV0, sKV, dBase + 48u, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(matV1, sKV, 16u * D_STRIDE + dBase + 48u, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      dO = coopMatMulAdd(matP0, matV0, dO);
+      dO = coopMatMulAdd(matP1, matV1, dO);
+      coopMatStore(dO, sS[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+      o3a = o3a * alpha + vec4(
+        sS[warpId][tileRowBase + 0u], sS[warpId][tileRowBase + 1u],
+        sS[warpId][tileRowBase + 2u], sS[warpId][tileRowBase + 3u]);
+      o3b = o3b * alpha + vec4(
+        sS[warpId][tileRowBase + 4u], sS[warpId][tileRowBase + 5u],
+        sS[warpId][tileRowBase + 6u], sS[warpId][tileRowBase + 7u]);
+    }
+
+    barrier();
+  }
+
+  // 7. 最終正規化係数を共有し、128-bit vec4 コアレスで Out へ書き出す。
+  if (laneId == 0u) {
+#ifdef SPARSE_ATTN
+    sLFinal[warpId * 2u + 0u] = (lRow0 > 0.0) ? (1.0 / lRow0) : 0.0;
+    sLFinal[warpId * 2u + 1u] = (lRow1 > 0.0) ? (1.0 / lRow1) : 0.0;
+#else
+    for (uint rr = 0u; rr < 4u; ++rr) {
+      sLFinal[warpId * 4u + rr] = (lRow[rr] > 0.0) ? (1.0 / lRow[rr]) : 0.0;
+    }
+#endif
+  }
+  barrier();
+
+#ifdef SPARSE_ATTN
+  if (myRow < 8u) {
+    uint qIdx = qBase;
+    uint qHead = kvHead * 8u + myRow;
+    float invL = sLFinal[myRow];
+    uint rowVecBase = outVecOffset + (qIdx * pc.numQHeads + qHead) * 64u + ((dBase + myColOff) >> 2u);
+    outData4[rowVecBase + 0u] = o0a * invL;
+    outData4[rowVecBase + 1u] = o0b * invL;
+    outData4[rowVecBase + 4u] = o1a * invL;
+    outData4[rowVecBase + 5u] = o1b * invL;
+    outData4[rowVecBase + 8u] = o2a * invL;
+    outData4[rowVecBase + 9u] = o2b * invL;
+    outData4[rowVecBase + 12u] = o3a * invL;
+    outData4[rowVecBase + 13u] = o3b * invL;
+  }
+#else
+  uint outTok = qBase + (myRow >> 3u);
+  if (outTok < pc.seqLen) {
+    uint qHead = kvHead * 8u + (myRow & 7u);
+    float invL = sLFinal[myRow];
+    uint rowVecBase = outVecOffset + (outTok * pc.numQHeads + qHead) * 64u + ((dBase + myColOff) >> 2u);
+    outData4[rowVecBase + 0u] = o0a * invL;
+    outData4[rowVecBase + 1u] = o0b * invL;
+    outData4[rowVecBase + 4u] = o1a * invL;
+    outData4[rowVecBase + 5u] = o1b * invL;
+    outData4[rowVecBase + 8u] = o2a * invL;
+    outData4[rowVecBase + 9u] = o2b * invL;
+    outData4[rowVecBase + 12u] = o3a * invL;
+    outData4[rowVecBase + 13u] = o3b * invL;
+  }
+#endif
+}
