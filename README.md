@@ -290,7 +290,7 @@ swift run amatsubame bench /mnt/data/llm-models/Qwen4-35B-A3B-UD-Q4_K_M --backen
 - [docs/roadmap.md](docs/roadmap.md): PR 分割ロードマップと次期計画（Phase X）
 - [docs/release.md](docs/release.md): リリース手順（バージョン一元管理・タグ付け・プリビルド配布確認）
 - [AGENTS.md](AGENTS.md): 開発ルール（Git / PR / CI / テスト / パフォーマンス記録・モデル使い分け方針）
-- `docs/learn/`: PR と同期した技術解説シリーズ（`00-engine-overview.md` 〜 `97-fp4-fused-moe-decode.md`）
+- `docs/learn/`: PR と同期した技術解説シリーズ（`00-engine-overview.md` 〜 `98-fast-moe-router-and-warp-topk.md`）
 
 ## ライセンス
 

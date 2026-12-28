@@ -1,5 +1,4 @@
 import AmatsubameBackend
-
 import AmatsubameCore
 
 #if canImport(CVulkan)
@@ -27,8 +26,9 @@ import AmatsubameCore
         let normalizeWeights: UInt32
         let logitsOffset: UInt32
       }
+      let shaderName = (device.supportsWave32 && numExperts <= 256) ? "moe_topk_warp" : "moe_topk"
       let pipe = try pipelines.pipeline(
-        named: "moe_topk",
+        named: shaderName,
         bindingCount: 2,
         pushConstantSize: MemoryLayout<MoETopKPC>.size
       )
@@ -1462,7 +1462,57 @@ import AmatsubameCore
         && sharedUpProj.byteOffset.isMultiple(of: 4)
         && sAct.byteOffset.isMultiple(of: 4)
 
-      try linear(input: hiddenStates, weight: routerGate, output: routerLogits)
+      let useDualRouterSharedGate =
+        device.supportsWave32
+        && routerGate.quantFormat == .none(.float32)
+        && sharedExpertGate.quantFormat == .none(.float32)
+        && sharedExpertGate.outFeatures == 1
+        && routerGate.inFeatures == hiddenSize
+        && sharedExpertGate.inFeatures == hiddenSize
+        && hiddenSize >= 16
+        && hiddenSize.isMultiple(of: 4)
+        && hiddenStates.byteOffset.isMultiple(of: 16)
+        && routerGate.byteOffset.isMultiple(of: 16)
+        && sharedExpertGate.byteOffset.isMultiple(of: 16)
+        && routerLogits.byteOffset.isMultiple(of: 4)
+        && sGateRaw.byteOffset.isMultiple(of: 4)
+        && numExperts < 32768
+
+      if useDualRouterSharedGate {
+        struct DualRouterPC {
+          let rows, outFeatures, inFeatures4, xOffset4, wOffset4, yOffset, outColStride: UInt32
+          let wSharedOffset4, ySharedOffset: UInt32
+        }
+        let dualPipe = try pipelines.pipeline(
+          named: "linear_f32_vec4_dual",
+          bindingCount: 5,
+          pushConstantSize: MemoryLayout<DualRouterPC>.size
+        )
+        let (xVk, rVk, rLogitsVk, sgVk, sRawVk) = try device.lookupBuffers(
+          hiddenStates.buffer, routerGate.buffer, routerLogits.buffer,
+          sharedExpertGate.buffer, sGateRaw.buffer
+        )
+        try dualPipe.dispatch5(
+          xVk, rVk, rLogitsVk, sgVk, sRawVk,
+          pushConstants: DualRouterPC(
+            rows: 1,
+            outFeatures: UInt32(numExperts),
+            inFeatures4: UInt32(hiddenSize / 4),
+            xOffset4: UInt32(hiddenStates.byteOffset / 16),
+            wOffset4: UInt32(routerGate.byteOffset / 16),
+            yOffset: UInt32(routerLogits.byteOffset / 4),
+            outColStride: UInt32(numExperts + 1),
+            wSharedOffset4: UInt32(sharedExpertGate.byteOffset / 16),
+            ySharedOffset: UInt32(sGateRaw.byteOffset / 4)
+          ),
+          groupCountX: UInt32(numExperts + 1),
+          groupCountY: 1,
+          groupCountZ: 1,
+          writeBindingMask: (1 << 2) | (1 << 4)
+        )
+      } else {
+        try linear(input: hiddenStates, weight: routerGate, output: routerLogits)
+      }
       var sGateFallback: TensorView? = nil
       var sUpFallback: TensorView? = nil
       defer {
@@ -1504,7 +1554,9 @@ import AmatsubameCore
         try linear(input: hiddenStates, weight: sharedGateProj, output: sGate)
         try linear(input: hiddenStates, weight: sharedUpProj, output: sUp)
       }
-      try linear(input: hiddenStates, weight: sharedExpertGate, output: sGateRaw)
+      if !useDualRouterSharedGate {
+        try linear(input: hiddenStates, weight: sharedExpertGate, output: sGateRaw)
+      }
       let qHidden = try quantizeInputQ81(input: hiddenStates, rows: 1, inDim: hiddenSize)
       defer { device.releaseBuffer(qHidden) }
 
