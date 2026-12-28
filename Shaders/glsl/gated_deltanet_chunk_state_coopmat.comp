@@ -5,18 +5,17 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
 
-// Phase 23-4: Chunkwise Parallel GatedDeltaNet Prefill Stage 2（チャンク間状態更新＋出力算出）。
+// Phase 23-4 / 24-2: Chunkwise Parallel GatedDeltaNet Prefill Stage 2（チャンク間状態更新＋出力算出）。
 // - Grid: (numVHeads, headVDim / 32, 1) — Qwen4 では 32×4 = 128 WG。
-// - 各 WG (4 Warp = 128 threads) が 1 ヘッドの状態行列 S[128, 32] を FP32 CoopMat アキュムレータ
-//   （各 Warp 32×32 = 4 個の 16×16 レジスタ）へ完全常駐させ、numChunks（pp256 でわずか 8 回）
-//   のチャンクループで全トークン出力 O と最終状態 S を Tensor Core MMA で一括算出する。
+// - Phase 24-2 で packedHalf を f16vec4（LDG.E.64）、uIn / outData を vec4（LDG/STG.E.128）へ
+//   完全ベクトル化し、チャンク毎のグローバル読込・書出命令数を 1/4 へ削減する。
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer PackedHalfBuf {
-  float16_t packedHalf[];
+  f16vec4 packedHalf4[];
 };
 layout(set = 0, binding = 1) readonly buffer UInBuf {
-  float uIn[];
+  vec4 uIn4[];
 };
 layout(set = 0, binding = 2) readonly buffer DecayInBuf {
   float decayIn[];
@@ -25,7 +24,7 @@ layout(set = 0, binding = 3) buffer StateBuf {
   float stateData[];
 };
 layout(set = 0, binding = 4) writeonly buffer OutBuf {
-  float outData[];
+  vec4 outData4[];
 };
 
 layout(push_constant) uniform PushConstants {
@@ -38,9 +37,10 @@ layout(push_constant) uniform PushConstants {
 
 const uint C = 32u;
 const uint D = 128u;
+const uint D4 = 32u;
 const uint D_STRIDE = 136u;
 const uint V32_STRIDE = 40u;
-const uint PACKED_CHUNK_STRIDE = 13312u; // W(4096) + Q(4096) + K(4096) + M(1024)
+const uint PACKED_CHUNK_STRIDE4 = 3328u; // (W:4096 + Q:4096 + K:4096 + M:1024) / 4
 
 shared float16_t sS[D * V32_STRIDE];    // 10,240 B（現チャンク入口の S_prev[128, 32]）
 shared float16_t sBuf[C * D_STRIDE];    // 8,704 B（W / Q_scaled / K_scaled を順次ロード）
@@ -48,8 +48,8 @@ shared float16_t sU[C * V32_STRIDE];    // 2,560 B（補正済みデルタ u_c =
 shared float16_t sM[C * V32_STRIDE];    // 2,560 B（因果カーネル M_c[32, 32]）
 shared float sC[4][256];                // 4,096 B（ワープ専用 16x16 FP32 ステージング）
 
-float16_t toF16Clamped(float v) {
-  return float16_t(clamp(v, -65504.0, 65504.0));
+f16vec4 toF16x4Clamped(vec4 v) {
+  return f16vec4(clamp(v, vec4(-65504.0), vec4(65504.0)));
 }
 
 void storeAccToSS(
@@ -62,10 +62,19 @@ void storeAccToSS(
   coopMatStore(acc, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
   subgroupMemoryBarrierShared();
   subgroupBarrier();
-  for (uint e = lane; e < 256u; e += 32u) {
-    uint lr = e >> 4u;
-    uint lc = e & 15u;
-    sS[(dstRowBase + lr) * V32_STRIDE + (dstColBase + lc)] = toF16Clamped(sC[warpId][e]);
+  for (uint e4 = lane; e4 < 64u; e4 += 32u) {
+    uint lr = e4 >> 2u;
+    uint lc = (e4 & 3u) << 2u;
+    uint sIdx = e4 << 2u;
+    f16vec4 hv = toF16x4Clamped(vec4(
+      sC[warpId][sIdx + 0u], sC[warpId][sIdx + 1u],
+      sC[warpId][sIdx + 2u], sC[warpId][sIdx + 3u]
+    ));
+    uint dst = (dstRowBase + lr) * V32_STRIDE + (dstColBase + lc);
+    sS[dst + 0u] = hv.x;
+    sS[dst + 1u] = hv.y;
+    sS[dst + 2u] = hv.z;
+    sS[dst + 3u] = hv.w;
   }
   subgroupMemoryBarrierShared();
   subgroupBarrier();
@@ -83,7 +92,10 @@ void main() {
   uint tid = warpId * 32u + lane;
 
   uint vStride = pc.headVDim;
-  uint valueDim = pc.numVHeads * vStride;
+  uint vStride4 = vStride >> 2u;
+  uint valueDim4 = pc.numVHeads * vStride4;
+  uint outOffset4 = pc.outOffset >> 2u;
+  uint dvBase4 = dvBase >> 2u;
   uint stateBase = hv * D * vStride;
   uint kBase = warpId * 32u;
 
@@ -99,20 +111,28 @@ void main() {
 
   uint qRow = (warpId >> 1u) * 16u;
   uint qCol = (warpId & 1u) * 16u;
+  uint qCol4 = qCol >> 2u;
 
   for (uint c = 0u; c < pc.numChunks; ++c) {
     uint chunkGlobal = hv * pc.numChunks + c;
-    uint packedBase = chunkGlobal * PACKED_CHUNK_STRIDE;
-    uint uChunkBase = chunkGlobal * 4096u;
+    uint packedBase4 = chunkGlobal * PACKED_CHUNK_STRIDE4;
+    uint uChunkBase4 = chunkGlobal * 1024u;
     uint tBase = c * C;
 
-    // A. 現チャンク入口の S_prev (FP32) を sS[128, 32] (FP16) へ展開し、同時に W_c[32, 128] を sBuf へロード。
+    // A. 現チャンク入口の S_prev (FP32) を sS[128, 32] (FP16) へ展開し、W_c を f16vec4 (LDG.E.64 × 8) でロード。
     storeAccToSS(s00, warpId, lane, kBase + 0u,  0u);
     storeAccToSS(s01, warpId, lane, kBase + 0u,  16u);
     storeAccToSS(s10, warpId, lane, kBase + 16u, 0u);
     storeAccToSS(s11, warpId, lane, kBase + 16u, 16u);
-    for (uint r = 0u; r < C; ++r) {
-      sBuf[r * D_STRIDE + tid] = packedHalf[packedBase + r * D + tid];
+    for (uint i = tid; i < 1024u; i += 128u) {
+      f16vec4 hv = packedHalf4[packedBase4 + i];
+      uint r = i >> 5u;
+      uint col = (i & 31u) << 2u;
+      uint dst = r * D_STRIDE + col;
+      sBuf[dst + 0u] = hv.x;
+      sBuf[dst + 1u] = hv.y;
+      sBuf[dst + 2u] = hv.z;
+      sBuf[dst + 3u] = hv.w;
     }
     barrier();
 
@@ -129,24 +149,45 @@ void main() {
     coopMatStore(accWS, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
     subgroupMemoryBarrierShared();
     subgroupBarrier();
-    for (uint e = lane; e < 256u; e += 32u) {
-      uint lr = e >> 4u;
-      uint lc = e & 15u;
+    for (uint e4 = lane; e4 < 64u; e4 += 32u) {
+      uint lr = e4 >> 2u;
+      uint lc4 = e4 & 3u;
       uint r = qRow + lr;
-      uint col = qCol + lc;
-      float uVal = uIn[uChunkBase + r * vStride + dvBase + col] - sC[warpId][e];
-      sU[r * V32_STRIDE + col] = toF16Clamped(uVal);
+      uint sIdx = e4 << 2u;
+      vec4 ws = vec4(
+        sC[warpId][sIdx + 0u], sC[warpId][sIdx + 1u],
+        sC[warpId][sIdx + 2u], sC[warpId][sIdx + 3u]
+      );
+      vec4 uVec = uIn4[uChunkBase4 + r * vStride4 + dvBase4 + qCol4 + lc4] - ws;
+      f16vec4 uh = toF16x4Clamped(uVec);
+      uint dst = r * V32_STRIDE + qCol + (lc4 << 2u);
+      sU[dst + 0u] = uh.x;
+      sU[dst + 1u] = uh.y;
+      sU[dst + 2u] = uh.z;
+      sU[dst + 3u] = uh.w;
     }
     barrier();
 
-    // C. 出力 O_c = Q_scaled * S_prev + M_c * u_c を 4 Warp 象限並列で算出し outData へ書き出し。
-    for (uint r = 0u; r < C; ++r) {
-      sBuf[r * D_STRIDE + tid] = packedHalf[packedBase + 4096u + r * D + tid];
+    // C. 出力 O_c = Q_scaled * S_prev + M_c * u_c を 4 Warp 象限並列で算出し outData4 (STG.E.128) へ書き出し。
+    for (uint i = tid; i < 1024u; i += 128u) {
+      f16vec4 hv = packedHalf4[packedBase4 + 1024u + i];
+      uint r = i >> 5u;
+      uint col = (i & 31u) << 2u;
+      uint dst = r * D_STRIDE + col;
+      sBuf[dst + 0u] = hv.x;
+      sBuf[dst + 1u] = hv.y;
+      sBuf[dst + 2u] = hv.z;
+      sBuf[dst + 3u] = hv.w;
     }
-    for (uint idx = tid; idx < 1024u; idx += 128u) {
-      uint r = idx >> 5u;
-      uint col = idx & 31u;
-      sM[r * V32_STRIDE + col] = packedHalf[packedBase + 12288u + idx];
+    for (uint i = tid; i < 256u; i += 128u) {
+      f16vec4 hv = packedHalf4[packedBase4 + 3072u + i];
+      uint r = i >> 3u;
+      uint col = (i & 7u) << 2u;
+      uint dst = r * V32_STRIDE + col;
+      sM[dst + 0u] = hv.x;
+      sM[dst + 1u] = hv.y;
+      sM[dst + 2u] = hv.z;
+      sM[dst + 3u] = hv.w;
     }
     barrier();
 
@@ -159,29 +200,48 @@ void main() {
       coopMatLoad(matS, sS,   kOff * V32_STRIDE + qCol, V32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
       accO = coopMatMulAdd(matQ, matS, accO);
     }
-    for (uint kOff = 0u; kOff < C; kOff += 16u) {
-      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matM;
-      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matU;
-      coopMatLoad(matM, sM, qRow * V32_STRIDE + kOff, V32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-      coopMatLoad(matU, sU, kOff * V32_STRIDE + qCol, V32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-      accO = coopMatMulAdd(matM, matU, accO);
+    // M_c は下三角行列のため、qRow == 0（rows 0..15）では kOff = 16（cols 16..31）が恒等的にゼロ。
+    {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matM0;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matU0;
+      coopMatLoad(matM0, sM, qRow * V32_STRIDE + 0u, V32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(matU0, sU, 0u   * V32_STRIDE + qCol, V32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      accO = coopMatMulAdd(matM0, matU0, accO);
+    }
+    if (qRow != 0u) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matM1;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matU1;
+      coopMatLoad(matM1, sM, qRow * V32_STRIDE + 16u, V32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(matU1, sU, 16u  * V32_STRIDE + qCol, V32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      accO = coopMatMulAdd(matM1, matU1, accO);
     }
     coopMatStore(accO, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
     subgroupMemoryBarrierShared();
     subgroupBarrier();
-    for (uint e = lane; e < 256u; e += 32u) {
-      uint lr = e >> 4u;
-      uint lc = e & 15u;
+    for (uint e4 = lane; e4 < 64u; e4 += 32u) {
+      uint lr = e4 >> 2u;
+      uint lc4 = e4 & 3u;
       uint t = tBase + qRow + lr;
       if (t < pc.seqLen) {
-        outData[pc.outOffset + t * valueDim + hv * vStride + dvBase + qCol + lc] = sC[warpId][e];
+        uint sIdx = e4 << 2u;
+        outData4[outOffset4 + t * valueDim4 + hv * vStride4 + dvBase4 + qCol4 + lc4] = vec4(
+          sC[warpId][sIdx + 0u], sC[warpId][sIdx + 1u],
+          sC[warpId][sIdx + 2u], sC[warpId][sIdx + 3u]
+        );
       }
     }
     barrier();
 
     // D. チャンク間状態更新: S = exp(G_{L-1}) * S + K_scaled^T * u_c をレジスタ上で直接累積。
-    for (uint r = 0u; r < C; ++r) {
-      sBuf[r * D_STRIDE + tid] = packedHalf[packedBase + 8192u + r * D + tid];
+    for (uint i = tid; i < 1024u; i += 128u) {
+      f16vec4 hv = packedHalf4[packedBase4 + 2048u + i];
+      uint r = i >> 5u;
+      uint col = (i & 31u) << 2u;
+      uint dst = r * D_STRIDE + col;
+      sBuf[dst + 0u] = hv.x;
+      sBuf[dst + 1u] = hv.y;
+      sBuf[dst + 2u] = hv.z;
+      sBuf[dst + 3u] = hv.w;
     }
     barrier();
 

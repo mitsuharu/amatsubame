@@ -642,6 +642,8 @@ import Foundation
       if seqLen >= 32,
         headKDim == 128,
         headVDim == 128,
+        convOut.byteOffset.isMultiple(of: 16),
+        output.byteOffset.isMultiple(of: 16),
         device.cooperativeMatrixF16F32Tile16Enabled,
         device.supportsWave32
       {
