@@ -1,4 +1,5 @@
 import AmatsubameBackend
+
 import AmatsubameCore
 
 #if canImport(CVulkan)
@@ -238,7 +239,9 @@ import AmatsubameCore
       topkPacked: DeviceBuffer,
       seqLen: Int,
       topK: Int,
-      numExperts: Int
+      numExperts: Int,
+      gateGroupsX: UInt32,
+      downGroupsX: UInt32 = 1
     ) throws -> (tilesBuf: DeviceBuffer, maxTiles: Int) {
       let totalSlots = seqLen * topK
       // 各アクティブ Expert が最大 1 回の端数タイル（+15/16）しか生まないため、
@@ -251,6 +254,8 @@ import AmatsubameCore
           let seqLen: UInt32
           let topK: UInt32
           let numExperts: UInt32
+          let gateGroupsX: UInt32
+          let downGroupsX: UInt32
         }
         let pipe = try pipelines.pipeline(
           named: "moe_group_tiles_16",
@@ -263,7 +268,9 @@ import AmatsubameCore
           pushConstants: GroupPC(
             seqLen: UInt32(seqLen),
             topK: UInt32(topK),
-            numExperts: UInt32(numExperts)
+            numExperts: UInt32(numExperts),
+            gateGroupsX: gateGroupsX,
+            downGroupsX: downGroupsX
           ),
           groupCountX: 1,
           writeBindingMask: (1 << 1)
@@ -279,7 +286,9 @@ import AmatsubameCore
       topkPacked: DeviceBuffer,
       seqLen: Int,
       topK: Int,
-      numExperts: Int
+      numExperts: Int,
+      gateGroupsX: UInt32,
+      downGroupsX: UInt32 = 1
     ) throws -> (tilesBuf: DeviceBuffer, maxTiles: Int) {
       let totalSlots = seqLen * topK
       // 各アクティブ Expert が最大 1 回の端数タイル（+31/32）しか生まないため、
@@ -292,6 +301,8 @@ import AmatsubameCore
           let seqLen: UInt32
           let topK: UInt32
           let numExperts: UInt32
+          let gateGroupsX: UInt32
+          let downGroupsX: UInt32
         }
         let pipe = try pipelines.pipeline(
           named: "moe_group_tiles_32",
@@ -304,7 +315,9 @@ import AmatsubameCore
           pushConstants: GroupPC(
             seqLen: UInt32(seqLen),
             topK: UInt32(topK),
-            numExperts: UInt32(numExperts)
+            numExperts: UInt32(numExperts),
+            gateGroupsX: gateGroupsX,
+            downGroupsX: downGroupsX
           ),
           groupCountX: 1,
           writeBindingMask: (1 << 1)
@@ -394,12 +407,15 @@ import AmatsubameCore
           inputByteOffset: input.byteOffset)
       {
         let useTile32 = seqLen >= 128 || totalSlots > 2048
-        let (tilesBuf, maxTiles) =
+        let groupsX = UInt32((w.outFeatures + 63) / 64)
+        let (tilesBuf, _) =
           useTile32
           ? try groupMoETiles32(
-            topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: matrix.count)
+            topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: matrix.count,
+            gateGroupsX: groupsX)
           : try groupMoETiles16(
-            topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: matrix.count)
+            topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: matrix.count,
+            gateGroupsX: groupsX)
         defer { device.releaseBuffer(tilesBuf) }
         struct CoopPC {
           let outFeatures, inFeatures, xOffset, wByteOffset: UInt32
@@ -419,22 +435,16 @@ import AmatsubameCore
           let pipe = try pipelines.pipeline(
             named: coopName, bindingCount: 5,
             pushConstantSize: MemoryLayout<CoopPC>.size)
-          try pipe.dispatch5(
-            inVk, wVk, outVk, tilesVk, iqGridVk, pushConstants: pc,
-            groupCountX: UInt32((w.outFeatures + 63) / 64),
-            groupCountY: 1,
-            groupCountZ: UInt32(maxTiles),
-            writeBindingMask: 4)
+          try pipe.dispatchIndirect(
+            buffers: [inVk, wVk, outVk, tilesVk, iqGridVk], pushConstants: pc,
+            indirectBuffer: tilesVk, indirectOffset: 4, writeBindingMask: 4)
         } else {
           let pipe = try pipelines.pipeline(
             named: coopName, bindingCount: 4,
             pushConstantSize: MemoryLayout<CoopPC>.size)
-          try pipe.dispatch4(
-            inVk, wVk, outVk, tilesVk, pushConstants: pc,
-            groupCountX: UInt32((w.outFeatures + 63) / 64),
-            groupCountY: 1,
-            groupCountZ: UInt32(maxTiles),
-            writeBindingMask: 4)
+          try pipe.dispatchIndirect(
+            buffers: [inVk, wVk, outVk, tilesVk], pushConstants: pc,
+            indirectBuffer: tilesVk, indirectOffset: 4, writeBindingMask: 4)
         }
         dispatcher.recordDispatch(kernel)
         return
@@ -590,12 +600,15 @@ import AmatsubameCore
           inputByteOffset: input.byteOffset) != nil
       {
         let useTile32 = seqLen >= 128 || totalSlots > 2048
-        let (tilesBuf, maxTiles) =
+        let gateGroupsX = UInt32((gw.outFeatures + 63) / 64)
+        let (tilesBuf, _) =
           useTile32
           ? try groupMoETiles32(
-            topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: gate.count)
+            topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: gate.count,
+            gateGroupsX: gateGroupsX)
           : try groupMoETiles16(
-            topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: gate.count)
+            topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: gate.count,
+            gateGroupsX: gateGroupsX)
         defer { device.releaseBuffer(tilesBuf) }
         struct CoopFusedPC {
           let outFeatures, inFeatures, xOffset, wByteOffset: UInt32
@@ -616,22 +629,16 @@ import AmatsubameCore
           let pipe = try pipelines.pipeline(
             named: coopName, bindingCount: 6,
             pushConstantSize: MemoryLayout<CoopFusedPC>.size)
-          try pipe.dispatch6(
-            inVk, gwVk, outVk, tilesVk, uwVk, iqGridVk, pushConstants: pc,
-            groupCountX: UInt32((gw.outFeatures + 63) / 64),
-            groupCountY: 1,
-            groupCountZ: UInt32(maxTiles),
-            writeBindingMask: 4)
+          try pipe.dispatchIndirect(
+            buffers: [inVk, gwVk, outVk, tilesVk, uwVk, iqGridVk], pushConstants: pc,
+            indirectBuffer: tilesVk, indirectOffset: 4, writeBindingMask: 4)
         } else {
           let pipe = try pipelines.pipeline(
             named: coopName, bindingCount: 5,
             pushConstantSize: MemoryLayout<CoopFusedPC>.size)
-          try pipe.dispatch5(
-            inVk, gwVk, outVk, tilesVk, uwVk, pushConstants: pc,
-            groupCountX: UInt32((gw.outFeatures + 63) / 64),
-            groupCountY: 1,
-            groupCountZ: UInt32(maxTiles),
-            writeBindingMask: 4)
+          try pipe.dispatchIndirect(
+            buffers: [inVk, gwVk, outVk, tilesVk, uwVk], pushConstants: pc,
+            indirectBuffer: tilesVk, indirectOffset: 4, writeBindingMask: 4)
         }
         dispatcher.recordDispatch(gKernel)
         return
@@ -796,12 +803,16 @@ import AmatsubameCore
           byteOffset: dw.byteOffset, expertStride: down.stride)
       {
         let useTile32 = seqLen >= 128 || totalSlots > 2048
-        let (tilesBuf, maxTiles) =
+        let gateGroupsX = UInt32((gw.outFeatures + 63) / 64)
+        let downGroupsX = UInt32((dw.outFeatures + 63) / 64)
+        let (tilesBuf, _) =
           useTile32
           ? try groupMoETiles32(
-            topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: gate.count)
+            topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: gate.count,
+            gateGroupsX: gateGroupsX, downGroupsX: downGroupsX)
           : try groupMoETiles16(
-            topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: gate.count)
+            topkPacked: topkPacked, seqLen: seqLen, topK: topK, numExperts: gate.count,
+            gateGroupsX: gateGroupsX, downGroupsX: downGroupsX)
         defer { device.releaseBuffer(tilesBuf) }
 
         struct CoopFusedPC {
@@ -823,22 +834,16 @@ import AmatsubameCore
           let fusedPipe = try pipelines.pipeline(
             named: fusedName, bindingCount: 6,
             pushConstantSize: MemoryLayout<CoopFusedPC>.size)
-          try fusedPipe.dispatch6(
-            inVk, gwVk, actVk, tilesVk, uwVk, iqGridVk, pushConstants: fusedPC,
-            groupCountX: UInt32((gw.outFeatures + 63) / 64),
-            groupCountY: 1,
-            groupCountZ: UInt32(maxTiles),
-            writeBindingMask: 4)
+          try fusedPipe.dispatchIndirect(
+            buffers: [inVk, gwVk, actVk, tilesVk, uwVk, iqGridVk], pushConstants: fusedPC,
+            indirectBuffer: tilesVk, indirectOffset: 4, writeBindingMask: 4)
         } else {
           let fusedPipe = try pipelines.pipeline(
             named: fusedName, bindingCount: 5,
             pushConstantSize: MemoryLayout<CoopFusedPC>.size)
-          try fusedPipe.dispatch5(
-            inVk, gwVk, actVk, tilesVk, uwVk, pushConstants: fusedPC,
-            groupCountX: UInt32((gw.outFeatures + 63) / 64),
-            groupCountY: 1,
-            groupCountZ: UInt32(maxTiles),
-            writeBindingMask: 4)
+          try fusedPipe.dispatchIndirect(
+            buffers: [inVk, gwVk, actVk, tilesVk, uwVk], pushConstants: fusedPC,
+            indirectBuffer: tilesVk, indirectOffset: 4, writeBindingMask: 4)
         }
 
         struct CoopPC {
@@ -857,22 +862,16 @@ import AmatsubameCore
           let downPipe = try pipelines.pipeline(
             named: downName, bindingCount: 5,
             pushConstantSize: MemoryLayout<CoopPC>.size)
-          try downPipe.dispatch5(
-            actVk, dwVk, outVk, tilesVk, iqGridVk, pushConstants: downPC,
-            groupCountX: UInt32((dw.outFeatures + 63) / 64),
-            groupCountY: 1,
-            groupCountZ: UInt32(maxTiles),
-            writeBindingMask: 4)
+          try downPipe.dispatchIndirect(
+            buffers: [actVk, dwVk, outVk, tilesVk, iqGridVk], pushConstants: downPC,
+            indirectBuffer: tilesVk, indirectOffset: 16, writeBindingMask: 4)
         } else {
           let downPipe = try pipelines.pipeline(
             named: downName, bindingCount: 4,
             pushConstantSize: MemoryLayout<CoopPC>.size)
-          try downPipe.dispatch4(
-            actVk, dwVk, outVk, tilesVk, pushConstants: downPC,
-            groupCountX: UInt32((dw.outFeatures + 63) / 64),
-            groupCountY: 1,
-            groupCountZ: UInt32(maxTiles),
-            writeBindingMask: 4)
+          try downPipe.dispatchIndirect(
+            buffers: [actVk, dwVk, outVk, tilesVk], pushConstants: downPC,
+            indirectBuffer: tilesVk, indirectOffset: 16, writeBindingMask: 4)
         }
 
         try moeReduceWeightedDevice(

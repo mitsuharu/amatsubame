@@ -12,6 +12,8 @@ layout(set = 0, binding = 0) readonly buffer SelectionBuf {
 };
 
 // tiles[0] = totalTiles
+// tiles[1..3] = VkDispatchIndirectCommand(gateGroupsX, 1, totalTiles) (byte offset 4)
+// tiles[4..6] = VkDispatchIndirectCommand(downGroupsX, 1, totalTiles) (byte offset 16)
 // タイル t（0 ..< totalTiles）の記述子は 36 uint32（144 B）間隔で (t + 1) * 36 ワード目から配置:
 //   [+0] expertId, [+1] count (1..32), [+2..+33] flatSlot0..31 (= tok * topK + slotK)
 layout(set = 0, binding = 1) writeonly buffer TilesBuf {
@@ -22,6 +24,8 @@ layout(push_constant) uniform PushConstants {
   uint seqLen;
   uint topK;
   uint numExperts;
+  uint gateGroupsX;
+  uint downGroupsX;
 } pc;
 
 shared uint sCount[256];
@@ -67,9 +71,15 @@ void main() {
   sTileOff[tid] = exclTile;
   barrier();
 
-  // 3. タイルヘッダと末尾パディング（rCount ..< 32）を先に書き出す。
+  // 3. ヘッダ（totalTiles ＋ vkCmdDispatchIndirect 引数 2 組）とタイル末尾パディングを書き出す。
   if (tid == 0u) {
     tiles[0] = totalTiles;
+    tiles[1] = (pc.gateGroupsX > 0u) ? pc.gateGroupsX : 1u;
+    tiles[2] = 1u;
+    tiles[3] = totalTiles;
+    tiles[4] = (pc.downGroupsX > 0u) ? pc.downGroupsX : 1u;
+    tiles[5] = 1u;
+    tiles[6] = totalTiles;
   }
   if (tid < pc.numExperts && myTiles > 0u) {
     for (uint t = 0u; t < myTiles; ++t) {

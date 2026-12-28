@@ -1,5 +1,7 @@
 import AmatsubameBackend
+
 import AmatsubameCore
+
 import Foundation
 
 #if canImport(CVulkan)
@@ -9,7 +11,11 @@ import Foundation
   extension VulkanDevice {
     // MARK: - バッチコマンド記録・フラッシュ（queueLock 保護）
 
-    internal func insertFullPipelineBarrier(cmd: VkCommandBuffer, includeTransfer: Bool = false) {
+    internal func insertFullPipelineBarrier(
+      cmd: VkCommandBuffer,
+      includeTransfer: Bool = false,
+      includeIndirect: Bool = false
+    ) {
       var barrier = VkMemoryBarrier()
       barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER
       let srcStage: VkPipelineStageFlags
@@ -23,6 +29,19 @@ import Foundation
         )
         srcStage = VkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT.rawValue)
         dstStage = VkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT.rawValue)
+      } else if includeIndirect {
+        // vkCmdDispatchIndirect の引数バッファ（前段 Compute Shader 書出）を DRAW_INDIRECT ステージへ可視化する。
+        barrier.srcAccessMask = VkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT.rawValue)
+        barrier.dstAccessMask = VkAccessFlags(
+          VK_ACCESS_SHADER_READ_BIT.rawValue
+            | VK_ACCESS_SHADER_WRITE_BIT.rawValue
+            | VK_ACCESS_INDIRECT_COMMAND_READ_BIT.rawValue
+        )
+        srcStage = VkPipelineStageFlags(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT.rawValue)
+        dstStage = VkPipelineStageFlags(
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT.rawValue
+            | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT.rawValue
+        )
       } else {
         barrier.srcAccessMask = VkAccessFlags(VK_ACCESS_SHADER_WRITE_BIT.rawValue)
         barrier.dstAccessMask = VkAccessFlags(
@@ -233,7 +252,9 @@ import Foundation
       pushConstantSize: Int,
       groupCountX: UInt32,
       groupCountY: UInt32,
-      groupCountZ: UInt32
+      groupCountZ: UInt32,
+      indirectBuffer: VkBuffer? = nil,
+      indirectOffset: UInt64 = 0
     ) throws {
       guard let pushDescFn = cmdPushDescriptorSetKHR else {
         throw VulkanError.invalidDispatch(reason: "VK_KHR_push_descriptor is unavailable.")
@@ -265,9 +286,22 @@ import Foundation
           }
         }
       }
+      let needsIndirectBarrier: Bool
+      if let indBuf = indirectBuffer {
+        needsIndirectBarrier =
+          dirtyWriteBuffers.contains(UInt(bitPattern: indBuf)) || hasPendingTransferWrite
+      } else {
+        needsIndirectBarrier = false
+      }
+      if !needsBarrier && needsIndirectBarrier {
+        needsBarrier = true
+      }
       if needsBarrier {
         insertFullPipelineBarrier(
-          cmd: batchCommandBuffer, includeTransfer: hasPendingTransferWrite)
+          cmd: batchCommandBuffer,
+          includeTransfer: hasPendingTransferWrite,
+          includeIndirect: needsIndirectBarrier
+        )
         dirtyReadBuffers.removeAll(keepingCapacity: true)
         dirtyWriteBuffers.removeAll(keepingCapacity: true)
         hasPendingTransferWrite = false
@@ -324,7 +358,11 @@ import Foundation
           pcPtr
         )
       }
-      vkCmdDispatch(cmd, groupCountX, groupCountY, groupCountZ)
+      if let indBuf = indirectBuffer {
+        vkCmdDispatchIndirect(cmd, indBuf, indirectOffset)
+      } else {
+        vkCmdDispatch(cmd, groupCountX, groupCountY, groupCountZ)
+      }
 
       if let qp = timestampQueryPool, let qEnd = timingQueryEnd {
         insertFullPipelineBarrier(cmd: cmd, includeTransfer: true)
@@ -341,6 +379,11 @@ import Foundation
           if !dirtyReadBuffers.contains(key) { dirtyReadBuffers.append(key) }
         }
       }
+      if let indBuf = indirectBuffer {
+        let key = UInt(bitPattern: indBuf)
+        slotTouchedBuffers[activeBatchSlot].insert(key)
+        if !dirtyReadBuffers.contains(key) { dirtyReadBuffers.append(key) }
+      }
       batchCommandCount += 1
     }
 
@@ -349,6 +392,7 @@ import Foundation
       label: String = "",
       buffers: [VkBuffer],
       writeMask: UInt32,
+      indirectBuffer: VkBuffer? = nil,
       _ record: (VkCommandBuffer, Int, UInt64, () throws -> (Int, UInt64)) throws -> Void
     ) throws {
       queueLock.lock()
@@ -382,9 +426,22 @@ import Foundation
           }
         }
       }
+      let needsIndirectBarrier: Bool
+      if let indBuf = indirectBuffer {
+        needsIndirectBarrier =
+          dirtyWriteBuffers.contains(UInt(bitPattern: indBuf)) || hasPendingTransferWrite
+      } else {
+        needsIndirectBarrier = false
+      }
+      if !needsBarrier && needsIndirectBarrier {
+        needsBarrier = true
+      }
       if needsBarrier {
         insertFullPipelineBarrier(
-          cmd: batchCommandBuffer, includeTransfer: hasPendingTransferWrite)
+          cmd: batchCommandBuffer,
+          includeTransfer: hasPendingTransferWrite,
+          includeIndirect: needsIndirectBarrier
+        )
         dirtyReadBuffers.removeAll(keepingCapacity: true)
         dirtyWriteBuffers.removeAll(keepingCapacity: true)
         hasPendingTransferWrite = false
@@ -419,6 +476,11 @@ import Foundation
         } else {
           if !dirtyReadBuffers.contains(key) { dirtyReadBuffers.append(key) }
         }
+      }
+      if let indBuf = indirectBuffer {
+        let key = UInt(bitPattern: indBuf)
+        slotTouchedBuffers[activeBatchSlot].insert(key)
+        if !dirtyReadBuffers.contains(key) { dirtyReadBuffers.append(key) }
       }
       batchCommandCount += 1
     }
