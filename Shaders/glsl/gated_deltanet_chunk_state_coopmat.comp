@@ -1,0 +1,216 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Phase 23-4: Chunkwise Parallel GatedDeltaNet Prefill Stage 2（チャンク間状態更新＋出力算出）。
+// - Grid: (numVHeads, headVDim / 32, 1) — Qwen4 では 32×4 = 128 WG。
+// - 各 WG (4 Warp = 128 threads) が 1 ヘッドの状態行列 S[128, 32] を FP32 CoopMat アキュムレータ
+//   （各 Warp 32×32 = 4 個の 16×16 レジスタ）へ完全常駐させ、numChunks（pp256 でわずか 8 回）
+//   のチャンクループで全トークン出力 O と最終状態 S を Tensor Core MMA で一括算出する。
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer PackedHalfBuf {
+  float16_t packedHalf[];
+};
+layout(set = 0, binding = 1) readonly buffer UInBuf {
+  float uIn[];
+};
+layout(set = 0, binding = 2) readonly buffer DecayInBuf {
+  float decayIn[];
+};
+layout(set = 0, binding = 3) buffer StateBuf {
+  float stateData[];
+};
+layout(set = 0, binding = 4) writeonly buffer OutBuf {
+  float outData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint numVHeads;
+  uint headVDim;
+  uint outOffset;
+  uint numChunks;
+} pc;
+
+const uint C = 32u;
+const uint D = 128u;
+const uint D_STRIDE = 136u;
+const uint V32_STRIDE = 40u;
+const uint PACKED_CHUNK_STRIDE = 13312u; // W(4096) + Q(4096) + K(4096) + M(1024)
+
+shared float16_t sS[D * V32_STRIDE];    // 10,240 B（現チャンク入口の S_prev[128, 32]）
+shared float16_t sBuf[C * D_STRIDE];    // 8,704 B（W / Q_scaled / K_scaled を順次ロード）
+shared float16_t sU[C * V32_STRIDE];    // 2,560 B（補正済みデルタ u_c = U_c - W_c * S_prev）
+shared float16_t sM[C * V32_STRIDE];    // 2,560 B（因果カーネル M_c[32, 32]）
+shared float sC[4][256];                // 4,096 B（ワープ専用 16x16 FP32 ステージング）
+
+float16_t toF16Clamped(float v) {
+  return float16_t(clamp(v, -65504.0, 65504.0));
+}
+
+void storeAccToSS(
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc,
+  uint warpId,
+  uint lane,
+  uint dstRowBase,
+  uint dstColBase
+) {
+  coopMatStore(acc, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+  for (uint e = lane; e < 256u; e += 32u) {
+    uint lr = e >> 4u;
+    uint lc = e & 15u;
+    sS[(dstRowBase + lr) * V32_STRIDE + (dstColBase + lc)] = toF16Clamped(sC[warpId][e]);
+  }
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+}
+
+void main() {
+  uint hv = gl_WorkGroupID.x;
+  uint dvBase = gl_WorkGroupID.y * 32u;
+  if (hv >= pc.numVHeads || dvBase >= pc.headVDim) {
+    return;
+  }
+
+  uint lane = gl_LocalInvocationID.x;
+  uint warpId = gl_LocalInvocationID.y;
+  uint tid = warpId * 32u + lane;
+
+  uint vStride = pc.headVDim;
+  uint valueDim = pc.numVHeads * vStride;
+  uint stateBase = hv * D * vStride;
+  uint kBase = warpId * 32u;
+
+  // 1. 初期状態 S[hv, 0..127, dvBase..+32] を 4 Warp の FP32 CoopMat アキュムレータへ常駐ロード。
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s00;
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s01;
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s10;
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s11;
+  coopMatLoad(s00, stateData, stateBase + (kBase + 0u)  * vStride + dvBase + 0u,  vStride, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(s01, stateData, stateBase + (kBase + 0u)  * vStride + dvBase + 16u, vStride, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(s10, stateData, stateBase + (kBase + 16u) * vStride + dvBase + 0u,  vStride, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(s11, stateData, stateBase + (kBase + 16u) * vStride + dvBase + 16u, vStride, gl_CooperativeMatrixLayoutRowMajor);
+
+  uint qRow = (warpId >> 1u) * 16u;
+  uint qCol = (warpId & 1u) * 16u;
+
+  for (uint c = 0u; c < pc.numChunks; ++c) {
+    uint chunkGlobal = hv * pc.numChunks + c;
+    uint packedBase = chunkGlobal * PACKED_CHUNK_STRIDE;
+    uint uChunkBase = chunkGlobal * 4096u;
+    uint tBase = c * C;
+
+    // A. 現チャンク入口の S_prev (FP32) を sS[128, 32] (FP16) へ展開し、同時に W_c[32, 128] を sBuf へロード。
+    storeAccToSS(s00, warpId, lane, kBase + 0u,  0u);
+    storeAccToSS(s01, warpId, lane, kBase + 0u,  16u);
+    storeAccToSS(s10, warpId, lane, kBase + 16u, 0u);
+    storeAccToSS(s11, warpId, lane, kBase + 16u, 16u);
+    for (uint r = 0u; r < C; ++r) {
+      sBuf[r * D_STRIDE + tid] = packedHalf[packedBase + r * D + tid];
+    }
+    barrier();
+
+    // B. u_c = U_c - W_c * S_prev（[32, 128] × [128, 32] = [32, 32]）を 4 Warp 象限並列で算出し sU へ格納。
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> accWS =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    for (uint kOff = 0u; kOff < D; kOff += 16u) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matW;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matS;
+      coopMatLoad(matW, sBuf, qRow * D_STRIDE + kOff, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(matS, sS,   kOff * V32_STRIDE + qCol, V32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      accWS = coopMatMulAdd(matW, matS, accWS);
+    }
+    coopMatStore(accWS, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint e = lane; e < 256u; e += 32u) {
+      uint lr = e >> 4u;
+      uint lc = e & 15u;
+      uint r = qRow + lr;
+      uint col = qCol + lc;
+      float uVal = uIn[uChunkBase + r * vStride + dvBase + col] - sC[warpId][e];
+      sU[r * V32_STRIDE + col] = toF16Clamped(uVal);
+    }
+    barrier();
+
+    // C. 出力 O_c = Q_scaled * S_prev + M_c * u_c を 4 Warp 象限並列で算出し outData へ書き出し。
+    for (uint r = 0u; r < C; ++r) {
+      sBuf[r * D_STRIDE + tid] = packedHalf[packedBase + 4096u + r * D + tid];
+    }
+    for (uint idx = tid; idx < 1024u; idx += 128u) {
+      uint r = idx >> 5u;
+      uint col = idx & 31u;
+      sM[r * V32_STRIDE + col] = packedHalf[packedBase + 12288u + idx];
+    }
+    barrier();
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> accO =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    for (uint kOff = 0u; kOff < D; kOff += 16u) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matQ;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matS;
+      coopMatLoad(matQ, sBuf, qRow * D_STRIDE + kOff, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(matS, sS,   kOff * V32_STRIDE + qCol, V32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      accO = coopMatMulAdd(matQ, matS, accO);
+    }
+    for (uint kOff = 0u; kOff < C; kOff += 16u) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matM;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matU;
+      coopMatLoad(matM, sM, qRow * V32_STRIDE + kOff, V32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(matU, sU, kOff * V32_STRIDE + qCol, V32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      accO = coopMatMulAdd(matM, matU, accO);
+    }
+    coopMatStore(accO, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint e = lane; e < 256u; e += 32u) {
+      uint lr = e >> 4u;
+      uint lc = e & 15u;
+      uint t = tBase + qRow + lr;
+      if (t < pc.seqLen) {
+        outData[pc.outOffset + t * valueDim + hv * vStride + dvBase + qCol + lc] = sC[warpId][e];
+      }
+    }
+    barrier();
+
+    // D. チャンク間状態更新: S = exp(G_{L-1}) * S + K_scaled^T * u_c をレジスタ上で直接累積。
+    for (uint r = 0u; r < C; ++r) {
+      sBuf[r * D_STRIDE + tid] = packedHalf[packedBase + 8192u + r * D + tid];
+    }
+    barrier();
+
+    float decay = decayIn[chunkGlobal];
+    s00 *= decay;
+    s01 *= decay;
+    s10 *= decay;
+    s11 *= decay;
+
+    for (uint kOff = 0u; kOff < C; kOff += 16u) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matKt0;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matKt1;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matU0;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matU1;
+      coopMatLoad(matKt0, sBuf, kOff * D_STRIDE + (kBase + 0u),  D_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(matKt1, sBuf, kOff * D_STRIDE + (kBase + 16u), D_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(matU0,  sU,   kOff * V32_STRIDE + 0u,  V32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(matU1,  sU,   kOff * V32_STRIDE + 16u, V32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      s00 = coopMatMulAdd(matKt0, matU0, s00);
+      s01 = coopMatMulAdd(matKt0, matU1, s01);
+      s10 = coopMatMulAdd(matKt1, matU0, s10);
+      s11 = coopMatMulAdd(matKt1, matU1, s11);
+    }
+    barrier();
+  }
+
+  // 2. 最終状態 S を 1 回だけグローバル stateData へ書き戻す。
+  coopMatStore(s00, stateData, stateBase + (kBase + 0u)  * vStride + dvBase + 0u,  vStride, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(s01, stateData, stateBase + (kBase + 0u)  * vStride + dvBase + 16u, vStride, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(s10, stateData, stateBase + (kBase + 16u) * vStride + dvBase + 0u,  vStride, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(s11, stateData, stateBase + (kBase + 16u) * vStride + dvBase + 16u, vStride, gl_CooperativeMatrixLayoutRowMajor);
+}
