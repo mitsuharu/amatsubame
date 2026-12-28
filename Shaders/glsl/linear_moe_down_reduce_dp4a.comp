@@ -1,5 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_EXT_integer_dot_product : enable
 
 // Decode（seqLen == 1）向け MoE 融合 Down + Shared Sigmoid Scale + Top-K Weighted Reduce カーネル
@@ -52,31 +53,18 @@ shared float sSum[8][2];
 #if defined(FORMAT_Q4_K) || defined(FORMAT_Q5_K)
 void decodeScaleMinK4(uint s0, uint s1, uint s2, uint subPair,
                       out uint sc1, out uint m1, out uint sc2, out uint m2) {
-  if (subPair == 0u) {
-    sc1 = s0 & 63u;
-    m1 = s1 & 63u;
-    sc2 = (s0 >> 8u) & 63u;
-    m2 = (s1 >> 8u) & 63u;
-  } else if (subPair == 1u) {
-    sc1 = (s0 >> 16u) & 63u;
-    m1 = (s1 >> 16u) & 63u;
-    sc2 = (s0 >> 24u) & 63u;
-    m2 = (s1 >> 24u) & 63u;
-  } else if (subPair == 2u) {
-    uint p4 = s2 & 0xFFu;
-    uint p5 = (s2 >> 8u) & 0xFFu;
-    sc1 = (p4 & 0x0Fu) | (((s0 & 0xFFu) >> 6u) << 4u);
-    m1 = (p4 >> 4u) | (((s1 & 0xFFu) >> 6u) << 4u);
-    sc2 = (p5 & 0x0Fu) | ((((s0 >> 8u) & 0xFFu) >> 6u) << 4u);
-    m2 = (p5 >> 4u) | ((((s1 >> 8u) & 0xFFu) >> 6u) << 4u);
-  } else {
-    uint p6 = (s2 >> 16u) & 0xFFu;
-    uint p7 = (s2 >> 24u) & 0xFFu;
-    sc1 = (p6 & 0x0Fu) | ((((s0 >> 16u) & 0xFFu) >> 6u) << 4u);
-    m1 = (p6 >> 4u) | ((((s1 >> 16u) & 0xFFu) >> 6u) << 4u);
-    sc2 = (p7 & 0x0Fu) | (((s0 >> 24u) >> 6u) << 4u);
-    m2 = (p7 >> 4u) | (((s1 >> 24u) >> 6u) << 4u);
-  }
+  uint sh = (subPair & 1u) << 4u;
+  uint s0a = (s0 >> sh) & 0xFFu;
+  uint s0b = (s0 >> (sh + 8u)) & 0xFFu;
+  uint s1a = (s1 >> sh) & 0xFFu;
+  uint s1b = (s1 >> (sh + 8u)) & 0xFFu;
+  uint pA = (s2 >> sh) & 0xFFu;
+  uint pB = (s2 >> (sh + 8u)) & 0xFFu;
+  bool isHi = (subPair >= 2u);
+  sc1 = isHi ? ((pA & 0x0Fu) | ((s0a & 0xC0u) >> 2u)) : (s0a & 63u);
+  m1  = isHi ? ((pA >> 4u)   | ((s1a & 0xC0u) >> 2u)) : (s1a & 63u);
+  sc2 = isHi ? ((pB & 0x0Fu) | ((s0b & 0xC0u) >> 2u)) : (s0b & 63u);
+  m2  = isHi ? ((pB >> 4u)   | ((s1b & 0xC0u) >> 2u)) : (s1b & 63u);
 }
 #endif
 
@@ -172,6 +160,21 @@ void unpackIQ4Word(uint qWord, out int qLo, out int qHi) {
           | (lutU8(p2 >> 4u) << 16u)
           | (lutU8(p3 >> 4u) << 24u));
 }
+
+void unpackIQ4WordShfl(uint qWord, uint lutLane, out int qLo, out int qHi) {
+  uint p0 = qWord & 0xFFu;
+  uint p1 = (qWord >> 8u) & 0xFFu;
+  uint p2 = (qWord >> 16u) & 0xFFu;
+  uint p3 = qWord >> 24u;
+  qLo = int(subgroupShuffle(lutLane, p0 & 0x0Fu)
+          | (subgroupShuffle(lutLane, p1 & 0x0Fu) << 8u)
+          | (subgroupShuffle(lutLane, p2 & 0x0Fu) << 16u)
+          | (subgroupShuffle(lutLane, p3 & 0x0Fu) << 24u));
+  qHi = int(subgroupShuffle(lutLane, p0 >> 4u)
+          | (subgroupShuffle(lutLane, p1 >> 4u) << 8u)
+          | (subgroupShuffle(lutLane, p2 >> 4u) << 16u)
+          | (subgroupShuffle(lutLane, p3 >> 4u) << 24u));
+}
 #endif
 
 void main() {
@@ -179,7 +182,10 @@ void main() {
   if (colBase >= pc.outFeatures) {
     return;
   }
+  uint t = gl_WorkGroupID.y;
   bool valid1 = (colBase + 1u) < pc.outFeatures;
+  uint packedBase = t * (2u * pc.topK);
+  uint slotBase = t * pc.topK;
 
   uint laneId = gl_LocalInvocationID.x;
   uint warpId = gl_LocalInvocationID.y;
@@ -189,9 +195,9 @@ void main() {
   float wSum1 = 0.0;
 
   for (uint slot = warpId; slot < pc.topK; slot += 8u) {
-    uint expertId = packedIds[slot];
-    float expertWeight = uintBitsToFloat(packedIds[pc.topK + slot]);
-    uint xSlotBase = slot * pc.inputStride;
+    uint expertId = packedIds[packedBase + slot];
+    float expertWeight = uintBitsToFloat(packedIds[packedBase + pc.topK + slot]);
+    uint xSlotBase = (slotBase + slot) * pc.inputStride;
 
     float acc0 = 0.0;
     float acc1 = 0.0;
@@ -503,6 +509,8 @@ void main() {
     uint ib = laneId >> 2u;
     uint jWord = laneId & 3u;
     uint qWordOff = 2u + (ib << 2u) + jWord;
+    bool useShuffleLut = (gl_SubgroupSize >= 16u);
+    uint iq4LutLane = lutU8(gl_SubgroupInvocationID & 15u);
     for (uint b = 0u; b < numBlocks; ++b) {
       uint xBlk = xSlotBase + (b * 8u + ib) * 10u;
       float dx = uintBitsToFloat(xQ8[xBlk]);
@@ -525,14 +533,22 @@ void main() {
       float d0 = unpackHalf2x16(hdr0).x;
       float dl0 = d0 * float(int(((scL0 >> (4u * ib)) & 0x0Fu) | ((((hdr0 >> 16u) >> (2u * ib)) & 0x03u) << 4u)) - 32);
       int qLo0, qHi0;
-      unpackIQ4Word(qw0, qLo0, qHi0);
+      if (useShuffleLut) {
+        unpackIQ4WordShfl(qw0, iq4LutLane, qLo0, qHi0);
+      } else {
+        unpackIQ4Word(qw0, qLo0, qHi0);
+      }
       acc0 += (dl0 * dx) * float(dotPacked4x8EXT(qLo0, xLo) + dotPacked4x8EXT(qHi0, xHi));
 
       if (valid1) {
         float d1 = unpackHalf2x16(hdr1).x;
         float dl1 = d1 * float(int(((scL1 >> (4u * ib)) & 0x0Fu) | ((((hdr1 >> 16u) >> (2u * ib)) & 0x03u) << 4u)) - 32);
         int qLo1, qHi1;
-        unpackIQ4Word(qw1, qLo1, qHi1);
+        if (useShuffleLut) {
+          unpackIQ4WordShfl(qw1, iq4LutLane, qLo1, qHi1);
+        } else {
+          unpackIQ4Word(qw1, qLo1, qHi1);
+        }
         acc1 += (dl1 * dx) * float(dotPacked4x8EXT(qLo1, xLo) + dotPacked4x8EXT(qHi1, xHi));
       }
     }
@@ -616,8 +632,9 @@ void main() {
     if (col < pc.outFeatures) {
       float total = ((sSum[0][laneId] + sSum[1][laneId]) + (sSum[2][laneId] + sSum[3][laneId]))
                   + ((sSum[4][laneId] + sSum[5][laneId]) + (sSum[6][laneId] + sSum[7][laneId]));
-      float gate = 1.0 / (1.0 + exp(-sGateRaw[pc.sharedGateOffset]));
-      yData[pc.yOffset + col] = gate * sOut[pc.sharedOutOffset + col] + total;
+      float gate = 1.0 / (1.0 + exp(-sGateRaw[pc.sharedGateOffset + t]));
+      yData[pc.yOffset + t * pc.outFeatures + col] =
+          gate * sOut[pc.sharedOutOffset + t * pc.outFeatures + col] + total;
     }
   }
 }

@@ -998,14 +998,15 @@ import Foundation
         } else if selectedKernel == .baselineQ80,
           (1...4).contains(rows),
           outFeatures >= 1024,
-          outFeatures <= 4096,
+          outFeatures <= (rows == 1 ? 4096 : 16384),
           inDim.isMultiple(of: 64),
           weight.byteOffset.isMultiple(of: 4),
           input.byteOffset.isMultiple(of: 16),
           device.supportsWave32
         {
-          // outFeatures = 1024..4096（例: [2048x4096]）では Decode / MTP 検証（rows = 1..4）とも
-          // 8 出力列/WG（256 WG）の 2 列/ワープ経路で端数ウェーブを解消し、最大 4 行で重みを共有する。
+          // rows == 1 は 1024..4096（[2048x4096] 等）で端数ウェーブを解消し、
+          // MTP 検証（rows = 2..4）では 16384 まで（[9216x2048] / [12288x2048]）広げて
+          // 2 列/ワープで入力 xData4 ロードを半減しつつ最大 4 行で重みを共有する。
           let colGroups = (outFeatures + 7) / 8
           let tiledColStride = min(colGroups, 32768)
           let tiledGroupsX = UInt32(tiledColStride)

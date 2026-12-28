@@ -2096,8 +2096,153 @@ import AmatsubameCore
       // Wave 2: sharedDownProj と moeRouterTopK を並列実行。
       let packed = try allocate(bytes: seqLen * 8 * topK, usage: .storage)
       defer { release(packed) }
+      let directGuFmt: String? =
+        (gw.outFeatures == uw.outFeatures
+          && gw.outFeatures.isMultiple(of: 32)
+          && dw.inFeatures == gw.outFeatures
+          && moeDecodeQ81FormatPrefix(
+            for: uw.quantFormat, inFeatures: uw.inFeatures,
+            byteOffset: uw.byteOffset, expertStride: routedUp.stride) != nil)
+        ? moeDecodeQ81FormatPrefix(
+          for: gw.quantFormat, inFeatures: gw.inFeatures,
+          byteOffset: gw.byteOffset, expertStride: routedGate.stride)
+        : nil
+      let directDownFmt: String? =
+        directGuFmt != nil
+        ? moeDecodeQ81FormatPrefix(
+          for: dw.quantFormat, inFeatures: dw.inFeatures,
+          byteOffset: dw.byteOffset, expertStride: routedDown.stride)
+        : nil
+
       let accumView = try allocateTensor(shape: hiddenStates.shape)
       do {
+        if let guFmt = directGuFmt,
+          let downFmt = directDownFmt,
+          sGateRaw.byteOffset.isMultiple(of: 4),
+          accumView.byteOffset.isMultiple(of: 4)
+        {
+          // Phase 24-1: Wave32 MTP 検証バッチ（seq = 2..4）でも seq=1 Decode と完全同一の
+          // 4-Wave 直接 Q8_1 Gate+Up + Down+SharedSigmoid+Reduce 経路を使用する。
+          // 毎層 4 回（計 160 回/verify）の moe_group_tiles / quantize_q8_1(act) /
+          // sigmoidScaleRows / moe_reduce_weighted_id と中間 FP32 バッファ（act / out）を
+          // 撤廃し、さらに seq=1 Decode と数値完全一致（ビット一致）も保証する。
+          let sOut = try allocateTensor(shape: hiddenStates.shape)
+          defer { release(sOut.buffer) }
+          if useFusedSharedGateUp {
+            try linear(input: sAct, weight: sharedDownProj, output: sOut)
+          } else if let sGate = sGateFallback, let sUp = sUpFallback {
+            try siluMul(gate: sGate, up: sUp, output: sAct)
+          }
+          try moeRouterTopKDevice(
+            logits: routerLogits, topK: topK, normalizeWeights: normalizeWeights, outPacked: packed)
+
+          // Wave 3: Routed Gate+Up+SiLU 直接 Q8_1 出力（groupCountY = seqLen, groupCountZ = topK）
+          let qActBuf = try device.allocateBuffer(
+            bytes: totalSlots * (gw.outFeatures / 32) * 40, usage: .storage)
+          defer { device.releaseBuffer(qActBuf) }
+          if !useFusedSharedGateUp {
+            try linear(input: sAct, weight: sharedDownProj, output: sOut)
+          }
+          struct GateUpQ81PC {
+            let outFeatures, inFeatures: UInt32
+            let gateByteOffset, gateExpertStride: UInt32
+            let upByteOffset, upExpertStride: UInt32
+          }
+          let (qhVk, gwVk, qaVk, pkVk, uwVk) = try device.lookupBuffers(
+            qInBuf, gw.buffer, qActBuf, packed, uw.buffer)
+          let guPC = GateUpQ81PC(
+            outFeatures: UInt32(gw.outFeatures),
+            inFeatures: UInt32(gw.inFeatures),
+            gateByteOffset: UInt32(gw.byteOffset),
+            gateExpertStride: UInt32(routedGate.stride),
+            upByteOffset: UInt32(uw.byteOffset),
+            upExpertStride: UInt32(routedUp.stride)
+          )
+          if Self.usesIQGridBuffer(gw.quantFormat) {
+            let iqGridVk = try device.iqGridVkBuffer()
+            let guPipe = try pipelines.pipeline(
+              named: "linear_\(guFmt)_moe_gate_up_q81_dp4a",
+              bindingCount: 6,
+              pushConstantSize: MemoryLayout<GateUpQ81PC>.size
+            )
+            try guPipe.dispatch6(
+              qhVk, gwVk, qaVk, pkVk, uwVk, iqGridVk,
+              pushConstants: guPC,
+              groupCountX: UInt32(gw.outFeatures / 32),
+              groupCountY: UInt32(seqLen),
+              groupCountZ: UInt32(topK),
+              writeBindingMask: (1 << 2)
+            )
+          } else {
+            let guPipe = try pipelines.pipeline(
+              named: "linear_\(guFmt)_moe_gate_up_q81_dp4a",
+              bindingCount: 5,
+              pushConstantSize: MemoryLayout<GateUpQ81PC>.size
+            )
+            try guPipe.dispatch5(
+              qhVk, gwVk, qaVk, pkVk, uwVk,
+              pushConstants: guPC,
+              groupCountX: UInt32(gw.outFeatures / 32),
+              groupCountY: UInt32(seqLen),
+              groupCountZ: UInt32(topK),
+              writeBindingMask: (1 << 2)
+            )
+          }
+          dispatcher.recordDispatch(gKernel)
+
+          // Wave 4: 融合 Down + Shared Sigmoid Scale + Top-K Weighted Reduce（groupCountY = seqLen）
+          struct DownReducePC {
+            let outFeatures, inFeatures, topK: UInt32
+            let wByteOffset, expertStride, inputStride: UInt32
+            let sharedOutOffset, sharedGateOffset, yOffset: UInt32
+          }
+          let downQRowWords = (dw.inFeatures / 32) * 10
+          let (qaVk2, dwVk, pkVk2, sOutVk, sGateVk, yVk) = try device.lookupBuffers(
+            qActBuf, dw.buffer, packed, sOut.buffer, sGateRaw.buffer, accumView.buffer
+          )
+          let drPC = DownReducePC(
+            outFeatures: UInt32(dw.outFeatures),
+            inFeatures: UInt32(dw.inFeatures),
+            topK: UInt32(topK),
+            wByteOffset: UInt32(dw.byteOffset),
+            expertStride: UInt32(routedDown.stride),
+            inputStride: UInt32(downQRowWords),
+            sharedOutOffset: UInt32(sOut.byteOffset / 4),
+            sharedGateOffset: UInt32(sGateRaw.byteOffset / 4),
+            yOffset: UInt32(accumView.byteOffset / 4)
+          )
+          if Self.usesIQGridBuffer(dw.quantFormat) {
+            let iqGridVk = try device.iqGridVkBuffer()
+            let downPipe = try pipelines.pipeline(
+              named: "linear_\(downFmt)_moe_down_reduce_dp4a",
+              bindingCount: 7,
+              pushConstantSize: MemoryLayout<DownReducePC>.size
+            )
+            try downPipe.dispatch7(
+              qaVk2, dwVk, pkVk2, sOutVk, sGateVk, yVk, iqGridVk,
+              pushConstants: drPC,
+              groupCountX: UInt32((dw.outFeatures + 1) / 2),
+              groupCountY: UInt32(seqLen),
+              writeBindingMask: (1 << 5)
+            )
+          } else {
+            let downPipe = try pipelines.pipeline(
+              named: "linear_\(downFmt)_moe_down_reduce_dp4a",
+              bindingCount: 6,
+              pushConstantSize: MemoryLayout<DownReducePC>.size
+            )
+            try downPipe.dispatch6(
+              qaVk2, dwVk, pkVk2, sOutVk, sGateVk, yVk,
+              pushConstants: drPC,
+              groupCountX: UInt32((dw.outFeatures + 1) / 2),
+              groupCountY: UInt32(seqLen),
+              writeBindingMask: (1 << 5)
+            )
+          }
+          dispatcher.recordDispatch(dKernel)
+          return accumView
+        }
+
         if useFusedSharedGateUp {
           try linear(input: sAct, weight: sharedDownProj, output: accumView)
         } else if let sGate = sGateFallback, let sUp = sUpFallback {
