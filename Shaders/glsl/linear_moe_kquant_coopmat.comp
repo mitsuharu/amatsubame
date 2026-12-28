@@ -129,31 +129,18 @@ void decodeScaleMinK4(
   uint s0, uint s1, uint s2, uint subPair,
   out uint sc1, out uint m1, out uint sc2, out uint m2
 ) {
-  if (subPair == 0u) {
-    sc1 = s0 & 63u;
-    m1 = s1 & 63u;
-    sc2 = (s0 >> 8u) & 63u;
-    m2 = (s1 >> 8u) & 63u;
-  } else if (subPair == 1u) {
-    sc1 = (s0 >> 16u) & 63u;
-    m1 = (s1 >> 16u) & 63u;
-    sc2 = (s0 >> 24u) & 63u;
-    m2 = (s1 >> 24u) & 63u;
-  } else if (subPair == 2u) {
-    uint p4 = s2 & 0xFFu;
-    uint p5 = (s2 >> 8u) & 0xFFu;
-    sc1 = (p4 & 0x0Fu) | (((s0 & 0xFFu) >> 6u) << 4u);
-    m1 = (p4 >> 4u) | (((s1 & 0xFFu) >> 6u) << 4u);
-    sc2 = (p5 & 0x0Fu) | ((((s0 >> 8u) & 0xFFu) >> 6u) << 4u);
-    m2 = (p5 >> 4u) | ((((s1 >> 8u) & 0xFFu) >> 6u) << 4u);
-  } else {
-    uint p6 = (s2 >> 16u) & 0xFFu;
-    uint p7 = (s2 >> 24u) & 0xFFu;
-    sc1 = (p6 & 0x0Fu) | ((((s0 >> 16u) & 0xFFu) >> 6u) << 4u);
-    m1 = (p6 >> 4u) | ((((s1 >> 16u) & 0xFFu) >> 6u) << 4u);
-    sc2 = (p7 & 0x0Fu) | (((s0 >> 24u) >> 6u) << 4u);
-    m2 = (p7 >> 4u) | (((s1 >> 24u) >> 6u) << 4u);
-  }
+  uint sh = (subPair & 1u) << 4u;
+  uint s0a = (s0 >> sh) & 0xFFu;
+  uint s0b = (s0 >> (sh + 8u)) & 0xFFu;
+  uint s1a = (s1 >> sh) & 0xFFu;
+  uint s1b = (s1 >> (sh + 8u)) & 0xFFu;
+  uint pA = (s2 >> sh) & 0xFFu;
+  uint pB = (s2 >> (sh + 8u)) & 0xFFu;
+  bool isHi = (subPair >= 2u);
+  sc1 = isHi ? ((pA & 0x0Fu) | ((s0a & 0xC0u) >> 2u)) : (s0a & 63u);
+  m1  = isHi ? ((pA >> 4u)   | ((s1a & 0xC0u) >> 2u)) : (s1a & 63u);
+  sc2 = isHi ? ((pB & 0x0Fu) | ((s0b & 0xC0u) >> 2u)) : (s0b & 63u);
+  m2  = isHi ? ((pB >> 4u)   | ((s1b & 0xC0u) >> 2u)) : (s1b & 63u);
 }
 
 void store4NibblesScaled(uint dstIdx, uint qWord, bool isHi, float dSc, float dMin) {
@@ -993,6 +980,12 @@ void main() {
     float cachedDSc2U = 0.0;
     float cachedDMin2U = 0.0;
 #endif
+#elif defined(FORMAT_IQ4_XS)
+    // 2 サブブロック（32B 連続）を偶数 sub でまとめて読み込み、L2 32B セクタ利用率を 50% -> 100% へ引き上げる。
+    uvec2 cachedIq4Qv = uvec2(0u);
+#ifdef FUSED_GATE_UP
+    uvec2 cachedIq4QvU = uvec2(0u);
+#endif
 #endif
     for (uint sub = 0u; sub < 8u; ++sub) {
       uint kTile4 = (sb << 6u) + (sub << 3u);
@@ -1309,7 +1302,14 @@ void main() {
 #elif defined(FORMAT_IQ4_XS)
         uint ls = ((scalesL >> (4u * sub)) & 0x0Fu) | (((scalesH >> (2u * sub)) & 0x03u) << 4u);
         float dl = d * float(int(ls) - 32);
-        uvec2 qv = wU32x2[bVec2 + 1u + (sub << 1u) + wHalf];
+        uvec2 qv;
+        if ((sub & 1u) == 0u) {
+          uint pairBase = bVec2 + 1u + (sub << 1u) + wHalf;
+          qv = wU32x2[pairBase];
+          cachedIq4Qv = wU32x2[pairBase + 2u];
+        } else {
+          qv = cachedIq4Qv;
+        }
         uint dstLo = wN * TILE_STRIDE + (wHalf << 3u);
         uint dstHi = dstLo + 16u;
         if (useShuffleLut) {
@@ -1322,7 +1322,14 @@ void main() {
 #ifdef FUSED_GATE_UP
         uint lsU = ((scalesLU >> (4u * sub)) & 0x0Fu) | (((scalesHU >> (2u * sub)) & 0x03u) << 4u);
         float dlU = dU * float(int(lsU) - 32);
-        uvec2 qvU = wUpU32x2[uVec2 + 1u + (sub << 1u) + wHalf];
+        uvec2 qvU;
+        if ((sub & 1u) == 0u) {
+          uint pairBaseU = uVec2 + 1u + (sub << 1u) + wHalf;
+          qvU = wUpU32x2[pairBaseU];
+          cachedIq4QvU = wUpU32x2[pairBaseU + 2u];
+        } else {
+          qvU = cachedIq4QvU;
+        }
         if (useShuffleLut) {
           store4IQ4PairScaledUpShfl(dstLo + 0u, dstHi + 0u, qvU.x, dlU, iq4LutLane);
           store4IQ4PairScaledUpShfl(dstLo + 4u, dstHi + 4u, qvU.y, dlU, iq4LutLane);
