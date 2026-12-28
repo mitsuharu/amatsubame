@@ -1,4 +1,5 @@
 // Studio の GPU 番号と Vulkan の列挙順は異なるため、保存・照合には UUID を使う。
+
 import AmatsubameModel
 
 public struct GPULayerStage: Sendable {
@@ -393,19 +394,42 @@ public struct GPUPlacement: Sendable {
     let totalLayerCap = layerCap.reduce(0, +)
     let sumRawUsable = rawUsable.reduce(0, +)
 
-    // 1. 全層常駐が可能な場合: 空き VRAM 比 × 実効性能スコア（クロック・サーマル反映）で総常駐バイト目標を均衡させる。
-    //    全 GPU が健全（または非 NVIDIA でスコア 1.0）の場合は従来の空き VRAM 比率と完全に一致する。
+    // 1. 全層常駐が可能な場合:
+    //    - 同クラス VRAM のマルチ GPU（例: 2× 16 GB / 2× 32 GB / 3× 16 GB）では、
+    //      末尾 `tailBytes`（lm_head + MTP）が Prefill チャンクでは 1 トークン分しか実行されない一方、
+    //      各デコーダ層は全チャンクで実行されパイプライン律速 `max_k T_k` を決める。
+    //      そのため、各 GPU の `layerCap[k]`（head/tail + workspaceReserve 控除済み）を厳守したうえで、
+    //      実効性能スコア `perfScores[k]` に比例する「計算量（層数）均等配置」（例: 2× 16 GB で 20/20）を選ぶ。
+    //      （※ Decode はステージ直列 `sum_k T_k` のため層移動による劣化は 0。）
+    //    - 異種 VRAM 構成（例: 24 GB + 12 GB、容量比 < 75%）では大型 GPU の演算性能優位と容量差を反映し、
+    //      従来どおり `rawUsable * perfScores` の総常駐バイト比率で均衡分割する。
     if totalLayerBytes <= totalLayerCap, sumRawUsable > 0 {
       let perfScores: [Double] = active.map { gpu in
         useTelemetryPerformanceWeights ? gpu.effectivePerformanceScore : 1.0
       }
+      let totalVRAMs: [UInt64] = active.map { $0.vramTotalBytes ?? freeVRAM($0) }
+      let minTotalVRAM = totalVRAMs.min() ?? 0
+      let maxTotalVRAM = totalVRAMs.max() ?? 0
+      let sameHardwareClass =
+        maxTotalVRAM > 0 && Double(minTotalVRAM) >= Double(maxTotalVRAM) * 0.75
+      let sumPerfScores = perfScores.reduce(0.0, +)
+
       let weightedCapacity: [Double] = zip(rawUsable, perfScores).map { usable, score in
         Double(usable) * score
       }
       let sumWeightedCap = weightedCapacity.reduce(0.0, +)
 
       var targetLayerBytes = [Double](repeating: 0, count: stageCount)
+      var cumTargetLayers = [Double](repeating: 0, count: stageCount)
+      var runningLayers = 0.0
       for k in 0..<stageCount {
+        let perfRatio =
+          sumPerfScores > 0
+          ? (perfScores[k] / sumPerfScores)
+          : (1.0 / Double(stageCount))
+        runningLayers += Double(count) * perfRatio
+        cumTargetLayers[k] = runningLayers
+
         let ratio =
           sumWeightedCap > 0
           ? (weightedCapacity[k] / sumWeightedCap)
@@ -446,7 +470,12 @@ public struct GPUPlacement: Sendable {
           if remBytes > suffixCap[k + 1] {
             continue
           }
-          let err = abs(Double(segBytes) - targetLayerBytes[k])
+          let err: Double
+          if sameHardwareClass {
+            err = abs(Double(end) - cumTargetLayers[k])
+          } else {
+            err = abs(Double(segBytes) - targetLayerBytes[k])
+          }
           if err < bestErr {
             bestErr = err
             bestEnd = end
