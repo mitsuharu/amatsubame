@@ -38,8 +38,14 @@ layout(push_constant) uniform PushConstants {
   uint yOffset;
 } pc;
 
-// stride=40 (80B = 16B 倍数) で共有メモリバンクコンフリクトを回避する。
+// Q6_K は ql/qh 読込が重いため BK=64（TILE_STRIDE=72、read4U32LE 5 ワード連読＋qh 4× 再利用＋バリア半減）を採用。
+// Q4_K / Q5_K は BK=32（TILE_STRIDE=40）を維持しつつ subPair で uvec4 qv とスケールをレジスタ再利用する。
+#ifdef FORMAT_Q6_K
+#define USE_BK64 1
+const uint TILE_STRIDE = 72u;
+#else
 const uint TILE_STRIDE = 40u;
+#endif
 #ifdef TILE_N32
 const uint TILE_N = 32u;
 #else
@@ -144,6 +150,32 @@ uint readU32LE(uint byteIdx) {
   return (lo >> shift) | (wU32[wordIdx + 1u] << (32u - shift));
 }
 
+void read4U32LE(uint byteIdx, out uint r0, out uint r1, out uint r2, out uint r3) {
+  uint wordIdx = byteIdx >> 2u;
+  uint rem = byteIdx & 3u;
+  if (rem == 0u) {
+    r0 = wU32[wordIdx + 0u];
+    r1 = wU32[wordIdx + 1u];
+    r2 = wU32[wordIdx + 2u];
+    r3 = wU32[wordIdx + 3u];
+  } else if (rem == 2u) {
+    uint u0 = wU32[wordIdx + 0u];
+    uint u1 = wU32[wordIdx + 1u];
+    uint u2 = wU32[wordIdx + 2u];
+    uint u3 = wU32[wordIdx + 3u];
+    uint u4 = wU32[wordIdx + 4u];
+    r0 = (u0 >> 16u) | (u1 << 16u);
+    r1 = (u1 >> 16u) | (u2 << 16u);
+    r2 = (u2 >> 16u) | (u3 << 16u);
+    r3 = (u3 >> 16u) | (u4 << 16u);
+  } else {
+    r0 = readU32LE(byteIdx + 0u);
+    r1 = readU32LE(byteIdx + 4u);
+    r2 = readU32LE(byteIdx + 8u);
+    r3 = readU32LE(byteIdx + 12u);
+  }
+}
+
 uint readU16LE(uint byteIdx) {
   uint wordIdx = byteIdx >> 2u;
   uint rem = byteIdx & 3u;
@@ -204,8 +236,13 @@ void main() {
   uint inFeatures4 = pc.inFeatures >> 2u;
   uint xOffset4 = pc.xOffset >> 2u;
 
+#ifdef USE_BK64
+  uint xVec4Col = tid & 15u;
+  uint xRowGroup = tid >> 4u;
+#else
   uint xVec4Col = tid & 7u;
   uint xRowGroup = tid >> 3u;
+#endif
 
   uint wN = tid >> 1u;
   uint wHalf = tid & 1u;
@@ -253,7 +290,92 @@ void main() {
 #elif defined(FORMAT_Q6_K)
     uint sbByte = wRowByte + sb * 210u;
     float d = validN ? unpackHalf2x16(readU16LE(sbByte + 208u)).x : 0.0;
+    uint qh0 = 0u, qh1 = 0u, qh2 = 0u, qh3 = 0u;
 #endif
+
+#ifdef USE_BK64
+    for (uint subPair = 0u; subPair < 4u; ++subPair) {
+      uint kTile4 = (sb << 6u) + (subPair << 4u);
+
+      // 1. 入力 X[tileRow..+64, kTile..+64] (FP32) を 128-bit vec4 コアレス読込で sA へ格納。
+      for (uint iter = 0u; iter < 8u; ++iter) {
+        uint r = xRowGroup + iter * 8u;
+        uint globalR = tileRow + r;
+        vec4 xv = vec4(0.0);
+        if (globalR < pc.rows) {
+          xv = xData4[xOffset4 + globalR * inFeatures4 + kTile4 + xVec4Col];
+        }
+        uint sABase = r * TILE_STRIDE + (xVec4Col << 2u);
+        sA[sABase + 0u] = float16_t(xv.x);
+        sA[sABase + 1u] = float16_t(xv.y);
+        sA[sABase + 2u] = float16_t(xv.z);
+        sA[sABase + 3u] = float16_t(xv.w);
+      }
+
+      // 2. Q6_K 重み 64 要素（sub0 + sub1 = 1 subPair）を read4U32LE 連読＋qh 4× 再利用で展開。
+      if (validN) {
+        uint halfIdx = subPair >> 1u;
+        bool isB = (subPair & 1u) != 0u;
+        if (!isB) {
+          uint qhBase = sbByte + 128u + halfIdx * 32u + (wHalf << 4u);
+          read4U32LE(qhBase, qh0, qh1, qh2, qh3);
+        }
+        uint sub0 = subPair << 1u;
+        uint sub1 = sub0 + 1u;
+        uint qhShift0 = isB ? 4u : 0u;
+        uint qhShift1 = isB ? 6u : 2u;
+        float ds0 = d * readI8(sbByte + 192u + (sub0 << 1u) + wHalf);
+        float ds1 = d * readI8(sbByte + 192u + (sub1 << 1u) + wHalf);
+        uint ql0, ql1, ql2, ql3;
+        uint dstLo = sBDstBase;
+        uint dstHi = sBDstBase + 32u;
+        read4U32LE(sbByte + halfIdx * 64u + (wHalf << 4u), ql0, ql1, ql2, ql3);
+        store4Q6Scaled(dstLo + 0u,  ql0, qh0, isB, qhShift0, ds0);
+        store4Q6Scaled(dstLo + 4u,  ql1, qh1, isB, qhShift0, ds0);
+        store4Q6Scaled(dstLo + 8u,  ql2, qh2, isB, qhShift0, ds0);
+        store4Q6Scaled(dstLo + 12u, ql3, qh3, isB, qhShift0, ds0);
+        read4U32LE(sbByte + halfIdx * 64u + 32u + (wHalf << 4u), ql0, ql1, ql2, ql3);
+        store4Q6Scaled(dstHi + 0u,  ql0, qh0, isB, qhShift1, ds1);
+        store4Q6Scaled(dstHi + 4u,  ql1, qh1, isB, qhShift1, ds1);
+        store4Q6Scaled(dstHi + 8u,  ql2, qh2, isB, qhShift1, ds1);
+        store4Q6Scaled(dstHi + 12u, ql3, qh3, isB, qhShift1, ds1);
+      } else if (activeWeightThread) {
+        uint dstBase0 = wN * TILE_STRIDE + wHalf * 32u;
+        for (uint i = 0u; i < 32u; ++i) {
+          sB[dstBase0 + i] = float16_t(0.0);
+        }
+      }
+
+      barrier();
+
+      // 3. 4 ステップ (kOff = 0, 16, 32, 48) で Tensor Core 16x16x16 MMA を 1 バリアで連続実行。
+      for (uint kOff = 0u; kOff < 64u; kOff += 16u) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB0;
+
+        coopMatLoad(matA0, sA, warpRow * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matA1, sA, (warpRow + 16u) * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB0, sB, warpCol * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+
+        acc00 = coopMatMulAdd(matA0, matB0, acc00);
+        acc10 = coopMatMulAdd(matA1, matB0, acc10);
+#ifndef TILE_N32
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB1;
+        coopMatLoad(matB1, sB, (warpCol + 16u) * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        acc01 = coopMatMulAdd(matA0, matB1, acc01);
+        acc11 = coopMatMulAdd(matA1, matB1, acc11);
+#endif
+      }
+
+      barrier();
+    }
+#else
+    // Q4_K / Q5_K 向け 2 サブブロック（subPair）レジスタキャッシュ:
+    // 偶数 sub で 1 回だけ wU32x4 と decodeScaleMinK4 を実行し、奇数 sub で再利用して重み読込を半減する。
+    uvec4 cachedQv = uvec4(0u);
+    float cachedDSc2 = 0.0;
+    float cachedDMin2 = 0.0;
 
     for (uint sub = 0u; sub < 8u; ++sub) {
       uint kTile4 = (sb << 6u) + (sub << 3u);
@@ -264,11 +386,7 @@ void main() {
         uint globalR = tileRow + r;
         vec4 xv = vec4(0.0);
         if (globalR < pc.rows) {
-          xv = clamp(
-            xData4[xOffset4 + globalR * inFeatures4 + kTile4 + xVec4Col],
-            vec4(-65504.0),
-            vec4(65504.0)
-          );
+          xv = xData4[xOffset4 + globalR * inFeatures4 + kTile4 + xVec4Col];
         }
         uint sABase = r * TILE_STRIDE + (xVec4Col << 2u);
         sA[sABase + 0u] = float16_t(xv.x);
@@ -282,39 +400,45 @@ void main() {
 #ifdef FORMAT_Q4_K
         uint subPair = sub >> 1u;
         bool isHi = (sub & 1u) != 0u;
-        uint sc1, m1, sc2, m2;
-        decodeScaleMinK4(s0, s1, s2, subPair, sc1, m1, sc2, m2);
-        float dSc = dm.x * float(isHi ? sc2 : sc1);
-        float dMin = dm.y * float(isHi ? m2 : m1);
-        uvec4 qv = wU32x4[bVec4 + 1u + (subPair << 1u) + wHalf];
-        store4NibblesScaled(sBDstBase + 0u,  qv.x, isHi, dSc, dMin);
-        store4NibblesScaled(sBDstBase + 4u,  qv.y, isHi, dSc, dMin);
-        store4NibblesScaled(sBDstBase + 8u,  qv.z, isHi, dSc, dMin);
-        store4NibblesScaled(sBDstBase + 12u, qv.w, isHi, dSc, dMin);
+        float dSc;
+        float dMin;
+        if (!isHi) {
+          uint sc1, m1, sc2, m2;
+          decodeScaleMinK4(s0, s1, s2, subPair, sc1, m1, sc2, m2);
+          dSc = dm.x * float(sc1);
+          dMin = dm.y * float(m1);
+          cachedDSc2 = dm.x * float(sc2);
+          cachedDMin2 = dm.y * float(m2);
+          cachedQv = wU32x4[bVec4 + 1u + (subPair << 1u) + wHalf];
+        } else {
+          dSc = cachedDSc2;
+          dMin = cachedDMin2;
+        }
+        store4NibblesScaled(sBDstBase + 0u,  cachedQv.x, isHi, dSc, dMin);
+        store4NibblesScaled(sBDstBase + 4u,  cachedQv.y, isHi, dSc, dMin);
+        store4NibblesScaled(sBDstBase + 8u,  cachedQv.z, isHi, dSc, dMin);
+        store4NibblesScaled(sBDstBase + 12u, cachedQv.w, isHi, dSc, dMin);
 #elif defined(FORMAT_Q5_K)
         uint subPair = sub >> 1u;
         bool isHi = (sub & 1u) != 0u;
-        uint sc1, m1, sc2, m2;
-        decodeScaleMinK4(s0, s1, s2, subPair, sc1, m1, sc2, m2);
-        float dSc = dm.x * float(isHi ? sc2 : sc1);
-        float dMin = dm.y * float(isHi ? m2 : m1);
-        uvec4 qv = wU32x4[bVec4 + 3u + (subPair << 1u) + wHalf];
-        store4Q5Scaled(sBDstBase + 0u,  qv.x, qhV.x, sub, isHi, dSc, dMin);
-        store4Q5Scaled(sBDstBase + 4u,  qv.y, qhV.y, sub, isHi, dSc, dMin);
-        store4Q5Scaled(sBDstBase + 8u,  qv.z, qhV.z, sub, isHi, dSc, dMin);
-        store4Q5Scaled(sBDstBase + 12u, qv.w, qhV.w, sub, isHi, dSc, dMin);
-#elif defined(FORMAT_Q6_K)
-        uint halfIdx = sub >> 2u;
-        bool isB = ((sub >> 1u) & 1u) != 0u;
-        uint qSub = sub & 1u;
-        uint qhShift = (sub & 3u) * 2u;
-        float ds = d * readI8(sbByte + 192u + (sub << 1u) + wHalf);
-        uint qlBase = sbByte + halfIdx * 64u + qSub * 32u + (wHalf << 4u);
-        uint qhBase = sbByte + 128u + halfIdx * 32u + (wHalf << 4u);
-        store4Q6Scaled(sBDstBase + 0u,  readU32LE(qlBase + 0u),  readU32LE(qhBase + 0u),  isB, qhShift, ds);
-        store4Q6Scaled(sBDstBase + 4u,  readU32LE(qlBase + 4u),  readU32LE(qhBase + 4u),  isB, qhShift, ds);
-        store4Q6Scaled(sBDstBase + 8u,  readU32LE(qlBase + 8u),  readU32LE(qhBase + 8u),  isB, qhShift, ds);
-        store4Q6Scaled(sBDstBase + 12u, readU32LE(qlBase + 12u), readU32LE(qhBase + 12u), isB, qhShift, ds);
+        float dSc;
+        float dMin;
+        if (!isHi) {
+          uint sc1, m1, sc2, m2;
+          decodeScaleMinK4(s0, s1, s2, subPair, sc1, m1, sc2, m2);
+          dSc = dm.x * float(sc1);
+          dMin = dm.y * float(m1);
+          cachedDSc2 = dm.x * float(sc2);
+          cachedDMin2 = dm.y * float(m2);
+          cachedQv = wU32x4[bVec4 + 3u + (subPair << 1u) + wHalf];
+        } else {
+          dSc = cachedDSc2;
+          dMin = cachedDMin2;
+        }
+        store4Q5Scaled(sBDstBase + 0u,  cachedQv.x, qhV.x, sub, isHi, dSc, dMin);
+        store4Q5Scaled(sBDstBase + 4u,  cachedQv.y, qhV.y, sub, isHi, dSc, dMin);
+        store4Q5Scaled(sBDstBase + 8u,  cachedQv.z, qhV.z, sub, isHi, dSc, dMin);
+        store4Q5Scaled(sBDstBase + 12u, cachedQv.w, qhV.w, sub, isHi, dSc, dMin);
 #endif
       } else if (activeWeightThread) {
         for (uint i = 0u; i < 16u; ++i) {
@@ -346,6 +470,7 @@ void main() {
 
       barrier();
     }
+#endif
   }
 
   storeSubtile(acc00, warpId, laneId, tileRow + warpRow, tileCol + warpCol);

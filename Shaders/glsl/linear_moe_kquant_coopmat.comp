@@ -314,7 +314,7 @@ uint readU32LE(uint byteIdx) {
   return (lo >> shift) | (wU32[wordIdx + 1u] << (32u - shift));
 }
 
-#ifdef FORMAT_Q6_K
+#if defined(FORMAT_Q6_K) || defined(FORMAT_IQ3_XXS)
 void read4U32LE(uint byteIdx, out uint r0, out uint r1, out uint r2, out uint r3) {
   uint wordIdx = byteIdx >> 2u;
   uint rem = byteIdx & 3u;
@@ -363,7 +363,7 @@ uint readUpU32LE(uint byteIdx) {
   return (lo >> shift) | (wUpU32[wordIdx + 1u] << (32u - shift));
 }
 
-#ifdef FORMAT_Q6_K
+#if defined(FORMAT_Q6_K) || defined(FORMAT_IQ3_XXS)
 void readUp4U32LE(uint byteIdx, out uint r0, out uint r1, out uint r2, out uint r3) {
   uint wordIdx = byteIdx >> 2u;
   uint rem = byteIdx & 3u;
@@ -980,6 +980,13 @@ void main() {
     float cachedDSc2U = 0.0;
     float cachedDMin2U = 0.0;
 #endif
+#elif defined(FORMAT_IQ3_XXS)
+    // IQ3_XXS の aux[0..31]（32B）を 4 サブブロック分まとめて read4U32LE（5 ワード連読）で先読みし、
+    // 非整列 2 ワード読込を 16 回 -> 10 回（-37.5%）へ削減する。
+    uint iq3Aux0 = 0u, iq3Aux1 = 0u, iq3Aux2 = 0u, iq3Aux3 = 0u;
+#ifdef FUSED_GATE_UP
+    uint iq3Aux0U = 0u, iq3Aux1U = 0u, iq3Aux2U = 0u, iq3Aux3U = 0u;
+#endif
 #elif defined(FORMAT_IQ4_XS)
     // 2 サブブロック（32B 連続）を偶数 sub でまとめて読み込み、L2 32B セクタ利用率を 50% -> 100% へ引き上げる。
     uvec2 cachedIq4Qv = uvec2(0u);
@@ -1054,7 +1061,11 @@ void main() {
         store4IQSignedScaledUp(sBDstBase + 12u, iqApplySign4x8(g1U.y, signs1U >> 4u), scU);
 #endif
 #elif defined(FORMAT_IQ3_XXS)
-        uint aux32 = readU32LE(sbByte + 66u + (sub << 2u));
+        uint auxLane = sub & 3u;
+        if (auxLane == 0u) {
+          read4U32LE(sbByte + 66u + (sub << 2u), iq3Aux0, iq3Aux1, iq3Aux2, iq3Aux3);
+        }
+        uint aux32 = (auxLane == 0u) ? iq3Aux0 : ((auxLane == 1u) ? iq3Aux1 : ((auxLane == 2u) ? iq3Aux2 : iq3Aux3));
         float sc = d * (0.5 + float(aux32 >> 28u)) * 0.5;
         uint q32 = readU32LE(sbByte + 2u + (sub << 3u) + (wHalf << 2u));
         uint gLo0 = sIqGrid[q32 & 0xFFu];
@@ -1069,7 +1080,10 @@ void main() {
         store4IQSignedScaled(sBDstBase + 8u,  iqApplySign4x8(gLo1, signs1),       sc);
         store4IQSignedScaled(sBDstBase + 12u, iqApplySign4x8(gHi1, signs1 >> 4u), sc);
 #ifdef FUSED_GATE_UP
-        uint aux32U = readUpU32LE(sbUpByte + 66u + (sub << 2u));
+        if (auxLane == 0u) {
+          readUp4U32LE(sbUpByte + 66u + (sub << 2u), iq3Aux0U, iq3Aux1U, iq3Aux2U, iq3Aux3U);
+        }
+        uint aux32U = (auxLane == 0u) ? iq3Aux0U : ((auxLane == 1u) ? iq3Aux1U : ((auxLane == 2u) ? iq3Aux2U : iq3Aux3U));
         float scU = dU * (0.5 + float(aux32U >> 28u)) * 0.5;
         uint q32U = readUpU32LE(sbUpByte + 2u + (sub << 3u) + (wHalf << 2u));
         uint gLo0U = sIqGrid[q32U & 0xFFu];
