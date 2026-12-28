@@ -470,22 +470,35 @@ Phase 23 完了後の実測プロファイルから特定した 4 つの高 ROI 
 
 ---
 
-## Phase 25: 低ビット 100 tok/s 突破・GPU 0 1-Wait ＆ `Q8_0` 大行列・短文 Prefill Split-K ＆ K-Quant `uvec4`（進行中）
+## Phase 25: 低ビット 100 tok/s 圏・GPU 0 1-Wait ＆ `Q8_0` 大行列・短文 Prefill Split-K ＆ K-Quant `uvec4`（完了・PR #185〜#188）
 
-Phase 24 完了時点の `AMATSUBAME_GPU_TIMING=1` / `AMATSUBAME_PROFILE=1` 実測で特定した 4 つの残余ボトルネック（低ビット `Q6_K` / `quantize_q8_1` / Shared Expert、GPU 0 途中同期と `Q8_0` 大行列 GEMV、短文・低ビット Prefill の SM 遊休、`Q4_K`/`Q5_K` `dp4a` の 128-bit 化）を 1 項目 = 1 PR で解消するフェーズです。
+Phase 24 完了時点の `AMATSUBAME_GPU_TIMING=1` / `AMATSUBAME_PROFILE=1` 実測で特定した 4 つの残余ボトルネック（低ビット `Q6_K` / `quantize_q8_1` / Shared Expert、GPU 0 途中同期と `Q8_0` 大行列 GEMV、短文・低ビット Prefill の SM 遊休、`Q4_K`/`Q5_K` `dp4a` の 128-bit 化）を 1 項目 = 1 PR で解消完了したフェーズです。
 
 | 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
 | **25-1** | 完了（PR #185） | **低ビット Decode 最適化（2-Load コアレス `Q6_K` HC Up・ゼロバリア `quantize_q8_1`・SM 飽和ゲート直接 `Q8_1` Shared Expert・`Q6_K dp4a` 2 ブロック先読み）** | `hc_up_sigmoid_mul_mean_q6_k` を 2-Load コアレス `subgroupShuffle`（ライブ重みレジスタ 4 本）＋`vec4`＋`seq=1..4` 単一バリア重み共有へ刷新（**`0.90 → 0.78 ms`, -13.3%・`Q8_0` 4-warp 同速**）、`quantize_q8_1` を Wave32 ゼロ SMEM・ゼロバリア化、`linear_q6_k_dp4a` へ 2 ブロック先読みアンロールを追加し、SM 飽和ゲート（`rows * (outFeatures / 32) >= 32`）付き `linear_q4_k`/`q5_k_shared_gate_up_q81_dp4a` と `linear_bf16_f16_vec4` の `requiresSubgroupSize32` 登録を実装。1× `UD-IQ2_M` で **`pp64` `1,101.9 tok/s`（1,100 tok/s 突破）・`pp2048` `2,456.4 tok/s`・`d=2048 tg64` `92.13 tok/s`（+2.3%・過去最高）・`MTP d=3` `21.08 ms/verify`（-1.6%）** を達成 | `113-lowbit-coalesced-q6k-and-shared-q81-dp4a.md` | **Neon** |
 | **25-2** | 完了（PR #186） | **GPU 0 1-Wait 統合 ＆ 大行列 `linear_q8_0` GEMV（`[12352×2048]` / `[9216×2048]` / `lm_head`）最適化** | `VulkanDevice.waitSlotsLocked` で 2 スロット同時飛行（`kickAfterLayer[4]` 先行投入＋末尾提出）の完了待ちを単一 `vkWaitForFences` へ統合（GPU 0 / 1× GPU `waits=2 → 1`）し、`linear_q8_0_2col_vec4` の `rows == 1` 上限を `4096 → 262144` へ拡張＋1 ステップ先読みソフトウェアパイプライン、`linear_q8_0_vec1_2col_vec4` / `linear_q8_0_gate_up_silu_vec4` の分岐レス同時ロード先発行を実装。2× `UD-Q4_K_M` **`tg64 @ d=64` `93.95 tok/s`（`10.64 ms/tok`, +4.5%・`llama.cpp` Vulkan 比 111.0%・CUDA 99.5%!!）・`d=2048` `88.82 tok/s`（136.1%）・`d=4096` `88.50 tok/s`（110.1%）**、1× `UD-IQ2_M` **`tg64` `99.18 tok/s`（`10.08 ms/tok`, +2.4%）** を達成 | `114-gpu0-single-wait-and-large-q80-gemv.md` | **Neon** |
-| **25-3** | 完了（本 PR） | **短文 Prefill（`reduce_splitk_f32_vec4`・小 `BF16` SM 飽和）＆ 低ビット Prefill（Dense K-Quant CoopMat Z 軸 Split-K・`IQ3`/`IQ2` バースト連読）** | `reduce_splitk_f32_vec4`（128-bit 集約）、小 `BF16`（`tileCount64 < 8`）の `linear_bf16_f16_vec4` 切替（`bf16_coopmat` Top 12 消滅）、Dense `linear_kquant_coopmat`（`Q4_K`/`Q5_K`/`Q6_K`）Z 軸 Split-K（`Q5_K[512×2048]` 3.25×・`Q6_K[2048×4096]` 1.57×）、および `linear_moe_kquant_coopmat` `IQ3_XXS`/`IQ3_S`/`IQ2_S` の 4 サブブロック `read4U32LE` + `subgroupShuffleXor` 連読（-7.4〜-12.3%）を実装。1× `UD-IQ2_M` **`pp64` `1,252.5 tok/s`（`51.10 ms`, +13.7%）・`pp256` `2,381.1 tok/s`（`107.51 ms`, +5.5%）・`pp2048` `2,555.5 tok/s`（`801.42 ms`, `-32.3 ms`!!）**、2× `UD-Q4_K_M` `pp64` GPU `-0.74 ms` を達成 | `115-prefill-splitk-vec4-and-lowbit-coopmat.md` | **Neon** |
-| **25-4** | 未着手 | **`linear_q4_k_dp4a` / `linear_q5_k_dp4a` 128-bit `uvec4` ＆ 2-col/warp 最適化** | 16B アラインの `Q4_K`（144 B = 9×16 B）/ `Q5_K`（176 B = 11×16 B）`dp4a` GEMV へ `uvec4` 128-bit ロードと 2-col/warp `xQ8` 再利用を導入し、`1× UD-IQ2_M` Decode（`[12288×2048]`・`lm_head`）の `100+ tok/s` 圏と `2× UD-Q4_K_M` MTP ドラフト `lm_head` 短縮を狙う | `116-kquant-dp4a-uvec4-and-2col.md` | **Neon** |
+| **25-3** | 完了（PR #187） | **短文 Prefill（`reduce_splitk_f32_vec4`・小 `BF16` SM 飽和）＆ 低ビット Prefill（Dense K-Quant CoopMat Z 軸 Split-K・`IQ3`/`IQ2` バースト連読）** | `reduce_splitk_f32_vec4`（128-bit 集約）、小 `BF16`（`tileCount64 < 8`）の `linear_bf16_f16_vec4` 切替（`bf16_coopmat` Top 12 消滅）、Dense `linear_kquant_coopmat`（`Q4_K`/`Q5_K`/`Q6_K`）Z 軸 Split-K（`Q5_K[512×2048]` 3.25×・`Q6_K[2048×4096]` 1.57×）、および `linear_moe_kquant_coopmat` `IQ3_XXS`/`IQ3_S`/`IQ2_S` の 4 サブブロック `read4U32LE` + `subgroupShuffleXor` 連読（-7.4〜-12.3%）を実装。1× `UD-IQ2_M` **`pp64` `1,252.5 tok/s`（`51.10 ms`, +13.7%）・`pp256` `2,381.1 tok/s`（`107.51 ms`, +5.5%）・`pp2048` `2,555.5 tok/s`（`801.42 ms`, `-32.3 ms`!!）**、2× `UD-Q4_K_M` `pp64` GPU `-0.74 ms` を達成 | `115-prefill-splitk-vec4-and-lowbit-coopmat.md` | **Neon** |
+| **25-4** | 完了（本 PR） | **`linear_q4_k_dp4a` / `linear_q5_k_dp4a` 128-bit `uvec4` ＆ 2-col/warp 最適化** | 16B 整列の `Q4_K`（`9×16 B`）/ `Q5_K`（`11×16 B`）大行列向け Wave32 2 列/ワープ・128-bit `uvec4` ロード・ゼロ SMEM/ゼロバリア `linear_kquant_dp4a_2col.comp`（全 334 SPIR-V）を実装し、`VulkanBackend` ＆ `tryLinearPreQuantizedQ81` へ統合（16 レーン `subgroupShuffle` 案も実機 A/B 検証し `uvec4` 優位を実証）。`Q4_K[12288×2048]` `1.26 → 1.20 ms`（-4.8%）・`2× Q4` MTP ドラフト `lm_head` `2.10 → 2.03 ms`（`0.68 ms/回`, 94.0% GDDR7 BW）・**`2× Q4 MTP d=3` `20.03 ms/verify`**、1× `UD-IQ2_M` **`tg128` `99.29 tok/s`（`10.07 ms/tok`）・`pp2048` `799.15 ms`（`2,562.7 tok/s`, 800 ms 切り!!）・`d=2048 tg64` `92.52 tok/s`・`MTP d=3` `116.31 tok/s`（`20.83 ms/verify`）** を達成 | `116-kquant-dp4a-uvec4-and-2col.md` | **Neon** |
+
+> **マイルストーン 20 達成（Phase 25 全 4 項目完了 — `2× Q4 tg64` 93.95 tok/s [CUDA 99.5%!]・`1× IQ2` 99.3 tok/s / `pp2048` 800 ms 切り / `MTP d=3` 116.3 tok/s!!）**:
+> - **2× RTX 5060 Ti `UD-Q4_K_M`（汎用 Vulkan 1.3）**: **`tg64 @ d=64` `93.95 tok/s`（`10.64 ms/tok`・`llama.cpp` Vulkan 比 111.0%・`llama.cpp` CUDA `94.39 tok/s` の 99.5%!!）・`d=2048` `88.82 tok/s`（136.1%）・`d=4096` `88.50 tok/s`（110.1%）・`MTP d=3` `20.03 ms/verify`（ドラフト `lm_head` 94.0% GDDR7 帯域）**。
+> - **1× RTX 5060 Ti 16 GB `UD-IQ2_M`（単機全 40 層常駐・オフロード 0）**: **`pp64` `1,255.3 tok/s`（`50.99 ms`）・`pp256` `2,381.1 tok/s`（`107.51 ms`）・`pp2048` `2,562.7 tok/s`（`799.15 ms`・800 ms 切り!!）・`tg128` `99.29 tok/s`（`10.07 ms/tok`）・`d=2048 tg64` `92.52 tok/s`・`MTP d=3` `116.31 tok/s`（`20.83 ms/verify`）**。
 
 ---
 
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜24 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
+完了済み Phase 0〜25 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
+
+### X-0. 次世代アーキテクチャ・大規模構造拡張（中〜大テーマ・推奨: Neon）
+
+- **Continuous Batching（マルチリクエスト並列スケジューラ / Paged KV）**:
+  - 複数同時リクエスト（並列エージェント・同時 API クライアント）を 1 バッチへ束ね、Decode の `Q8_0` / K-Quant / MoE 重み読込を全リクエストで共有して総スループットを `2×〜4×` へ引き上げる（`Qwen4Cache` のスロット別ページ管理＋バッチ対応 GDN/Attention スケジューリングが必要）。
+- **Blackwell ネイティブ `MXFP4` / `NVFP4` 実モデル（GGUF）実機チューニング**:
+  - Phase 19-4 / 20-4 で整備済みの `MXFP4` / `NVFP4`（Decode 4-Wave 融合＋Prefill CoopMat16/32）について、公式 FP4 量子化 `Qwen4` モデル公開後に実モデル E2E 数値一致・帯域プロファイル・`VK_EXT_shader_ocp_microscaling_types` 組み込み命令（FP4 Tensor Core 直接乗算）最適化を実施する。
+- **NVIDIA 専用 `VK_NV_cooperative_matrix2` / FP8 Tensor Core 実戦導入**:
+  - 汎用 `VK_KHR_cooperative_matrix` で既に全項目 `llama.cpp` Vulkan を完勝（Decode `111.0%`・`pp2048` `158.2%`）しているが、さらに FP8 モデルや大規模バッチ Prefill で Tensor Core 変換・レイアウト融合を行う場合の NVIDIA 固有拡張オプションとして検討する（クロスベンダー経路を常に維持）。
 
 ### X-1. ベンダー固有 GPU 最適化・研究項目（対象実機検証要 / 優先度低）
 
