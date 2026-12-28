@@ -64,20 +64,9 @@ import Foundation
       )
     }
 
-    internal func waitSlotLocked(_ slot: Int) throws {
-      guard slotInFlight[slot] else { return }
-      var fenceOpt: VkFence? = submitFences[slot]
-      let waitStart = profiling ? BackendProfileCounters.seconds : 0
-      let waitRes = vkWaitForFences(device, 1, &fenceOpt, VkBool32(VK_TRUE), UInt64.max)
-      if profiling {
-        let elapsed = (BackendProfileCounters.seconds - waitStart) * 1000
-        profileLock.withLock {
-          counters.fenceWaits += 1
-          counters.fenceWaitMs += elapsed
-        }
-      }
+    private func finalizeCompletedSlotLocked(_ slot: Int, collectTiming: Bool) {
       slotInFlight[slot] = false
-      if let qp = timestampQueryPool, !slotTimingEntries[slot].isEmpty, waitRes == VK_SUCCESS {
+      if collectTiming, let qp = timestampQueryPool, !slotTimingEntries[slot].isEmpty {
         let entries = slotTimingEntries[slot]
         slotTimingEntries[slot].removeAll(keepingCapacity: true)
         let firstQ = UInt32(slot * Self.queriesPerSlot)
@@ -102,6 +91,8 @@ import Foundation
             }
           }
         }
+      } else {
+        slotTimingEntries[slot].removeAll(keepingCapacity: true)
       }
       let toRelease = slotPendingReleases[slot]
       slotPendingReleases[slot].removeAll(keepingCapacity: true)
@@ -109,8 +100,56 @@ import Foundation
       for alloc in toRelease {
         recycleOrDestroyAllocation(alloc)
       }
+    }
+
+    internal func waitSlotLocked(_ slot: Int) throws {
+      guard slotInFlight[slot] else { return }
+      var fenceOpt: VkFence? = submitFences[slot]
+      let waitStart = profiling ? BackendProfileCounters.seconds : 0
+      let waitRes = vkWaitForFences(device, 1, &fenceOpt, VkBool32(VK_TRUE), UInt64.max)
+      if profiling {
+        let elapsed = (BackendProfileCounters.seconds - waitStart) * 1000
+        profileLock.withLock {
+          counters.fenceWaits += 1
+          counters.fenceWaitMs += elapsed
+        }
+      }
+      finalizeCompletedSlotLocked(slot, collectTiming: waitRes == VK_SUCCESS)
       guard waitRes == VK_SUCCESS else {
         throw VulkanError.vkCallFailed(function: "vkWaitForFences", code: waitRes.rawValue)
+      }
+    }
+
+    // 2 スロット同時飛行時（例: GPU 0 の kickAfterLayer 先行投入＋末尾提出）の完了待ちを
+    // 単一の vkWaitForFences(fenceCount=2, waitAll=VK_TRUE) へ統合し、毎トークンのフェンス待機往復を 1 回へ削減する。
+    internal func waitSlotsLocked(_ primary: Int, _ secondary: Int) throws {
+      let pInFlight = slotInFlight[primary]
+      let sInFlight = primary != secondary && slotInFlight[secondary]
+      if pInFlight && sInFlight {
+        var fences: (VkFence?, VkFence?) = (submitFences[primary], submitFences[secondary])
+        let waitStart = profiling ? BackendProfileCounters.seconds : 0
+        let waitRes = withUnsafePointer(to: &fences) { ptr in
+          ptr.withMemoryRebound(to: VkFence?.self, capacity: 2) { fencePtr in
+            vkWaitForFences(device, 2, fencePtr, VkBool32(VK_TRUE), UInt64.max)
+          }
+        }
+        if profiling {
+          let elapsed = (BackendProfileCounters.seconds - waitStart) * 1000
+          profileLock.withLock {
+            counters.fenceWaits += 1
+            counters.fenceWaitMs += elapsed
+          }
+        }
+        let ok = waitRes == VK_SUCCESS
+        finalizeCompletedSlotLocked(secondary, collectTiming: ok)
+        finalizeCompletedSlotLocked(primary, collectTiming: ok)
+        guard ok else {
+          throw VulkanError.vkCallFailed(function: "vkWaitForFences", code: waitRes.rawValue)
+        }
+      } else if pInFlight {
+        try waitSlotLocked(primary)
+      } else if sInFlight {
+        try waitSlotLocked(secondary)
       }
     }
 
@@ -225,12 +264,7 @@ import Foundation
         try submitActiveBatchNonBlockingLocked()
       }
       let otherSlot = 1 - submittedSlot
-      if slotInFlight[submittedSlot] {
-        try waitSlotLocked(submittedSlot)
-      }
-      if slotInFlight[otherSlot] {
-        try waitSlotLocked(otherSlot)
-      }
+      try waitSlotsLocked(submittedSlot, otherSlot)
       slotEpochs[activeBatchSlot] &+= 1
     }
 

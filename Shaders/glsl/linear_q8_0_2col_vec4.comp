@@ -66,42 +66,70 @@ void main() {
     float acc0 = 0.0;
     float acc1 = 0.0;
 
-    for (uint lane = laneId; lane < totalPairLanes; lane += 32u) {
+    // 1 ステップ先読みソフトウェアパイプライン: 次反復（lane + 32）の 6 ワード重みロードを
+    // 現反復の subgroupShuffle / unpackI8x4 / dot 演算と重ね合わせ、GDDR7 レイテンシを隠蔽する。
+    uint lane = laneId;
+    if (lane < totalPairLanes) {
       uint pairIdx = lane >> 3u;
       uint qIdx = lane & 7u;
       uint pairOff = pairIdx * 17u;
-
-      uint xPairVec = xVecBase0 + (pairIdx << 4u) + qIdx;
-      vec4 x0 = xData4[xPairVec];
-      vec4 x1 = xData4[xPairVec + 8u];
-
       uint pw0 = wRowWord0 + pairOff;
       uint pw1 = wRowWord1 + pairOff;
 
       uint u0_0 = wU32[pw0 + qIdx];
       uint w8_0 = wU32[pw0 + 8u];
       uint u2_0 = wU32[pw0 + 9u + qIdx];
-
       uint u0_1 = wU32[pw1 + qIdx];
       uint w8_1 = wU32[pw1 + 8u];
       uint u2_1 = wU32[pw1 + 9u + qIdx];
 
-      float d0_0 = unpackHalf2x16(subgroupShuffle(u0_0, pairBaseLane)).x;
-      uint nextU0_0 = subgroupShuffle(u0_0, nextLane);
-      uint u1_0 = (qIdx == 7u) ? w8_0 : nextU0_0;
-      vec4 w0_0 = unpackI8x4((u0_0 >> 16u) | (u1_0 << 16u));
-      float d1_0 = unpackHalf2x16(w8_0 >> 16u).x;
-      vec4 w1_0 = unpackI8x4(u2_0);
+      for (;;) {
+        uint nextLaneIdx = lane + 32u;
+        bool hasNext = nextLaneIdx < totalPairLanes;
+        uint nu0_0 = 0u, nw8_0 = 0u, nu2_0 = 0u;
+        uint nu0_1 = 0u, nw8_1 = 0u, nu2_1 = 0u;
+        if (hasNext) {
+          uint nPairIdx = nextLaneIdx >> 3u;
+          uint nPairOff = nPairIdx * 17u;
+          uint npw0 = wRowWord0 + nPairOff;
+          uint npw1 = wRowWord1 + nPairOff;
+          nu0_0 = wU32[npw0 + qIdx];
+          nw8_0 = wU32[npw0 + 8u];
+          nu2_0 = wU32[npw0 + 9u + qIdx];
+          nu0_1 = wU32[npw1 + qIdx];
+          nw8_1 = wU32[npw1 + 8u];
+          nu2_1 = wU32[npw1 + 9u + qIdx];
+        }
 
-      float d0_1 = unpackHalf2x16(subgroupShuffle(u0_1, pairBaseLane)).x;
-      uint nextU0_1 = subgroupShuffle(u0_1, nextLane);
-      uint u1_1 = (qIdx == 7u) ? w8_1 : nextU0_1;
-      vec4 w0_1 = unpackI8x4((u0_1 >> 16u) | (u1_1 << 16u));
-      float d1_1 = unpackHalf2x16(w8_1 >> 16u).x;
-      vec4 w1_1 = unpackI8x4(u2_1);
+        uint xPairVec = xVecBase0 + (pairIdx << 4u) + qIdx;
+        vec4 x0 = xData4[xPairVec];
+        vec4 x1 = xData4[xPairVec + 8u];
 
-      acc0 += d0_0 * dot(x0, w0_0) + d1_0 * dot(x1, w1_0);
-      acc1 += d0_1 * dot(x0, w0_1) + d1_1 * dot(x1, w1_1);
+        float d0_0 = unpackHalf2x16(subgroupShuffle(u0_0, pairBaseLane)).x;
+        uint nextU0_0 = subgroupShuffle(u0_0, nextLane);
+        uint u1_0 = (qIdx == 7u) ? w8_0 : nextU0_0;
+        vec4 w0_0 = unpackI8x4((u0_0 >> 16u) | (u1_0 << 16u));
+        float d1_0 = unpackHalf2x16(w8_0 >> 16u).x;
+        vec4 w1_0 = unpackI8x4(u2_0);
+
+        float d0_1 = unpackHalf2x16(subgroupShuffle(u0_1, pairBaseLane)).x;
+        uint nextU0_1 = subgroupShuffle(u0_1, nextLane);
+        uint u1_1 = (qIdx == 7u) ? w8_1 : nextU0_1;
+        vec4 w0_1 = unpackI8x4((u0_1 >> 16u) | (u1_1 << 16u));
+        float d1_1 = unpackHalf2x16(w8_1 >> 16u).x;
+        vec4 w1_1 = unpackI8x4(u2_1);
+
+        acc0 += d0_0 * dot(x0, w0_0) + d1_0 * dot(x1, w1_0);
+        acc1 += d0_1 * dot(x0, w0_1) + d1_1 * dot(x1, w1_1);
+
+        if (!hasNext) {
+          break;
+        }
+        lane = nextLaneIdx;
+        pairIdx = lane >> 3u;
+        u0_0 = nu0_0; w8_0 = nw8_0; u2_0 = nu2_0;
+        u0_1 = nu0_1; w8_1 = nw8_1; u2_1 = nu2_1;
+      }
     }
 
     float sum0 = subgroupAdd(acc0);

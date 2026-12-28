@@ -60,7 +60,7 @@ void main() {
   uint rowWords = numPairs * 17u;
   uint wBaseWord = pc.wByteOffset >> 2u;
   uint wRow0 = wBaseWord + col0 * rowWords;
-  uint wRow1 = wRow0 + rowWords;
+  uint wRow1 = wRow0 + (hasCol1 ? rowWords : 0u);
   uint totalPairLanes = numPairs << 3u;
   uint xVecBase = pc.xOffset >> 2u;
 
@@ -92,9 +92,14 @@ void main() {
     uint pairOff = pairIdx * 17u;
 
     uint pw0 = wRow0 + pairOff;
+    uint pw1 = wRow1 + pairOff;
     uint u0a = wU32[pw0 + qIdx];
     uint w8a = wU32[pw0 + 8u];
     uint u2a = wU32[pw0 + 9u + qIdx];
+    uint u0b = wU32[pw1 + qIdx];
+    uint w8b = wU32[pw1 + 8u];
+    uint u2b = wU32[pw1 + 9u + qIdx];
+
     float d0a = unpackHalf2x16(subgroupShuffle(u0a, pairBaseLane)).x;
     uint nextU0a = subgroupShuffle(u0a, nextLane);
     uint u1a = (qIdx == 7u) ? w8a : nextU0a;
@@ -102,20 +107,12 @@ void main() {
     float d1a = unpackHalf2x16(w8a >> 16u).x;
     vec4 w1a = unpackI8x4(u2a) * d1a;
 
-    vec4 w0b = vec4(0.0);
-    vec4 w1b = vec4(0.0);
-    if (hasCol1) {
-      uint pw1 = wRow1 + pairOff;
-      uint u0b = wU32[pw1 + qIdx];
-      uint w8b = wU32[pw1 + 8u];
-      uint u2b = wU32[pw1 + 9u + qIdx];
-      float d0b = unpackHalf2x16(subgroupShuffle(u0b, pairBaseLane)).x;
-      uint nextU0b = subgroupShuffle(u0b, nextLane);
-      uint u1b = (qIdx == 7u) ? w8b : nextU0b;
-      w0b = unpackI8x4((u0b >> 16u) | (u1b << 16u)) * d0b;
-      float d1b = unpackHalf2x16(w8b >> 16u).x;
-      w1b = unpackI8x4(u2b) * d1b;
-    }
+    float d0b = unpackHalf2x16(subgroupShuffle(u0b, pairBaseLane)).x;
+    uint nextU0b = subgroupShuffle(u0b, nextLane);
+    uint u1b = (qIdx == 7u) ? w8b : nextU0b;
+    vec4 w0b = unpackI8x4((u0b >> 16u) | (u1b << 16u)) * d0b;
+    float d1b = unpackHalf2x16(w8b >> 16u).x;
+    vec4 w1b = unpackI8x4(u2b) * d1b;
 
     uint xPairOff = xRowBase + (pairIdx << 4u) + qIdx;
     vec4 x0 = xData4[xPairOff];
@@ -205,30 +202,30 @@ void main() {
     uint pairOff = pairIdx * 17u;
 
     uint pw0 = wRow0 + pairOff;
+    uint pw1 = wRow1 + pairOff;
     uint u0a = wU32[pw0 + qIdx];
     uint w8a = wU32[pw0 + 8u];
     uint u2a = wU32[pw0 + 9u + qIdx];
+    uint u0b = wU32[pw1 + qIdx];
+    uint w8b = wU32[pw1 + 8u];
+    uint u2b = wU32[pw1 + 9u + qIdx];
+
     float d0a = unpackHalf2x16(subgroupShuffle(u0a, pairBaseLane)).x;
     uint nextU0a = subgroupShuffle(u0a, nextLane);
     uint u1a = (qIdx == 7u) ? w8a : nextU0a;
     vec4 w0a = unpackI8x4((u0a >> 16u) | (u1a << 16u));
     float d1a = unpackHalf2x16(w8a >> 16u).x;
     vec4 w1a = unpackI8x4(u2a);
-    acc0 += d0a * dot(x0, w0a) + d1a * dot(x1, w1a);
 
-    if (hasCol1) {
-      uint pw1 = wRow1 + pairOff;
-      uint u0b = wU32[pw1 + qIdx];
-      uint w8b = wU32[pw1 + 8u];
-      uint u2b = wU32[pw1 + 9u + qIdx];
-      float d0b = unpackHalf2x16(subgroupShuffle(u0b, pairBaseLane)).x;
-      uint nextU0b = subgroupShuffle(u0b, nextLane);
-      uint u1b = (qIdx == 7u) ? w8b : nextU0b;
-      vec4 w0b = unpackI8x4((u0b >> 16u) | (u1b << 16u));
-      float d1b = unpackHalf2x16(w8b >> 16u).x;
-      vec4 w1b = unpackI8x4(u2b);
-      acc1 += d0b * dot(x0, w0b) + d1b * dot(x1, w1b);
-    }
+    float d0b = unpackHalf2x16(subgroupShuffle(u0b, pairBaseLane)).x;
+    uint nextU0b = subgroupShuffle(u0b, nextLane);
+    uint u1b = (qIdx == 7u) ? w8b : nextU0b;
+    vec4 w0b = unpackI8x4((u0b >> 16u) | (u1b << 16u));
+    float d1b = unpackHalf2x16(w8b >> 16u).x;
+    vec4 w1b = unpackI8x4(u2b);
+
+    acc0 += d0a * dot(x0, w0a) + d1a * dot(x1, w1a);
+    acc1 += d0b * dot(x0, w0b) + d1b * dot(x1, w1b);
   }
 
   float ws0 = subgroupAdd(acc0);

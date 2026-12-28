@@ -844,12 +844,7 @@ import Foundation
       defer { queueLock.unlock() }
       guard !state.completed else { return }
       state.completed = true
-      if slotInFlight[state.submittedSlot] {
-        try waitSlotLocked(state.submittedSlot)
-      }
-      if slotInFlight[state.otherSlot] {
-        try waitSlotLocked(state.otherSlot)
-      }
+      try waitSlotsLocked(state.submittedSlot, state.otherSlot)
       guard let mappedPtr = downloadStagingPtr else {
         throw VulkanError.invalidDispatch(reason: "Download staging buffer unavailable.")
       }
@@ -867,12 +862,7 @@ import Foundation
       defer { queueLock.unlock() }
       guard !state.completed else { return }
       state.completed = true
-      if slotInFlight[state.submittedSlot] {
-        try? waitSlotLocked(state.submittedSlot)
-      }
-      if slotInFlight[state.otherSlot] {
-        try? waitSlotLocked(state.otherSlot)
-      }
+      try? waitSlotsLocked(state.submittedSlot, state.otherSlot)
     }
 
     // ステージング領域を予約して vkCmdCopyBuffer のみをコマンドバッファへ先行記録し、
