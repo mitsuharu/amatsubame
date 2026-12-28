@@ -336,7 +336,13 @@ import Testing
             topK: topK,
             normalizeWeights: true
           )
-          let outG = try #require(outOpt)
+          let wave32 = gpu.device.supportsWave32
+          let dp4a = gpu.device.integerDotProduct4x8Enabled
+          #expect(
+            (outOpt != nil) == (wave32 && dp4a),
+            "batch4 availability mismatch (wave32=\(wave32), dp4a=\(dp4a))"
+          )
+          guard let outG = outOpt else { continue }
           defer { gpu.release(outG.buffer) }
           let got = try gpu.downloadFloat32(outG)
 
