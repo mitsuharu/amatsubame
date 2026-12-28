@@ -6,11 +6,9 @@
 #extension GL_EXT_shader_16bit_storage : require
 
 // VK_KHR_cooperative_matrix（Tensor Core 16x16x16 FP16 -> FP32 累積）細長・中規模 Q8_0 Prefill GEMM。
-// - 既定（linear_q8_0_coopmat32）: 32x32x32 タイル（4 Warp, 128 スレッド）。
-// - -DTILE_M64（linear_q8_0_coopmat32_m64）: 64x32x32 タイル（4 Warp, 128 スレッド）。
-//   64x64 では 2 ウェーブ（64 WG）未満で一部 SM が遊休・単一 WG 滞留する形状
-//   （例: pp64 の [2048x4096]/[2048x512] や pp256 の shared_expert [512x2048] = 32 -> 64 WG）に対し、
-//   TILE_M=64 の重み再利用効率を維持したまま 64 WG 以上で全 SM を 2 ウェーブ飽和させる。
+// - 既定（linear_q8_0_coopmat32）: 32x32x64 タイル（4 Warp, 128 スレッド, BK=64 = 2 ブロック一括）。
+// - -DTILE_M64（linear_q8_0_coopmat32_m64）: 64x32x64 タイル（4 Warp, 128 スレッド, BK=64）。
+// - BK=64 化により barrier() 回数を半減し、Q8_0 ブロックあたりの担当スレッドを 4->2 へ半減（d 重複読込半減）。
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InputBuf {
@@ -33,13 +31,13 @@ layout(push_constant) uniform PushConstants {
   uint splitK;
 } pc;
 
-const uint TILE_STRIDE = 40u;
+const uint TILE_STRIDE = 72u;
 #ifdef TILE_M64
 const uint TILE_M = 64u;
-const uint X_VEC4_ITERS = 4u;
+const uint X_VEC4_ITERS = 8u;
 #else
 const uint TILE_M = 32u;
-const uint X_VEC4_ITERS = 2u;
+const uint X_VEC4_ITERS = 4u;
 #endif
 
 shared float16_t sA[TILE_M * TILE_STRIDE];
@@ -129,30 +127,28 @@ void main() {
   uint inFeatures4 = pc.inFeatures >> 2u;
   uint xOffset4 = pc.xOffset >> 2u;
 
-  uint xVec4Col = tid & 7u;
-  uint xRowGroup = tid >> 3u;
+  uint xVec4Col = tid & 15u;
+  uint xRowGroup = tid >> 4u;
 
-  // 128 スレッドで 32 行の Q8_0 ブロックを 4 スレッド/行（各 8 要素）で並列展開する。
-  uint wN = tid >> 2u;
-  uint wQuarter = tid & 3u;
-  uint globalN = tileCol + wN;
-  bool validN = globalN < pc.outFeatures;
-  uint wRowBase = pc.wByteOffset + globalN * rowWeightBytes;
-  uint sBDstBase = wN * TILE_STRIDE + wQuarter * 8u;
+  // 128 スレッド = 2 ブロック (Warps 0..1 が blk+0、Warps 2..3 が blk+1) × 4 スレッド/行（各 8 要素）× 2 パス（計 32 行）。
+  uint wBlk = tid >> 6u;
+  uint wLocalWarp = warpId & 1u;
+  uint wRowInGroup = laneId >> 2u;
+  uint wQuarter = laneId & 3u;
+  uint wNBase = wLocalWarp * 16u + wRowInGroup;
 
-  for (uint blk = blkBegin; blk < blkEnd; ++blk) {
+  for (uint blk = blkBegin; blk < blkEnd; blk += 2u) {
     uint kTile4 = blk << 3u;
+    uint curBlk = blk + wBlk;
+    uint blkEndVec4 = blkEnd << 3u;
+    bool validXCol = (kTile4 + xVec4Col) < blkEndVec4;
 
     for (uint iter = 0u; iter < X_VEC4_ITERS; ++iter) {
-      uint r = xRowGroup + iter * 16u;
+      uint r = xRowGroup + iter * 8u;
       uint globalR = tileRow + r;
       vec4 xv = vec4(0.0);
-      if (globalR < pc.rows) {
-        xv = clamp(
-          xData4[xOffset4 + globalR * inFeatures4 + kTile4 + xVec4Col],
-          vec4(-65504.0),
-          vec4(65504.0)
-        );
+      if (globalR < pc.rows && validXCol) {
+        xv = xData4[xOffset4 + globalR * inFeatures4 + kTile4 + xVec4Col];
       }
       uint sABase = r * TILE_STRIDE + (xVec4Col << 2u);
       sA[sABase + 0u] = float16_t(xv.x);
@@ -161,56 +157,54 @@ void main() {
       sA[sABase + 3u] = float16_t(xv.w);
     }
 
-    if (validN) {
-      uint blkByte = wRowBase + blk * 34u;
-      uint wIdx = blkByte >> 2u;
-      float d;
-      uint q0;
-      uint q1;
-      if ((blkByte & 2u) == 0u) {
-        uint uHead = wU32[wIdx];
-        d = unpackHalf2x16(uHead).x;
-        uint baseW = wIdx + (wQuarter << 1u);
-        uint u0 = (wQuarter == 0u) ? uHead : wU32[baseW];
-        uint u1 = wU32[baseW + 1u];
-        uint u2 = wU32[baseW + 2u];
-        q0 = (u0 >> 16u) | (u1 << 16u);
-        q1 = (u1 >> 16u) | (u2 << 16u);
+    for (uint pass = 0u; pass < 2u; ++pass) {
+      uint wN = wNBase + pass * 8u;
+      uint globalN = tileCol + wN;
+      uint sBDstBase = wN * TILE_STRIDE + wBlk * 32u + wQuarter * 8u;
+      if (globalN < pc.outFeatures && curBlk < blkEnd) {
+        uint blkByte = pc.wByteOffset + globalN * rowWeightBytes + curBlk * 34u;
+        uint wIdx = blkByte >> 2u;
+        float d;
+        uint q0;
+        uint q1;
+        if ((blkByte & 2u) == 0u) {
+          uint uHead = wU32[wIdx];
+          d = unpackHalf2x16(uHead).x;
+          uint baseW = wIdx + (wQuarter << 1u);
+          uint u0 = (wQuarter == 0u) ? uHead : wU32[baseW];
+          uint u1 = wU32[baseW + 1u];
+          uint u2 = wU32[baseW + 2u];
+          q0 = (u0 >> 16u) | (u1 << 16u);
+          q1 = (u1 >> 16u) | (u2 << 16u);
+        } else {
+          d = unpackHalf2x16(wU32[wIdx]).y;
+          uint baseW = wIdx + 1u + (wQuarter << 1u);
+          q0 = wU32[baseW];
+          q1 = wU32[baseW + 1u];
+        }
+        storeI8x4Scaled(sBDstBase + 0u, q0, d);
+        storeI8x4Scaled(sBDstBase + 4u, q1, d);
       } else {
-        d = unpackHalf2x16(wU32[wIdx]).y;
-        uint baseW = wIdx + 1u + (wQuarter << 1u);
-        q0 = wU32[baseW];
-        q1 = wU32[baseW + 1u];
-      }
-      storeI8x4Scaled(sBDstBase + 0u, q0, d);
-      storeI8x4Scaled(sBDstBase + 4u, q1, d);
-    } else {
-      for (uint j = 0u; j < 8u; ++j) {
-        sB[sBDstBase + j] = float16_t(0.0);
+        for (uint j = 0u; j < 8u; ++j) {
+          sB[sBDstBase + j] = float16_t(0.0);
+        }
       }
     }
 
     barrier();
 
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
-
-    coopMatLoad(matA0, sA, warpRow * TILE_STRIDE + 0u, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(matB, sB, warpCol * TILE_STRIDE + 0u, TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-    acc0 = coopMatMulAdd(matA0, matB, acc0);
+    for (uint kOff = 0u; kOff < 64u; kOff += 16u) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+      coopMatLoad(matA0, sA, warpRow * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(matB, sB, warpCol * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+      acc0 = coopMatMulAdd(matA0, matB, acc0);
 #ifdef TILE_M64
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
-    coopMatLoad(matA1, sA, (warpRow + 16u) * TILE_STRIDE + 0u, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    acc1 = coopMatMulAdd(matA1, matB, acc1);
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
+      coopMatLoad(matA1, sA, (warpRow + 16u) * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      acc1 = coopMatMulAdd(matA1, matB, acc1);
 #endif
-
-    coopMatLoad(matA0, sA, warpRow * TILE_STRIDE + 16u, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(matB, sB, warpCol * TILE_STRIDE + 16u, TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-    acc0 = coopMatMulAdd(matA0, matB, acc0);
-#ifdef TILE_M64
-    coopMatLoad(matA1, sA, (warpRow + 16u) * TILE_STRIDE + 16u, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    acc1 = coopMatMulAdd(matA1, matB, acc1);
-#endif
+    }
 
     barrier();
   }

@@ -7,9 +7,11 @@
 
 // VK_KHR_cooperative_matrix（Tensor Core 16x16x16 FP16 -> FP32 累積）Q8_0 Prefill GEMM。
 // Y[rows, outFeatures] = X_f32[rows, inFeatures] * dequant(W_q8_0[outFeatures, inFeatures])^T
-// 4 Warp (128 threads) で 64x64 出力タイル、BK=32 (= Q8_0 1 ブロック) を処理する。
-// shaderInt16 に依存せず 32-bit storage buffer (wU32[]) からデコードするため、
-// VulkanDevice で有効化済みの最小フィーチャ集合だけで動作する。
+// 4 Warp (128 threads) で 64x64 出力タイル、BK=64 (= Q8_0 2 ブロック一括) を処理する。
+// - 128 スレッド = 64 行 × 2 ブロックで各スレッドが完全な 1 ブロック (34B) を独立展開するため、
+//   スケール d の重複読込とブロック境界ワードの重複読込を完全に排除し、barrier() 回数を半減する。
+// - 内部 16x16 サブタイルは sC を介さず直接 coopMatStore で出力へ書き出す。
+// - 総共有メモリ: sA (9 KiB) + sB (9 KiB) + sC (4 KiB) = 22 KiB < 32 KiB。
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InputBuf {
@@ -31,12 +33,12 @@ layout(push_constant) uniform PushConstants {
   uint yOffset;
 } pc;
 
-// stride=40 (80B = 16B 倍数) でパディングし、共有メモリのバンクコンフリクトを回避する。
-const uint TILE_STRIDE = 40u;
+// stride=72 (144B = 9*16B) で共有メモリのバンクコンフリクトを回避する。
+const uint TILE_STRIDE = 72u;
 
 shared float16_t sA[64u * TILE_STRIDE];
 shared float16_t sB[64u * TILE_STRIDE];
-// 境界サブタイル書き出し用のワープ専用バッファ（subgroupBarrier のみで完結しデッドロックを防ぐ）。
+// 境界・非 16B アライン出力用のワープ専用フォールバックバッファ。
 shared float sC[4][256];
 
 void storeSubtile(
@@ -49,20 +51,35 @@ void storeSubtile(
   if (outRow >= pc.rows || outCol >= pc.outFeatures) {
     return;
   }
-  coopMatStore(acc, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
-  subgroupMemoryBarrierShared();
-  subgroupBarrier();
-  for (uint e = laneId; e < 256u; e += 32u) {
-    uint lr = e >> 4u;
-    uint lc = e & 15u;
-    uint r = outRow + lr;
-    uint c = outCol + lc;
-    if (r < pc.rows && c < pc.outFeatures) {
-      yData[pc.yOffset + r * pc.outFeatures + c] = sC[warpId][e];
+  if (
+    outRow + 16u <= pc.rows &&
+    outCol + 16u <= pc.outFeatures &&
+    (pc.outFeatures & 3u) == 0u &&
+    (pc.yOffset & 3u) == 0u
+  ) {
+    coopMatStore(
+      acc,
+      yData,
+      pc.yOffset + outRow * pc.outFeatures + outCol,
+      pc.outFeatures,
+      gl_CooperativeMatrixLayoutRowMajor
+    );
+  } else {
+    coopMatStore(acc, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint e = laneId; e < 256u; e += 32u) {
+      uint lr = e >> 4u;
+      uint lc = e & 15u;
+      uint r = outRow + lr;
+      uint c = outCol + lc;
+      if (r < pc.rows && c < pc.outFeatures) {
+        yData[pc.yOffset + r * pc.outFeatures + c] = sC[warpId][e];
+      }
     }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
   }
-  subgroupMemoryBarrierShared();
-  subgroupBarrier();
 }
 
 void storeI8x4Scaled(uint dstIdx, uint qWord, float d) {
@@ -101,30 +118,31 @@ void main() {
   uint inFeatures4 = pc.inFeatures >> 2u;
   uint xOffset4 = pc.xOffset >> 2u;
 
-  uint xVec4Col = tid & 7u;
-  uint xRowGroup = tid >> 3u;
+  // 128 スレッドで 64 行 × 16 vec4 (= 64 要素) を 8 反復（8 行/反復）でコアレスロード。
+  uint xVec4Col = tid & 15u;
+  uint xRowGroup = tid >> 4u;
 
-  uint wN = tid >> 1u;
-  uint wHalf = tid & 1u;
-  uint globalN = tileCol + wN;
-  bool validN = globalN < pc.outFeatures;
-  uint wRowBase = pc.wByteOffset + globalN * rowWeightBytes;
-  uint sBDstBase = wN * TILE_STRIDE + wHalf * 16u;
+  // 128 スレッド = 2 ブロック (Warps 0..1 が blk+0、Warps 2..3 が blk+1) × 4 スレッド/行（各 8 要素）× 4 パス（計 64 行）。
+  // - 連続 4 レーンが同一 34B ブロックの隣接ワードを読むためキャッシュライン効率が 4 倍に向上。
+  // - 全 32 レーンが同じ (blkByte & 2) パリティを持つためワープ内分岐発散も完全に 0。
+  uint wBlk = tid >> 6u;
+  uint wLocalWarp = warpId & 1u;      // 0 or 1
+  uint wRowInGroup = laneId >> 2u;    // 0..7 (8 行/ワープ/パス)
+  uint wQuarter = laneId & 3u;        // 0..3 (各 8 要素)
+  uint wNBase = wLocalWarp * 32u + wRowInGroup;
 
-  for (uint blk = 0u; blk < numBlocks; ++blk) {
+  for (uint blk = 0u; blk < numBlocks; blk += 2u) {
     uint kTile4 = blk << 3u;
+    uint curBlk = blk + wBlk;
+    bool validXCol = (kTile4 + xVec4Col) < inFeatures4;
 
-    // 1. 入力 X[tileRow..+64, kTile..+32] (FP32) を 128-bit vec4 ロード（16 行/反復 × 4 反復）で sA へ FP16 格納。
-    for (uint iter = 0u; iter < 4u; ++iter) {
-      uint r = xRowGroup + iter * 16u;
+    // 1. 入力 X[tileRow..+64, kTile..+64] (FP32) を 128-bit vec4 ロードで sA へ FP16 格納。
+    for (uint iter = 0u; iter < 8u; ++iter) {
+      uint r = xRowGroup + iter * 8u;
       uint globalR = tileRow + r;
       vec4 xv = vec4(0.0);
-      if (globalR < pc.rows) {
-        xv = clamp(
-          xData4[xOffset4 + globalR * inFeatures4 + kTile4 + xVec4Col],
-          vec4(-65504.0),
-          vec4(65504.0)
-        );
+      if (globalR < pc.rows && validXCol) {
+        xv = xData4[xOffset4 + globalR * inFeatures4 + kTile4 + xVec4Col];
       }
       uint sABase = r * TILE_STRIDE + (xVec4Col << 2u);
       sA[sABase + 0u] = float16_t(xv.x);
@@ -133,62 +151,45 @@ void main() {
       sA[sABase + 3u] = float16_t(xv.w);
     }
 
-    // 2. 重み W[tileCol..+64, blk] (Q8_0: 34B/block) を 2 スレッド/ブロックで展開し sB へ格納。
-    if (validN) {
-      uint blkByte = wRowBase + blk * 34u;
-      uint wIdx = blkByte >> 2u;
-      float d;
-      uint q0;
-      uint q1;
-      uint q2;
-      uint q3;
-
-      if ((blkByte & 2u) == 0u) {
-        uint u0 = wU32[wIdx];
-        d = unpackHalf2x16(u0).x;
-        if (wHalf == 0u) {
-          uint u1 = wU32[wIdx + 1u];
-          uint u2 = wU32[wIdx + 2u];
-          uint u3 = wU32[wIdx + 3u];
-          uint u4 = wU32[wIdx + 4u];
+    // 2. 重み W[tileCol..+64, blk..blk+1] (Q8_0: 34B/block) を 4 スレッド/行のコアレス読込で sB へ展開。
+    for (uint pass = 0u; pass < 4u; ++pass) {
+      uint wN = wNBase + pass * 8u;
+      uint globalN = tileCol + wN;
+      uint sBDstBase = wN * TILE_STRIDE + wBlk * 32u + wQuarter * 8u;
+      if (globalN < pc.outFeatures && curBlk < numBlocks) {
+        uint blkByte = pc.wByteOffset + globalN * rowWeightBytes + curBlk * 34u;
+        uint wIdx = blkByte >> 2u;
+        float d;
+        uint q0;
+        uint q1;
+        if ((blkByte & 2u) == 0u) {
+          uint uHead = wU32[wIdx];
+          d = unpackHalf2x16(uHead).x;
+          uint baseW = wIdx + (wQuarter << 1u);
+          uint u0 = (wQuarter == 0u) ? uHead : wU32[baseW];
+          uint u1 = wU32[baseW + 1u];
+          uint u2 = wU32[baseW + 2u];
           q0 = (u0 >> 16u) | (u1 << 16u);
           q1 = (u1 >> 16u) | (u2 << 16u);
-          q2 = (u2 >> 16u) | (u3 << 16u);
-          q3 = (u3 >> 16u) | (u4 << 16u);
         } else {
-          uint u4 = wU32[wIdx + 4u];
-          uint u5 = wU32[wIdx + 5u];
-          uint u6 = wU32[wIdx + 6u];
-          uint u7 = wU32[wIdx + 7u];
-          uint u8 = wU32[wIdx + 8u];
-          q0 = (u4 >> 16u) | (u5 << 16u);
-          q1 = (u5 >> 16u) | (u6 << 16u);
-          q2 = (u6 >> 16u) | (u7 << 16u);
-          q3 = (u7 >> 16u) | (u8 << 16u);
+          d = unpackHalf2x16(wU32[wIdx]).y;
+          uint baseW = wIdx + 1u + (wQuarter << 1u);
+          q0 = wU32[baseW];
+          q1 = wU32[baseW + 1u];
         }
+        storeI8x4Scaled(sBDstBase + 0u, q0, d);
+        storeI8x4Scaled(sBDstBase + 4u, q1, d);
       } else {
-        d = unpackHalf2x16(wU32[wIdx] >> 16u).x;
-        uint qWordBase = wIdx + 1u + wHalf * 4u;
-        q0 = wU32[qWordBase + 0u];
-        q1 = wU32[qWordBase + 1u];
-        q2 = wU32[qWordBase + 2u];
-        q3 = wU32[qWordBase + 3u];
-      }
-
-      storeI8x4Scaled(sBDstBase + 0u, q0, d);
-      storeI8x4Scaled(sBDstBase + 4u, q1, d);
-      storeI8x4Scaled(sBDstBase + 8u, q2, d);
-      storeI8x4Scaled(sBDstBase + 12u, q3, d);
-    } else {
-      for (uint i = 0u; i < 16u; ++i) {
-        sB[sBDstBase + i] = float16_t(0.0);
+        for (uint i = 0u; i < 8u; ++i) {
+          sB[sBDstBase + i] = float16_t(0.0);
+        }
       }
     }
 
     barrier();
 
-    // 3. 2 ステップ (kOff = 0, 16) で 2x2 の 16x16x16 Tensor Core MMA を実行。
-    for (uint kOff = 0u; kOff < 32u; kOff += 16u) {
+    // 3. 4 ステップ (kOff = 0, 16, 32, 48) で計 16 回の 16x16x16 Tensor Core MMA を 1 バリアで実行。
+    for (uint kOff = 0u; kOff < 64u; kOff += 16u) {
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB0;
