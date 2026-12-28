@@ -224,18 +224,20 @@ import Foundation
       if seqLen == 0 || hiddenSize == 0 { return }
 
       // Decode（seqLen == 1）の Q8_0 重みでは scaledSilu + up 射影 + sigmoid * normed 平均を
-      // 1 カーネルへ完全融合する。seqLen >= 2（MTP 検証バッチ等）では 2,048 WG で飽和する
-      // linear_q8_0_vec4 経路へフォールバックする方が実測で高速。
-      if seqLen == 1,
-        upWeight.quantFormat == .ggmlQ80,
-        device.supportsWave32,
-        inDim >= 64,
-        inDim.isMultiple(of: 64),
-        upWeight.byteOffset.isMultiple(of: 4),
-        downInput.byteOffset.isMultiple(of: 16),
-        normed.byteOffset.isMultiple(of: 4),
-        output.byteOffset.isMultiple(of: 4)
-      {
+      // 1 カーネルへ完全融合する。seqLen >= 2（MTP 検証バッチ等）では 7 バリアを伴う 4warp よりも
+      // バリア 0 の linear_q8_0_vec4 経路の方が GPU 実行時間で優位（Phase 22-4 A/B 実測確認済）。
+      let useStreamParallel = (hcCount == 4 && inDim == 256)
+      let useFusedHCUp =
+        seqLen == 1
+        && upWeight.quantFormat == .ggmlQ80
+        && device.supportsWave32
+        && inDim >= 64
+        && inDim.isMultiple(of: 64)
+        && upWeight.byteOffset.isMultiple(of: 4)
+        && downInput.byteOffset.isMultiple(of: 16)
+        && normed.byteOffset.isMultiple(of: 4)
+        && output.byteOffset.isMultiple(of: 4)
+      if useFusedHCUp {
         let (xBuf, wBuf, nBuf, yBuf) = try device.lookupBuffers(
           downInput.buffer,
           upWeight.buffer,
@@ -253,7 +255,6 @@ import Foundation
           let yOffset: UInt32
           let downScale: Float
         }
-        let useStreamParallel = (hcCount == 4 && inDim == 256)
         let pipeName =
           useStreamParallel
           ? "hc_up_sigmoid_mul_mean_q8_0_4warp" : "hc_up_sigmoid_mul_mean_q8_0"
@@ -275,6 +276,8 @@ import Foundation
         )
         let groupsX =
           useStreamParallel ? UInt32((hiddenSize + 1) / 2) : UInt32((hiddenSize + 3) / 4)
+        let groupsY =
+          useStreamParallel ? UInt32((seqLen + 3) / 4) : UInt32(seqLen)
         try pipe.dispatch4(
           xBuf,
           wBuf,
@@ -282,7 +285,7 @@ import Foundation
           yBuf,
           pushConstants: pc,
           groupCountX: groupsX,
-          groupCountY: UInt32(seqLen),
+          groupCountY: groupsY,
           writeBindingMask: (1 << 3),
           timingLabel: device.isGPUTimingEnabled
             ? "\(pipeName)[\(hcWidth)x\(inDim)]" : nil

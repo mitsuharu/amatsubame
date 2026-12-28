@@ -2,6 +2,8 @@ import AmatsubameBackend
 
 import AmatsubameCore
 
+import Dispatch
+
 import Foundation
 
 #if canImport(CVulkan)
@@ -246,14 +248,18 @@ import Foundation
         uploadStagingCapacity = 0
         uploadStagingCursor = 0
       }
-      let hostProps =
+      let preferredHostProps =
+        UInt32(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue)
+        | UInt32(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue)
+        | UInt32(VK_MEMORY_PROPERTY_HOST_CACHED_BIT.rawValue)
+      let fallbackHostProps =
         UInt32(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT.rawValue)
         | UInt32(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT.rawValue)
       let raw = try createRawBuffer(
         byteCount: target,
         vkUsage: VkBufferUsageFlags(VK_BUFFER_USAGE_TRANSFER_SRC_BIT.rawValue),
-        preferredMemoryProps: hostProps,
-        fallbackMemoryProps: hostProps
+        preferredMemoryProps: preferredHostProps,
+        fallbackMemoryProps: fallbackHostProps
       )
       var mapped: UnsafeMutableRawPointer?
       let mapRes = vkMapMemory(device, raw.memory, 0, VkDeviceSize(target), 0, &mapped)
@@ -466,10 +472,34 @@ import Foundation
           guard let dstPtr = uploadStagingPtr, let stagingBuf = uploadStagingBuffer else {
             throw VulkanError.invalidDispatch(reason: "Upload staging buffer unavailable.")
           }
-          UnsafeMutableRawBufferPointer(start: dstPtr.advanced(by: startOffset), count: chunkBytes)
-            .copyMemory(
-              from: UnsafeRawBufferPointer(start: srcBase.advanced(by: copied), count: chunkBytes)
+          // 大容量チャンク（>= 4 MiB: モデル重みロード時の 32 MiB 転送等）は複数 CPU スレッドで
+          // 並列 memcpy し、Windows MapViewOfFile のソフトページフォルトとホスト帯域を同時に飽和させる。
+          let dstAddr = UInt(bitPattern: dstPtr.advanced(by: startOffset))
+          let srcAddr = UInt(bitPattern: srcBase.advanced(by: copied))
+          if chunkBytes >= 4 * 1024 * 1024 {
+            let workerCount = min(4, max(2, chunkBytes / (2 * 1024 * 1024)))
+            let sliceBytes = ((chunkBytes + workerCount - 1) / workerCount + 63) & ~63
+            DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+              let sliceStart = worker * sliceBytes
+              guard sliceStart < chunkBytes else { return }
+              let sliceLen = min(sliceBytes, chunkBytes - sliceStart)
+              guard let d = UnsafeMutableRawPointer(bitPattern: dstAddr &+ UInt(sliceStart)),
+                let s = UnsafeRawPointer(bitPattern: srcAddr &+ UInt(sliceStart))
+              else { return }
+              UnsafeMutableRawBufferPointer(start: d, count: sliceLen)
+                .copyMemory(from: UnsafeRawBufferPointer(start: s, count: sliceLen))
+            }
+          } else {
+            let dstBuf = UnsafeMutableRawBufferPointer(
+              start: dstPtr.advanced(by: startOffset),
+              count: chunkBytes
             )
+            let srcBuf = UnsafeRawBufferPointer(
+              start: srcBase.advanced(by: copied),
+              count: chunkBytes
+            )
+            dstBuf.copyMemory(from: srcBuf)
+          }
           // 同一バッチ内で直前バリア以前に Compute が参照・書込した再利用バッファへ
           // Copy Engine（vkCmdCopyBuffer）が先行書込する競合を防ぐため slotTouchedBuffers も確認する。
           if dirtyWriteBuffers.contains(dstKey) || dirtyReadBuffers.contains(dstKey)
@@ -496,6 +526,93 @@ import Foundation
           copied += chunkBytes
         }
       }
+    }
+
+    /// 永続マップ済みダブルバッファリング・ステージング領域へ直接読み込む（Windows ReadFile 等）。
+    /// MapViewOfFile の 4 KiB ソフトページフォルトを迂回して 10+ GB/s で VRAM へストリーミング転送する。
+    public func uploadFromDirectReader(
+      byteCount: Int,
+      to buffer: DeviceBuffer,
+      offset: Int,
+      readChunk: (_ dst: UnsafeMutableRawPointer, _ srcOffset: Int, _ count: Int) throws -> Bool
+    ) throws -> Bool {
+      let alloc = try lookupAllocation(for: buffer)
+      let (end, overflow) = offset.addingReportingOverflow(byteCount)
+      guard offset >= 0, byteCount >= 0, !overflow, end <= alloc.logicalByteCount else {
+        throw VulkanError.outOfBoundsAccess(
+          offset: offset,
+          length: byteCount,
+          capacity: alloc.logicalByteCount
+        )
+      }
+      if byteCount == 0 { return true }
+      if alloc.isHostVisible { return false }
+
+      let transferStart = profiling ? BackendProfileCounters.seconds : 0
+      queueLock.lock()
+      defer { queueLock.unlock() }
+
+      let desiredStagingCapacity =
+        byteCount > 16 * 1024 * 1024 ? 64 * 1024 * 1024 : 32 * 1024 * 1024
+      try ensureUploadStagingLocked(minCapacity: desiredStagingCapacity)
+      let slotStagingCapacity = uploadStagingCapacity / 2
+      let dstKey = UInt(bitPattern: alloc.buffer)
+
+      var copied = 0
+      while copied < byteCount {
+        let remaining = byteCount - copied
+        let alignedCursor = (uploadStagingCursor + 15) & ~15
+        let spaceInCurrentSlot = slotStagingCapacity - alignedCursor
+        let needsSlotSwap =
+          spaceInCurrentSlot <= 0
+          || (remaining <= slotStagingCapacity && remaining > spaceInCurrentSlot)
+          || batchCommandCount >= maxBatchCommands
+        if needsSlotSwap {
+          if batchActive && pendingPreSubmitHook == nil {
+            try submitActiveBatchNonBlockingLocked()
+            activeBatchSlot = 1 - activeBatchSlot
+            slotEpochs[activeBatchSlot] &+= 1
+          } else {
+            try flushBatchLocked()
+          }
+        }
+        try ensureBatchOpenLocked()
+        let curAligned = (uploadStagingCursor + 15) & ~15
+        let chunkBytes = min(remaining, slotStagingCapacity - curAligned)
+        let slotBaseOffset = activeBatchSlot * slotStagingCapacity
+        let startOffset = slotBaseOffset + curAligned
+        guard let dstPtr = uploadStagingPtr, let stagingBuf = uploadStagingBuffer else {
+          throw VulkanError.invalidDispatch(reason: "Upload staging buffer unavailable.")
+        }
+        let ok = try readChunk(dstPtr.advanced(by: startOffset), copied, chunkBytes)
+        if !ok {
+          return false
+        }
+        if dirtyWriteBuffers.contains(dstKey) || dirtyReadBuffers.contains(dstKey)
+          || slotTouchedBuffers[activeBatchSlot].contains(dstKey)
+        {
+          insertFullPipelineBarrier(cmd: batchCommandBuffer, includeTransfer: true)
+          dirtyReadBuffers.removeAll(keepingCapacity: true)
+          dirtyWriteBuffers.removeAll(keepingCapacity: true)
+          hasPendingTransferWrite = false
+        }
+        var region = VkBufferCopy(
+          srcOffset: VkDeviceSize(startOffset),
+          dstOffset: VkDeviceSize(offset + copied),
+          size: VkDeviceSize(chunkBytes)
+        )
+        vkCmdCopyBuffer(batchCommandBuffer, stagingBuf, alloc.buffer, 1, &region)
+        if !dirtyWriteBuffers.contains(dstKey) {
+          dirtyWriteBuffers.append(dstKey)
+        }
+        hasPendingTransferWrite = true
+        slotTouchedBuffers[activeBatchSlot].insert(dstKey)
+        uploadStagingCursor = curAligned + chunkBytes
+        batchCommandCount += 1
+        copied += chunkBytes
+      }
+      if profiling { recordTransfer(transferStart, upload: byteCount) }
+      return true
     }
 
     // 複数の連続セグメント（例: MoE ミニバッチの B 個の gate/up/down スライス）を

@@ -4,6 +4,30 @@ import AmatsubameWeights
 
 // WeightStore から ComputeBackend へ形状検証付きで重みをロードする共通ヘルパー。
 public enum WeightLoader {
+  internal static func uploadTensor(
+    named name: String,
+    byteLength: Int,
+    from store: any WeightStore,
+    to buffer: DeviceBuffer,
+    offset: Int,
+    onto backend: any ComputeBackend
+  ) throws {
+    if byteLength >= 1 * 1024 * 1024,
+      backend.supportsDirectStagingUpload,
+      store.supportsDirectTensorRead
+    {
+      let ok = try backend.uploadFromDirectReader(
+        byteCount: byteLength, to: buffer, offset: offset
+      ) { dst, srcOffset, count in
+        store.readTensorChunkDirect(for: name, offset: srcOffset, into: dst, count: count)
+      }
+      if ok { return }
+    }
+    try store.withTensorBytes(for: name) { raw in
+      try backend.upload(raw, to: buffer, offset: offset)
+    }
+  }
+
   public static func loadTensor(
     named name: String,
     expectedShape: [Int],
@@ -24,9 +48,14 @@ public enum WeightLoader {
       throw WeightsError.unsupportedFloatConversion(tensor: name, format: meta.quantFormat)
     }
     let buffer = try backend.allocate(bytes: meta.byteLength, usage: .weights)
-    try store.withTensorBytes(for: name) { raw in
-      try backend.upload(raw, to: buffer, offset: 0)
-    }
+    try uploadTensor(
+      named: name,
+      byteLength: meta.byteLength,
+      from: store,
+      to: buffer,
+      offset: 0,
+      onto: backend
+    )
     return try TensorView(buffer: buffer, shape: meta.shape, dtype: dtype)
   }
 
@@ -99,9 +128,14 @@ public enum WeightLoader {
       )
     }
     let buffer = try backend.allocate(bytes: meta.byteLength, usage: .weights)
-    try store.withTensorBytes(for: name) { raw in
-      try backend.upload(raw, to: buffer, offset: 0)
-    }
+    try uploadTensor(
+      named: name,
+      byteLength: meta.byteLength,
+      from: store,
+      to: buffer,
+      offset: 0,
+      onto: backend
+    )
     return try MatrixWeightView(
       buffer: buffer,
       outFeatures: outFeatures,
@@ -160,9 +194,9 @@ public enum WeightLoader {
     slices.reserveCapacity(specs.count)
     do {
       for (spec, meta) in zip(specs, metas) {
-        try store.withTensorBytes(for: spec.name) { raw in
-          try backend.upload(raw, to: buffer, offset: offset)
-        }
+        try uploadTensor(
+          named: spec.name, byteLength: meta.byteLength, from: store, to: buffer, offset: offset,
+          onto: backend)
         slices.append(
           try MatrixWeightView(
             buffer: buffer,

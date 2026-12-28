@@ -221,9 +221,8 @@ public struct Qwen4SparseMoE: Sendable {
       case .fused(let key, let format, let sliceBytes):
         let totalBytes = sliceBytes * numExperts
         let gateUpBuf = try backend.allocate(bytes: totalBytes, usage: .weights)
-        try store.withTensorBytes(for: key) { raw in
-          try backend.upload(raw, to: gateUpBuf, offset: 0)
-        }
+        try WeightLoader.uploadTensor(
+          named: key, byteLength: totalBytes, from: store, to: gateUpBuf, offset: 0, onto: backend)
         var gateUpViews: [MatrixWeightView] = []
         gateUpViews.reserveCapacity(numExperts)
         for e in 0..<numExperts {
@@ -242,14 +241,14 @@ public struct Qwen4SparseMoE: Sendable {
         self.expertUpViews = []
 
       case .split(let gKey, let uKey, let gFormat, let uFormat, let gSlice, let uSlice):
-        let gateBuf = try backend.allocate(bytes: gSlice * numExperts, usage: .weights)
-        try store.withTensorBytes(for: gKey) { raw in
-          try backend.upload(raw, to: gateBuf, offset: 0)
-        }
-        let upBuf = try backend.allocate(bytes: uSlice * numExperts, usage: .weights)
-        try store.withTensorBytes(for: uKey) { raw in
-          try backend.upload(raw, to: upBuf, offset: 0)
-        }
+        let gateBytes = gSlice * numExperts
+        let gateBuf = try backend.allocate(bytes: gateBytes, usage: .weights)
+        try WeightLoader.uploadTensor(
+          named: gKey, byteLength: gateBytes, from: store, to: gateBuf, offset: 0, onto: backend)
+        let upBytes = uSlice * numExperts
+        let upBuf = try backend.allocate(bytes: upBytes, usage: .weights)
+        try WeightLoader.uploadTensor(
+          named: uKey, byteLength: upBytes, from: store, to: upBuf, offset: 0, onto: backend)
         var gViews: [MatrixWeightView] = []
         var uViews: [MatrixWeightView] = []
         gViews.reserveCapacity(numExperts)
@@ -280,9 +279,9 @@ public struct Qwen4SparseMoE: Sendable {
       }
 
       let downBuf = try backend.allocate(bytes: downMeta.byteLength, usage: .weights)
-      try store.withTensorBytes(for: downKey) { raw in
-        try backend.upload(raw, to: downBuf, offset: 0)
-      }
+      try WeightLoader.uploadTensor(
+        named: downKey, byteLength: downMeta.byteLength, from: store, to: downBuf, offset: 0,
+        onto: backend)
       var downViews: [MatrixWeightView] = []
       downViews.reserveCapacity(numExperts)
       for e in 0..<numExperts {
@@ -373,6 +372,27 @@ public struct Qwen4SparseMoE: Sendable {
       )
     {
       return fastOut
+    }
+
+    // MTP 検証バッチ（seqLen = 2..4）かつ全 Expert 常駐時は Dual Router＋融合 Shared Gate+Up+SiLU＋
+    // vkCmdDispatchIndirect 4 行グルーピング dp4a を並列ウェーブ化し、層あたり 3 ディスパッチ・2 バッファを削減する。
+    if (2...4).contains(seqLen), (1...16).contains(kCount), let indirect,
+      let gpu = backend as? any IndirectMoEBackend,
+      let fastBatchOut = try gpu.forwardIndirectMoEBatch4(
+        hiddenStates: hiddenStates,
+        routerGate: routerGate,
+        sharedGateProj: sharedGateProj,
+        sharedUpProj: sharedUpProj,
+        sharedDownProj: sharedDownProj,
+        sharedExpertGate: sharedExpertGate,
+        routedGate: indirect.gate,
+        routedUp: indirect.up,
+        routedDown: indirect.down,
+        topK: kCount,
+        normalizeWeights: normTopKProb
+      )
+    {
+      return fastBatchOut
     }
 
     let routerShape = try TensorShape([seqLen, numExperts])

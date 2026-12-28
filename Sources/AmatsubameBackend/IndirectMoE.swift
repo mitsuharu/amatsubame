@@ -148,6 +148,23 @@ public protocol IndirectMoEBackend: ComputeBackend {
     normalizeWeights: Bool
   ) throws -> TensorView?
 
+  // MTP 検証バッチ（seqLen = 2..4）向け並列 MoE 実行。
+  // Dual Router（routerGate + sharedExpertGate）・融合 Shared Gate+Up+SiLU（4 行重み共有）・
+  // vkCmdDispatchIndirect 4 行グルーピング dp4a をウェーブ並列化する。非対応時は nil。
+  func forwardIndirectMoEBatch4(
+    hiddenStates: TensorView,
+    routerGate: MatrixWeightView,
+    sharedGateProj: MatrixWeightView,
+    sharedUpProj: MatrixWeightView,
+    sharedDownProj: MatrixWeightView,
+    sharedExpertGate: MatrixWeightView,
+    routedGate: ExpertMatrix,
+    routedUp: ExpertMatrix,
+    routedDown: ExpertMatrix,
+    topK: Int,
+    normalizeWeights: Bool
+  ) throws -> TensorView?
+
   // 単 GPU ハイブリッドオフロード層の Decode（seqLen == 1）向けに、
   // 融合 Shared Expert（linear_q8_0_gate_up_silu_vec4）と単一 quantize_q8_1(hiddenStates) および
   // アリーナ単位の間接スラブヒット Expert（moe_gate_up_q81_dp4a + moe_down_reduce_dp4a）を一括記録する。
@@ -214,6 +231,22 @@ extension IndirectMoEBackend {
   }
 
   public func forwardIndirectMoEDecode(
+    hiddenStates: TensorView,
+    routerGate: MatrixWeightView,
+    sharedGateProj: MatrixWeightView,
+    sharedUpProj: MatrixWeightView,
+    sharedDownProj: MatrixWeightView,
+    sharedExpertGate: MatrixWeightView,
+    routedGate: ExpertMatrix,
+    routedUp: ExpertMatrix,
+    routedDown: ExpertMatrix,
+    topK: Int,
+    normalizeWeights: Bool
+  ) throws -> TensorView? {
+    nil
+  }
+
+  public func forwardIndirectMoEBatch4(
     hiddenStates: TensorView,
     routerGate: MatrixWeightView,
     sharedGateProj: MatrixWeightView,

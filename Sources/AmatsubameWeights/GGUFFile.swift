@@ -281,6 +281,24 @@ public final class GGUFFile: Sendable {
     }
   }
 
+  public var supportsDirectTensorRead: Bool {
+    MappedFile.supportsDirectRead
+  }
+
+  public func readTensorChunkDirect(
+    for name: String,
+    offset: Int,
+    into destination: UnsafeMutableRawPointer,
+    count: Int
+  ) -> Bool {
+    guard let meta = tensors[name], offset >= 0, count >= 0,
+      offset + count <= meta.byteLength
+    else {
+      return false
+    }
+    return mappedFile.readDirect(offset: meta.byteOffset + offset, into: destination, count: count)
+  }
+
   public static func mapGGMLType(_ rawType: UInt32, tensorName: String) throws -> QuantFormat {
     switch rawType {
     case 0: return .none(.float32)

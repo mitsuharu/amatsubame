@@ -419,7 +419,7 @@ Phase 20 完了時点の `AMATSUBAME_GPU_TIMING=1` / `AMATSUBAME_PROFILE=1` 実�
 
 ---
 
-## Phase 22: FlashAttention-2 CoopMat・`Q8_0`/MoE CoopMat 刷新・MTP 150+ tok/s ＆ ロード短縮（進行中）
+## Phase 22: FlashAttention-2 CoopMat・`Q8_0`/MoE CoopMat 刷新・MTP 並列融合 ＆ `ReadFile` ロード短縮（完了・PR #173〜#176）
 
 クロスベンダー Vulkan 1.3 のまま `llama.cpp` Vulkan（`NV_coopmat2v`）を全項目で完全逆転し、さらに長文 Prefill・MTP 投機・モデル起動速度を引き上げるフェーズです。
 
@@ -428,13 +428,17 @@ Phase 20 完了時点の `AMATSUBAME_GPU_TIMING=1` / `AMATSUBAME_PROFILE=1` 実�
 | **22-1** | 完了（PR #173） | **Prefill Attention（Dense / Sparse）の Tensor Core CoopMat（FlashAttention-2）化** | Split-D 4-Warp `VK_KHR_cooperative_matrix` カーネル（`gqa_attention_gqa8_coopmat.comp`・Dense/Sparse × FP16/Q8_0 全 4 変種・`25.6 KiB < 32 KiB` SMEM・スピル 0・32 キーあたり 3 バリア・`totalKVLen > 256` ゲート）を実装。Dense Attention **`41.4 → 15.1 ms`（2.74×）**・Sparse `-13%`、2× `UD-Q4_K_M` **`pp2048` `3,258.6 tok/s`（`628.5 ms`, `llama.cpp` 比 140.9%!!）**、1× `UD-IQ2_M` **`pp2048` `1,849.0 tok/s`（+4.4%）** を達成 | `101-coopmat-flash-attention-prefill.md` | **Neon** |
 | **22-2** | 完了（PR #174） | **非 MoE `Q8_0` CoopMat 刷新（`BK=64`＋分岐発散 0＋4 スレッド/行コアレス＋直接 `coopMatStore`）** | `linear_q8_0_coopmat.comp` / `linear_q8_0_coopmat32.comp` を `BK=64`（2 ブロック一括・`barrier()` 半減）・`wBlk = tid >> 6` 分岐発散 0・4 スレッド/行コアレス読込・直接 `coopMatStore` へ刷新。`pp256` GPU 合計 `-2.45 ms`（GPU 0 `69.36 ms`・GPU 1 `67.76 ms`、`[4096×2048]` -12.0%・`[9216×2048]` -12.5%・`[260×8192] sk4` -9.1%）、2× `UD-Q4_K_M` **`pp2048` `3,351.9 tok/s`（`611.0 ms`, 3,350 tok/s 突破・`llama.cpp` 比 144.9%!!）** を 100% ビット一致で達成 | `102-q80-coopmat64-direct-store-and-bk64.md` | **Neon** |
 | **22-3** | 完了（PR #175） | **MoE Prefill CoopMat32（`Q6_K` `BK=64`・`IQ4_XS` シャッフル LUT・`Q4_K`/`Q5_K` レジスタ再利用）最適化** | 占有率 A/B 計測に基づき `Q6_K` のみ `BK=64`＋`read4U32LE` 5 ワード連読＋`qh` 4× 再利用（**`~42.5 → 33.98 ms`, -20.0%・~395 GB/s**）、`IQ4_XS` を `subgroupShuffle` LUT（ゼロ SMEM `iq4LutVal` フォールバック）＋連続 `STS` 化（**`92.75 → 89.10 ms`, -3.9%**）、`Q4_K`/`Q5_K` を `BK=32` 6 WG/SM 維持のまま `subPair` `cachedQv` レジスタ再利用化。2× `UD-Q4_K_M` **`pp256` `1,824.1 tok/s`（`140.3 ms`, `llama.cpp` 比 96.2%）・`pp2048` `3,372.5 tok/s`（`607.3 ms`, 145.8%!!）**、1× `UD-IQ2_M` **`pp2048` `1,851.1 tok/s`** を 100% ビット一致で達成 | `103-moe-coopmat32-iq4xs-q6k-optimization.md` | **Neon** |
-| **22-4** | 予定 | **MTP 投機検証（`seq=2..4`）追加高速化 & 2× GPU モデルロード短縮** | `seq=2..4` 4 行重み共有・MoE Decode 4 行バッチ最適化（MTP `150+ tok/s` 狙い）と Windows 2× GPU ロード先読みパイプライン化（`4.8 s → ~2.5–3.0 s`） | `104-mtp-batch4-and-parallel-model-load.md` | **Neon** |
+| **22-4** | 完了（PR #176） | **MTP 投機検証（`seq=2..4`）並列融合 & Windows `ReadFile` 直接ステージング転送** | `linear_iq4_xs_dp4a` `subgroupShuffle` LUT＋`xQ8` 再利用（**`1.49–2.34 → 0.45 ms`, 3.3〜4.8×**）、`moe_group_tiles` `vkCmdDispatchIndirect`、`forwardIndirectMoEBatch4`（Dual Router＋`rows=1..4` `gate_up_silu_vec4`、-120 ディスパッチ/verify）、`linear_q8_0_2col_vec4` `rows=1..4`（`[2048×4096]` -26%）、および Win32 プール済み `ReadFile` 直接 Vulkan `HOST_CACHED` ステージング転送＋`embed_tokens` 並列ロードを実装。2× `UD-Q4_K_M` **`MTP d=3` `142.85 tok/s`（`7.00 ms/tok`）・`MTP d=2` `126.29 tok/s`（+5.6%）・`host_rss` `23,013 → 467 MiB`（-98.0%!!）・`load_ms` `4,962 → 4,502 ms`**（GPU 1 PCIe Gen4 x2 物理上限到達）、1× `UD-IQ2_M` **`load_ms` `4,671 → 2,658 ms`（1.76×, `-2.01 s`）・`host_rss` `14,867 → 628 MiB`（-95.8%!!）** を 64/64 ビット一致で達成 | `104-mtp-batch4-and-parallel-model-load.md` | **Neon** |
+
+> **マイルストーン 17 達成（Phase 22 全 4 項目完了 — `pp2048` 3,372 tok/s・`MTP d=3` 142.9 tok/s・Windows ロード 1.76×＆ホスト RAM -98%!!）**:
+> - **Prefill Attention & `Q8_0` / MoE CoopMat 全面刷新（PR #173〜#175）**: Split-D 4-Warp FlashAttention-2 CoopMat（Dense Attention **2.74×**）、非 MoE `Q8_0` `BK=64`（分岐発散 0・4t/row コアレス・直接 `coopMatStore`）、MoE `Q6_K` `BK=64`（**-20.0%・~395 GB/s**）・`IQ4_XS` シャッフル LUT（-3.9%）・`Q4_K`/`Q5_K` レジスタキャッシュにより、2× RTX 5060 Ti で **`pp2048` `3,372.5 tok/s`（`607.3 ms`, `llama.cpp` 比 145.8% 圧勝!!）・`pp256` `1,824.1 tok/s`（96.2%）**、1× `UD-IQ2_M` で **`pp2048` `1,851.1 tok/s`** を達成。
+> - **MTP `seq=2..4` 並列融合 & Win32 `ReadFile` 直接ステージング（PR #176）**: 2× GPU で **`MTP d=3` `142.85 tok/s`（`7.00 ms/tok`）・`MTP d=2` `126.29 tok/s`（+5.6%）** を 64/64 ビット一致で達成。さらに Windows の `MapViewOfFile` 4 KiB ソフトページフォルト競合をプール済み `ReadFile` 直接ステージングで迂回し、**1× `UD-IQ2_M` `load_ms` `4,671 → 2,658 ms`（1.76×）・2× `UD-Q4_K_M` `host_rss` `23,013 → 467 MiB`（-98.0% / -22.5 GiB!!）** を達成。
 
 ---
 
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜21・進行中 Phase 22 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
+完了済み Phase 0〜22 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
 
 ### X-1. ベンダー固有 GPU 最適化・研究項目（対象実機検証要 / 優先度低）
 
