@@ -1,5 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_EXT_integer_dot_product : enable
 
 // GGML IQ4_XS（256 要素 = 136B = 34 u32）× Q8_1（10 u32/32要素）ハードウェア dp4a カーネル。
@@ -42,7 +43,7 @@ shared float sReduce[4][32];
 shared float sReduceUp[4][32];
 #endif
 
-// IQ4_NL LUT 16 要素（-127..+113）の 2 の補数 uint8 表現をレジスタ定数分岐で返す（ローカルメモリスピル回避）。
+// IQ4_NL LUT 16 要素（-127..+113）の 2 の補数 uint8 表現を返す。
 uint lutU8(uint idx) {
   uint grp = idx >> 2u;
   uint word = (grp == 0u) ? 0xBFAD9881u
@@ -64,6 +65,22 @@ void unpackIQ4Word(uint qWord, out int qLo, out int qHi) {
           | (lutU8(p1 >> 4u) << 8u)
           | (lutU8(p2 >> 4u) << 16u)
           | (lutU8(p3 >> 4u) << 24u));
+}
+
+// ワープ内レジスタシャッフルで 1 命令/ニブルの LUT 展開を行う高速版（Wave>=16 かつ全レーン有効時）。
+void unpackIQ4WordShfl(uint qWord, uint lutLane, out int qLo, out int qHi) {
+  uint p0 = qWord & 0xFFu;
+  uint p1 = (qWord >> 8u) & 0xFFu;
+  uint p2 = (qWord >> 16u) & 0xFFu;
+  uint p3 = qWord >> 24u;
+  qLo = int(subgroupShuffle(lutLane, p0 & 0x0Fu)
+          | (subgroupShuffle(lutLane, p1 & 0x0Fu) << 8u)
+          | (subgroupShuffle(lutLane, p2 & 0x0Fu) << 16u)
+          | (subgroupShuffle(lutLane, p3 & 0x0Fu) << 24u));
+  qHi = int(subgroupShuffle(lutLane, p0 >> 4u)
+          | (subgroupShuffle(lutLane, p1 >> 4u) << 8u)
+          | (subgroupShuffle(lutLane, p2 >> 4u) << 16u)
+          | (subgroupShuffle(lutLane, p3 >> 4u) << 24u));
 }
 
 void reduceAndStore(uint subRow, uint laneId, bool validCol, uint row, uint outCol,
@@ -138,8 +155,11 @@ void main() {
 #endif
   uint laneId = gl_LocalInvocationID.x;
   uint subRow = gl_LocalInvocationID.y;
-  uint outCol = (gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride) * 4u + subRow;
+  uint outColBase = (gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride) * 4u;
+  uint outCol = outColBase + subRow;
   bool validCol = outCol < pc.outFeatures;
+  bool useShuffleLut = (gl_SubgroupSize >= 16u) && ((outColBase + 3u) < pc.outFeatures);
+  uint iq4LutLane = lutU8(gl_SubgroupInvocationID & 15u);
 
   float acc0 = 0.0;
   float acc1 = 0.0;
@@ -197,7 +217,11 @@ void main() {
         float dl = d * float(int(lowNibble | highBits) - 32);
 
         int qLo, qHi;
-        unpackIQ4Word(wU32[bWord + qWordOff], qLo, qHi);
+        if (useShuffleLut) {
+          unpackIQ4WordShfl(wU32[bWord + qWordOff], iq4LutLane, qLo, qHi);
+        } else {
+          unpackIQ4Word(wU32[bWord + qWordOff], qLo, qHi);
+        }
         acc0 += (dl * dx) * float(dotPacked4x8EXT(qLo, xLo) + dotPacked4x8EXT(qHi, xHi));
 
 #ifdef FUSED_GATE_UP
@@ -211,12 +235,44 @@ void main() {
         float dlU = dU * float(int(lowNibbleU | highBitsU) - 32);
 
         int qLoU, qHiU;
-        unpackIQ4Word(wUpU32[uWord + qWordOff], qLoU, qHiU);
+        if (useShuffleLut) {
+          unpackIQ4WordShfl(wUpU32[uWord + qWordOff], iq4LutLane, qLoU, qHiU);
+        } else {
+          unpackIQ4Word(wUpU32[uWord + qWordOff], qLoU, qHiU);
+        }
         accUp0 += (dlU * dx) * float(dotPacked4x8EXT(qLoU, xLo) + dotPacked4x8EXT(qHiU, xHi));
 #endif
       }
     } else {
       for (uint b = 0u; b < numBlocks; ++b) {
+        uint blkOff = (b * 8u + ib) * 10u;
+        uint xBlk0 = xBase0 + blkOff;
+        float dx0 = uintBitsToFloat(xQ8[xBlk0]);
+        int xLo0 = int(xQ8[xBlk0 + 2u + jWord]);
+        int xHi0 = int(xQ8[xBlk0 + 6u + jWord]);
+
+        uint xBlk1 = xBase1 + blkOff;
+        float dx1 = uintBitsToFloat(xQ8[xBlk1]);
+        int xLo1 = int(xQ8[xBlk1 + 2u + jWord]);
+        int xHi1 = int(xQ8[xBlk1 + 6u + jWord]);
+
+        float dx2 = 0.0;
+        int xLo2 = 0, xHi2 = 0;
+        if (rCount > 2u) {
+          uint xBlk2 = xBase2 + blkOff;
+          dx2 = uintBitsToFloat(xQ8[xBlk2]);
+          xLo2 = int(xQ8[xBlk2 + 2u + jWord]);
+          xHi2 = int(xQ8[xBlk2 + 6u + jWord]);
+        }
+        float dx3 = 0.0;
+        int xLo3 = 0, xHi3 = 0;
+        if (rCount > 3u) {
+          uint xBlk3 = xBase3 + blkOff;
+          dx3 = uintBitsToFloat(xQ8[xBlk3]);
+          xLo3 = int(xQ8[xBlk3 + 2u + jWord]);
+          xHi3 = int(xQ8[xBlk3 + 6u + jWord]);
+        }
+
         uint bWord = wRowWord + b * 34u;
         uint header = wU32[bWord];
         float d = unpackHalf2x16(header).x;
@@ -227,26 +283,19 @@ void main() {
         float dl = d * float(int(lowNibble | highBits) - 32);
 
         int qLo, qHi;
-        unpackIQ4Word(wU32[bWord + qWordOff], qLo, qHi);
-
-        uint blkOff = (b * 8u + ib) * 10u;
-        uint xBlk0 = xBase0 + blkOff;
-        acc0 += (dl * uintBitsToFloat(xQ8[xBlk0])) *
-          float(dotPacked4x8EXT(qLo, int(xQ8[xBlk0 + 2u + jWord])) + dotPacked4x8EXT(qHi, int(xQ8[xBlk0 + 6u + jWord])));
-        if (rCount > 1u) {
-          uint xBlk1 = xBase1 + blkOff;
-          acc1 += (dl * uintBitsToFloat(xQ8[xBlk1])) *
-            float(dotPacked4x8EXT(qLo, int(xQ8[xBlk1 + 2u + jWord])) + dotPacked4x8EXT(qHi, int(xQ8[xBlk1 + 6u + jWord])));
+        if (useShuffleLut) {
+          unpackIQ4WordShfl(wU32[bWord + qWordOff], iq4LutLane, qLo, qHi);
+        } else {
+          unpackIQ4Word(wU32[bWord + qWordOff], qLo, qHi);
         }
+
+        acc0 += (dl * dx0) * float(dotPacked4x8EXT(qLo, xLo0) + dotPacked4x8EXT(qHi, xHi0));
+        acc1 += (dl * dx1) * float(dotPacked4x8EXT(qLo, xLo1) + dotPacked4x8EXT(qHi, xHi1));
         if (rCount > 2u) {
-          uint xBlk2 = xBase2 + blkOff;
-          acc2 += (dl * uintBitsToFloat(xQ8[xBlk2])) *
-            float(dotPacked4x8EXT(qLo, int(xQ8[xBlk2 + 2u + jWord])) + dotPacked4x8EXT(qHi, int(xQ8[xBlk2 + 6u + jWord])));
+          acc2 += (dl * dx2) * float(dotPacked4x8EXT(qLo, xLo2) + dotPacked4x8EXT(qHi, xHi2));
         }
         if (rCount > 3u) {
-          uint xBlk3 = xBase3 + blkOff;
-          acc3 += (dl * uintBitsToFloat(xQ8[xBlk3])) *
-            float(dotPacked4x8EXT(qLo, int(xQ8[xBlk3 + 2u + jWord])) + dotPacked4x8EXT(qHi, int(xQ8[xBlk3 + 6u + jWord])));
+          acc3 += (dl * dx3) * float(dotPacked4x8EXT(qLo, xLo3) + dotPacked4x8EXT(qHi, xHi3));
         }
 
 #if defined(FUSED_GATE_UP) && defined(GROUPED_TILES)
@@ -260,24 +309,19 @@ void main() {
         float dlU = dU * float(int(lowNibbleU | highBitsU) - 32);
 
         int qLoU, qHiU;
-        unpackIQ4Word(wUpU32[uWord + qWordOff], qLoU, qHiU);
-
-        accUp0 += (dlU * uintBitsToFloat(xQ8[xBlk0])) *
-          float(dotPacked4x8EXT(qLoU, int(xQ8[xBlk0 + 2u + jWord])) + dotPacked4x8EXT(qHiU, int(xQ8[xBlk0 + 6u + jWord])));
-        if (rCount > 1u) {
-          uint xBlk1 = xBase1 + blkOff;
-          accUp1 += (dlU * uintBitsToFloat(xQ8[xBlk1])) *
-            float(dotPacked4x8EXT(qLoU, int(xQ8[xBlk1 + 2u + jWord])) + dotPacked4x8EXT(qHiU, int(xQ8[xBlk1 + 6u + jWord])));
+        if (useShuffleLut) {
+          unpackIQ4WordShfl(wUpU32[uWord + qWordOff], iq4LutLane, qLoU, qHiU);
+        } else {
+          unpackIQ4Word(wUpU32[uWord + qWordOff], qLoU, qHiU);
         }
+
+        accUp0 += (dlU * dx0) * float(dotPacked4x8EXT(qLoU, xLo0) + dotPacked4x8EXT(qHiU, xHi0));
+        accUp1 += (dlU * dx1) * float(dotPacked4x8EXT(qLoU, xLo1) + dotPacked4x8EXT(qHiU, xHi1));
         if (rCount > 2u) {
-          uint xBlk2 = xBase2 + blkOff;
-          accUp2 += (dlU * uintBitsToFloat(xQ8[xBlk2])) *
-            float(dotPacked4x8EXT(qLoU, int(xQ8[xBlk2 + 2u + jWord])) + dotPacked4x8EXT(qHiU, int(xQ8[xBlk2 + 6u + jWord])));
+          accUp2 += (dlU * dx2) * float(dotPacked4x8EXT(qLoU, xLo2) + dotPacked4x8EXT(qHiU, xHi2));
         }
         if (rCount > 3u) {
-          uint xBlk3 = xBase3 + blkOff;
-          accUp3 += (dlU * uintBitsToFloat(xQ8[xBlk3])) *
-            float(dotPacked4x8EXT(qLoU, int(xQ8[xBlk3 + 2u + jWord])) + dotPacked4x8EXT(qHiU, int(xQ8[xBlk3 + 6u + jWord])));
+          accUp3 += (dlU * dx3) * float(dotPacked4x8EXT(qLoU, xLo3) + dotPacked4x8EXT(qHiU, xHi3));
         }
 #endif
       }

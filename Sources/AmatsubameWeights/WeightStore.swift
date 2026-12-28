@@ -44,10 +44,32 @@ public protocol WeightStore: Sendable {
     maxBytes: Int?,
     isCancelled: @Sendable () -> Bool
   ) -> Int
+
+  /// Windows ReadFile 等の直接ファイル読み出し（mmap ページフォルト迂回）に対応しているか。
+  var supportsDirectTensorRead: Bool { get }
+
+  /// テンソルの任意バイト区間 `[offset, offset + count)` を直接 destination へ読み込む。
+  /// 非対応または連結テンソルの場合は false を返す。
+  func readTensorChunkDirect(
+    for name: String,
+    offset: Int,
+    into destination: UnsafeMutableRawPointer,
+    count: Int
+  ) -> Bool
 }
 
 extension WeightStore {
   public var usesGGUFFoldedWeights: Bool { false }
+  public var supportsDirectTensorRead: Bool { false }
+
+  public func readTensorChunkDirect(
+    for name: String,
+    offset: Int,
+    into destination: UnsafeMutableRawPointer,
+    count: Int
+  ) -> Bool {
+    false
+  }
 
   @discardableResult
   public func prefetchTensors(

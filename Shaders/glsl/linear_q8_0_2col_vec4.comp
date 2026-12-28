@@ -42,9 +42,11 @@ void main() {
   uint laneId = gl_LocalInvocationID.x;
   uint subRow = gl_LocalInvocationID.y;
   uint col0 = (gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride) * 8u + subRow * 2u;
-  if (col0 >= pc.outFeatures) {
+  uint rowBase = gl_WorkGroupID.z * 4u;
+  if (col0 >= pc.outFeatures || rowBase >= pc.rows) {
     return;
   }
+  uint rCount = min(4u, pc.rows - rowBase);
   uint col1 = col0 + 1u;
   bool hasCol1 = col1 < pc.outFeatures;
 
@@ -53,23 +55,79 @@ void main() {
   uint wBaseWord = pc.wByteOffset >> 2u;
   uint wRowWord0 = wBaseWord + col0 * rowWords;
   uint wRowWord1 = wRowWord0 + (hasCol1 ? rowWords : 0u);
-  uint xVecBase = pc.xOffset >> 2u;
+  uint inVec4Stride = pc.inFeatures >> 2u;
+  uint xVecBase0 = (pc.xOffset >> 2u) + rowBase * inVec4Stride;
 
   uint totalPairLanes = numPairs << 3u;
   uint pairBaseLane = laneId & ~7u;
   uint nextLane = min(laneId + 1u, pairBaseLane + 7u);
 
-  float acc0 = 0.0;
-  float acc1 = 0.0;
+  if (rCount == 1u) {
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    for (uint lane = laneId; lane < totalPairLanes; lane += 32u) {
+      uint pairIdx = lane >> 3u;
+      uint qIdx = lane & 7u;
+      uint pairOff = pairIdx * 17u;
+
+      uint xPairVec = xVecBase0 + (pairIdx << 4u) + qIdx;
+      vec4 x0 = xData4[xPairVec];
+      vec4 x1 = xData4[xPairVec + 8u];
+
+      uint pw0 = wRowWord0 + pairOff;
+      uint pw1 = wRowWord1 + pairOff;
+
+      uint u0_0 = wU32[pw0 + qIdx];
+      uint w8_0 = wU32[pw0 + 8u];
+      uint u2_0 = wU32[pw0 + 9u + qIdx];
+
+      uint u0_1 = wU32[pw1 + qIdx];
+      uint w8_1 = wU32[pw1 + 8u];
+      uint u2_1 = wU32[pw1 + 9u + qIdx];
+
+      float d0_0 = unpackHalf2x16(subgroupShuffle(u0_0, pairBaseLane)).x;
+      uint nextU0_0 = subgroupShuffle(u0_0, nextLane);
+      uint u1_0 = (qIdx == 7u) ? w8_0 : nextU0_0;
+      vec4 w0_0 = unpackI8x4((u0_0 >> 16u) | (u1_0 << 16u));
+      float d1_0 = unpackHalf2x16(w8_0 >> 16u).x;
+      vec4 w1_0 = unpackI8x4(u2_0);
+
+      float d0_1 = unpackHalf2x16(subgroupShuffle(u0_1, pairBaseLane)).x;
+      uint nextU0_1 = subgroupShuffle(u0_1, nextLane);
+      uint u1_1 = (qIdx == 7u) ? w8_1 : nextU0_1;
+      vec4 w0_1 = unpackI8x4((u0_1 >> 16u) | (u1_1 << 16u));
+      float d1_1 = unpackHalf2x16(w8_1 >> 16u).x;
+      vec4 w1_1 = unpackI8x4(u2_1);
+
+      acc0 += d0_0 * dot(x0, w0_0) + d1_0 * dot(x1, w1_0);
+      acc1 += d0_1 * dot(x0, w0_1) + d1_1 * dot(x1, w1_1);
+    }
+
+    float sum0 = subgroupAdd(acc0);
+    float sum1 = subgroupAdd(acc1);
+    if (laneId == 0u) {
+      uint yBase = pc.yOffset + rowBase * pc.outFeatures;
+      yData[yBase + col0] = sum0;
+      if (hasCol1) {
+        yData[yBase + col1] = sum1;
+      }
+    }
+    return;
+  }
+
+  // MTP 検証バッチ（rows = 2..4）: 2 出力列分の Q8_0 重みを最大 4 入力行で共有し、端数ウェーブも解消する。
+  uint xVecBase1 = xVecBase0 + inVec4Stride;
+  uint xVecBase2 = xVecBase1 + inVec4Stride;
+  uint xVecBase3 = xVecBase2 + inVec4Stride;
+  float acc0_0 = 0.0, acc0_1 = 0.0, acc0_2 = 0.0, acc0_3 = 0.0;
+  float acc1_0 = 0.0, acc1_1 = 0.0, acc1_2 = 0.0, acc1_3 = 0.0;
 
   for (uint lane = laneId; lane < totalPairLanes; lane += 32u) {
     uint pairIdx = lane >> 3u;
     uint qIdx = lane & 7u;
     uint pairOff = pairIdx * 17u;
-
-    uint xPairVec = xVecBase + (pairIdx << 4u) + qIdx;
-    vec4 x0 = xData4[xPairVec];
-    vec4 x1 = xData4[xPairVec + 8u];
+    uint xPairOff = (pairIdx << 4u) + qIdx;
 
     uint pw0 = wRowWord0 + pairOff;
     uint pw1 = wRowWord1 + pairOff;
@@ -96,16 +154,59 @@ void main() {
     float d1_1 = unpackHalf2x16(w8_1 >> 16u).x;
     vec4 w1_1 = unpackI8x4(u2_1);
 
-    acc0 += d0_0 * dot(x0, w0_0) + d1_0 * dot(x1, w1_0);
-    acc1 += d0_1 * dot(x0, w0_1) + d1_1 * dot(x1, w1_1);
+    vec4 x0_0 = xData4[xVecBase0 + xPairOff];
+    vec4 x1_0 = xData4[xVecBase0 + xPairOff + 8u];
+    acc0_0 += d0_0 * dot(x0_0, w0_0) + d1_0 * dot(x1_0, w1_0);
+    acc1_0 += d0_1 * dot(x0_0, w0_1) + d1_1 * dot(x1_0, w1_1);
+
+    vec4 x0_1 = xData4[xVecBase1 + xPairOff];
+    vec4 x1_1 = xData4[xVecBase1 + xPairOff + 8u];
+    acc0_1 += d0_0 * dot(x0_1, w0_0) + d1_0 * dot(x1_1, w1_0);
+    acc1_1 += d0_1 * dot(x0_1, w0_1) + d1_1 * dot(x1_1, w1_1);
+
+    if (rCount >= 3u) {
+      vec4 x0_2 = xData4[xVecBase2 + xPairOff];
+      vec4 x1_2 = xData4[xVecBase2 + xPairOff + 8u];
+      acc0_2 += d0_0 * dot(x0_2, w0_0) + d1_0 * dot(x1_2, w1_0);
+      acc1_2 += d0_1 * dot(x0_2, w0_1) + d1_1 * dot(x1_2, w1_1);
+    }
+    if (rCount == 4u) {
+      vec4 x0_3 = xData4[xVecBase3 + xPairOff];
+      vec4 x1_3 = xData4[xVecBase3 + xPairOff + 8u];
+      acc0_3 += d0_0 * dot(x0_3, w0_0) + d1_0 * dot(x1_3, w1_0);
+      acc1_3 += d0_1 * dot(x0_3, w0_1) + d1_1 * dot(x1_3, w1_1);
+    }
   }
 
-  float sum0 = subgroupAdd(acc0);
-  float sum1 = subgroupAdd(acc1);
+  float s0_0 = subgroupAdd(acc0_0);
+  float s1_0 = subgroupAdd(acc1_0);
+  float s0_1 = subgroupAdd(acc0_1);
+  float s1_1 = subgroupAdd(acc1_1);
   if (laneId == 0u) {
-    yData[pc.yOffset + col0] = sum0;
+    uint yBase0 = pc.yOffset + rowBase * pc.outFeatures;
+    yData[yBase0 + col0] = s0_0;
+    yData[yBase0 + pc.outFeatures + col0] = s0_1;
     if (hasCol1) {
-      yData[pc.yOffset + col1] = sum1;
+      yData[yBase0 + col1] = s1_0;
+      yData[yBase0 + pc.outFeatures + col1] = s1_1;
+    }
+  }
+  if (rCount >= 3u) {
+    float s0_2 = subgroupAdd(acc0_2);
+    float s1_2 = subgroupAdd(acc1_2);
+    if (laneId == 0u) {
+      uint yBase2 = pc.yOffset + (rowBase + 2u) * pc.outFeatures;
+      yData[yBase2 + col0] = s0_2;
+      if (hasCol1) yData[yBase2 + col1] = s1_2;
+    }
+  }
+  if (rCount == 4u) {
+    float s0_3 = subgroupAdd(acc0_3);
+    float s1_3 = subgroupAdd(acc1_3);
+    if (laneId == 0u) {
+      uint yBase3 = pc.yOffset + (rowBase + 3u) * pc.outFeatures;
+      yData[yBase3 + col0] = s0_3;
+      if (hasCol1) yData[yBase3 + col1] = s1_3;
     }
   }
 }

@@ -331,8 +331,41 @@ public struct Qwen4Model: Sendable {
         actual: embedMeta.shape.dimensions
       )
     }
-    if case .none = embedMeta.quantFormat {
-      self.embedTokens = .deviceTensor(
+    // 複数 GPU へ連続層分割されている場合は、バックエンド単位で並列スレッドから重み（embed_tokens 含む）を
+    // 同時ロードし、独立した PCIe レーンと mmap 読み出しを同時に飽和させる。
+    var distinctBackendOrder: [ObjectIdentifier] = []
+    var layerIndicesByBackend: [ObjectIdentifier: [Int]] = [:]
+    var backendById: [ObjectIdentifier: any ComputeBackend] = [:]
+    for layerIndex in 0..<config.numHiddenLayers {
+      let owner = layerBackends[layerIndex] ?? backend
+      let oid = ObjectIdentifier(owner as AnyObject)
+      if layerIndicesByBackend[oid] == nil {
+        distinctBackendOrder.append(oid)
+        backendById[oid] = owner
+      }
+      layerIndicesByBackend[oid, default: []].append(layerIndex)
+    }
+
+    let useParallelMultiGPULoad = secondaryMoEBackends.isEmpty && distinctBackendOrder.count >= 2
+    let useDeviceQuantizedEmbed =
+      !(embedMeta.quantFormat == .none(.float32) || embedMeta.quantFormat == .none(.float16)
+      || embedMeta.quantFormat == .none(.bfloat16))
+      && moeOffloadContext == nil
+      && TokenEmbeddingTable.supportsDeviceQuantizedLookup(embedMeta.quantFormat)
+      && backend.capabilities.vramBytes >= 8 * 1024 * 1024 * 1024
+      && embedMeta.byteLength <= 1024 * 1024 * 1024
+    let shouldLoadSecondaryQuantizedEmbed =
+      useDeviceQuantizedEmbed
+      && hasMTPWeights
+      && outputBackendId != primaryBackendId
+      && outputBackend.capabilities.vramBytes >= 8 * 1024 * 1024 * 1024
+
+    let preloadedEmbedTokens: TokenEmbeddingTable?
+    if useParallelMultiGPULoad && useDeviceQuantizedEmbed {
+      // 2× GPU 並列ロード時は 540 MB × 2 の量子化 embed_tokens も各 GPU ワーカースレッド内で並列転送する。
+      preloadedEmbedTokens = nil
+    } else if case .none = embedMeta.quantFormat {
+      preloadedEmbedTokens = .deviceTensor(
         try WeightLoader.loadTensor(
           named: embedKey,
           expectedShape: [config.vocabSize, config.hiddenSize],
@@ -340,10 +373,7 @@ public struct Qwen4Model: Sendable {
           onto: backend
         )
       )
-    } else if moeOffloadContext == nil,
-      TokenEmbeddingTable.supportsDeviceQuantizedLookup(embedMeta.quantFormat),
-      backend.capabilities.vramBytes >= 8 * 1024 * 1024 * 1024,
-      embedMeta.byteLength <= 1024 * 1024 * 1024,
+    } else if useDeviceQuantizedEmbed,
       let primaryEmbed = try? WeightLoader.loadMatrix(
         named: embedKey,
         outFeatures: config.vocabSize,
@@ -356,9 +386,7 @@ public struct Qwen4Model: Sendable {
       // Prefill・MTP 検証毎のホスト側デクォンタイズとステージング転送を完全に排除する。
       let secondaryEmbed: MatrixWeightView?
       let secondaryId: ObjectIdentifier?
-      if hasMTPWeights,
-        outputBackendId != primaryBackendId,
-        outputBackend.capabilities.vramBytes >= 8 * 1024 * 1024 * 1024,
+      if shouldLoadSecondaryQuantizedEmbed,
         let dup = try? WeightLoader.loadMatrix(
           named: embedKey,
           outFeatures: config.vocabSize,
@@ -373,7 +401,7 @@ public struct Qwen4Model: Sendable {
         secondaryEmbed = nil
         secondaryId = nil
       }
-      self.embedTokens = .deviceQuantized(
+      preloadedEmbedTokens = .deviceQuantized(
         primaryBackendId: primaryBackendId,
         primary: primaryEmbed,
         secondaryBackendId: secondaryId,
@@ -381,7 +409,7 @@ public struct Qwen4Model: Sendable {
       )
     } else {
       let rowByteSize = try embedMeta.quantFormat.byteCount(forElementCount: config.hiddenSize)
-      self.embedTokens = .hostQuantized(
+      preloadedEmbedTokens = .hostQuantized(
         store: store,
         tensorName: embedKey,
         vocabSize: config.vocabSize,
@@ -394,30 +422,18 @@ public struct Qwen4Model: Sendable {
     let progressTotal = config.numHiddenLayers + 2
     onProgress?(0, progressTotal, "Embedding & config initialized")
 
-    // 複数 GPU へ連続層分割されている場合は、バックエンド単位で並列スレッドから重みをロードし、
-    // 独立した PCIe レーンと mmap 読み出しを同時に飽和させる。
-    var distinctBackendOrder: [ObjectIdentifier] = []
-    var layerIndicesByBackend: [ObjectIdentifier: [Int]] = [:]
-    var backendById: [ObjectIdentifier: any ComputeBackend] = [:]
-    for layerIndex in 0..<config.numHiddenLayers {
-      let owner = layerBackends[layerIndex] ?? backend
-      let oid = ObjectIdentifier(owner as AnyObject)
-      if layerIndicesByBackend[oid] == nil {
-        distinctBackendOrder.append(oid)
-        backendById[oid] = owner
-      }
-      layerIndicesByBackend[oid, default: []].append(layerIndex)
-    }
-
     let loadedLayers: [Qwen4DecoderLayer]
     let loadedFinalMixer: HyperConnection
     let loadedLMHead: MatrixWeightView
     let loadedMTP: Qwen4MTPModule?
+    var resolvedEmbedTokens: TokenEmbeddingTable? = preloadedEmbedTokens
 
-    if secondaryMoEBackends.isEmpty && distinctBackendOrder.count >= 2 {
+    if useParallelMultiGPULoad {
       final class ParallelLoadState: @unchecked Sendable {
         let lock = NSLock()
         var layers: [Qwen4DecoderLayer?]
+        var primaryEmbed: MatrixWeightView?
+        var secondaryEmbed: MatrixWeightView?
         var finalMixer: HyperConnection?
         var lmHead: MatrixWeightView?
         var mtp: Qwen4MTPModule?
@@ -439,6 +455,9 @@ public struct Qwen4Model: Sendable {
         }
         let isOutputOwner = oid == outputBackendId
         let isPrimaryOwner = oid == primaryBackendId
+        let loadPrimaryEmbedInWorker = (preloadedEmbedTokens == nil && isPrimaryOwner)
+        let loadSecondaryEmbedInWorker =
+          (preloadedEmbedTokens == nil && isOutputOwner && shouldLoadSecondaryQuantizedEmbed)
         let mtpOffloadCtx: MoEOffloadContext? =
           (isPrimaryOwner && (offloadedMoELayers.map { !$0.isEmpty } ?? true))
           ? moeOffloadContext : nil
@@ -446,6 +465,30 @@ public struct Qwen4Model: Sendable {
         queue.async {
           defer { group.leave() }
           do {
+            if loadPrimaryEmbedInWorker {
+              let emb = try? WeightLoader.loadMatrix(
+                named: embedKey,
+                outFeatures: config.vocabSize,
+                inFeatures: config.hiddenSize,
+                from: store,
+                onto: owner
+              )
+              state.lock.lock()
+              state.primaryEmbed = emb
+              state.lock.unlock()
+            }
+            if loadSecondaryEmbedInWorker {
+              let emb = try? WeightLoader.loadMatrix(
+                named: embedKey,
+                outFeatures: config.vocabSize,
+                inFeatures: config.hiddenSize,
+                from: store,
+                onto: owner
+              )
+              state.lock.lock()
+              state.secondaryEmbed = emb
+              state.lock.unlock()
+            }
             for layerIndex in indices {
               state.lock.lock()
               let aborted = state.firstError != nil
@@ -536,6 +579,29 @@ public struct Qwen4Model: Sendable {
       loadedFinalMixer = mixer
       loadedLMHead = head
       loadedMTP = state.mtp
+      if resolvedEmbedTokens == nil {
+        if let primaryEmbed = state.primaryEmbed {
+          resolvedEmbedTokens = .deviceQuantized(
+            primaryBackendId: primaryBackendId,
+            primary: primaryEmbed,
+            secondaryBackendId: state.secondaryEmbed != nil ? outputBackendId : nil,
+            secondary: state.secondaryEmbed
+          )
+        } else {
+          if let sec = state.secondaryEmbed {
+            outputBackend.release(sec.buffer)
+          }
+          let rowByteSize = try embedMeta.quantFormat.byteCount(forElementCount: config.hiddenSize)
+          resolvedEmbedTokens = .hostQuantized(
+            store: store,
+            tensorName: embedKey,
+            vocabSize: config.vocabSize,
+            hiddenSize: config.hiddenSize,
+            format: embedMeta.quantFormat,
+            rowByteSize: rowByteSize
+          )
+        }
+      }
     } else {
       var seqLayers: [Qwen4DecoderLayer] = []
       seqLayers.reserveCapacity(config.numHiddenLayers)
@@ -594,6 +660,10 @@ public struct Qwen4Model: Sendable {
       }
       try outputBackend.kickPendingWork()
     }
+    guard let finalEmbedTokens = resolvedEmbedTokens else {
+      throw ModelError.missingTensor(embedKey)
+    }
+    self.embedTokens = finalEmbedTokens
     self.layers = loadedLayers
     // 各連続 GPU ステージの早期 kick 位置を初期化時に前計算し、推論ループ内の毎層走査を省く。
     // 先頭 2 層完了時点で GPU へ非同期投入することで、残り層の CPU コマンド記録を GPU 実行と最大限重複させる。

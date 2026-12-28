@@ -540,6 +540,35 @@ public final class GGUFWeightStore: WeightStore {
     }
   }
 
+  public var supportsDirectTensorRead: Bool {
+    MappedFile.supportsDirectRead
+  }
+
+  public func readTensorChunkDirect(
+    for name: String,
+    offset: Int,
+    into destination: UnsafeMutableRawPointer,
+    count: Int
+  ) -> Bool {
+    guard let entry = lookupTable[name], offset >= 0, count >= 0,
+      offset + count <= entry.meta.byteLength
+    else {
+      return false
+    }
+    switch entry.source {
+    case .fileSlice(let fileIndex, let rawName, let subrange):
+      let baseOffset = subrange?.lowerBound ?? 0
+      return files[fileIndex].readTensorChunkDirect(
+        for: rawName,
+        offset: baseOffset + offset,
+        into: destination,
+        count: count
+      )
+    case .concatenated, .syntheticData:
+      return false
+    }
+  }
+
   @discardableResult
   public func prefetchTensors(
     _ names: [String],

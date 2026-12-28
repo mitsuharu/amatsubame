@@ -246,6 +246,18 @@ import Foundation
       try device.upload(data, to: buffer, offset: offset)
     }
 
+    public var supportsDirectStagingUpload: Bool { true }
+
+    public func uploadFromDirectReader(
+      byteCount: Int,
+      to buffer: DeviceBuffer,
+      offset: Int,
+      readChunk: (_ dst: UnsafeMutableRawPointer, _ srcOffset: Int, _ count: Int) throws -> Bool
+    ) throws -> Bool {
+      try device.uploadFromDirectReader(
+        byteCount: byteCount, to: buffer, offset: offset, readChunk: readChunk)
+    }
+
     public func enqueueAsyncUpload(
       _ data: UnsafeRawBufferPointer,
       to buffer: DeviceBuffer,
@@ -982,7 +994,7 @@ import Foundation
               ? "\(pipeName)[\(outFeatures)x\(inDim)]" : nil
           )
         } else if selectedKernel == .baselineQ80,
-          rows == 1,
+          (1...4).contains(rows),
           outFeatures >= 1024,
           outFeatures <= 4096,
           inDim.isMultiple(of: 64),
@@ -990,8 +1002,8 @@ import Foundation
           input.byteOffset.isMultiple(of: 16),
           device.supportsWave32
         {
-          // outFeatures = 1024..4096（例: [2048x4096]）では 8 出力列/WG（256 WG）の 2 列/ワープ経路で
-          // RTX 5060 Ti（36 SM × 12 WG = 432 WG/wave）の端数ウェーブを解消し、入力 x 再利用と 2 列並列ロードを行う。
+          // outFeatures = 1024..4096（例: [2048x4096]）では Decode / MTP 検証（rows = 1..4）とも
+          // 8 出力列/WG（256 WG）の 2 列/ワープ経路で端数ウェーブを解消し、最大 4 行で重みを共有する。
           let colGroups = (outFeatures + 7) / 8
           let tiledColStride = min(colGroups, 32768)
           let tiledGroupsX = UInt32(tiledColStride)
@@ -1002,7 +1014,7 @@ import Foundation
             pushConstantSize: MemoryLayout<LinearQuantPC>.size
           )
           let pc = LinearQuantPC(
-            rows: 1,
+            rows: UInt32(rows),
             outFeatures: UInt32(outFeatures),
             inFeatures: UInt32(inDim),
             xOffset: UInt32(input.byteOffset / 4),

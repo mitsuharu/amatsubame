@@ -47,6 +47,13 @@ public protocol CoreComputeBackend: Sendable {
   func allocate(bytes: Int, usage: BufferUsage) throws -> DeviceBuffer
   func release(_ buffer: DeviceBuffer)
   func upload(_ data: UnsafeRawBufferPointer, to buffer: DeviceBuffer, offset: Int) throws
+  var supportsDirectStagingUpload: Bool { get }
+  func uploadFromDirectReader(
+    byteCount: Int,
+    to buffer: DeviceBuffer,
+    offset: Int,
+    readChunk: (_ dst: UnsafeMutableRawPointer, _ srcOffset: Int, _ count: Int) throws -> Bool
+  ) throws -> Bool
   func download(
     from buffer: DeviceBuffer,
     offset: Int,
@@ -150,6 +157,17 @@ extension CoreComputeBackend {
       try download(from: view.buffer, offset: view.byteOffset, into: dest)
     }
     return result
+  }
+
+  public var supportsDirectStagingUpload: Bool { false }
+
+  public func uploadFromDirectReader(
+    byteCount: Int,
+    to buffer: DeviceBuffer,
+    offset: Int,
+    readChunk: (_ dst: UnsafeMutableRawPointer, _ srcOffset: Int, _ count: Int) throws -> Bool
+  ) throws -> Bool {
+    false
   }
 
   public func downloadBatch(_ segments: [BufferDownloadSegment]) throws -> [Data] {

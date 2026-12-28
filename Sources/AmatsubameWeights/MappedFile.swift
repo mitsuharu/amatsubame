@@ -27,6 +27,8 @@ public final class MappedFile: @unchecked Sendable {
     private let basePointer: UnsafeMutableRawPointer?
     private let mappingHandle: HANDLE?
     private let fileHandle: HANDLE?
+    private let readHandleLock = NSLock()
+    private var readHandlePool: [HANDLE] = []
   #else
     private let mappedData: Data
   #endif
@@ -156,6 +158,13 @@ public final class MappedFile: @unchecked Sendable {
         munmap(pointer, byteCount)
       }
     #elseif os(Windows)
+      readHandleLock.lock()
+      let pooledHandles = readHandlePool
+      readHandlePool.removeAll()
+      readHandleLock.unlock()
+      for h in pooledHandles {
+        CloseHandle(h)
+      }
       if let pointer = basePointer {
         UnmapViewOfFile(pointer)
       }
@@ -174,6 +183,90 @@ public final class MappedFile: @unchecked Sendable {
       return try body(buffer)
     #else
       return try mappedData.withUnsafeBytes(body)
+    #endif
+  }
+
+  /// Windows 上で MapViewOfFile の 4 KiB ソフトページフォルト（WorkingSetLock 競合）を迂回し、
+  /// プール済み独立 HANDLE による ReadFile でファイル区間を直接 destination（Vulkan ステージング等）へ読み込む。
+  /// 複数 GPU ロードスレッドから同時に安全に呼び出せる。非対応プラットフォームでは false を返す。
+  public static var supportsDirectRead: Bool {
+    #if os(Windows)
+      return true
+    #else
+      return false
+    #endif
+  }
+
+  public func readDirect(
+    offset: Int,
+    into destination: UnsafeMutableRawPointer,
+    count: Int
+  ) -> Bool {
+    guard offset >= 0, count >= 0, offset + count <= byteCount else { return false }
+    if count == 0 { return true }
+    #if os(Windows)
+      readHandleLock.lock()
+      var handle = readHandlePool.popLast()
+      readHandleLock.unlock()
+
+      if handle == nil {
+        let widePath: [UInt16] = url.standardizedFileURL.withUnsafeFileSystemRepresentation {
+          cStr in
+          guard let cStr else {
+            return Array(url.path.utf16) + [0]
+          }
+          return Array(String(cString: cStr).utf16) + [0]
+        }
+        let shareFlags = DWORD(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        let opened = widePath.withUnsafeBufferPointer { ptr in
+          CreateFileW(
+            ptr.baseAddress,
+            DWORD(GENERIC_READ),
+            shareFlags,
+            nil,
+            DWORD(OPEN_EXISTING),
+            DWORD(FILE_ATTRIBUTE_NORMAL),
+            nil
+          )
+        }
+        guard let opened, opened != INVALID_HANDLE_VALUE else {
+          return false
+        }
+        handle = opened
+      }
+      guard let hFile = handle else { return false }
+      defer {
+        readHandleLock.lock()
+        readHandlePool.append(hFile)
+        readHandleLock.unlock()
+      }
+
+      var li = LARGE_INTEGER()
+      li.QuadPart = Int64(offset)
+      guard SetFilePointerEx(hFile, li, nil, DWORD(FILE_BEGIN)) else {
+        return false
+      }
+
+      var totalRead = 0
+      let maxChunk = 32 * 1024 * 1024
+      while totalRead < count {
+        let toRead = min(maxChunk, count - totalRead)
+        var bytesRead: DWORD = 0
+        let ok = ReadFile(
+          hFile,
+          destination.advanced(by: totalRead),
+          DWORD(toRead),
+          &bytesRead,
+          nil
+        )
+        if !ok || bytesRead == 0 {
+          return false
+        }
+        totalRead += Int(bytesRead)
+      }
+      return true
+    #else
+      return false
     #endif
   }
 
