@@ -1,5 +1,7 @@
 import AmatsubameBackend
+
 import AmatsubameCore
+
 import Foundation
 
 #if canImport(Darwin)
@@ -9,7 +11,6 @@ import Foundation
 #elseif canImport(ucrt)
   import ucrt
 #endif
-
 #if canImport(CVulkan)
   import CVulkan
 
@@ -493,8 +494,20 @@ import Foundation
         && (blockOutput.byteOffset & 15) == 0
         && (outResidual.byteOffset & 15) == 0
         && (outNormed.byteOffset & 15) == 0
+      // Prefill（seqLen >= 16）かつ 4 ストリーム（hiddenSize <= 2048）では 1 WG で全 4 ストリームを一括処理し、
+      // blockOutput の重複読込（4→1 回）と WG 発火数・バリア数を 1/4 に削減する。
+      let useMultiStream4 =
+        useVec4IO && hcCount == 4 && hiddenSize <= 2048 && seqLen >= 16 && device.supportsWave32
+      let shaderName: String
+      if useMultiStream4 {
+        shaderName = "hc_stream_inject_rmsnorm_vec4_ms4"
+      } else if useVec4IO {
+        shaderName = "hc_stream_inject_rmsnorm_vec4"
+      } else {
+        shaderName = "hc_stream_inject_rmsnorm"
+      }
       let pipe = try pipelines.pipeline(
-        named: useVec4IO ? "hc_stream_inject_rmsnorm_vec4" : "hc_stream_inject_rmsnorm",
+        named: shaderName,
         bindingCount: 6,
         pushConstantSize: MemoryLayout<HCInjectRMSNormPC>.size
       )
@@ -522,7 +535,7 @@ import Foundation
         orBuf,
         onBuf,
         pushConstants: pc,
-        groupCountX: UInt32(hcCount),
+        groupCountX: useMultiStream4 ? 1 : UInt32(hcCount),
         groupCountY: UInt32(seqLen),
         writeBindingMask: (1 << 4) | (1 << 5)
       )

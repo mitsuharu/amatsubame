@@ -379,7 +379,8 @@ for src in "${GLSL_DIR}"/*.comp; do
     linear_q8_0_vec1) variants+=("_vec4") ;;
     linear_q8_0_vec1_2col_vec4) variants+=("_r4") ;;
     linear_q8_0_coopmat32) variants+=("_m64") ;;
-    rmsnorm|hc_stream_inject_rmsnorm|elementwise_unary|elementwise_binary) variants+=("_vec4") ;;
+    rmsnorm|elementwise_unary|elementwise_binary) variants+=("_vec4") ;;
+    hc_stream_inject_rmsnorm) variants+=("_vec4" "_vec4_ms4") ;;
     hc_up_sigmoid_mul_mean_q8_0) variants+=("_4warp") ;;
     gated_deltanet_step|causal_conv1d_silu) variants+=("_snap") ;;
     kv_cache_append) variants+=("_vec4") ;;
@@ -391,6 +392,7 @@ for src in "${GLSL_DIR}"/*.comp; do
     flags=()
     if [[ "$suffix" == "_id" ]]; then flags+=(-DEXPERT_ID); fi
     if [[ "$suffix" == "_dual" ]]; then flags+=(-DDUAL_SHARED_GATE); fi
+    if [[ "$suffix" == "_vec4_ms4" ]]; then flags+=(-DVEC4_IO -DMULTI_STREAM_4); fi
     if [[ "$suffix" == "_vec4" ]]; then
       if [[ "$name" == "rmsnorm" || "$name" == "hc_stream_inject_rmsnorm" || "$name" == "elementwise_unary" || "$name" == "elementwise_binary" ]]; then
         flags+=(-DVEC4_IO)

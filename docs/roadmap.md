@@ -402,22 +402,26 @@ RTX 5060 Ti 実機プロファイルで残っていた Prefill の明確なボ�
 
 ---
 
-## Phase 21: 実機プロファイル由来の汎用 Vulkan 追加高速化（進行中）
+## Phase 21: 実機プロファイル由来の汎用 Vulkan 追加高速化（完了・PR #170〜#172）
 
-Phase 20 完了時点の `AMATSUBAME_GPU_TIMING=1` / `AMATSUBAME_PROFILE=1` 実測で特定した 4 つのボトルネックを、クロスベンダー Vulkan 1.3 のまま 1 項目 = 1 PR で解消していくフェーズです。
+Phase 20 完了時点の `AMATSUBAME_GPU_TIMING=1` / `AMATSUBAME_PROFILE=1` 実測で特定した 4 つのボトルネックを、クロスベンダー Vulkan 1.3 のまま 1 項目 = 1 PR（A/B 実証ベース）で解消したフェーズです。
 
 | 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
 | **21-1** | 完了（PR #170） | **Decode MoE ルーター刷新（`moe_topk_warp` バリア 0 化 ＋ 4 ワープ `linear_f32_vec4` & Dual Router 融合）** | `moe_topk_warp.comp`（Wave32 1 ワープ・`barrier()` 0 回・レジスタ保持・`subgroupMin` 厳密タイブレーク、`0.51 → < 0.08 ms`）と `linear_f32_vec4.comp`（4 ワープ/列 28.4 ワープ/SM・`LDG.E.128` 2 回先発行・MTP 4 行重み共有）および Decode Wave 1 `routerGate + sharedExpertGate` 融合 `linear_f32_vec4_dual`（-40 ディスパッチ/tok）を実装。2× RTX 5060 Ti で **`tg64` `85.76 → 87.39 tok/s`（`11.44 ms/tok`, `llama.cpp` 比 103.2%）・`MTP d=3` `130.97 → 140.67 tok/s`（140 tok/s 突破!!・64/64 一致）・`pp64` `827.4 tok/s`（106.3%）** を達成 | `98-fast-moe-router-and-warp-topk.md` | **Neon** |
 | **21-2** | 検証済（最適確認） | **Decode `Q8_0 [260×8192]` 並列度・`hc_up` 4 列化・GPU 0 `submits` A/B 実測** | 2× RTX 5060 Ti クリーン A/B 計測で 4 案（`hc_up` 4 列/WG: `85.9`/`127.0`、`Q8_0` 128 スレッド: `85.9`/`125.8`、`submits=1`: `78.5–80.7`、`kickOffset=2`: `83.8–84.5`）がいずれも現行 `main`（`87.39`/`140.67 tok/s`）を下回ることを実証し、現行 256 スレッド・2 列・`kickOffset=4` の最適性を確認（不採用・知見を教材記録） | `99-moe-coopmat-indirect-dispatch-and-decode-ab.md` | **Neon** |
 | **21-3** | 完了（PR #171） | **MoE Prefill CoopMat の `vkCmdDispatchIndirect` 化 & 直接スキャッタ `moe_group_tiles_16`** | `tiles[1..6]` 埋め込み `VkDispatchIndirectCommand`（追加バッファ 0・選択的 `DRAW_INDIRECT_BIT` バリア）と `moe_group_tiles_16` の直接スキャッタ化（SMEM `15→3 KiB`・2,048 スロット上限撤廃）を実装（`seq=256` `TILE_M16` vs `TILE_M32` は A/B で `TILE_M32` 優位を確認し維持）。`pp256` GPU 合計 `-3.25 ms`、1× `UD-IQ2_M` **`pp2048` `1,686.2 → 1,771.2 tok/s`（+5.0%）**、2× `UD-Q4_K_M` **`pp4096` `1,398.75 ms`（`2,928.3 tok/s`・141.4%）** を達成 | `99-moe-coopmat-indirect-dispatch-and-decode-ab.md` | **Neon** |
-| **21-4** | 予定 | **2× GPU Prefill 負荷均衡（`22/18 → 20/20` 最適化）・`hc_stream_inject_rmsnorm_vec4` 最適化** | `pp256` GPU 0 `77.1 ms` vs GPU 1 `62.1 ms`（24.1% 不均衡・`pp2560` で `166.7 ms` 遊休）を VRAM 制約厳守のまま計算量均等配置へ刷新（Decode 無劣化で `pp2048`/`pp4096` `3,100+ tok/s` 圏狙い）＋ `hc_stream_inject_rmsnorm_vec4` の A/B 最適化 | `100-prefill-pipeline-balance-and-hc-inject.md` | **Neon** |
+| **21-4** | 完了（PR #172） | **2× GPU Prefill 負荷均衡（`22/18 → 20/20`）& 4 ストリーム融合 `hc_stream_inject_rmsnorm_vec4_ms4`** | 同クラスマルチ GPU の Prefill 計算量均等配置（`layerCap` 厳守・デスクトップ消費時自動クランプ・異種 GPU 従来維持）により GPU 0/1 不均衡を `24.1% → 1.8%`（`77.07/62.08 → 70.42/69.15 ms`）へ解消し、Prefill 専用 4 ストリーム一括融合 `hc_stream_inject_rmsnorm_vec4_ms4`（WG/バリア/`blockOut` 読込 1/4 化）を追加。2× RTX 5060 Ti で **`pp2048` `3,136.1 tok/s`（`653.1 ms`, 3,100 tok/s 突破・`llama.cpp` 比 135.6%!!）・`tg64` `87.48 tok/s`（過去最高・103.3%）・`pp4096` `2,905.6 tok/s`（140.3%）** を達成（※ 2 GPU 並列モデルロードは `Qwen4Model.swift` 実装済みを確認） | `100-prefill-pipeline-balance-and-hc-inject.md` | **Neon** |
+
+> **マイルストーン 16 達成（Phase 21 全 4 項目完了 — 2× GPU `pp2048` 3,136 tok/s・`tg64` 87.5 tok/s・`MTP d=3` 140.7 tok/s 突破!!）**:
+> - **Decode & MTP 新記録（PR #170 + #172）**: Wave32 バリア 0 `moe_topk_warp`＋4 ワープ `linear_f32_vec4_dual` により、2× RTX 5060 Ti で **`tg64` `87.48 tok/s`（`11.43 ms/tok`, `llama.cpp` 比 103.3%）**、**`MTP d=3` `140.67 tok/s`（`7.11 ms/tok`, 140 tok/s 突破・64/64 完全一致）**、**`pp64` `827.4 tok/s`（106.3%）** を達成（Phase 21-2 A/B 実測で既存 `Q8_0` / `hc_up` / `kickOffset=4` の最適性も確認）。
+> - **Prefill `vkCmdDispatchIndirect` & 2× GPU パイプライン均衡化（PR #171 + #172）**: 空タイル WG ゼロの `vkCmdDispatchIndirect`＋直接スキャッタ `moe_group_tiles_16`＋`20/20` 計算量均等配置＋`hc_stream_inject_rmsnorm_vec4_ms4` により、2× RTX 5060 Ti で **`pp2048` `3,136.1 tok/s`（`653.1 ms`, 3,100 tok/s 突破・`llama.cpp` 比 135.6%!!）・`pp4096` `2,905.6–2,928.3 tok/s`（140.3–141.4% 圧勝!!）**、1× `UD-IQ2_M` で **`pp2048` `1,771.2 tok/s`（+5.0%）** を達成。
 
 ---
 
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜20・進行中 Phase 21 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
+完了済み Phase 0〜21 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
 
 ### X-1. ベンダー固有 GPU 最適化・研究項目（対象実機検証要 / 優先度低）
 

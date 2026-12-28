@@ -1,7 +1,11 @@
 import AmatsubameCore
+
 import AmatsubameModel
+
 import AmatsubameWeights
+
 import Foundation
+
 import Testing
 
 @testable import AmatsubameServer
@@ -19,7 +23,6 @@ private struct StubWeightStore: WeightStore {
     throw WeightsError.tensorNotFound(name)
   }
 }
-
 @Suite("Studio の GPU 選択と MoE 層配置")
 struct GPUPlacementTests {
   private let devices = [
@@ -107,7 +110,8 @@ struct GPUPlacementTests {
     let tailBytes: UInt64 = 1100 * mib
     let totalLayerBytes = qwen4Layers.reduce(0, +)
 
-    // 1. 同一空き VRAM の 2x 16 GiB GPU: 末尾重みと後半 Q6_K を加味して 22/18 へ均衡化される。
+    // 1. 同一クラスの 2x 16 GiB GPU: 末尾 tailBytes は Prefill で 1 tok のみ実行されるため、
+    //    両 GPU の VRAM 予備（2 GiB + tailBytes）を厳守しつつパイプライン計算量均等の 20/20 へ配置される。
     let equalDual = [
       GPUHardwareMetrics(
         name: "RTX 5060 Ti", index: 0, uuid: "g0", vramUsedBytes: 400 * mib,
@@ -123,15 +127,13 @@ struct GPUPlacementTests {
         layerBytes: qwen4Layers, headBytes: 0, tailBytes: tailBytes))
     #expect(eqPlan.fullyResident)
     #expect(eqPlan.stages.count == 2)
-    #expect(eqPlan.stages[0].layers == 0..<22)
-    #expect(eqPlan.stages[1].layers == 22..<40)
-    let diffBytes =
-      eqPlan.stages[0].estimatedWeightBytes > eqPlan.stages[1].estimatedWeightBytes
-      ? eqPlan.stages[0].estimatedWeightBytes - eqPlan.stages[1].estimatedWeightBytes
-      : eqPlan.stages[1].estimatedWeightBytes - eqPlan.stages[0].estimatedWeightBytes
-    #expect(diffBytes < 600 * mib)
+    #expect(eqPlan.stages[0].layers == 0..<20)
+    #expect(eqPlan.stages[1].layers == 20..<40)
+    #expect(eqPlan.stages[0].estimatedWeightBytes <= (16 * gib - 400 * mib - 2 * gib))
+    #expect(eqPlan.stages[1].estimatedWeightBytes <= (16 * gib - 400 * mib - 2 * gib))
 
-    // 2. GPU 1 がデスクトップ表示で 1.4 GiB 多く消費している場合: GPU 0 がさらに 1 層引き受けて 23/17 へ調整される。
+    // 2. GPU 1 がデスクトップ表示で 1.4 GiB 多く消費している場合: 20/20 は GPU 1 の VRAM 上限を超えるため、
+    //    VRAM 制約により自動的に 21/19 へ安全クランプされる。
     let desktopDual = [
       GPUHardwareMetrics(
         name: "RTX 5060 Ti", index: 0, uuid: "g0", vramUsedBytes: 400 * mib,
@@ -146,8 +148,9 @@ struct GPUPlacementTests {
         expertBytes: totalLayerBytes, maxLayerBytes: 644 * mib,
         layerBytes: qwen4Layers, headBytes: 0, tailBytes: tailBytes))
     #expect(deskPlan.fullyResident)
-    #expect(deskPlan.stages[0].layers == 0..<23)
-    #expect(deskPlan.stages[1].layers == 23..<40)
+    #expect(deskPlan.stages[0].layers == 0..<21)
+    #expect(deskPlan.stages[1].layers == 21..<40)
+    #expect(deskPlan.stages[1].estimatedWeightBytes <= (16 * gib - 1800 * mib - 2 * gib))
 
     // 3. 異種 GPU（24 GiB + 12 GiB）: 残り VRAM 比率に従って 30/10 付近へ安全に全層常駐分割される。
     let hetero = [
@@ -170,7 +173,7 @@ struct GPUPlacementTests {
     #expect(heteroPlan.stages[0].layers.count >= 28 && heteroPlan.stages[0].layers.count <= 31)
     #expect(heteroPlan.stages[1].estimatedWeightBytes <= (12 * gib - 512 * mib - 2 * gib))
 
-    // 4. 3 GPU 構成（16 GiB x 3）: 全 3 枚へ連続均衡配置され、合計が 0..<40 に完全一致する。
+    // 4. 3 GPU 構成（16 GiB x 3）: 全 3 枚へ計算量均等（13/14/13 付近）に連続配置され、合計が 0..<40 に完全一致する。
     let triple = [
       GPUHardwareMetrics(
         name: "G0", index: 0, uuid: "t0", vramUsedBytes: 0, vramTotalBytes: 16 * gib),
@@ -187,7 +190,8 @@ struct GPUPlacementTests {
     #expect(triplePlan.fullyResident)
     #expect(triplePlan.stages.count == 3)
     #expect(triplePlan.stages.flatMap(\.layers) == Array(0..<40))
-    #expect(triplePlan.stages[0].layers.count > triplePlan.stages[2].layers.count)
+    let counts = triplePlan.stages.map(\.layers.count)
+    #expect((counts.max() ?? 0) - (counts.min() ?? 0) <= 1)
 
     // 5. 極小 iGPU（512 MiB）が混在しても末尾ステージから自動除外され安全に 2 枚分割される。
     let withIGPU =
