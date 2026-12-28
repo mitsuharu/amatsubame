@@ -398,6 +398,124 @@ import Foundation
       }
     }
 
+    // GPU 上の VkDispatchIndirectCommand バッファ（[groupCountX, groupCountY, groupCountZ]）から
+    // 実ワークグループ数を直接読み込んで実行する間接ディスパッチ（空タイル起動をゼロ化する）。
+    func dispatchIndirect<PC>(
+      buffers: [VkBuffer],
+      pushConstants: PC,
+      indirectBuffer: VkBuffer,
+      indirectOffset: UInt64,
+      writeBindingMask: UInt32? = nil,
+      timingLabel: String? = nil
+    ) throws {
+      guard buffers.count == bindingCount else {
+        throw VulkanError.invalidDispatch(
+          reason: "Pipeline '\(name)' expects \(bindingCount) buffers, got \(buffers.count)."
+        )
+      }
+      let effectiveWriteMask: UInt32 =
+        writeBindingMask ?? (bindingCount > 0 ? (1 << UInt32(bindingCount - 1)) : 0)
+      var pcCopy = pushConstants
+      if usesPushDescriptors {
+        try buffers.withUnsafeBufferPointer { rawBufs in
+          try withUnsafeBytes(of: &pcCopy) { rawPC in
+            try device.recordBatchedPushDispatch(
+              label: timingLabel ?? name,
+              pipeline: pipeline,
+              pipelineLayout: pipelineLayout,
+              buffers: rawBufs,
+              writeMask: effectiveWriteMask,
+              pushConstants: rawPC.baseAddress,
+              pushConstantSize: pushConstantSize,
+              groupCountX: 0,
+              groupCountY: 0,
+              groupCountZ: 0,
+              indirectBuffer: indirectBuffer,
+              indirectOffset: indirectOffset
+            )
+          }
+        }
+        return
+      }
+      try device.recordBatchedCompute(
+        label: timingLabel ?? name,
+        buffers: buffers,
+        writeMask: effectiveWriteMask,
+        indirectBuffer: indirectBuffer
+      ) { cmd, slotIndex, epoch, flushAndReopen in
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline)
+        var curSlot = slotIndex
+        var curEpoch = epoch
+        if curEpoch != lastSlotEpochs[curSlot] {
+          lastSlotEpochs[curSlot] = curEpoch
+          nextSlotDescIndices[curSlot] = 0
+        }
+        if nextSlotDescIndices[curSlot] >= Self.descriptorRingPerSlot {
+          let reopened = try flushAndReopen()
+          curSlot = reopened.0
+          curEpoch = reopened.1
+          lastSlotEpochs[curSlot] = curEpoch
+          nextSlotDescIndices[curSlot] = 0
+        }
+        let descSet =
+          descriptorSets[curSlot * Self.descriptorRingPerSlot + nextSlotDescIndices[curSlot]]
+        nextSlotDescIndices[curSlot] += 1
+
+        withUnsafeTemporaryAllocation(of: VkDescriptorBufferInfo.self, capacity: bindingCount) {
+          infoBuf in
+          withUnsafeTemporaryAllocation(of: VkWriteDescriptorSet.self, capacity: bindingCount) {
+            writeBuf in
+            for idx in 0..<bindingCount {
+              infoBuf[idx] = VkDescriptorBufferInfo(
+                buffer: buffers[idx],
+                offset: 0,
+                range: UInt64.max
+              )
+              var w = VkWriteDescriptorSet()
+              w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+              w.dstSet = descSet
+              w.dstBinding = UInt32(idx)
+              w.descriptorCount = 1
+              w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+              w.pBufferInfo = UnsafePointer(infoBuf.baseAddress!.advanced(by: idx))
+              writeBuf[idx] = w
+            }
+            vkUpdateDescriptorSets(
+              device.device,
+              UInt32(bindingCount),
+              writeBuf.baseAddress,
+              0,
+              nil
+            )
+          }
+        }
+        var setOpt: VkDescriptorSet? = descSet
+        vkCmdBindDescriptorSets(
+          cmd,
+          VK_PIPELINE_BIND_POINT_COMPUTE,
+          pipelineLayout,
+          0,
+          1,
+          &setOpt,
+          0,
+          nil
+        )
+        if pushConstantSize > 0 {
+          withUnsafeBytes(of: &pcCopy) { rawPC in
+            vkCmdPushConstants(
+              cmd,
+              pipelineLayout,
+              VkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT.rawValue),
+              0,
+              UInt32(pushConstantSize),
+              rawPC.baseAddress
+            )
+          }
+        }
+        vkCmdDispatchIndirect(cmd, indirectBuffer, indirectOffset)
+      }
+    }
+
     func dispatch2<PC>(
       _ b0: VkBuffer,
       _ b1: VkBuffer,

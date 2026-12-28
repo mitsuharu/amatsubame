@@ -84,6 +84,7 @@ import Foundation
 
       let vkUsage = VkBufferUsageFlags(
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT.rawValue
+          | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT.rawValue
           | VK_BUFFER_USAGE_TRANSFER_SRC_BIT.rawValue
           | VK_BUFFER_USAGE_TRANSFER_DST_BIT.rawValue
       )

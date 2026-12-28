@@ -2,11 +2,11 @@
 
 // マルチトークン MoE の Top-K ルーティング結果（packedIds）を GPU 完結で
 // Expert ごとの最大 16 行タイル記述子へグルーピングするカーネル（CoopMat 16x64x32 用）。
-// 同一 Expert を参照する最大 16 スロットを 1 タイルへまとめることで、
-// Prefill 時の K-Quant 重み展開・帯域読み出しを従来の 4 行タイル比で最大 4 倍削減する。
-//
-// 制約: numExperts <= 256 かつ totalSlots (= seqLen * topK) <= 2048。
-// 共有メモリ使用量は 12 KiB で、Vulkan の最小保証値（16 KiB）に収まる。
+// sSortedSlots 共有配列を持たず tiles[] へ直接スキャッタすることで、
+// 共有メモリを 12 KiB -> 3 KiB へ削減しつつ totalSlots 上限を撤廃する。
+// あわせて予約済みヘッダ領域（tiles[1..6]）へ vkCmdDispatchIndirect 用の
+// VkDispatchIndirectCommand を 2 組（Gate+Up 用 offset=4B / Down 用 offset=16B）書き出し、
+// maxTiles - totalTiles 分の空ワークグループ起動を完全に排除する。
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer SelectionBuf {
@@ -14,7 +14,9 @@ layout(set = 0, binding = 0) readonly buffer SelectionBuf {
 };
 
 // tiles[0] = totalTiles
-// タイル t（0 ..< totalTiles）の記述子は 20 uint32（80B）間隔で (t + 1) * 20 ワード目から配置:
+// tiles[1..3] = VkDispatchIndirectCommand(gateGroupsX, 1, totalTiles) (byte offset 4)
+// tiles[4..6] = VkDispatchIndirectCommand(downGroupsX, 1, totalTiles) (byte offset 16)
+// タイル t（0 ..< totalTiles）の記述子は 20 uint32（80 B）間隔で (t + 1) * 20 ワード目から配置:
 //   [+0] expertId, [+1] count (1..16), [+2..+17] flatSlot0..15 (= tok * topK + slotK)
 layout(set = 0, binding = 1) writeonly buffer TilesBuf {
   uint tiles[];
@@ -24,13 +26,13 @@ layout(push_constant) uniform PushConstants {
   uint seqLen;
   uint topK;
   uint numExperts;
+  uint gateGroupsX;
+  uint downGroupsX;
 } pc;
 
 shared uint sCount[256];
-shared uint sSlotOff[256];
 shared uint sTileOff[256];
 shared uint sCursor[256];
-shared uint sSortedSlots[2048];
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
@@ -51,46 +53,35 @@ void main() {
   }
   barrier();
 
-  // 2. Expert ごとのスロット数と必要タイル数 ceil(count / 16) を Hillis-Steele スキャンで累積和する。
+  // 2. Expert ごとの必要タイル数 ceil(count / 16) を Hillis-Steele スキャンで累積和する。
   uint myCount = (tid < pc.numExperts) ? sCount[tid] : 0u;
   uint myTiles = (myCount + 15u) >> 4u;
-  sSlotOff[tid] = myCount;
   sTileOff[tid] = myTiles;
   barrier();
 
   for (uint stride = 1u; stride < 256u; stride <<= 1u) {
-    uint addSlot = (tid >= stride) ? sSlotOff[tid - stride] : 0u;
     uint addTile = (tid >= stride) ? sTileOff[tid - stride] : 0u;
     barrier();
-    sSlotOff[tid] += addSlot;
     sTileOff[tid] += addTile;
     barrier();
   }
 
-  uint exclSlot = sSlotOff[tid] - myCount;
   uint exclTile = sTileOff[tid] - myTiles;
   uint totalTiles = sTileOff[255];
   barrier();
 
-  sSlotOff[tid] = exclSlot;
   sTileOff[tid] = exclTile;
   barrier();
 
-  // 3. 各フラットスロットを対応 Expert の連続領域へスキャッタする。
-  for (uint slotIdx = tid; slotIdx < totalSlots; slotIdx += 256u) {
-    uint tok = slotIdx / pc.topK;
-    uint k = slotIdx - tok * pc.topK;
-    uint eid = packedIds[tok * (pc.topK * 2u) + k];
-    if (eid < pc.numExperts) {
-      uint pos = sSlotOff[eid] + atomicAdd(sCursor[eid], 1u);
-      sSortedSlots[pos] = slotIdx;
-    }
-  }
-  barrier();
-
-  // 4. タイル記述子を書き出す。
+  // 3. ヘッダ（totalTiles ＋ vkCmdDispatchIndirect 引数 2 組）とタイル末尾パディングを書き出す。
   if (tid == 0u) {
     tiles[0] = totalTiles;
+    tiles[1] = (pc.gateGroupsX > 0u) ? pc.gateGroupsX : 1u;
+    tiles[2] = 1u;
+    tiles[3] = totalTiles;
+    tiles[4] = (pc.downGroupsX > 0u) ? pc.downGroupsX : 1u;
+    tiles[5] = 1u;
+    tiles[6] = totalTiles;
   }
   if (tid < pc.numExperts && myTiles > 0u) {
     for (uint t = 0u; t < myTiles; ++t) {
@@ -99,9 +90,23 @@ void main() {
       uint outIdx = (exclTile + t + 1u) * 20u;
       tiles[outIdx + 0u] = tid;
       tiles[outIdx + 1u] = rCount;
-      for (uint r = 0u; r < 16u; ++r) {
-        tiles[outIdx + 2u + r] = (r < rCount) ? sSortedSlots[exclSlot + off + r] : 0u;
+      for (uint r = rCount; r < 16u; ++r) {
+        tiles[outIdx + 2u + r] = 0u;
       }
+    }
+  }
+  barrier();
+
+  // 4. 各フラットスロットを対応 Expert のタイル内スロット位置へ直接スキャッタする。
+  for (uint slotIdx = tid; slotIdx < totalSlots; slotIdx += 256u) {
+    uint tok = slotIdx / pc.topK;
+    uint k = slotIdx - tok * pc.topK;
+    uint eid = packedIds[tok * (pc.topK * 2u) + k];
+    if (eid < pc.numExperts) {
+      uint localIdx = atomicAdd(sCursor[eid], 1u);
+      uint tIdx = sTileOff[eid] + (localIdx >> 4u);
+      uint lane = localIdx & 15u;
+      tiles[(tIdx + 1u) * 20u + 2u + lane] = slotIdx;
     }
   }
 }
