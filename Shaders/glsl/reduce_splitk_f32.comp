@@ -1,14 +1,24 @@
 #version 450
 
 // Split-K CoopMat 出力 partial[splitK, totalElements] を決定論的順序で総和して yData へ書き戻す。
+// -DVEC4_IO 指定時は 1 スレッドで 4 要素（128-bit LDG/STG.E.128）を処理し、WG 数とメモリ命令数を 1/4 化する。
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef VEC4_IO
+layout(set = 0, binding = 0) readonly buffer PartialBuf {
+  vec4 partialData4[];
+};
+layout(set = 0, binding = 1) writeonly buffer OutputBuf {
+  vec4 yData4[];
+};
+#else
 layout(set = 0, binding = 0) readonly buffer PartialBuf {
   float partialData[];
 };
 layout(set = 0, binding = 1) writeonly buffer OutputBuf {
   float yData[];
 };
+#endif
 
 layout(push_constant) uniform PushConstants {
   uint totalElements;
@@ -21,9 +31,17 @@ void main() {
   if (idx >= pc.totalElements) {
     return;
   }
+#ifdef VEC4_IO
+  vec4 acc = vec4(0.0);
+  for (uint s = 0u; s < pc.splitK; ++s) {
+    acc += partialData4[s * pc.totalElements + idx];
+  }
+  yData4[pc.yOffset + idx] = acc;
+#else
   float acc = 0.0;
   for (uint s = 0u; s < pc.splitK; ++s) {
     acc += partialData[s * pc.totalElements + idx];
   }
   yData[pc.yOffset + idx] = acc;
+#endif
 }

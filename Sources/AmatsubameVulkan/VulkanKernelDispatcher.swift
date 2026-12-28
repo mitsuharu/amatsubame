@@ -143,13 +143,18 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
 
     case .none(.bfloat16):
       // Prefill GEMM かつ Cooperative Matrix 有効時は 4-warp 64x64x32 Tensor Core 経路を選択する。
+      // ただしタイル数が極端に少ない細長行列（例: LightningIndexer [128x2048] は pp64 で 2 WG・pp256 で 8 WG のみ）は
+      // SM 遊休が大きくなるため、Wave32 4-warp 128-bit vec4 経路（512〜2048 WG）へフォールバックする。
       if cooperativeMatrixTile16Enabled,
         rows >= 16,
         inFeatures >= 2,
         inFeatures % 2 == 0,
         byteOffset % 4 == 0
       {
-        return .cooperativeMatrixBF16
+        let tileCount64 = ((rows + 63) / 64) * ((outFeatures + 63) / 64)
+        if tileCount64 >= 8 {
+          return .cooperativeMatrixBF16
+        }
       }
       return .baselineHalf
 
