@@ -324,17 +324,17 @@ Phase 15 完了後のライブ Studio 動作計測および `AMATSUBAME_GPU_TIMI
 
 ---
 
-## Phase 17: 低量子化（Q2〜Q3 / IQ2〜IQ3 系）対応・実用 API 強化・パッケージ配布基盤（完了）
+## Phase 17: 低量子化（Q2〜Q3 / IQ2〜IQ3 系）対応・実用 API 強化・パッケージ配布基盤（完了・PR #149〜#154）
 
-省メモリ環境（16〜32 GB RAM・8〜12 GB VRAM）でも `Qwen4-35B-A3B` クラスのモデルを実用稼働させるための **低量子化 GGUF カーネル群（CPU / AVX2 / Vulkan）** を主軸に、エージェント向け構造化出力・サーバー応答性改善・パッケージマネージャ配布基盤（`v1.0.0` 本配布に向けた準備）を段階的に整備するフェーズです。
+省メモリ環境（16〜32 GB RAM・8〜12 GB VRAM）でも `Qwen4-35B-A3B` クラスのモデルを実用稼働させるための **低量子化 GGUF カーネル群（CPU / AVX2 / Vulkan）** を主軸に、エージェント向け構造化出力・サーバー応答性改善・パッケージマネージャ配布基盤（`v1.0.0` 本配布に向けた準備）を段階的に整備したフェーズです。
 
 | 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
-| **17-1** | 完了 | **低量子化 GGUF 第 1 弾：`Q2_K` / `Q3_K`（CPU・AVX2・Vulkan 基盤＆Prefill/Decode カーネル）** | `QuantFormat`・`GGUFFile`（type 10/11）・`GGMLDequantizer`・`FastCPUQuantGEMM`（Swift SIMD8＋C AVX2 `Q8_K`）・Vulkan Baseline / `dp4a` / Indirect MoE Decode 直接 `Q8_1` / Prefill CoopMat16・32 / GPU Embedding（mode 9/10）へ `Q2_K`（84 B）・`Q3_K`（110 B）を一気通貫実装し、Tier 1/2/3 数値一致テストを確立 | `83-low-bit-kquants-q2k-q3k.md` | **Neon** |
-| **17-2** | 完了 | **低量子化 GGUF 第 2 弾：`IQ2_*` / `IQ3_*`（`IQ2_XXS` / `IQ2_XS` / `IQ2_S` / `IQ3_XXS` / `IQ3_S`）& 実モデル検証** | 公式 `ggml-common.h` 準拠の単一情報源 `amatsubame_iq_grids.c` ＋ 17 KiB GPU 共通 LUT バッファ（`VulkanDevice.iqGridVkBuffer`）・キャリーなし `iqApplySign4x8` により、全 5 形式を CPU / Swift SIMD8 / C AVX2 `Q8_K` / Vulkan 全経路（Baseline / `dp4a` / Indirect MoE Decode 直接 `Q8_1` / Prefill CoopMat16・32）へ一気通貫実装。実モデル `Qwen4-35B-A3B-UD-IQ2_M` が **1× RTX 5060 Ti 16 GB 単機にオフロード 0 で全層常駐**し、**`tg64` `78.96 tok/s`・`d=2048` `70.34 tok/s`・`MTP draft=3` `100.83 tok/s`（64/64 完全一致）・`pp2048` `623.0 tok/s`（`load 4.5 s`）** を達成 | `84-importance-quants-iq2-iq3.md` | **Neon** |
-| **17-3** | 完了 | **構造化出力（`response_format`: `json_object` / `json_schema` 制約付きデコード）** | バイトレベル JSON / JSON Schema PDA（`$defs`/`$ref`・`const`・`enum`・`anyOf`/`oneOf`・厳密 `object`/`required`/`additionalProperties: false`・`array` `minItems`/`maxItems`）・先頭バイト 256 バケット＋`plainStringMask` 高速索引・`<think>...</think>` 透過・GPU インプレース `apply_logit_bitmask.comp`（31 KiB 転送・`-1e30` NaN 防止番兵・全語彙ダウンロードゼロ）を実装し、OpenAI `/v1/chat/completions` (`response_format`) および `/v1/responses` (`text.format`) と事前 HTTP 400 検証を統合 | `85-structured-outputs-and-constrained-decoding.md` | **Neon** |
-| **17-4** | 完了 | **Prefill / Vision 即時キャンセル応答・HTTP/1.1 Keep-Alive・BPE トークナイザ $O(N \log N)$ 高速化** | `InferenceCancellationToken`＋`ModelError.cancelled` を Prefill チャンク／デコーダ層／ViT ブロック境界へ伝播し、`poll`/`WSAPoll`＋`MSG_PEEK` 切断検知で GPU バッファ即解放＆未完キャッシュ非 commit を実現。`HTTPProtocol`/`HTTPServer` を HTTP/1.1 Keep-Alive（`TCP_NODELAY`・アイドル 15 秒・最大 100 要求・SSE は `close` 維持）へ対応し、`ByteLevelBPE.encodeChunkBytes` をゼロアロケーション FNV-1a ハッシュ表＋双方向連結リスト＋最小ヒープによる $O(N \log N)$ 実装へ高速化 | — | 標準/軽量 |
-| **17-5** | 完了 | **バイナリ配布拡充の準備（プリビルド自己更新 ＋ `winget` / `Homebrew` / Ubuntu `.deb` パッケージ生成・検証基盤）** | 純 Swift RFC 6234 SHA-256 検証＋原子的置換（Windows `.old` スワップ・失敗時ロールバック対応）の `PrebuiltReleaseUpdater` を `amatsubame update --channel stable`（`--prebuilt`/`--source`）および `AppUpdateManager` へ統合。加えて Ubuntu `.deb`（`Packaging/deb/`＋`Scripts/build-deb.sh`）・Windows `winget`（`Scripts/generate-winget-manifest.ps1`）・`Homebrew` Formula（`Packaging/homebrew/`＋`Scripts/generate-homebrew-formula.sh`）の生成・検証基盤を**準備まで**整備し、[docs/release.md](release.md) へ手順を記載（※ 実際の `winget-pkgs` 登録・Homebrew Tap 公開・APT 配布は **`v1.0.0` リリース時**に実施） | — | 標準/軽量 |
+| **17-1** | 完了（PR #149） | **低量子化 GGUF 第 1 弾：`Q2_K` / `Q3_K`（CPU・AVX2・Vulkan 基盤＆Prefill/Decode カーネル）** | `QuantFormat`・`GGUFFile`（type 10/11）・`GGMLDequantizer`・`FastCPUQuantGEMM`（Swift SIMD8＋C AVX2 `Q8_K`）・Vulkan Baseline / `dp4a` / Indirect MoE Decode 直接 `Q8_1` / Prefill CoopMat16・32 / GPU Embedding（mode 9/10）へ `Q2_K`（84 B）・`Q3_K`（110 B）を一気通貫実装し、Tier 1/2/3 数値一致テストを確立 | `83-low-bit-kquants-q2k-q3k.md` | **Neon** |
+| **17-2** | 完了（PR #151） | **低量子化 GGUF 第 2 弾：`IQ2_*` / `IQ3_*`（`IQ2_XXS` / `IQ2_XS` / `IQ2_S` / `IQ3_XXS` / `IQ3_S`）& 実モデル検証** | 公式 `ggml-common.h` 準拠の単一情報源 `amatsubame_iq_grids.c` ＋ 17 KiB GPU 共通 LUT バッファ（`VulkanDevice.iqGridVkBuffer`）・キャリーなし `iqApplySign4x8` により、全 5 形式を CPU / Swift SIMD8 / C AVX2 `Q8_K` / Vulkan 全経路（Baseline / `dp4a` / Indirect MoE Decode 直接 `Q8_1` / Prefill CoopMat16・32）へ一気通貫実装。実モデル `Qwen4-35B-A3B-UD-IQ2_M` が **1× RTX 5060 Ti 16 GB 単機にオフロード 0 で全層常駐**し、**`tg64` `78.96 tok/s`・`d=2048` `70.34 tok/s`・`MTP draft=3` `100.83 tok/s`（64/64 完全一致）・`pp2048` `623.0 tok/s`（`load 4.5 s`）** を達成 | `84-importance-quants-iq2-iq3.md` | **Neon** |
+| **17-3** | 完了（PR #152） | **構造化出力（`response_format`: `json_object` / `json_schema` 制約付きデコード）** | バイトレベル JSON / JSON Schema PDA（`$defs`/`$ref`・`const`・`enum`・`anyOf`/`oneOf`・厳密 `object`/`required`/`additionalProperties: false`・`array` `minItems`/`maxItems`）・先頭バイト 256 バケット＋`plainStringMask` 高速索引・`<think>...</think>` 透過・GPU インプレース `apply_logit_bitmask.comp`（31 KiB 転送・`-1e30` NaN 防止番兵・全語彙ダウンロードゼロ）を実装し、OpenAI `/v1/chat/completions` (`response_format`) および `/v1/responses` (`text.format`) と事前 HTTP 400 検証を統合 | `85-structured-outputs-and-constrained-decoding.md` | **Neon** |
+| **17-4** | 完了（PR #153） | **Prefill / Vision 即時キャンセル応答・HTTP/1.1 Keep-Alive・BPE トークナイザ $O(N \log N)$ 高速化** | `InferenceCancellationToken`＋`ModelError.cancelled` を Prefill チャンク／デコーダ層／ViT ブロック境界へ伝播し、`poll`/`WSAPoll`＋`MSG_PEEK` 切断検知で GPU バッファ即解放＆未完キャッシュ非 commit を実現。`HTTPProtocol`/`HTTPServer` を HTTP/1.1 Keep-Alive（`TCP_NODELAY`・アイドル 15 秒・最大 100 要求・SSE は `close` 維持）へ対応し、`ByteLevelBPE.encodeChunkBytes` をゼロアロケーション FNV-1a ハッシュ表＋双方向連結リスト＋最小ヒープによる $O(N \log N)$ 実装へ高速化 | — | 標準/軽量 |
+| **17-5** | 完了（PR #154） | **バイナリ配布拡充の準備（プリビルド自己更新 ＋ `winget` / `Homebrew` / Ubuntu `.deb` パッケージ生成・検証基盤）** | 純 Swift RFC 6234 SHA-256 検証＋原子的置換（Windows `.old` スワップ・失敗時ロールバック対応）の `PrebuiltReleaseUpdater` を `amatsubame update --channel stable`（`--prebuilt`/`--source`）および `AppUpdateManager` へ統合。加えて Ubuntu `.deb`（`Packaging/deb/`＋`Scripts/build-deb.sh`）・Windows `winget`（`Scripts/generate-winget-manifest.ps1`）・`Homebrew` Formula（`Packaging/homebrew/`＋`Scripts/generate-homebrew-formula.sh`）の生成・検証基盤を**準備まで**整備し、[docs/release.md](release.md) へ手順を記載（※ 実際の `winget-pkgs` 登録・Homebrew Tap 公開・APT 配布は **`v1.0.0` リリース時**に実施） | — | 標準/軽量 |
 
 > **マイルストーン 12 達成（Phase 17 全 5 項目完了 — 低量子化 7 形式・Structured Outputs・Keep-Alive/キャンセル/高速 BPE・配布基盤準備）**:
 > - **低量子化 GGUF 全 7 形式（`Q2_K`/`Q3_K`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`IQ3_XXS`/`IQ3_S`）一気通貫対応**: 実モデル `Qwen4-35B-A3B-UD-IQ2_M` が **1× RTX 5060 Ti 16 GB 単機にオフロード 0 で全層常駐**し、**`tg64` `78.96 tok/s`・`d=2048` `70.34 tok/s`・`MTP draft=3` `100.83 tok/s`（64/64 完全一致）・`pp2048` `623.0 tok/s`** を達成。
@@ -353,7 +353,7 @@ AMD Radeon AI PRO R9700 32 GB × 2 実機計測（PR #150・[docs/performance.md
 | **18-1** | 完了（PR #155） | **短距離 Decode（`d >= 32`）GQA-8 Split-K 解放 & `64×32` Split-K `linear_f32_coopmat`（MoE Router）高速化** | `VulkanBackend+Attention.swift` の GQA-8 Split-K 閾値を `>= 128` から `>= 32` へ引き下げ（`TILE_KV=16` 整合分割数・FP16/Q8_0 両対応）、`linear_f32_coopmat.comp` を 32-lane 128B 単一行コアレス維持のまま `64×32` タイル（`matB` 2× 再利用）＋Z 軸 Split-K＋決定論的 `reduce_splitk_f32.comp`＋直接 `coopMatStore` へ刷新。2× RTX 5060 Ti で **`d=64` Decode `77.22 → 86.00–86.33 tok/s`（+11.8%・`11.58 ms/tok`）・`linear_f32_coopmat` ~3× 短縮（Top 12 消滅）** を達成 | `86-short-range-splitk-and-f32-router-coopmat.md` | **Neon** |
 | **18-2** | 完了（PR #156） | **初回 Prefill 状態バッファ（GDN 30 層 + KV 10 層）のサブアロケーション＆プール再利用化** | `.state` 専用 VRAM スラブ・サブアロケータ（`StateArenaFreeList` Best-Fit＋隣接結合・64 MiB スラブ）＋完全一致状態バッファプール（KV 倍増時自動フラッシュ＆結合）を実装し、初回 Prefill の `.state` `vkAllocateMemory` を 90+ 回 → 1〜2 回（再利用時 0 回）へ統合。2× RTX 5060 Ti で **`pp64` `119.6 → 106.9 ms`（`-12.8 ms`）・`pp2048` `905.3 → 888.7 ms`（`2,304.6 tok/s`・対 `llama.cpp` 99.6%!!）・プロファイル `gdn=1.3 ms / attn=0.3 ms`** を達成 | `87-state-buffer-pooling-and-suballocation.md` | **Neon** |
 | **18-3** | 完了（PR #157） | **単 GPU 大容量 VRAM（`>= 20 GiB`・全層常駐）向け Prefill チャンクサイズ動的拡張（`256 → 512`）** | `Qwen4Model.computeRecommendedPrefillChunkSize` により 2× GPU パイプラインおよび 12/16 GB・オフロード構成では `256` を維持しつつ、`>= 20 GiB` 単 GPU 全層常駐・CoopMat 対応環境では `512` へ自動切替（`AMATSUBAME_PREFILL_CHUNK_SIZE` 明示指定対応・大容量 GPU の `maxLargePoolBytes` `96 → 192 MiB` 拡張込み）。`seqLen=512・topK=8`（`totalSlots=4096`）CoopMat32 数値一致と実モデル `pp2048` 動作を検証完了 | — | **Neon** |
-| **18-4** | 完了 | **非 NVIDIA GPU 向け Vulkan 物理デバイス直接列挙 & `VK_EXT_memory_budget` テレメトリ／マルチ GPU 配置** | キャッシュ済み軽量 `VkInstance` による `VulkanDevice.enumerateTelemetryDevices()`（`VkPhysicalDeviceIDProperties` UUID＋`VK_EXT_memory_budget` 実 VRAM 使用量・予算）と単体 GPU 優先フィルタ（Lavapipe 除外・単体 GPU 共存時の iGPU 自動除外）を実装し、`SystemTelemetryCollector.mergeGPUDevices`（UUID 重複排除・`nvidia-smi` 優先統合）経由で Studio モニター・GPU 選択・`GPUPlacement` へ統合。AMD（2× R9700 等）や Intel Arc でも `nvidia-smi` なしでマルチ GPU 配置・VRAM 監視が動作 | — | 標準/軽量 |
+| **18-4** | 完了（PR #158） | **非 NVIDIA GPU 向け Vulkan 物理デバイス直接列挙 & `VK_EXT_memory_budget` テレメトリ／マルチ GPU 配置** | キャッシュ済み軽量 `VkInstance` による `VulkanDevice.enumerateTelemetryDevices()`（`VkPhysicalDeviceIDProperties` UUID＋`VK_EXT_memory_budget` 実 VRAM 使用量・予算）と単体 GPU 優先フィルタ（Lavapipe 除外・単体 GPU 共存時の iGPU 自動除外）を実装し、`SystemTelemetryCollector.mergeGPUDevices`（UUID 重複排除・`nvidia-smi` 優先統合）経由で Studio モニター・GPU 選択・`GPUPlacement` へ統合。AMD（2× R9700 等）や Intel Arc でも `nvidia-smi` なしでマルチ GPU 配置・VRAM 監視が動作 | — | 標準/軽量 |
 
 > **マイルストーン 13 達成（Phase 18 全 4 項目完了 — RDNA 4 / 大容量単 GPU / マルチベンダー Vulkan 全面強化）**:
 > - **短距離 Decode & MoE Router**: `d >= 32` GQA-8 Split-K ＋ `64×32` Split-K `linear_f32_coopmat` により、2× RTX 5060 Ti で `d=64 tg64` **`86.00–86.33 tok/s`**（+11.8%、**`llama.cpp b13559` Vulkan `84.65 tok/s` を超過!!**）、Router ~3× 短縮を達成。
@@ -362,9 +362,9 @@ AMD Radeon AI PRO R9700 32 GB × 2 実機計測（PR #150・[docs/performance.md
 
 ---
 
-## Phase 19: 次世代量子化（Dense K-Quant CoopMat・1-bit / `Q8_K`・Blackwell FP4）・ローカル RAG・適応マルチ GPU 再配分（完了・PR #159〜#163）
+## Phase 19: 次世代量子化・ローカル RAG・適応マルチ GPU 再配分・システムトレイ常駐（完了・PR #159〜#164）
 
-Phase X から優先度の高い 5 領域を昇格させ、1 項目 = 1 PR で段階的に実装・実機検証を完了したフェーズです。
+Phase X から優先度の高い 6 領域を昇格させ、1 項目 = 1 PR で段階的に実装・実機検証を完了したフェーズです。
 
 | 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
@@ -372,18 +372,20 @@ Phase X から優先度の高い 5 領域を昇格させ、1 項目 = 1 PR で�
 | **19-2** | 完了（PR #160） | **極低量子化（1-bit 系 `IQ1_S` / `IQ1_M`・Ternary `TQ1_0` / `TQ2_0`）& `Q8_K` 追加 GGUF 型対応** | 公式 `ggml-common.h` 準拠で `Q8_K` (type 15)・`IQ1_S` (19)・`IQ1_M` (29)・`TQ1_0` (34)・`TQ2_0` (35) を `GGUFFile` / `GGMLDequantizer` / `FastCPUQuantGEMM`（Swift SIMD8＋C AVX2 `Q8_K`）/ Vulkan 全経路（33 KiB 共有 LUT バッファ・Baseline / `dp4a` / Indirect MoE 35 本の SPIR-V）へ一気通貫実装し、Tier 1/3 数値一致テストを確立 | `89-ultra-low-bit-1bit-ternary-and-q8k-quants.md` | **Neon** |
 | **19-3** | 完了（PR #161） | **軽量ローカル RAG（ローカルフォルダ全文検索・BM25・引用付き回答＋Studio UI）** | 外部依存ゼロの純 Swift `LocalRAGStore`（Okapi BM25＋日英バイグラム/識別子分割・増分 `mtime` キャッシュ・シンボリックリンク脱出防御・行番号付きチャンク）・`/api/rag/*` API・`/v1/chat/completions` & `/v1/responses` 自動コンテキスト注入＆構造化 `citations`・Studio サイドバー管理パネル＆引用カードを実装・ブラウザ実機確認完了 | `90-local-folder-rag-bm25-and-citations.md` | **Neon** |
 | **19-4** | 完了（PR #162） | **ネイティブ FP4（`MXFP4` / `NVFP4`・Blackwell `VK_EXT_shader_ocp_microscaling_types` 判定＆Vulkan / CPU カーネル）** | GGML `MXFP4` (type 39: 17 B, E8M0 + 32×E2M1)・`NVFP4` (type 40: 36 B, 4×UE4M3 + 64×E2M1) を全経路へ実装。Blackwell `VK_EXT_shader_ocp_microscaling_types` 検出で `nativeFP4` Capability を有効化し、AVX2 `vpshufb`・Vulkan Baseline / `dp4a` / Indirect MoE / Tensor Core 64×64・64×32 CoopMat（18 本の SPIR-V）を RTX 5060 Ti 実機（Validation Layer 有効）で検証完了 | `91-mxfp4-e2m1-and-blackwell-native-fp4.md` | **Neon** |
-| **19-5** | 完了 | **マルチ GPU クロック・サーマル実態に応じた動的層境界再配分** | `nvidia-smi` 12 列（SM クロック・最大クロック・NVML スロットル理由 `0xEC`、旧 7/8/9 列後方互換・アイドル P8 保護）・`GPUHardwareMetrics.effectivePerformanceScore`・`GPUPlacement` 性能重み付き配置＆実測ステップ時間フィードバック用 **Minimax DP（`rebalanceForMeasuredTimings`・VRAM 制約厳守）** を実装 | `92-adaptive-multi-gpu-clock-thermal-rebalancing.md` | **Neon** |
+| **19-5** | 完了（PR #163） | **マルチ GPU クロック・サーマル実態に応じた動的層境界再配分** | `nvidia-smi` 12 列（SM クロック・最大クロック・NVML スロットル理由 `0xEC`、旧 7/8/9 列後方互換・アイドル P8 保護）・`GPUHardwareMetrics.effectivePerformanceScore`・`GPUPlacement` 性能重み付き配置＆実測ステップ時間フィードバック用 **Minimax DP（`rebalanceForMeasuredTimings`・VRAM 制約厳守）** を実装 | `92-adaptive-multi-gpu-clock-thermal-rebalancing.md` | **Neon** |
+| **19-6** | 完了（PR #164） | **システムトレイ常駐＋クイック呼び出し（`--tray` / `--tray-hotkey`）** | `SystemTrayHost`（Windows Win32 `Shell_NotifyIconW`＋`RegisterHotKey` 既定 `Ctrl+Alt+A`・Linux Ayatana AppIndicator3 動的 `dlopen`・macOS `NSStatusBar`）を実装し、`amatsubame app --tray` / `amatsubame serve --tray` / `--tray-hotkey <combo\|none>` と右クリックメニュー（状態表示・Studio 再表示・モデルアンロード・API URL コピー・終了）を整備 | `93-system-tray-residency-and-quick-launch.md` | **Neon** / 標準 |
 
-> **マイルストーン 14 達成（Phase 19 全 5 項目完了 — 次世代量子化・ローカル RAG・Blackwell FP4・適応マルチ GPU）**:
+> **マイルストーン 14 達成（Phase 19 全 6 項目完了 — 次世代量子化・ローカル RAG・Blackwell FP4・適応マルチ GPU・トレイ常駐）**:
 > - **Dense K-Quant CoopMat GEMM（PR #159）**: 1× RTX 5060 Ti `UD-IQ2_M` で **`pp2048` `623.0 → 1,472.1 tok/s`（2.36×・`-1.90 s`）・`pp256` `611.7 → 1,401.3 tok/s`（2.29×）** を達成。
 > - **極低量子化 1-bit / Ternary / `Q8_K`（PR #160）**: `Q8_K`・`IQ1_S`・`IQ1_M`・`TQ1_0`・`TQ2_0` の 5 形式を CPU / AVX2 / Vulkan 全経路（35 本の SPIR-V・33 KiB LUT 統合）へ一気通貫対応。
 > - **軽量ローカル RAG（PR #161）**: 外部依存ゼロの純 Swift BM25＋日英バイグラム索引・増分 `mtime` キャッシュ・`/api/rag/*`・チャット自動注入＆引用カード・Studio サイドバー UI を実装（`docs/learn` 91 files / 568 chunks 実機ブラウザ確認済）。
 > - **OCP Microscaling FP4 & Blackwell `nativeFP4`（PR #162）**: `MXFP4`（type 39）・`NVFP4`（type 40）と RTX 5060 Ti 実機 `VK_EXT_shader_ocp_microscaling_types` 検出・Tensor Core CoopMat / `dp4a` / AVX2（18 本の SPIR-V、計 301 本）を Validation Layer 有効で検証完了。
 > - **適応マルチ GPU クロック/サーマル再配分（PR #163）**: `nvidia-smi` 12 列拡張（アイドル P8 保護）＋実測時間ベースの大域最適 Minimax DP 層境界再配分（VRAM 上限厳守）を実装。
+> - **システムトレイ常駐＋クイック呼び出し（PR #164）**: クロスプラットフォームトレイ常駐とグローバルホットキー即起動を実装。
 
 ---
 
-## Phase 20: 汎用 Vulkan Prefill 深掘り高速化 & Blackwell FP4 Decode 融合（完了）
+## Phase 20: 汎用 Vulkan Prefill 深掘り高速化 & Blackwell FP4 Decode 融合（完了・PR #165〜#168）
 
 RTX 5060 Ti 実機プロファイルで残っていた Prefill の明確なボトルネック（細長・高 `K` `Q8_0` 射影、MoE `IQ4_XS` / 入力スカラーロード、GatedDeltaNet 直列再帰）を汎用 `VK_KHR_cooperative_matrix` / Vulkan 1.3 準拠のまま解消し、あわせて他 GPU 環境へ一切悪影響を与えずに Blackwell FP4 融合 MoE 経路を整備完了したフェーズです。
 
@@ -392,33 +394,36 @@ RTX 5060 Ti 実機プロファイルで残っていた Prefill の明確なボ�
 | **20-1** | 完了（PR #165） | **細長・高 `K` `Q8_0` CoopMat への Z 軸 Split-K ＋ 直接 `coopMatStore` 導入** | `linear_q8_0_coopmat32.comp`（`32×32` / `64×32`）へ Z 軸 Split-K（2/4/8 分割＋決定論的 `reduce_splitk_f32`）と 4 要素アライン直接 `coopMatStore` を導入し、`[260×8192]` / `[512×2048]` / `[64×2048]` の SM 遊休と `pp64` の `quantize_q8_1 + dp4a` 落ちを解消。2× RTX 5060 Ti で **`pp64` `579.3 → 797.4 tok/s`（`80.26 ms`, +37.7%・`llama.cpp` 102.4% 逆転）・`pp256` `1,423.6 → 1,536.9 tok/s`（+8.0%）・`pp2048` `2,293.7 → 2,417.3 tok/s`（`847.2 ms`, +5.4%・`llama.cpp` 104.5% 逆転）** を達成 | `94-q80-coopmat-splitk.md` | **Neon** |
 | **20-2** | 完了（PR #166） | **MoE Prefill CoopMat（`IQ4_XS` 最適化・全形式 `vec4` 入力ロード・LUT 共有メモリ化）** | `linear_moe_kquant_coopmat.comp` 全 11 形式の入力 `X` を 128-bit `vec4` ロード（4→1 命令）へ刷新し、`IQ4_XS`（136 B = 17×8 B）を 64-bit `uvec2` 非重複ロード（4→1 ロード）＋共有メモリ `sIQ4Lut[16]` 化。2× RTX 5060 Ti で **`pp2048` `2,417.3 → 2,752.6 tok/s`（`744.0 ms`, +13.9%・`llama.cpp` 比 119.0%!!）・`pp4096` `2,498.6 tok/s`（120.7%!!）・`pp256` `1,536.9 → 1,694.5 tok/s`（+10.3%）**、1× 16 GB で **`UD-Q4_K_M` `pp256` `1,003.3 tok/s`（5.98×）・`UD-IQ2_M` `pp2048` `1,686.2 tok/s`（+14.5%）** を 100% ビット一致で達成 | `95-moe-coopmat-vec4-and-iq4xs.md` | **Neon** |
 | **20-3** | 完了（PR #167） | **GatedDeltaNet & Causal Conv1D Prefill 最適化（レジスタ・スライディングウィンドウ＋4 トークン先読み・バリア削減）** | `causal_conv1d_silu.comp`（通常＆MTP スナップショット）に `kernelSize=4, histLen=3` 明示レジスタ・スライディングウィンドウを導入し毎トークンのグローバル読込を 8→1 回へ削減（Top 12 ボトルネックから完全消滅）。併せて `gated_deltanet_step.comp` の 4 トークン先読み L2 正規化・共有 `decay/beta`・二重バッファ化で `barrier()` を 6→2.75 回/tok へ削減（Warp-K 並列 2 案は実機 A/B 計測で Q/K 帯域増幅＋Shuffle 遅延を実証し不採用）。2× RTX 5060 Ti で **`pp256` `1,694.5 → 1,795.2 tok/s`（`142.6 ms`, `llama.cpp` 比 94.7%）・`pp2048` `2,752.6 → 2,916.2 tok/s`（`702.3 ms`, 126.1%!!）・`pp4096` `2,498.6 → 2,910.7 tok/s`（`1,407.2 ms`, +16.5%・140.6%!!）** を 100% ビット一致で達成 | `96-gated-deltanet-prefill-optimization.md` | **Neon** |
-| **20-4** | 完了 | **Blackwell `MXFP4` / `NVFP4` Decode 融合 MoE & Prefill CoopMat カーネル（他 GPU 影響ゼロ）** | `MXFP4`（type 39）/ `NVFP4`（type 40）向けに Decode 4-Wave 融合（`moe_gate_up_q81_dp4a` / `moe_down_reduce_dp4a`）および Prefill / Streamed MiniBatch 向け Tensor Core CoopMat16/32（`moe[_gate_up]_coopmat[32]`）の新規 12 SPIR-V シェーダー（計 313 本）を純粋追加。既存 301 本の `.spv` 差分ゼロ・他 GPU／既存量子化経路への悪影響ゼロを厳守しつつ RTX 5060 Ti（Vulkan Validation Layer 有効）で全経路の数値一致を確認 | `97-fp4-fused-moe-decode.md` | **Neon** |
+| **20-4** | 完了（PR #168） | **Blackwell `MXFP4` / `NVFP4` Decode 融合 MoE & Prefill CoopMat カーネル（他 GPU 影響ゼロ）** | `MXFP4`（type 39）/ `NVFP4`（type 40）向けに Decode 4-Wave 融合（`moe_gate_up_q81_dp4a` / `moe_down_reduce_dp4a`）および Prefill / Streamed MiniBatch 向け Tensor Core CoopMat16/32（`moe[_gate_up]_coopmat[32]`）の新規 12 SPIR-V シェーダー（計 313 本）を純粋追加。既存 301 本の `.spv` 差分ゼロ・他 GPU／既存量子化経路への悪影響ゼロを厳守しつつ RTX 5060 Ti（Vulkan Validation Layer 有効）で全経路の数値一致を確認 | `97-fp4-fused-moe-decode.md` | **Neon** |
 
 > **マイルストーン 15 達成（Phase 20 全 4 項目完了 — クロスベンダー Vulkan で `llama.cpp` Vulkan を全面超過・FP4 MoE 完全融合）**:
-> - **2× RTX 5060 Ti `UD-Q4_K_M`（`f16` KV・100% ビット一致）**: 汎用 `VK_KHR_cooperative_matrix` のまま **`pp64` `797.4 tok/s`（`llama.cpp` 比 102.4%）・`pp256` `1,795.2 tok/s`（94.7%）・`pp2048` `2,916.2 tok/s`（126.1% 圧勝!!）・`pp4096` `2,910.7 tok/s`（140.6% 圧勝!!）** に到達し、単機 16 GB でも **`UD-Q4_K_M` `pp256` `1,003.3 tok/s`（5.98×）・`UD-IQ2_M` `pp2048` `1,686.2 tok/s`** を記録。
+> - **2× RTX 5060 Ti `UD-Q4_K_M`（`f16` KV・100% ビット一致）**: 汎用 `VK_KHR_cooperative_matrix` のまま **`pp64` `797.4 tok/s`（`llama.cpp` 比 102.4%）・`pp256` `1,795.2 tok/s`（94.7%）・`pp2048` `2,916.2–2,921.7 tok/s`（126.1–126.3% 圧勝!!）・`pp4096` `2,910.7 tok/s`（140.6% 圧勝!!）** に到達し、単機 16 GB でも **`UD-Q4_K_M` `pp256` `1,003.3 tok/s`（5.98×）・`UD-IQ2_M` `pp2048` `1,686.2 tok/s`** を記録。
 > - **Blackwell `MXFP4` / `NVFP4` 融合 MoE**: Decode 4-Wave 融合（`gate_up_q81_dp4a`＋`down_reduce_dp4a`）と Prefill CoopMat16/32（新規 12 SPIR-V）を既存 301 シェーダー 0 バイト変更で整備完了。
 
 ---
 
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜19 と明確に分離し、中長期の未着手候補を領域別に管理するバックログです。
+完了済み Phase 0〜20 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
 
-### X-1. アプリ体験・ハードウェア連携の拡張
+### X-1. 汎用 Vulkan 追加高速化候補（次期 Phase 21 候補・RTX / RDNA 4 / Arc 共通・推奨: Neon）
 
-- **システムトレイ常駐＋クイック呼び出し**: **完了**（`SystemTrayHost` — Windows Win32 `Shell_NotifyIconW`＋`RegisterHotKey`（既定 `Ctrl+Alt+A`）・Linux Ayatana AppIndicator3 動的 `dlopen`・macOS `NSStatusBar`、`amatsubame app --tray` / `amatsubame serve --tray` / `--tray-hotkey <combo|none>`、右クリックメニューからの状態表示・Studio 再表示・モデルアンロード・API URL コピー・終了、`docs/learn/93-system-tray-residency-and-quick-launch.md`）。
+Phase 20 完了時点の実機プロファイル（`AMATSUBAME_GPU_TIMING=1`）で新たに特定した、汎用 Vulkan 1.3 のまま全 GPU 環境で効果が期待できる高速化候補です。
 
-（現在 X-1 の未着手項目はありません。新しい体験・UI 改善案が出たらここへ追記します。）
+- **Decode MoE ルーター刷新（`moe_topk` 1 ワープ・バリア 0 化 ＋ `linear_f32` `vec4` 化 / Router 融合）**: 2× RTX 5060 Ti Decode で `moe_topk`（`0.51 ms/tok`・90+ `barrier()`/層）と `linear_f32`（`0.56 ms/tok`・スカラー読込・帯域効率 34%）が合計 `1.07 ms/tok` を占有。Wave32 レジスタ保持＋Subgroup Top-8 化および 128-bit `vec4` 化／Router 融合により `-0.7〜-0.8 ms/tok`（Decode 90+ tok/s 圏、MTP 検証高速化）を狙う。
+- **Decode `Q8_0 [260×8192]` 並列度拡張 & GPU 0 `submits=2→1` 統合**: `linear_q8_0_vec1_2col_vec4[260×8192]`（`0.79 ms/tok`・130 WG 止まり）の `K` 並列化（`-0.25〜-0.35 ms/tok`）および GPU 0 側の余剰 1 回 WDDM submit/wait 解消（`-0.15〜-0.3 ms/tok`）。
+- **MoE Prefill CoopMat の `M=16/32` 適応選択 & `vkCmdDispatchIndirect` 化**: `pp256`（平均 8 行/Expert）での `TILE_M32` 過剰レジスタ／SMEM 消費と `maxTiles = 312` 空ディスパッチを解消し、`pp256` `1,900–2,000+ tok/s`（全 4 Prefill 長で `llama.cpp` Vulkan 完全超過）および `pp2048` `3,000+ tok/s` 突破を狙う。
+- **2× GPU Prefill 負荷均衡・`hc_stream_inject_rmsnorm_vec4` 軽量化・2 GPU 並列モデルアップロード**: `pp256` での GPU 0（`107 ms`・`IQ4_XS` 8 層込み）vs GPU 1（`62 ms`）の偏り緩和、および起動時ロード（`4.5 s`）の 2 GPU 並列アップロード高速化。
 
-### X-2. マルチベンダー GPU 最適化・さらなる推論高速化（将来検討）
+### X-2. ベンダー固有 GPU 最適化・研究項目（対象実機検証要 / 優先度低）
 
 - **Intel Arc（Xe2 / XMX）向け Vulkan 最適化（[docs/performance.md](performance.md) §1.3 実機プロファイル由来・Arc 実機検証が必要・推奨: Neon）**:
   - **CoopMat `8×16×16` タイル対応**: 現状の `supportsCooperativeMatrix16x16x16F16F32` は `16×16×16` 固定のため Intel Xe2（XMX ネイティブ `8×16×16`）で CoopMat が 0 回となり、`pp256` GPU 時間の 52%（`300.5 ms`）を `linear_q8_0_dp4a` が占めている。Specialization Constant 等で `M=8` / `M=16` 双方へ対応し、Prefill 行列積（`Q8_0` / `BF16` / MoE K-Quant）を XMX 化する。
   - **Decode `gqa_attention` のレジスタ削減 / SIMD16 最適化**: Intel Arc B580 で Decode GPU 時間 `20.9 ms` の 22%（`4.63 ms / tok`、10 層）を `gqa_attention` が占めており、SIMD32 時の GRF 半減によるスピルを解消することで Decode `31.3 → 36+ tok/s` 圏を狙う。
   - **MTP `draft=2`（`seq=3` 検証バッチ）の微小丸め分岐調査**: Intel Arc B580 実測で非投機 `64/64` と `MTP draft=3` が完全一致する一方、`draft=2` のみ 15 トークン目で分岐（受諾率 `90.2% → 74.0%`）した要因を確認する。
-- **AMD RDNA 4 固有の追加高速化（優先度低〜中・Phase 18 後の残余項目・推奨: Neon）**:
-  - `gated_deltanet_step`（`pp2048` `49.9 ms`, 32 WG で 64 CU 半数遊休）の並列度拡張、`VK_EXT_cooperative_matrix_maintenance1`（`KHR_coopmat_m1`）・`shaderFloat8CooperativeMatrix` / `shaderBFloat16CooperativeMatrix` 活用、単 GPU ロード（`9.5 s` ≒ `2.3 GB/s`）の並列ステージング／ReBAR 最適化、および `amatsubame bench` の AMD DPM ブースト立ち上がり安定化（短時間ウォームアップ）。
-- **NVIDIA 専用 `VK_NV_cooperative_matrix2` テンソルレイアウト本格対応 / 実行時特化（優先度低）**: 汎用 `VK_KHR_cooperative_matrix` で既に `pp4096` `140.6%`・`pp2048` `126.1%`・`pp64` `102.4%`（すべて逆転）・`pp256` `94.7%` まで到達済みであり、残り数％の `pp256` 差を詰める場合の NVIDIA 固有候補（クロスベンダー保守性とのトレードオフを要検討）。
+- **AMD RDNA 4 固有の追加高速化（優先度低〜中・Phase 18/20 後の残余項目・推奨: Neon）**:
+  - `gated_deltanet_step`（Phase 20-3 でバリア削減済みだが RDNA 4 の 64 CU に対する 32 WG 半数遊休は未解消）の並列度拡張、`VK_EXT_cooperative_matrix_maintenance1`（`KHR_coopmat_m1`）・`shaderFloat8CooperativeMatrix` / `shaderBFloat16CooperativeMatrix` 活用、単 GPU ロード（`9.5 s` ≒ `2.3 GB/s`）の並列ステージング／ReBAR 最適化、および `amatsubame bench` の AMD DPM ブースト立ち上がり安定化（短時間ウォームアップ）。
+- **NVIDIA 専用 `VK_NV_cooperative_matrix2` テンソルレイアウト本格対応 / 実行時特化（優先度低）**: 汎用 `VK_KHR_cooperative_matrix` で既に `pp4096` `140.6%`・`pp2048` `126.3%`・`pp64` `102.4%`（すべて逆転）・`pp256` `94.7%` まで到達済みであり、残り数％の `pp256` 差を詰める場合の NVIDIA 固有候補（クロスベンダー保守性とのトレードオフを要検討）。
 - **保留中（現ハードウェア・WDDM 下では費用対効果が低い）**:
   - **GPU 間 P2P 直接転送（Vulkan External Memory）**: 連続層分割後の Decode で GPU 間を跨ぐデータは 1 トークンあたり 32 KB × 1 回のみ（ホスト Pinned 経由でも 10 µs 未満）のため保留。
   - **Tensor Parallelism（層内分割）**: 1 層あたり AllReduce 2 回（計 80 同期/tok）が PCIe + Windows WDDM で逆効果になりやすいため、大規模バッチ向けとして後回し。
@@ -430,10 +435,10 @@ RTX 5060 Ti 実機プロファイルで残っていた Prefill の明確なボ�
    - **Apple Silicon NEON / Accelerate（`CAmatsubameSIMD` ARM64 経路）**: CPU フォールバックや小規模演算の NEON SIMD 最適化。
    - **ネイティブ配布体験**: macOS `.app` バンドル（添付済みの `amatsubame-macOS-1024.png` / `AppIcon.icns` 適用）、独立ウィンドウ起動、Homebrew Formula / `.dmg` 配布、macOS 向けシステム監視（メモリ・GPU テレメトリ）。
 2. **他モデルアーキテクチャ対応（例: `deepseek41` / DeepSeek v4.1 Flash、Qwen3 等）**: `AmatsubameModel` にモデルグラフ抽象化を導入し、`ModelManager` で自動切替できるように拡張。
-3. **パッケージマネージャ・バイナリ配布（目標方針・実配布は `v1.0.0` 時）**:
-   - 商用アプリストア（Microsoft Store / Mac App Store）ではなく、**GitHub Releases のプリビルドバイナリ配布を軸に、主要パッケージマネージャ経由での導入・更新を目標**とする。Phase 17-5 では生成・検証基盤の**準備まで**を整備し、実際の公開・登録は完成度を高めた **`v1.0.0` リリース時**に実施する。
-   - **Ubuntu `.deb` パッケージ / APT リポジトリ（PPA）**: `dpkg` / `apt install amatsubame` で依存解決・デスクトップランチャー登録・更新を完結（Phase 17-5 で `.deb` 生成基盤を準備）。
-   - **Windows `winget` 配布**: `winget install` による標準導入・更新を目標（Phase 17-5 でマニフェスト生成基盤を準備し、`v1.0.0` で `microsoft/winget-pkgs` へ登録）。
-   - **macOS / Linux `Homebrew` 配布**: 自前 Tap（`brew install mitsuharu/tap/amatsubame`）による Formula / Cask 配布を目標（Phase 17-5 で Formula テンプレートを準備し、`v1.0.0` で公開。将来の macOS `MetalBackend` 対応時に macOS バイナリを追加）。
+3. **パッケージマネージャ・バイナリ本配布（`v1.0.0` リリース時実施・生成基盤は Phase 17-5 で準備完了）**:
+   - 商用アプリストア（Microsoft Store / Mac App Store）ではなく、**GitHub Releases のプリビルドバイナリ配布を軸に、主要パッケージマネージャ経由での導入・更新を目標**とする。
+   - **Ubuntu `.deb` パッケージ / APT リポジトリ（PPA）**: `dpkg` / `apt install amatsubame` で依存解決・デスクトップランチャー登録・更新を完結。
+   - **Windows `winget` 配布**: `v1.0.0` で `microsoft/winget-pkgs` へ登録。
+   - **macOS / Linux `Homebrew` 配布**: `v1.0.0` で自前 Tap（`brew install mitsuharu/tap/amatsubame`）を公開（将来の macOS `MetalBackend` 対応時に macOS バイナリを追加）。
 
-> **継続的な保守・安全性メモ**: Phase X-4 にあったモノリス分割・GLSL `#include` 共通化・`~Copyable` 所有型導入・`ComputeBackend` 2 層分離は **Phase 13-6（PR #130〜#132）で全完了**しました。残存モデル層への `OwnedTensor` / `ScratchScope` 展開などは、今後の機能追加・リファクタリング時に随時段階適用します。
+> **継続的な保守メモ**: 残存モデル層への `OwnedTensor` / `ScratchScope` 展開などのリファクタリングは、今後の機能追加・最適化 PR のついでに随時段階適用します。
