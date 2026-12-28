@@ -136,8 +136,13 @@ import Foundation
           bindingCount: 5,
           pushConstantSize: MemoryLayout<SplitKStage1PC>.size
         )
+        let stage2PipeName =
+          (device.supportsWave32 && headDim.isMultiple(of: 4)
+            && output.byteOffset.isMultiple(of: 16))
+          ? "gqa_attention_splitk_stage2_vec4"
+          : "gqa_attention_splitk_stage2"
         let stage2Pipe = try pipelines.pipeline(
-          named: "gqa_attention_splitk_stage2",
+          named: stage2PipeName,
           bindingCount: 3,
           pushConstantSize: MemoryLayout<SplitKStage2PC>.size
         )
@@ -406,7 +411,7 @@ import Foundation
           kOffset: UInt32(indexerGroupK.byteOffset / 4)
         ),
         groupCountX: UInt32(
-          useVec4Score ? (maxCompleteGroups + 3) / 4 : (maxCompleteGroups + 127) / 128),
+          useVec4Score ? (maxCompleteGroups + 15) / 16 : (maxCompleteGroups + 127) / 128),
         groupCountY: UInt32(seqLen),
         writeBindingMask: (1 << 2)
       )
@@ -515,8 +520,13 @@ import Foundation
           bindingCount: 6,
           pushConstantSize: MemoryLayout<SparseSplitKStage1PC>.size
         )
+        let stage2PipeName =
+          (device.supportsWave32 && headDim.isMultiple(of: 4)
+            && output.byteOffset.isMultiple(of: 16))
+          ? "gqa_attention_splitk_stage2_vec4"
+          : "gqa_attention_splitk_stage2"
         let stage2Pipe = try pipelines.pipeline(
-          named: "gqa_attention_splitk_stage2",
+          named: stage2PipeName,
           bindingCount: 3,
           pushConstantSize: MemoryLayout<SplitKStage2PC>.size
         )

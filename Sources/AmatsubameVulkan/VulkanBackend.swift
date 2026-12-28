@@ -823,30 +823,71 @@ import Foundation
           let dtypeMode: UInt32
         }
         let mode: UInt32 = (weight.quantFormat == .none(.bfloat16)) ? 1 : 2
-        let pipe = try pipelines.pipeline(
-          named: selectedKernel.rawValue,
-          bindingCount: 3,
-          pushConstantSize: MemoryLayout<LinearHalfPC>.size
-        )
-        let pc = LinearHalfPC(
-          rows: UInt32(rows),
-          outFeatures: UInt32(outFeatures),
-          inFeatures: UInt32(inDim),
-          xOffset: UInt32(input.byteOffset / 4),
-          wByteOffset: UInt32(weight.byteOffset),
-          yOffset: UInt32(output.byteOffset / 4),
-          outColStride: UInt32(outColStride),
-          dtypeMode: mode
-        )
-        try pipe.dispatch3(
-          xBuf,
-          wBuf,
-          yBuf,
-          pushConstants: pc,
-          groupCountX: groupsX,
-          groupCountY: groupsY,
-          groupCountZ: groupsZ
-        )
+        let useHalfVec4 =
+          device.supportsWave32
+          && inDim.isMultiple(of: 4)
+          && input.byteOffset.isMultiple(of: 16)
+          && weight.byteOffset.isMultiple(of: 8)
+        if useHalfVec4 {
+          let colGroups = (outFeatures + 3) / 4
+          let colStride = min(colGroups, 32768)
+          let gx = UInt32(colStride)
+          let gy = UInt32((colGroups + colStride - 1) / colStride)
+          let gz = UInt32((rows + 3) / 4)
+          let pipe = try pipelines.pipeline(
+            named: "linear_bf16_f16_vec4",
+            bindingCount: 3,
+            pushConstantSize: MemoryLayout<LinearHalfPC>.size
+          )
+          let pc = LinearHalfPC(
+            rows: UInt32(rows),
+            outFeatures: UInt32(outFeatures),
+            inFeatures: UInt32(inDim),
+            xOffset: UInt32(input.byteOffset / 4),
+            wByteOffset: UInt32(weight.byteOffset),
+            yOffset: UInt32(output.byteOffset / 4),
+            outColStride: UInt32(colStride),
+            dtypeMode: mode
+          )
+          try pipe.dispatch3(
+            xBuf,
+            wBuf,
+            yBuf,
+            pushConstants: pc,
+            groupCountX: gx,
+            groupCountY: gy,
+            groupCountZ: gz,
+            timingLabel: device.isGPUTimingEnabled
+              ? "linear_bf16_f16_vec4[\(outFeatures)x\(inDim)]" : nil
+          )
+        } else {
+          let pipe = try pipelines.pipeline(
+            named: selectedKernel.rawValue,
+            bindingCount: 3,
+            pushConstantSize: MemoryLayout<LinearHalfPC>.size
+          )
+          let pc = LinearHalfPC(
+            rows: UInt32(rows),
+            outFeatures: UInt32(outFeatures),
+            inFeatures: UInt32(inDim),
+            xOffset: UInt32(input.byteOffset / 4),
+            wByteOffset: UInt32(weight.byteOffset),
+            yOffset: UInt32(output.byteOffset / 4),
+            outColStride: UInt32(outColStride),
+            dtypeMode: mode
+          )
+          try pipe.dispatch3(
+            xBuf,
+            wBuf,
+            yBuf,
+            pushConstants: pc,
+            groupCountX: groupsX,
+            groupCountY: groupsY,
+            groupCountZ: groupsZ,
+            timingLabel: device.isGPUTimingEnabled
+              ? "\(selectedKernel.rawValue)[\(outFeatures)x\(inDim)]" : nil
+          )
+        }
 
       case .baselineQ80, .baselineQ8K, .baselineIQ4XS, .baselineIQ1S, .baselineIQ1M,
         .baselineTQ10, .baselineTQ20, .baselineMXFP4, .baselineNVFP4,

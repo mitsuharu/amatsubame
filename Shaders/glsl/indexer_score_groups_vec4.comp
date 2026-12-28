@@ -3,10 +3,11 @@
 
 // Qwen4 Lightning Indexer グループスコア高速計算カーネル（idxHeadDim == 128, idxNumKVHeads == 1,
 // idxNumHeads <= 8, 16B アライン, Wave32 専用）。
-// - 1 ワープ（32 レーン）が 1 グループを担当し、128 次元 groupK を 1 回の 128-bit コアレス LDG.E.128 (vec4)
-//   で読み込んで全 idxNumHeads（最大 8）で再利用する。
-// - 従来の 1 スレッド/グループ（ストライド 128 非コアレス読込・Decode 時 8 WG）に対し、
-//   32× コアレス化・4× groupK 読込削減・32× WG 並列化（d=4096 で 256 WG）を同時に実現する。
+// Phase 24-4 最適化:
+// - 各レーンは idxQ の自分の lane 位置（vec4）のみ参照するため、shared sQ[8][32] と barrier() を全廃し、
+//   idxQ を直接レジスタ（q0..q3 / q4..q7）へ 1 回だけロードする。
+// - 1 ワープが連続 4 グループ（1 WG = 16 グループ）を処理することで idxQ 読込を 1/4 へ償却しつつ、
+//   d=4096（1024 グループ）でも 64 WG で 36 SM を 2 ウェーブ飽和させる。
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer IdxQBuf {
@@ -32,9 +33,6 @@ layout(push_constant) uniform PushConstants {
   uint kOffset;
 } pc;
 
-// 最大 8 ヘッド × 32 vec4（128 float）= 4 KiB
-shared vec4 sQ[8][32];
-
 void main() {
   uint qIdx = gl_WorkGroupID.y;
   if (qIdx >= pc.seqLen) {
@@ -43,40 +41,66 @@ void main() {
 
   uint lane = gl_LocalInvocationID.x;
   uint warpId = gl_LocalInvocationID.y;
-  uint tid = warpId * 32u + lane;
-  uint qTotalVecs = pc.idxNumHeads * 32u;
-  uint qVecBase = (pc.qOffset >> 2u) + qIdx * qTotalVecs;
-
-  for (uint i = tid; i < qTotalVecs; i += 128u) {
-    sQ[i >> 5u][i & 31u] = idxQ4[qVecBase + i];
-  }
-  barrier();
-
-  uint g = gl_WorkGroupID.x * 4u + warpId;
-  if (g >= pc.maxCompleteGroups) {
+  uint gStart = (gl_WorkGroupID.x * 4u + warpId) * 4u;
+  if (gStart >= pc.maxCompleteGroups) {
     return;
   }
 
+  uint qVecBase = (pc.qOffset >> 2u) + qIdx * (pc.idxNumHeads * 32u) + lane;
+  uint kVecBase = pc.kOffset >> 2u;
   uint validTokens = min(pc.pastLen + qIdx + 1u, pc.totalKVLen);
   uint causalCompleteGroups = validTokens / pc.compressRatio;
-  uint outIdx = qIdx * pc.maxCompleteGroups + g;
-  if (g >= causalCompleteGroups) {
-    if (lane == 0u) {
-      scores[outIdx] = 0.0;
+  float invScale = 1.0 / (float(pc.idxNumHeads) * sqrt(float(pc.idxHeadDim)));
+  uint gEnd = min(gStart + 4u, pc.maxCompleteGroups);
+  uint scoreRowBase = qIdx * pc.maxCompleteGroups;
+
+  if (pc.idxNumHeads == 4u) {
+    vec4 q0 = idxQ4[qVecBase + 0u];
+    vec4 q1 = idxQ4[qVecBase + 32u];
+    vec4 q2 = idxQ4[qVecBase + 64u];
+    vec4 q3 = idxQ4[qVecBase + 96u];
+
+    for (uint g = gStart; g < gEnd; ++g) {
+      if (g >= causalCompleteGroups) {
+        if (lane == 0u) {
+          scores[scoreRowBase + g] = 0.0;
+        }
+        continue;
+      }
+      vec4 kv = groupK4[kVecBase + g * 32u + lane];
+      float d0 = subgroupAdd(dot(q0, kv));
+      float d1 = subgroupAdd(dot(q1, kv));
+      float d2 = subgroupAdd(dot(q2, kv));
+      float d3 = subgroupAdd(dot(q3, kv));
+      if (lane == 0u) {
+        float headSum = max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0);
+        scores[scoreRowBase + g] = headSum * invScale;
+      }
     }
     return;
   }
 
-  vec4 kv = groupK4[(pc.kOffset >> 2u) + g * 32u + lane];
-  float invScale = 1.0 / (float(pc.idxNumHeads) * sqrt(float(pc.idxHeadDim)));
-  float headSum = 0.0;
+  vec4 qReg[8];
   for (uint h = 0u; h < pc.idxNumHeads; ++h) {
-    float dotVal = subgroupAdd(dot(sQ[h][lane], kv));
-    if (dotVal > 0.0) {
-      headSum += dotVal;
-    }
+    qReg[h] = idxQ4[qVecBase + h * 32u];
   }
-  if (lane == 0u) {
-    scores[outIdx] = headSum * invScale;
+  for (uint g = gStart; g < gEnd; ++g) {
+    if (g >= causalCompleteGroups) {
+      if (lane == 0u) {
+        scores[scoreRowBase + g] = 0.0;
+      }
+      continue;
+    }
+    vec4 kv = groupK4[kVecBase + g * 32u + lane];
+    float headSum = 0.0;
+    for (uint h = 0u; h < pc.idxNumHeads; ++h) {
+      float dotVal = subgroupAdd(dot(qReg[h], kv));
+      if (dotVal > 0.0) {
+        headSum += dotVal;
+      }
+    }
+    if (lane == 0u) {
+      scores[scoreRowBase + g] = headSum * invScale;
+    }
   }
 }

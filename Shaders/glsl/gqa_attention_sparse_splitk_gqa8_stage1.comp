@@ -51,11 +51,11 @@ shared uvec4 sK[16][32];
 shared uvec4 sV[16][32];
 #endif
 
-uint resolveSparseKeyIdx(uint sIdx, uint groupTokens, uint tailStart) {
+uint resolveSparseKeyIdx(uint sIdx, uint groupTokens, uint tailStart, bool pow2Ratio, uint ratioShift, uint ratioMask) {
   if (sIdx < groupTokens) {
-    uint gSlot = sIdx / pc.compressRatio;
-    uint gRem = sIdx - gSlot * pc.compressRatio;
-    return selectedGroups[gSlot] * pc.compressRatio + gRem;
+    uint gSlot = pow2Ratio ? (sIdx >> ratioShift) : (sIdx / pc.compressRatio);
+    uint gRem = pow2Ratio ? (sIdx & ratioMask) : (sIdx - gSlot * pc.compressRatio);
+    return (pow2Ratio ? (selectedGroups[gSlot] << ratioShift) : (selectedGroups[gSlot] * pc.compressRatio)) + gRem;
   }
   return tailStart + (sIdx - groupTokens);
 }
@@ -135,6 +135,9 @@ void main() {
   uint groupTokens = numSelectedGroups * pc.compressRatio;
   uint tailStart = completeGroups * pc.compressRatio;
   uint totalSelected = groupTokens + (pc.validTokens - tailStart);
+  bool pow2Ratio = (pc.compressRatio & (pc.compressRatio - 1u)) == 0u;
+  uint ratioShift = pow2Ratio ? uint(findLSB(pc.compressRatio)) : 0u;
+  uint ratioMask = pc.compressRatio - 1u;
 
   uint chunkSize = (totalSelected + pc.numSplits - 1u) / pc.numSplits;
   uint sStart = splitIdx * chunkSize;
@@ -179,28 +182,28 @@ void main() {
 
 #ifdef KV_Q8
     if (warpId < tileLen && lane < 17u) {
-      uint kIdx0 = resolveSparseKeyIdx(sTile + warpId, groupTokens, tailStart);
+      uint kIdx0 = resolveSparseKeyIdx(sTile + warpId, groupTokens, tailStart, pow2Ratio, ratioShift, ratioMask);
       uint kvRow0 = (kIdx0 * pc.numKVHeads + kvHead) * 17u;
       sK[warpId][lane] = kU4[kVecOffset + kvRow0 + lane];
       sV[warpId][lane] = vU4[vVecOffset + kvRow0 + lane];
     }
     uint slot1 = warpId + 8u;
     if (slot1 < tileLen && lane < 17u) {
-      uint kIdx1 = resolveSparseKeyIdx(sTile + slot1, groupTokens, tailStart);
+      uint kIdx1 = resolveSparseKeyIdx(sTile + slot1, groupTokens, tailStart, pow2Ratio, ratioShift, ratioMask);
       uint kvRow1 = (kIdx1 * pc.numKVHeads + kvHead) * 17u;
       sK[slot1][lane] = kU4[kVecOffset + kvRow1 + lane];
       sV[slot1][lane] = vU4[vVecOffset + kvRow1 + lane];
     }
 #else
     if (warpId < tileLen) {
-      uint kIdx0 = resolveSparseKeyIdx(sTile + warpId, groupTokens, tailStart);
+      uint kIdx0 = resolveSparseKeyIdx(sTile + warpId, groupTokens, tailStart, pow2Ratio, ratioShift, ratioMask);
       uint kvRow0 = (kIdx0 * pc.numKVHeads + kvHead) * 32u;
       sK[warpId][lane] = kU4[kVecOffset + kvRow0 + lane];
       sV[warpId][lane] = vU4[vVecOffset + kvRow0 + lane];
     }
     uint slot1 = warpId + 8u;
     if (slot1 < tileLen) {
-      uint kIdx1 = resolveSparseKeyIdx(sTile + slot1, groupTokens, tailStart);
+      uint kIdx1 = resolveSparseKeyIdx(sTile + slot1, groupTokens, tailStart, pow2Ratio, ratioShift, ratioMask);
       uint kvRow1 = (kIdx1 * pc.numKVHeads + kvHead) * 32u;
       sK[slot1][lane] = kU4[kVecOffset + kvRow1 + lane];
       sV[slot1][lane] = vU4[vVecOffset + kvRow1 + lane];

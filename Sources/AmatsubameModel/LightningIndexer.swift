@@ -144,6 +144,71 @@ public struct Qwen4LightningIndexer: Sendable {
     return qNormedView
   }
 
+  // GPU 完結スパースアテンション向け（Decode seqLen == 1 融合最適化）:
+  // 既に連続配置されている indexQKProj を 1 回の linear で射影し、ゼロコピー行スライスで
+  // Q / K の RMSNorm を独立並列実行することで毎層 1 ディスパッチ＋1 バリア＋入力再読込を削減する。
+  public func projectQKOnDevice(
+    hiddenStates: TensorView,
+    backend: any ComputeBackend
+  ) throws -> (qNormed: TensorView, kNormed: TensorView) {
+    let seqLen = hiddenStates.shape.dimensions[0]
+    if seqLen != 1 {
+      let kNormed = try projectKOnlyOnDevice(hiddenStates: hiddenStates, backend: backend)
+      do {
+        let qNormed = try projectQOnlyOnDevice(hiddenStates: hiddenStates, backend: backend)
+        return (qNormed, kNormed)
+      } catch {
+        backend.release(kNormed.buffer)
+        throw error
+      }
+    }
+
+    let qStride = numHeads * headDim
+    let kStride = numKVHeads * headDim
+    let qkRawView = try backend.allocateTensor(
+      shape: try TensorShape([1, qStride + kStride])
+    )
+    defer { backend.release(qkRawView.buffer) }
+    try backend.linear(input: hiddenStates, weight: indexQKProj, output: qkRawView)
+
+    let q3DShape = try TensorShape([1, numHeads, headDim])
+    let k3DShape = try TensorShape([1, numKVHeads, headDim])
+    let qRaw3D = try TensorView(
+      buffer: qkRawView.buffer, shape: q3DShape, dtype: .float32, byteOffset: 0)
+    let kRaw3D = try TensorView(
+      buffer: qkRawView.buffer, shape: k3DShape, dtype: .float32, byteOffset: qStride * 4)
+
+    let qNormedView = try backend.allocateTensor(shape: q3DShape)
+    do {
+      let kNormedView = try backend.allocateTensor(shape: k3DShape)
+      do {
+        try backend.rmsNorm(
+          input: qRaw3D,
+          weight: qLayerNorm,
+          eps: rmsNormEps,
+          weightOffset: normWeightOffset,
+          groupSize: nil,
+          output: qNormedView
+        )
+        try backend.rmsNorm(
+          input: kRaw3D,
+          weight: kLayerNorm,
+          eps: rmsNormEps,
+          weightOffset: normWeightOffset,
+          groupSize: nil,
+          output: kNormedView
+        )
+        return (qNormedView, kNormedView)
+      } catch {
+        backend.release(kNormedView.buffer)
+        throw error
+      }
+    } catch {
+      backend.release(qNormedView.buffer)
+      throw error
+    }
+  }
+
   // hiddenStates: [seqLen, hiddenSize]
   // Indexer の Q/K を射影・正規化し、keyCache を更新して各クエリ位置の正規化済み Q を返す。
   public func projectAndUpdateCache(

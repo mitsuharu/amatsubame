@@ -1,16 +1,18 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
-#extension GL_KHR_shader_subgroup_shuffle : enable
 
 // Pass 1（indexer_score_groups）が算出した非負 FP32 スコア列から、
-// 4 パス IEEE-754 Radix Top-K と Bitonic Sort により上位 groupBudget（最大 1024）グループを
-// 安定タイブレーク（同点時は小さいグループ番号優先）かつ昇順で抽出するカーネル。
+// 4 パス IEEE-754 Radix 閾値探索 + 単一パス並列ストリームコンパクションにより、
+// 上位 groupBudget グループを安定タイブレーク（同点時は小さいグループ番号優先）かつ昇順で抽出するカーネル。
 //
-// - Wave32 環境では 256 バケットの降順プレフィックススキャンを 8 ワープ並列 subgroupInclusiveAdd 化し、
-//   従来のスレッド 0 直列 256 反復×4 パスを排除する。
-// - さらに Bitonic Sort の k <= 32 段階を subgroupShuffleXor のレジスタ交換で完結させ、
-//   barrier() 回数を 45 → 30 回へ 1/3 削減する。
-// - 非 Wave32 環境（Lavapipe 等）は汎用共有メモリ経路へ自動フォールバックする。
+// Phase 24-4 最適化:
+// - Bitonic Sort（16+ バリア）および sPicked[1024] アトミック書き出し・スレッド 0 直列タイブレークを全廃。
+//   4 パス Radix で厳密な第 K 閾値 thresholdBits と同点採用枠 remainingK を決定し、
+//   自然昇順 g = 0..N-1 に対する並列プレフィックス和（2 バリア/1024 要素）で直接昇順出力する。
+// - Wave32 環境では 8 ワープ分離ヒストグラム sWarpHist[8][256]（8 KiB）により、
+//   指数部バケット集中の 256 ウェイ SMEM アトミック競合を 1/8 へ削減する。
+// - causalCompleteGroups <= 1024（d <= 4096）ではスコアを 1 回だけレジスタ（b0..b3）へ保持し、
+//   5 回のグローバル再読込を完全排除する。
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer ScoresBuf {
@@ -30,10 +32,8 @@ layout(push_constant) uniform PushConstants {
   uint groupBudget;
 } pc;
 
-shared uint sHist[256];
+shared uint sWarpHist[8][256];
 shared uint sWarpTotals[8];
-shared uint sPicked[1024];
-shared uint sOutCount;
 shared uint sThresholdBucket;
 shared uint sGreaterCount;
 
@@ -62,36 +62,64 @@ void main() {
   uint scoreBase = qIdx * pc.maxCompleteGroups;
   uint pickCount = min(pc.groupBudget, causalCompleteGroups);
 
-  if (tid == 0u) {
-    sOutCount = 0u;
-  }
-  barrier();
-
-  // 1. 4 パス × 8 bit IEEE-754 Radix Top-K（非負浮動小数点では uint 順序が実数順序と厳密一致する）。
   uint prefixMask = 0u;
   uint prefixVal = 0u;
   uint remainingK = pickCount;
 
-  for (uint pass = 0u; pass < 4u; ++pass) {
-    uint shift = 24u - pass * 8u;
-    sHist[tid] = 0u;
-    barrier();
+  if (gl_SubgroupSize == 32u) {
+    uint lane = tid & 31u;
+    uint warpId = tid >> 5u;
 
-    for (uint g = tid; g < causalCompleteGroups; g += 256u) {
-      uint bits = nonNegFloatBits(scores[scoreBase + g]);
-      if ((bits & prefixMask) == prefixVal) {
-        atomicAdd(sHist[(bits >> shift) & 0xFFu], 1u);
-      }
+    // d <= 4096（causalCompleteGroups <= 1024）では各スレッドが連続 4 要素 g = tid*4 + 0..3 を
+    // レジスタへ 1 回だけキャッシュし、4 パス Radix と最終コンパクションの全グローバル再読込を排除する。
+    bool useRegCache = (causalCompleteGroups <= 1024u);
+    uint gBase4 = tid << 2u;
+    uint b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
+    if (useRegCache) {
+      if (gBase4 + 0u < causalCompleteGroups) b0 = nonNegFloatBits(scores[scoreBase + gBase4 + 0u]);
+      if (gBase4 + 1u < causalCompleteGroups) b1 = nonNegFloatBits(scores[scoreBase + gBase4 + 1u]);
+      if (gBase4 + 2u < causalCompleteGroups) b2 = nonNegFloatBits(scores[scoreBase + gBase4 + 2u]);
+      if (gBase4 + 3u < causalCompleteGroups) b3 = nonNegFloatBits(scores[scoreBase + gBase4 + 3u]);
     }
-    barrier();
 
-    if (gl_SubgroupSize == 32u) {
+    // 1. 4 パス × 8 bit IEEE-754 Radix 閾値探索（厳密な第 pickCount 位スコアと remainingK を算出）。
+    for (uint pass = 0u; pass < 4u; ++pass) {
+      uint shift = 24u - pass * 8u;
+      for (uint w = 0u; w < 8u; ++w) {
+        sWarpHist[w][tid] = 0u;
+      }
+      barrier();
+
+      if (useRegCache) {
+        if (gBase4 + 0u < causalCompleteGroups && (b0 & prefixMask) == prefixVal) {
+          atomicAdd(sWarpHist[warpId][(b0 >> shift) & 0xFFu], 1u);
+        }
+        if (gBase4 + 1u < causalCompleteGroups && (b1 & prefixMask) == prefixVal) {
+          atomicAdd(sWarpHist[warpId][(b1 >> shift) & 0xFFu], 1u);
+        }
+        if (gBase4 + 2u < causalCompleteGroups && (b2 & prefixMask) == prefixVal) {
+          atomicAdd(sWarpHist[warpId][(b2 >> shift) & 0xFFu], 1u);
+        }
+        if (gBase4 + 3u < causalCompleteGroups && (b3 & prefixMask) == prefixVal) {
+          atomicAdd(sWarpHist[warpId][(b3 >> shift) & 0xFFu], 1u);
+        }
+      } else {
+        for (uint g = tid; g < causalCompleteGroups; g += 256u) {
+          uint bits = nonNegFloatBits(scores[scoreBase + g]);
+          if ((bits & prefixMask) == prefixVal) {
+            atomicAdd(sWarpHist[warpId][(bits >> shift) & 0xFFu], 1u);
+          }
+        }
+      }
+      barrier();
+
       // 8 ワープ並列降順スキャン: tid=0 がバケット 255、tid=255 がバケット 0 を担当する。
       uint bucket = 255u - tid;
-      uint c = sHist[bucket];
+      uint c = sWarpHist[0][bucket] + sWarpHist[1][bucket]
+             + sWarpHist[2][bucket] + sWarpHist[3][bucket]
+             + sWarpHist[4][bucket] + sWarpHist[5][bucket]
+             + sWarpHist[6][bucket] + sWarpHist[7][bucket];
       uint wIncl = subgroupInclusiveAdd(c);
-      uint lane = tid & 31u;
-      uint warpId = tid >> 5u;
       if (lane == 31u) {
         sWarpTotals[warpId] = wIncl;
       }
@@ -108,12 +136,135 @@ void main() {
         sGreaterCount = cumBefore;
       }
       barrier();
+
+      uint tb = sThresholdBucket;
+      uint gt = sGreaterCount;
+      remainingK -= gt;
+      prefixVal |= (tb << shift);
+      prefixMask |= (0xFFu << shift);
+    }
+
+    uint thresholdBits = prefixVal;
+
+    // 2. 単一パス並列ストリームコンパクション（Bitonic Sort 不要で厳密昇順・lhs < rhs 安定出力）。
+    if (useRegCache) {
+      bool v0 = (gBase4 + 0u) < causalCompleteGroups;
+      bool v1 = (gBase4 + 1u) < causalCompleteGroups;
+      bool v2 = (gBase4 + 2u) < causalCompleteGroups;
+      bool v3 = (gBase4 + 3u) < causalCompleteGroups;
+
+      bool eq0 = v0 && (b0 == thresholdBits);
+      bool eq1 = v1 && (b1 == thresholdBits);
+      bool eq2 = v2 && (b2 == thresholdBits);
+      bool eq3 = v3 && (b3 == thresholdBits);
+
+      uint myEq = uint(eq0) + uint(eq1) + uint(eq2) + uint(eq3);
+      uint eqWIncl = subgroupInclusiveAdd(myEq);
+      if (lane == 31u) {
+        sWarpTotals[warpId] = eqWIncl;
+      }
+      barrier();
+
+      uint eqWarpOff = 0u;
+      for (uint w = 0u; w < warpId; ++w) {
+        eqWarpOff += sWarpTotals[w];
+      }
+      uint eqBefore = eqWarpOff + eqWIncl - myEq;
+
+      bool keep0 = (v0 && b0 > thresholdBits) || (eq0 && (eqBefore < remainingK));
+      uint eqRun = eqBefore + uint(eq0);
+      bool keep1 = (v1 && b1 > thresholdBits) || (eq1 && (eqRun < remainingK));
+      eqRun += uint(eq1);
+      bool keep2 = (v2 && b2 > thresholdBits) || (eq2 && (eqRun < remainingK));
+      eqRun += uint(eq2);
+      bool keep3 = (v3 && b3 > thresholdBits) || (eq3 && (eqRun < remainingK));
+
+      uint myKeep = uint(keep0) + uint(keep1) + uint(keep2) + uint(keep3);
+      uint kWIncl = subgroupInclusiveAdd(myKeep);
+      if (lane == 31u) {
+        sWarpTotals[warpId] = kWIncl;
+      }
+      barrier();
+
+      uint kWarpOff = 0u;
+      for (uint w = 0u; w < warpId; ++w) {
+        kWarpOff += sWarpTotals[w];
+      }
+      uint pos = kWarpOff + kWIncl - myKeep;
+      if (keep0) { selectedGroups[outBase + pos] = gBase4 + 0u; pos += 1u; }
+      if (keep1) { selectedGroups[outBase + pos] = gBase4 + 1u; pos += 1u; }
+      if (keep2) { selectedGroups[outBase + pos] = gBase4 + 2u; pos += 1u; }
+      if (keep3) { selectedGroups[outBase + pos] = gBase4 + 3u; pos += 1u; }
     } else {
+      uint eqPrefix = 0u;
+      uint outPrefix = 0u;
+      for (uint base = 0u; base < causalCompleteGroups; base += 256u) {
+        uint g = base + tid;
+        bool valid = g < causalCompleteGroups;
+        uint bits = valid ? nonNegFloatBits(scores[scoreBase + g]) : 0u;
+        bool isGt = valid && (bits > thresholdBits);
+        bool isEq = valid && (bits == thresholdBits);
+
+        uint eqWIncl = subgroupInclusiveAdd(uint(isEq));
+        if (lane == 31u) {
+          sWarpTotals[warpId] = eqWIncl;
+        }
+        barrier();
+
+        uint eqWarpOff = 0u;
+        for (uint w = 0u; w < warpId; ++w) {
+          eqWarpOff += sWarpTotals[w];
+        }
+        uint eqBlockTotal = eqWarpOff;
+        for (uint w = warpId; w < 8u; ++w) {
+          eqBlockTotal += sWarpTotals[w];
+        }
+        uint eqRank = eqPrefix + eqWarpOff + eqWIncl;
+        bool keep = isGt || (isEq && (eqRank <= remainingK));
+        eqPrefix += eqBlockTotal;
+
+        uint kWIncl = subgroupInclusiveAdd(uint(keep));
+        if (lane == 31u) {
+          sWarpTotals[warpId] = kWIncl;
+        }
+        barrier();
+
+        uint kWarpOff = 0u;
+        for (uint w = 0u; w < warpId; ++w) {
+          kWarpOff += sWarpTotals[w];
+        }
+        uint kBlockTotal = kWarpOff;
+        for (uint w = warpId; w < 8u; ++w) {
+          kBlockTotal += sWarpTotals[w];
+        }
+        if (keep) {
+          uint pos = outPrefix + kWarpOff + kWIncl - 1u;
+          selectedGroups[outBase + pos] = g;
+        }
+        outPrefix += kBlockTotal;
+        barrier();
+      }
+    }
+  } else {
+    // 非 Wave32 環境（Lavapipe 等）汎用フォールバック。
+    for (uint pass = 0u; pass < 4u; ++pass) {
+      uint shift = 24u - pass * 8u;
+      sWarpHist[0][tid] = 0u;
+      barrier();
+
+      for (uint g = tid; g < causalCompleteGroups; g += 256u) {
+        uint bits = nonNegFloatBits(scores[scoreBase + g]);
+        if ((bits & prefixMask) == prefixVal) {
+          atomicAdd(sWarpHist[0][(bits >> shift) & 0xFFu], 1u);
+        }
+      }
+      barrier();
+
       if (tid == 0u) {
         uint acc = 0u;
         uint chosen = 0u;
         for (int b = 255; b >= 0; --b) {
-          uint c = sHist[uint(b)];
+          uint c = sWarpHist[0][uint(b)];
           if (acc + c >= remainingK) {
             chosen = uint(b);
             break;
@@ -124,129 +275,34 @@ void main() {
         sGreaterCount = acc;
       }
       barrier();
+
+      uint tb = sThresholdBucket;
+      uint gt = sGreaterCount;
+      remainingK -= gt;
+      prefixVal |= (tb << shift);
+      prefixMask |= (0xFFu << shift);
     }
 
-    uint tb = sThresholdBucket;
-    uint gt = sGreaterCount;
-    if (gt > 0u) {
-      for (uint g = tid; g < causalCompleteGroups; g += 256u) {
-        uint bits = nonNegFloatBits(scores[scoreBase + g]);
-        if ((bits & prefixMask) == prefixVal && ((bits >> shift) & 0xFFu) > tb) {
-          uint slot = atomicAdd(sOutCount, 1u);
-          sPicked[slot] = g;
-        }
-      }
-      barrier();
-    }
-
-    remainingK -= gt;
-    prefixVal |= (tb << shift);
-    prefixMask |= (0xFFu << shift);
-    if (remainingK == 0u) {
-      break;
-    }
-  }
-
-  // 2. 閾値と同点の要素はグループ番号の昇順（lhs < rhs）で残り枠を埋める。
-  if (remainingK > 0u) {
     if (tid == 0u) {
-      for (uint g = 0u; g < causalCompleteGroups && sOutCount < pickCount; ++g) {
+      uint thresholdBits = prefixVal;
+      uint eqTaken = 0u;
+      uint outPos = 0u;
+      for (uint g = 0u; g < causalCompleteGroups && outPos < pickCount; ++g) {
         uint bits = nonNegFloatBits(scores[scoreBase + g]);
-        if (bits == prefixVal) {
-          sPicked[sOutCount] = g;
-          sOutCount += 1u;
+        if (bits > thresholdBits) {
+          selectedGroups[outBase + outPos] = g;
+          outPos += 1u;
+        } else if (bits == thresholdBits && eqTaken < remainingK) {
+          selectedGroups[outBase + outPos] = g;
+          outPos += 1u;
+          eqTaken += 1u;
         }
       }
     }
     barrier();
   }
 
-  // 3. 選択グループを Bitonic Sort で昇順ソート（非 2 の冪は 0xFFFFFFFF でパディング）。
-  uint nPad = 1u;
-  while (nPad < pickCount) {
-    nPad <<= 1u;
-  }
-  for (uint i = pickCount + tid; i < nPad; i += 256u) {
-    sPicked[i] = 0xFFFFFFFFu;
-  }
-  barrier();
-
-  if (gl_SubgroupSize == 32u && nPad >= 32u) {
-    // 3a. まず各 32 要素ブロックをワープ内 subgroupShuffleXor のみでバリアゼロソートする（k = 2..32）。
-    for (uint blockBase = 0u; blockBase < nPad; blockBase += 256u) {
-      uint idx = blockBase + tid;
-      if (idx < nPad) {
-        uint val = sPicked[idx];
-        uint lane = tid & 31u;
-        for (uint k = 2u; k <= 32u; k <<= 1u) {
-          bool asc = (idx & k) == 0u;
-          for (uint j = k >> 1u; j > 0u; j >>= 1u) {
-            uint partner = subgroupShuffleXor(val, j);
-            bool isLower = (lane & j) == 0u;
-            bool takeMin = (asc == isLower);
-            val = takeMin ? min(val, partner) : max(val, partner);
-          }
-        }
-        sPicked[idx] = val;
-      }
-    }
-    barrier();
-
-    // 3b. k >= 64 のマージ段階。j <= 16 のサブパスはワープ内シャッフルでバリアを省略する。
-    for (uint k = 64u; k <= nPad; k <<= 1u) {
-      for (uint j = k >> 1u; j >= 32u; j >>= 1u) {
-        for (uint i = tid; i < nPad; i += 256u) {
-          uint ixj = i ^ j;
-          if (ixj > i) {
-            uint a = sPicked[i];
-            uint b = sPicked[ixj];
-            bool asc = (i & k) == 0u;
-            if ((asc && a > b) || (!asc && a < b)) {
-              sPicked[i] = b;
-              sPicked[ixj] = a;
-            }
-          }
-        }
-        barrier();
-      }
-      for (uint blockBase = 0u; blockBase < nPad; blockBase += 256u) {
-        uint idx = blockBase + tid;
-        if (idx < nPad) {
-          uint val = sPicked[idx];
-          uint lane = tid & 31u;
-          bool asc = (idx & k) == 0u;
-          for (uint j = 16u; j > 0u; j >>= 1u) {
-            uint partner = subgroupShuffleXor(val, j);
-            bool isLower = (lane & j) == 0u;
-            bool takeMin = (asc == isLower);
-            val = takeMin ? min(val, partner) : max(val, partner);
-          }
-          sPicked[idx] = val;
-        }
-      }
-      barrier();
-    }
-  } else {
-    for (uint k = 2u; k <= nPad; k <<= 1u) {
-      for (uint j = k >> 1u; j > 0u; j >>= 1u) {
-        for (uint i = tid; i < nPad; i += 256u) {
-          uint ixj = i ^ j;
-          if (ixj > i) {
-            uint a = sPicked[i];
-            uint b = sPicked[ixj];
-            bool asc = (i & k) == 0u;
-            if ((asc && a > b) || (!asc && a < b)) {
-              sPicked[i] = b;
-              sPicked[ixj] = a;
-            }
-          }
-        }
-        barrier();
-      }
-    }
-  }
-
-  for (uint i = tid; i < pc.groupBudget; i += 256u) {
-    selectedGroups[outBase + i] = (i < pickCount) ? sPicked[i] : 0u;
+  for (uint i = pickCount + tid; i < pc.groupBudget; i += 256u) {
+    selectedGroups[outBase + i] = 0u;
   }
 }

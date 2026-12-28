@@ -1,0 +1,122 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Wave32 高速 BF16 / FP16 線形変換 Y = X * W^T（4 ワープ = 4 出力列/WG・バリア 0・128-bit vec4 + 64-bit uvec2）。
+// - 入力 X を vec4 (LDG.E.128)、重み W を uvec2 (LDG.E.64 = 4 要素) でコアレス読込し、
+//   従来の 64 スレッド・スカラー 2B 読込・6 バリア SMEM 簡約（linear_bf16_f16）を大幅に高速化する。
+// - rows = 1..4 を 1 WG で重み共有実行し、rows == 1 では 2 倍アンロールでメモリレイテンシを隠蔽する。
+// - 要件: Wave32、inFeatures % 4 == 0、xByteOffset % 16 == 0、wByteOffset % 8 == 0。
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  vec4 xData4[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uvec2 wU32x2[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  float yData[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint outFeatures;
+  uint inFeatures;
+  uint xOffset;      // float 要素オフセット（4 の倍数）
+  uint wByteOffset;  // バイトオフセット（8 の倍数）
+  uint yOffset;      // float 要素オフセット
+  uint outColStride; // colGroups 単位の X ストライド
+  uint dtypeMode;    // 1 = BF16, 2 = F16
+} pc;
+
+vec4 unpack4Half(uvec2 w, bool isBF16) {
+  if (isBF16) {
+    return vec4(
+      uintBitsToFloat(w.x << 16u),
+      uintBitsToFloat(w.x & 0xFFFF0000u),
+      uintBitsToFloat(w.y << 16u),
+      uintBitsToFloat(w.y & 0xFFFF0000u)
+    );
+  }
+  return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+}
+
+void main() {
+  uint lane = gl_LocalInvocationID.x;
+  uint subRow = gl_LocalInvocationID.y;
+  uint outCol = (gl_WorkGroupID.x + gl_WorkGroupID.y * pc.outColStride) * 4u + subRow;
+  uint rowBase = gl_WorkGroupID.z * 4u;
+  if (outCol >= pc.outFeatures || rowBase >= pc.rows) {
+    return;
+  }
+
+  uint rCount = min(4u, pc.rows - rowBase);
+  uint inVec4 = pc.inFeatures >> 2u;
+  uint xBase0 = (pc.xOffset >> 2u) + rowBase * inVec4;
+  uint wBase = (pc.wByteOffset >> 3u) + outCol * inVec4;
+  bool isBF16 = (pc.dtypeMode == 1u);
+
+  if (rCount == 1u) {
+    float acc = 0.0;
+    uint k = lane;
+    for (; k + 32u < inVec4; k += 64u) {
+      vec4 x0 = xData4[xBase0 + k];
+      uvec2 w0 = wU32x2[wBase + k];
+      vec4 x1 = xData4[xBase0 + k + 32u];
+      uvec2 w1 = wU32x2[wBase + k + 32u];
+      acc += dot(x0, unpack4Half(w0, isBF16)) + dot(x1, unpack4Half(w1, isBF16));
+    }
+    if (k < inVec4) {
+      acc += dot(xData4[xBase0 + k], unpack4Half(wU32x2[wBase + k], isBF16));
+    }
+    float sum = subgroupAdd(acc);
+    if (lane == 0u) {
+      yData[pc.yOffset + rowBase * pc.outFeatures + outCol] = sum;
+    }
+    return;
+  }
+
+  uint xBase1 = xBase0 + inVec4;
+  uint xBase2 = xBase0 + inVec4 * 2u;
+  uint xBase3 = xBase0 + inVec4 * 3u;
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+  float acc2 = 0.0;
+  float acc3 = 0.0;
+  for (uint k = lane; k < inVec4; k += 32u) {
+    vec4 wv = unpack4Half(wU32x2[wBase + k], isBF16);
+    acc0 += dot(xData4[xBase0 + k], wv);
+    if (rCount > 1u) {
+      acc1 += dot(xData4[xBase1 + k], wv);
+    }
+    if (rCount > 2u) {
+      acc2 += dot(xData4[xBase2 + k], wv);
+    }
+    if (rCount > 3u) {
+      acc3 += dot(xData4[xBase3 + k], wv);
+    }
+  }
+
+  float s0 = subgroupAdd(acc0);
+  if (lane == 0u) {
+    yData[pc.yOffset + (rowBase + 0u) * pc.outFeatures + outCol] = s0;
+  }
+  if (rCount > 1u) {
+    float s1 = subgroupAdd(acc1);
+    if (lane == 0u) {
+      yData[pc.yOffset + (rowBase + 1u) * pc.outFeatures + outCol] = s1;
+    }
+  }
+  if (rCount > 2u) {
+    float s2 = subgroupAdd(acc2);
+    if (lane == 0u) {
+      yData[pc.yOffset + (rowBase + 2u) * pc.outFeatures + outCol] = s2;
+    }
+  }
+  if (rCount > 3u) {
+    float s3 = subgroupAdd(acc3);
+    if (lane == 0u) {
+      yData[pc.yOffset + (rowBase + 3u) * pc.outFeatures + outCol] = s3;
+    }
+  }
+}

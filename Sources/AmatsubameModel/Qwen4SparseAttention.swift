@@ -416,16 +416,18 @@ public struct Qwen4SparseAttention: Sendable {
         numKVHeads: numKVHeads,
         headDim: headDim
       )
-      let idxK = try indexer.projectKOnlyOnDevice(hiddenStates: hiddenStates, backend: backend)
-      defer { backend.release(idxK.buffer) }
+      let (idxQ, idxK) = try indexer.projectQKOnDevice(
+        hiddenStates: hiddenStates, backend: backend)
+      defer {
+        backend.release(idxQ.buffer)
+        backend.release(idxK.buffer)
+      }
       try deviceKVBox.appendIndexerK(
         layerIndex: layerIndex,
         kNormed: idxK,
         rowDim: indexer.numKVHeads * indexer.headDim,
         compressRatio: indexerCompressRatio
       )
-      let idxQ = try indexer.projectQOnlyOnDevice(hiddenStates: hiddenStates, backend: backend)
-      defer { backend.release(idxQ.buffer) }
 
       guard
         let groupKView = try deviceKVBox.indexerGroupKView(
