@@ -196,7 +196,54 @@ void main() {
 #endif
 
     if (rCount == 1u) {
+#ifndef FUSED_GATE_UP
+      uint b = 0u;
+      for (; b + 1u < numBlocks; b += 2u) {
+        uint xBlkA0 = xBase0 + (b * 8u + halfIdx * 4u + sub) * 10u;
+        uint xBlkB0 = xBlkA0 + 20u;
+        uint xBlkA1 = xBlkA0 + 80u;
+        uint xBlkB1 = xBlkB0 + 80u;
+
+        uint base0 = wRowBase + b * 210u;
+        uint base1 = base0 + 210u;
+        uint dRaw0 = readU16LE(base0 + 208u);
+        uint scBase0 = base0 + 192u + halfIdx * 8u + sub * 2u + isIdx;
+        float scA0 = readI8(scBase0);
+        float scB0 = readI8(scBase0 + 4u);
+        uint ql0 = readU32LE(base0 + halfIdx * 64u + sub * 32u + (lWord << 2u));
+        uint qh0 = readU32LE(base0 + 128u + halfIdx * 32u + (lWord << 2u));
+
+        uint dRaw1 = readU16LE(base1 + 208u);
+        uint scBase1 = base1 + 192u + halfIdx * 8u + sub * 2u + isIdx;
+        float scA1 = readI8(scBase1);
+        float scB1 = readI8(scBase1 + 4u);
+        uint ql1 = readU32LE(base1 + halfIdx * 64u + sub * 32u + (lWord << 2u));
+        uint qh1 = readU32LE(base1 + 128u + halfIdx * 32u + (lWord << 2u));
+
+        float dxA0 = uintBitsToFloat(xQ8[xBlkA0]);
+        int xA0 = int(xQ8[xBlkA0 + 2u + lWord]);
+        float dxB0 = uintBitsToFloat(xQ8[xBlkB0]);
+        int xB0 = int(xQ8[xBlkB0 + 2u + lWord]);
+        float d0 = unpackHalf2x16(dRaw0).x;
+        int qA0 = sub32Packed6((ql0 & 0x0F0F0F0Fu) | (((qh0 >> qhShiftA) & 0x03030303u) << 4u));
+        int qB0 = sub32Packed6(((ql0 >> 4u) & 0x0F0F0F0Fu) | (((qh0 >> qhShiftB) & 0x03030303u) << 4u));
+        acc0 += (d0 * scA0 * dxA0) * float(dotPacked4x8EXT(qA0, xA0))
+              + (d0 * scB0 * dxB0) * float(dotPacked4x8EXT(qB0, xB0));
+
+        float dxA1 = uintBitsToFloat(xQ8[xBlkA1]);
+        int xA1 = int(xQ8[xBlkA1 + 2u + lWord]);
+        float dxB1 = uintBitsToFloat(xQ8[xBlkB1]);
+        int xB1 = int(xQ8[xBlkB1 + 2u + lWord]);
+        float d1 = unpackHalf2x16(dRaw1).x;
+        int qA1 = sub32Packed6((ql1 & 0x0F0F0F0Fu) | (((qh1 >> qhShiftA) & 0x03030303u) << 4u));
+        int qB1 = sub32Packed6(((ql1 >> 4u) & 0x0F0F0F0Fu) | (((qh1 >> qhShiftB) & 0x03030303u) << 4u));
+        acc0 += (d1 * scA1 * dxA1) * float(dotPacked4x8EXT(qA1, xA1))
+              + (d1 * scB1 * dxB1) * float(dotPacked4x8EXT(qB1, xB1));
+      }
+      for (; b < numBlocks; ++b) {
+#else
       for (uint b = 0u; b < numBlocks; ++b) {
+#endif
         uint xBlkA = xBase0 + (b * 8u + halfIdx * 4u + sub) * 10u;
         uint xBlkB = xBlkA + 20u;
         float dxA = uintBitsToFloat(xQ8[xBlkA]);

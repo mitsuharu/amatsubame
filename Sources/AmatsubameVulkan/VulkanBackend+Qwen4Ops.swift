@@ -223,15 +223,17 @@ import Foundation
       }
       if seqLen == 0 || hiddenSize == 0 { return }
 
-      // Decode（seqLen == 1）の Q6_K（hcCount == 4, inDim == 256: UD-IQ2_M 等で 81 回/tok）も
-      // 4 ワープ並列の単一カーネルへ完全融合し、scaledSilu / quantize_q8_1 / 中間バッファ / post を撤廃する。
+      // Decode（seqLen == 1）および MTP 検証バッチ（seqLen = 2..4・単一バリア重み共有）の Q6_K
+      // （hcCount == 4, inDim == 256: UD-IQ2_M 等で 81 回/tok）を 4 ワープ並列の単一カーネルへ完全融合し、
+      // scaledSilu / quantize_q8_1 / 中間バッファ / post を撤廃する。
       let useFusedHCUpQ6K =
-        seqLen == 1
+        (1...4).contains(seqLen)
         && upWeight.quantFormat == .ggmlQ6K
         && hcCount == 4
         && inDim == 256
         && device.supportsWave32
-        && downInput.byteOffset.isMultiple(of: 4)
+        && downInput.byteOffset.isMultiple(of: 16)
+        && upWeight.byteOffset.isMultiple(of: 2)
         && normed.byteOffset.isMultiple(of: 4)
         && output.byteOffset.isMultiple(of: 4)
       if useFusedHCUpQ6K {
@@ -274,7 +276,7 @@ import Foundation
             downScale: downScale
           ),
           groupCountX: UInt32((hiddenSize + 1) / 2),
-          groupCountY: UInt32(seqLen),
+          groupCountY: UInt32((seqLen + 3) / 4),
           writeBindingMask: (1 << 3),
           timingLabel: device.isGPUTimingEnabled
             ? "hc_up_sigmoid_mul_mean_q6_k[\(hcWidth)x\(inDim)]" : nil

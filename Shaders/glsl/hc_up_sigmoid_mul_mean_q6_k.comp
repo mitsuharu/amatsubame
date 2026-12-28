@@ -1,18 +1,23 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 
-// Hyper-Connections 融合カーネル（Q6_K・hcCount == 4・inFeatures == 256・Decode 専用）:
-//   act[k]   = (downScale > 0) ? SiLU(down[k] * downScale) : down[k]
-//   up[s, d] = dot(act[:], W_up[s * hiddenSize + d, :])   (W_up は GGML Q6_K = 210 B / 256 要素)
-//   y[d]     = mean_{s=0..3}(sigmoid(up[s, d]) * normed[s * hiddenSize + d])
+// Hyper-Connections 融合カーネル（Q6_K・hcCount == 4・inFeatures == 256・Decode seq=1..4 対応）:
+//   act[r, k]   = (downScale > 0) ? SiLU(down[r, k] * downScale) : down[r, k]
+//   up[r, s, d] = dot(act[r, :], W_up[s * hiddenSize + d, :])   (W_up は GGML Q6_K = 210 B / 256 要素)
+//   y[r, d]     = mean_{s=0..3}(sigmoid(up[r, s, d]) * normed[r, s * hiddenSize + d])
 //
-// 1 Workgroup（4 ワープ = 128 スレッド）で隣接 2 出力次元 (d0, d1) × 4 ストリーム（s = 0..3）を
-// 4 ワープ並列で同時計算する。UD-IQ2_M 等で 81 回/tok 発生していた
-// scaledSilu + quantize_q8_1 + linear_q6_k_dp4a + sigmoidMulMean（計 324 ディスパッチ）を 81 回へ削減する。
+// Phase 25-1 最適化（hc_up_sigmoid_mul_mean_q8_0_4warp と同等の帯域効率へ引き上げ）:
+// - 1 Q6_K スーパーブロック（210 B = 最大 53 u32）を 1 ワープ 32 レーンのわずか 2 回の
+//   完全コアレス 32-bit ロード（w0: words 0..31, w1: words 32..52）で先読みし、
+//   隣接 2 列 (d0, d1) でも生レジスタわずか 4 u32 に抑えて高占有率を維持する。
+// - 重みロード発行直後に vec4 (128-bit LDG.E.128) × 2 で x を読み込み SiLU(exp) を重ねて
+//   GDDR7 レイテンシを完全隠蔽し、subgroupShuffle のみでゼロ追加ロード展開する。
+// - seq = 2..4（MTP 検証バッチ）は同一の 4 u32 重みを 4 行共有し単一 barrier() で完結する。
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InputBuf {
-  float xData[];
+  vec4 xData4[];
 };
 layout(set = 0, binding = 1) readonly buffer WeightBuf {
   uint wU32[];
@@ -29,129 +34,188 @@ layout(push_constant) uniform PushConstants {
   uint hcCount;
   uint hiddenSize;
   uint inFeatures;
-  uint xOffset;
-  uint wByteOffset;
+  uint xOffset;      // float 要素オフセット（4 の倍数）
+  uint wByteOffset;  // バイトオフセット（2 の倍数）
   uint normedOffset;
   uint yOffset;
   float downScale;
 } pc;
 
-shared float sStreamVal0[4];
-shared float sStreamVal1[4];
+shared float sStreamVal0[4][4];
+shared float sStreamVal1[4][4];
 
-#include "common/kquant_unpack.glsl"
-
-float applyDownAct1(float raw) {
+vec4 applyDownAct4(vec4 raw) {
   if (pc.downScale > 0.0) {
-    float s = raw * pc.downScale;
-    return s / (1.0 + exp(-s));
+    vec4 s = raw * pc.downScale;
+    return s / (vec4(1.0) + exp(-s));
   }
   return raw;
 }
 
-float dotQ6KRow256(
-  uint base,
+vec4 unpackQ6Vec4(uint qlWord, uint qhWord, bool isHi, uint qhShift, float ds) {
+  uint low4 = isHi ? ((qlWord >> 4u) & 0x0F0F0F0Fu) : (qlWord & 0x0F0F0F0Fu);
+  uint hi2 = ((qhWord >> qhShift) & 0x03030303u) << 4u;
+  uint q = low4 | hi2;
+  return ds * vec4(
+    float(int(q & 0xFFu) - 32),
+    float(int((q >> 8u) & 0xFFu) - 32),
+    float(int((q >> 16u) & 0xFFu) - 32),
+    float(int(q >> 24u) - 32)
+  );
+}
+
+void decodeQ6KCoalesced(
+  uint w0,
+  uint w1,
+  bool rem2,
+  uint laneId,
   uint halfIdx,
-  uint lBase,
-  uint isIdx,
-  float x0a, float x0b,
-  float x2a, float x2b,
-  float x4a, float x4b,
-  float x6a, float x6b
+  uint sub,
+  uint lWord,
+  out vec4 wA,
+  out vec4 wB
 ) {
-  float d = unpackHalf2x16(readU16LE(base + 208u)).x;
-  uint scOff = base + 192u + halfIdx * 8u;
-  float ds0 = d * readI8(scOff + isIdx);
-  float ds2 = d * readI8(scOff + isIdx + 2u);
-  float ds4 = d * readI8(scOff + isIdx + 4u);
-  float ds6 = d * readI8(scOff + isIdx + 6u);
+  uint nextW0 = subgroupShuffle(w0, min(laneId + 1u, 31u));
+  uint w1At0 = subgroupShuffle(w1, 0u);
+  uint qlNext = (laneId == 31u) ? w1At0 : nextW0;
+  uint qlWord = rem2 ? ((w0 >> 16u) | (qlNext << 16u)) : w0;
 
-  uint qlOff = base + halfIdx * 64u + lBase;
-  uint qhOff = base + 128u + halfIdx * 32u + lBase;
-  uint ql0Pair = readU16LE(qlOff);
-  uint ql32Pair = readU16LE(qlOff + 32u);
-  uint qhPair = readU16LE(qhOff);
+  uint qhLane = (halfIdx << 3u) + lWord;
+  uint uQh0 = subgroupShuffle(w1, qhLane);
+  uint uQh1 = subgroupShuffle(w1, qhLane + 1u);
+  uint qhWord = rem2 ? ((uQh0 >> 16u) | (uQh1 << 16u)) : uQh0;
 
-  uint ql0a = ql0Pair & 0xFFu;
-  uint ql0b = ql0Pair >> 8u;
-  uint ql32a = ql32Pair & 0xFFu;
-  uint ql32b = ql32Pair >> 8u;
-  uint qha = qhPair & 0xFFu;
-  uint qhb = qhPair >> 8u;
+  uint scLaneA = 16u + (halfIdx << 1u);
+  uint uSc0 = subgroupShuffle(w1, scLaneA);
+  uint uSc1 = subgroupShuffle(w1, scLaneA + 1u);
+  uint uSc2 = subgroupShuffle(w1, scLaneA + 2u);
+  uint wScA = rem2 ? ((uSc0 >> 16u) | (uSc1 << 16u)) : uSc0;
+  uint wScB = rem2 ? ((uSc1 >> 16u) | (uSc2 << 16u)) : uSc1;
+  int scBitOff = int(((sub << 1u) + (lWord >> 2u)) << 3u);
+  float scA = float(bitfieldExtract(int(wScA), scBitOff, 8));
+  float scB = float(bitfieldExtract(int(wScB), scBitOff, 8));
 
-  float w0a = ds0 * float(int((ql0a & 0x0Fu) | (((qha >> 0u) & 3u) << 4u)) - 32);
-  float w2a = ds2 * float(int((ql32a & 0x0Fu) | (((qha >> 2u) & 3u) << 4u)) - 32);
-  float w4a = ds4 * float(int((ql0a >> 4u) | (((qha >> 4u) & 3u) << 4u)) - 32);
-  float w6a = ds6 * float(int((ql32a >> 4u) | (((qha >> 6u) & 3u) << 4u)) - 32);
+  uint wD = subgroupShuffle(w1, 20u);
+  uint dBits = rem2 ? (wD >> 16u) : (wD & 0xFFFFu);
+  float d = unpackHalf2x16(dBits).x;
 
-  float w0b = ds0 * float(int((ql0b & 0x0Fu) | (((qhb >> 0u) & 3u) << 4u)) - 32);
-  float w2b = ds2 * float(int((ql32b & 0x0Fu) | (((qhb >> 2u) & 3u) << 4u)) - 32);
-  float w4b = ds4 * float(int((ql0b >> 4u) | (((qhb >> 4u) & 3u) << 4u)) - 32);
-  float w6b = ds6 * float(int((ql32b >> 4u) | (((qhb >> 6u) & 3u) << 4u)) - 32);
-
-  return x0a * w0a + x2a * w2a + x4a * w4a + x6a * w6a
-       + x0b * w0b + x2b * w2b + x4b * w4b + x6b * w6b;
+  uint qhShiftA = sub << 1u;
+  uint qhShiftB = 4u + (sub << 1u);
+  wA = unpackQ6Vec4(qlWord, qhWord, false, qhShiftA, d * scA);
+  wB = unpackQ6Vec4(qlWord, qhWord, true, qhShiftB, d * scB);
 }
 
 void main() {
-  uint t = gl_WorkGroupID.y;
-  if (t >= pc.seqLen) {
-    return;
-  }
   uint d0 = gl_WorkGroupID.x * 2u;
   if (d0 >= pc.hiddenSize) {
     return;
   }
+  uint rowBase = gl_WorkGroupID.y * 4u;
+  if (rowBase >= pc.seqLen) {
+    return;
+  }
+  uint rCount = min(4u, pc.seqLen - rowBase);
   uint d1 = d0 + 1u;
   bool hasD1 = d1 < pc.hiddenSize;
 
   uint laneId = gl_LocalInvocationID.x;
   uint s = gl_LocalInvocationID.y;
   uint halfIdx = laneId >> 4u;
-  uint lBase = (laneId & 15u) * 2u;
-  uint isIdx = lBase >> 4u;
+  uint sub = (laneId >> 3u) & 1u;
+  uint lWord = laneId & 7u;
+  uint w1Lane = min(laneId, 20u);
 
-  uint xOff0 = pc.xOffset + t * 256u + halfIdx * 128u + lBase;
-  float x0a = applyDownAct1(xData[xOff0 + 0u]);
-  float x0b = applyDownAct1(xData[xOff0 + 1u]);
-  float x2a = applyDownAct1(xData[xOff0 + 32u]);
-  float x2b = applyDownAct1(xData[xOff0 + 33u]);
-  float x4a = applyDownAct1(xData[xOff0 + 64u]);
-  float x4b = applyDownAct1(xData[xOff0 + 65u]);
-  float x6a = applyDownAct1(xData[xOff0 + 96u]);
-  float x6b = applyDownAct1(xData[xOff0 + 97u]);
+  // d0 / d1 の 210 B Q6_K 重みを完全コアレス 4 u32 で先発行し、後続の x 読込＋SiLU の裏へ遅延を隠蔽する。
+  uint byteBase0 = pc.wByteOffset + (s * pc.hiddenSize + d0) * 210u;
+  uint wordBase0 = byteBase0 >> 2u;
+  bool rem2A = (byteBase0 & 2u) != 0u;
+  uint w0a = wU32[wordBase0 + laneId];
+  uint w1a = wU32[wordBase0 + 32u + w1Lane];
 
-  uint rowBase0 = pc.wByteOffset + (s * pc.hiddenSize + d0) * 210u;
-  float partialA = dotQ6KRow256(
-    rowBase0, halfIdx, lBase, isIdx,
-    x0a, x0b, x2a, x2b, x4a, x4b, x6a, x6b
-  );
-  float valA = subgroupAdd(partialA);
-
-  float valB = 0.0;
+  uint w0b = 0u;
+  uint w1b = 0u;
+  bool rem2B = false;
   if (hasD1) {
-    float partialB = dotQ6KRow256(
-      rowBase0 + 210u, halfIdx, lBase, isIdx,
-      x0a, x0b, x2a, x2b, x4a, x4b, x6a, x6b
-    );
-    valB = subgroupAdd(partialB);
+    uint byteBase1 = byteBase0 + 210u;
+    uint wordBase1 = byteBase1 >> 2u;
+    rem2B = (byteBase1 & 2u) != 0u;
+    w0b = wU32[wordBase1 + laneId];
+    w1b = wU32[wordBase1 + 32u + w1Lane];
   }
 
-  if (laneId == 0u) {
-    uint normedBase = pc.normedOffset + (t * 4u + s) * pc.hiddenSize;
-    sStreamVal0[s] = (1.0 / (1.0 + exp(-valA))) * normedData[normedBase + d0];
+  uint xVecBase = (pc.xOffset >> 2u) + rowBase * 64u;
+  uint xOffA = (halfIdx << 5u) + (sub << 3u) + lWord;
+  uint xOffB = xOffA + 16u;
+
+  if (rCount == 1u) {
+    vec4 xA = applyDownAct4(xData4[xVecBase + xOffA]);
+    vec4 xB = applyDownAct4(xData4[xVecBase + xOffB]);
+
+    vec4 wAa, wBa;
+    decodeQ6KCoalesced(w0a, w1a, rem2A, laneId, halfIdx, sub, lWord, wAa, wBa);
+    float valA = subgroupAdd(dot(xA, wAa) + dot(xB, wBa));
+
+    float valB = 0.0;
     if (hasD1) {
-      sStreamVal1[s] = (1.0 / (1.0 + exp(-valB))) * normedData[normedBase + d1];
+      vec4 wAb, wBb;
+      decodeQ6KCoalesced(w0b, w1b, rem2B, laneId, halfIdx, sub, lWord, wAb, wBb);
+      valB = subgroupAdd(dot(xA, wAb) + dot(xB, wBb));
+    }
+
+    if (laneId == 0u) {
+      uint normedBase = pc.normedOffset + (rowBase * 4u + s) * pc.hiddenSize;
+      sStreamVal0[0][s] = (1.0 / (1.0 + exp(-valA))) * normedData[normedBase + d0];
+      if (hasD1) {
+        sStreamVal1[0][s] = (1.0 / (1.0 + exp(-valB))) * normedData[normedBase + d1];
+      }
+    }
+    barrier();
+
+    if (s == 0u && laneId == 0u) {
+      uint yBase = pc.yOffset + rowBase * pc.hiddenSize;
+      float total0 = ((sStreamVal0[0][0] + sStreamVal0[0][1]) + sStreamVal0[0][2]) + sStreamVal0[0][3];
+      yData[yBase + d0] = total0 * 0.25;
+      if (hasD1) {
+        float total1 = ((sStreamVal1[0][0] + sStreamVal1[0][1]) + sStreamVal1[0][2]) + sStreamVal1[0][3];
+        yData[yBase + d1] = total1 * 0.25;
+      }
+    }
+    return;
+  }
+
+  // MTP 検証バッチ（rCount = 2..4）: 展開済み Q6_K 重みを最大 4 行で再利用し単一 barrier() で完結する。
+  vec4 wAa, wBa;
+  decodeQ6KCoalesced(w0a, w1a, rem2A, laneId, halfIdx, sub, lWord, wAa, wBa);
+  vec4 wAb = vec4(0.0);
+  vec4 wBb = vec4(0.0);
+  if (hasD1) {
+    decodeQ6KCoalesced(w0b, w1b, rem2B, laneId, halfIdx, sub, lWord, wAb, wBb);
+  }
+
+  for (uint r = 0u; r < rCount; ++r) {
+    uint t = rowBase + r;
+    uint xRowVec = xVecBase + r * 64u;
+    vec4 xA = applyDownAct4(xData4[xRowVec + xOffA]);
+    vec4 xB = applyDownAct4(xData4[xRowVec + xOffB]);
+    float valA = subgroupAdd(dot(xA, wAa) + dot(xB, wBa));
+    float valB = hasD1 ? subgroupAdd(dot(xA, wAb) + dot(xB, wBb)) : 0.0;
+    if (laneId == 0u) {
+      uint normedBase = pc.normedOffset + (t * 4u + s) * pc.hiddenSize;
+      sStreamVal0[r][s] = (1.0 / (1.0 + exp(-valA))) * normedData[normedBase + d0];
+      if (hasD1) {
+        sStreamVal1[r][s] = (1.0 / (1.0 + exp(-valB))) * normedData[normedBase + d1];
+      }
     }
   }
   barrier();
 
-  if (s == 0u && laneId == 0u) {
+  if (s < rCount && laneId == 0u) {
+    uint t = rowBase + s;
     uint yBase = pc.yOffset + t * pc.hiddenSize;
-    float total0 = ((sStreamVal0[0] + sStreamVal0[1]) + sStreamVal0[2]) + sStreamVal0[3];
+    float total0 = ((sStreamVal0[s][0] + sStreamVal0[s][1]) + sStreamVal0[s][2]) + sStreamVal0[s][3];
     yData[yBase + d0] = total0 * 0.25;
     if (hasD1) {
-      float total1 = ((sStreamVal1[0] + sStreamVal1[1]) + sStreamVal1[2]) + sStreamVal1[3];
+      float total1 = ((sStreamVal1[s][0] + sStreamVal1[s][1]) + sStreamVal1[s][2]) + sStreamVal1[s][3];
       yData[yBase + d1] = total1 * 0.25;
     }
   }
