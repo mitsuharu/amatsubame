@@ -44,31 +44,18 @@ shared float sReduceUp[4][32];
 
 void decodeScaleMinK4(uint s0, uint s1, uint s2, uint subPair,
                       out uint sc1, out uint m1, out uint sc2, out uint m2) {
-  if (subPair == 0u) {
-    sc1 = s0 & 63u;
-    m1 = s1 & 63u;
-    sc2 = (s0 >> 8u) & 63u;
-    m2 = (s1 >> 8u) & 63u;
-  } else if (subPair == 1u) {
-    sc1 = (s0 >> 16u) & 63u;
-    m1 = (s1 >> 16u) & 63u;
-    sc2 = (s0 >> 24u) & 63u;
-    m2 = (s1 >> 24u) & 63u;
-  } else if (subPair == 2u) {
-    uint p4 = s2 & 0xFFu;
-    uint p5 = (s2 >> 8u) & 0xFFu;
-    sc1 = (p4 & 0x0Fu) | (((s0 & 0xFFu) >> 6u) << 4u);
-    m1 = (p4 >> 4u) | (((s1 & 0xFFu) >> 6u) << 4u);
-    sc2 = (p5 & 0x0Fu) | ((((s0 >> 8u) & 0xFFu) >> 6u) << 4u);
-    m2 = (p5 >> 4u) | ((((s1 >> 8u) & 0xFFu) >> 6u) << 4u);
-  } else {
-    uint p6 = (s2 >> 16u) & 0xFFu;
-    uint p7 = (s2 >> 24u) & 0xFFu;
-    sc1 = (p6 & 0x0Fu) | ((((s0 >> 16u) & 0xFFu) >> 6u) << 4u);
-    m1 = (p6 >> 4u) | ((((s1 >> 16u) & 0xFFu) >> 6u) << 4u);
-    sc2 = (p7 & 0x0Fu) | (((s0 >> 24u) >> 6u) << 4u);
-    m2 = (p7 >> 4u) | (((s1 >> 24u) >> 6u) << 4u);
-  }
+  uint sh = (subPair & 1u) << 4u;
+  uint s0a = (s0 >> sh) & 0xFFu;
+  uint s0b = (s0 >> (sh + 8u)) & 0xFFu;
+  uint s1a = (s1 >> sh) & 0xFFu;
+  uint s1b = (s1 >> (sh + 8u)) & 0xFFu;
+  uint pA = (s2 >> sh) & 0xFFu;
+  uint pB = (s2 >> (sh + 8u)) & 0xFFu;
+  bool isHi = (subPair >= 2u);
+  sc1 = isHi ? ((pA & 0x0Fu) | ((s0a & 0xC0u) >> 2u)) : (s0a & 63u);
+  m1  = isHi ? ((pA >> 4u)   | ((s1a & 0xC0u) >> 2u)) : (s1a & 63u);
+  sc2 = isHi ? ((pB & 0x0Fu) | ((s0b & 0xC0u) >> 2u)) : (s0b & 63u);
+  m2  = isHi ? ((pB >> 4u)   | ((s1b & 0xC0u) >> 2u)) : (s1b & 63u);
 }
 
 void reduceAndStore(uint subRow, uint laneId, bool validCol, uint row, uint outCol,
@@ -186,7 +173,63 @@ void main() {
 #endif
 
     if (rCount == 1u) {
+#ifndef FUSED_GATE_UP
+      uint b = 0u;
+      for (; b + 1u < numBlocks; b += 2u) {
+        uint xBlkLo0 = xBase0 + (b * 8u + subPair * 2u) * 10u;
+        uint xBlkHi0 = xBlkLo0 + 10u;
+        uint xBlkLo1 = xBlkLo0 + 80u;
+        uint xBlkHi1 = xBlkHi0 + 80u;
+
+        uint bWord0 = wRowWord + b * 36u;
+        uint bWord1 = bWord0 + 36u;
+        uint h0_0 = wU32[bWord0];
+        uint h0_1 = wU32[bWord0 + 1u];
+        uint h0_2 = wU32[bWord0 + 2u];
+        uint h0_3 = wU32[bWord0 + 3u];
+        uint qWord0 = wU32[bWord0 + qOff];
+        uint h1_0 = wU32[bWord1];
+        uint h1_1 = wU32[bWord1 + 1u];
+        uint h1_2 = wU32[bWord1 + 2u];
+        uint h1_3 = wU32[bWord1 + 3u];
+        uint qWord1 = wU32[bWord1 + qOff];
+
+        float dxLo0 = uintBitsToFloat(xQ8[xBlkLo0]);
+        int xLo0 = int(xQ8[xBlkLo0 + 2u + lWord]);
+        float dxHi0 = uintBitsToFloat(xQ8[xBlkHi0]);
+        int xHi0 = int(xQ8[xBlkHi0 + 2u + lWord]);
+        float sxLo0 = (lWord == 0u) ? uintBitsToFloat(xQ8[xBlkLo0 + 1u]) : 0.0;
+        float sxHi0 = (lWord == 0u) ? uintBitsToFloat(xQ8[xBlkHi0 + 1u]) : 0.0;
+
+        vec2 dm0 = unpackHalf2x16(h0_0);
+        uint sc1_0, m1_0, sc2_0, m2_0;
+        decodeScaleMinK4(h0_1, h0_2, h0_3, subPair, sc1_0, m1_0, sc2_0, m2_0);
+        acc0 += (dm0.x * float(sc1_0) * dxLo0) * float(dotPacked4x8EXT(int(qWord0 & 0x0F0F0F0Fu), xLo0))
+              + (dm0.x * float(sc2_0) * dxHi0) * float(dotPacked4x8EXT(int((qWord0 >> 4u) & 0x0F0F0F0Fu), xHi0));
+        if (lWord == 0u) {
+          acc0 -= (dm0.y * float(m1_0)) * sxLo0 + (dm0.y * float(m2_0)) * sxHi0;
+        }
+
+        float dxLo1 = uintBitsToFloat(xQ8[xBlkLo1]);
+        int xLo1 = int(xQ8[xBlkLo1 + 2u + lWord]);
+        float dxHi1 = uintBitsToFloat(xQ8[xBlkHi1]);
+        int xHi1 = int(xQ8[xBlkHi1 + 2u + lWord]);
+        float sxLo1 = (lWord == 0u) ? uintBitsToFloat(xQ8[xBlkLo1 + 1u]) : 0.0;
+        float sxHi1 = (lWord == 0u) ? uintBitsToFloat(xQ8[xBlkHi1 + 1u]) : 0.0;
+
+        vec2 dm1 = unpackHalf2x16(h1_0);
+        uint sc1_1, m1_1, sc2_1, m2_1;
+        decodeScaleMinK4(h1_1, h1_2, h1_3, subPair, sc1_1, m1_1, sc2_1, m2_1);
+        acc0 += (dm1.x * float(sc1_1) * dxLo1) * float(dotPacked4x8EXT(int(qWord1 & 0x0F0F0F0Fu), xLo1))
+              + (dm1.x * float(sc2_1) * dxHi1) * float(dotPacked4x8EXT(int((qWord1 >> 4u) & 0x0F0F0F0Fu), xHi1));
+        if (lWord == 0u) {
+          acc0 -= (dm1.y * float(m1_1)) * sxLo1 + (dm1.y * float(m2_1)) * sxHi1;
+        }
+      }
+      for (; b < numBlocks; ++b) {
+#else
       for (uint b = 0u; b < numBlocks; ++b) {
+#endif
         uint xBlkLo = xBase0 + (b * 8u + subPair * 2u) * 10u;
         uint xBlkHi = xBlkLo + 10u;
         float dxLo = uintBitsToFloat(xQ8[xBlkLo]);

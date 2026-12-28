@@ -436,6 +436,19 @@ Phase 20 完了時点の `AMATSUBAME_GPU_TIMING=1` / `AMATSUBAME_PROFILE=1` 実�
 
 ---
 
+## Phase 23: MTP ドラフト軽量 `lm_head`・低量子化 Prefill/Decode・`pp256` 完全逆転 ＆ Chunkwise GDN（進行中）
+
+Phase 22 完了後の実機プロファイルから特定した 4 つの残余ボトルネックを 1 項目 = 1 PR で解消するフェーズです。
+
+| 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
+| **23-1** | 完了（本 PR） | **MTP ドラフト専用オンザフライ `Q4_K` `lm_head` ＆ 分岐ゼロ K-Quant `dp4a`** | `quantize_to_q4_k.comp`（`Q8_0`/`Q6_K`/`F16`/`BF16 → Q4_K`・空き VRAM `>= 1 GiB` ゲート・~2 ms）で MTP ドラフト専用軽量 `lm_head`（286 MB）を生成（検証は厳密 `lmHead` 維持で 100% ビット一致）し、`linear_q4_k_dp4a` / `linear_q5_k_dp4a` の `decodeScaleMinK4` 分岐ゼロ化＋2 ブロック先読みを導入。2× `UD-Q4_K_M` **`MTP d=3` `165.65 tok/s`（`6.04 ms/tok`, +16.0%）・`MTP d=2` `143.65 tok/s`（+13.7%）**、1× `UD-IQ2_M` **`MTP d=3` `83.68 → 98.14 tok/s`（+17.3%）** を 64/64 ビット一致で達成 | `105-mtp-draft-q4k-lmhead-and-branchless-kquant.md` | **Neon** |
+| **23-2** | 予定 | **低量子化（`UD-IQ2_M` 等）Prefill（`IQ2_S`/`IQ3_XXS`/`IQ3_S` CoopMat32＋単機 `chunkSize=512`）＆ Decode（`quantize_q8_1` 削減・K-Quant 融合）** | `IQ2_S`/`IQ3_XXS`/`IQ3_S` CoopMat32 の LUT 最適化＋余剰 VRAM 判定による単機全層常駐 `chunkSize=512` 解放、および非 MoE K-Quant の `quantize_q8_1` 重複削減（264→~60 回）・Shared/HC 融合で `1× UD-IQ2_M` の `pp2048` / `tg64` を大幅底上げ | `106-low-bit-prefill-and-decode-optimization.md` | **Neon** |
+| **23-3** | 予定 | **`2× UD-Q4_K_M` `pp256` 完全逆転（GDN `inProjQKVZ` 結合 CoopMat・MoE ヘッダ再利用）＆ `pp2048` 層バランス改善** | GDN `inProjQKVZ` 結合 Prefill CoopMat・MoE `Q4_K`/`Q5_K` ヘッダキャッシュ・量子化形式別コスト重み付け層配置（`19/21` 等）により、唯一残る `pp256` でも `llama.cpp` Vulkan（`1,896 tok/s`）を超過し全項目完全逆転＋`pp2048` `3,500+ tok/s` を狙う | `107-pp256-reversal-and-quant-aware-balance.md` | **Neon** |
+| **23-4** | 予定 | **`GatedDeltaNet` Prefill の Chunkwise 並列化（WY 表現＋チャンク内行列積）** | トークン逐次ループを `C=32/64` トークン単位の Chunkwise Parallel GatedDeltaNet へ刷新し、長文 Prefill（`pp2048`/`pp4096`）と AMD RDNA 4 CU 飽和を同時改善 | `108-chunkwise-parallel-gated-deltanet.md` | **Neon** |
+
+---
+
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
 完了済み Phase 0〜22 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。

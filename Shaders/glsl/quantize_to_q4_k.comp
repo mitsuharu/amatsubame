@@ -1,0 +1,186 @@
+#version 450
+
+// MTP 投機ドラフト専用 lm_head 等をデバイス上で Q4_K（144 B / 256 要素 = 36 u32）へ
+// オンザフライ変換するコンピュートシェーダー。
+// 8 スレッド（1 サブブロック 32 要素 / スレッド）× 16 スーパーブロック = 128 スレッド / WG。
+// Subgroup 拡張に依存せず標準 barrier() のみで構成するため全 Vulkan GPU・Lavapipe で動作する。
+layout(local_size_x = 8, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer SrcWeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 1) writeonly buffer DstQ4KBuf {
+  uint dstU32[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint numSuperBlocks;
+  uint srcByteOffset;
+  uint dstWordOffset;
+  uint mode; // 0 = Q8_0, 1 = Q6_K, 2 = F16, 3 = BF16
+  uint groupsX;
+} pc;
+
+#include "common/kquant_unpack.glsl"
+
+shared float sScale[16][8];
+shared float sMin[16][8];
+shared uint sScU[16][8];
+shared uint sMnU[16][8];
+shared uint sQ[16][8][8];
+
+void main() {
+  uint sub = gl_LocalInvocationID.x;
+  uint sbLocal = gl_LocalInvocationID.y;
+  uint wgIdx = gl_WorkGroupID.y * pc.groupsX + gl_WorkGroupID.x;
+  uint sbIdx = wgIdx * 16u + sbLocal;
+  bool valid = sbIdx < pc.numSuperBlocks;
+
+  float vals[32];
+  float scaleJ = 0.0;
+  float minJ = 0.0;
+
+  if (valid) {
+    if (pc.mode == 0u) {
+      // Q8_0: 34 B / 32 要素（2B fp16 d + 32B int8）
+      uint blkByte = pc.srcByteOffset + (sbIdx * 8u + sub) * 34u;
+      float dQ8 = unpackHalf2x16(readU16LE(blkByte)).x;
+      for (uint w = 0u; w < 8u; ++w) {
+        int word = int(readU32LE(blkByte + 2u + w * 4u));
+        vals[w * 4u + 0u] = dQ8 * float(bitfieldExtract(word, 0, 8));
+        vals[w * 4u + 1u] = dQ8 * float(bitfieldExtract(word, 8, 8));
+        vals[w * 4u + 2u] = dQ8 * float(bitfieldExtract(word, 16, 8));
+        vals[w * 4u + 3u] = dQ8 * float(bitfieldExtract(word, 24, 8));
+      }
+    } else if (pc.mode == 1u) {
+      // Q6_K: 210 B / 256 要素
+      uint base = pc.srcByteOffset + sbIdx * 210u;
+      float dQ6 = unpackHalf2x16(readU16LE(base + 208u)).x;
+      uint halfIdx = sub >> 2u;
+      uint quad = sub & 3u;
+      uint qlBase = base + halfIdx * 64u + (quad & 1u) * 32u;
+      uint qlShift = (quad >> 1u) * 4u;
+      uint qhBase = base + 128u + halfIdx * 32u;
+      uint qhShift = quad * 2u;
+      uint scBase = base + 192u + halfIdx * 8u + quad * 2u;
+      float dsLo = dQ6 * readI8(scBase);
+      float dsHi = dQ6 * readI8(scBase + 1u);
+      for (uint l = 0u; l < 32u; ++l) {
+        float ds = (l < 16u) ? dsLo : dsHi;
+        uint qlB = readU8(qlBase + l);
+        uint qhB = readU8(qhBase + l);
+        int q6 = int(((qlB >> qlShift) & 0x0Fu) | (((qhB >> qhShift) & 3u) << 4u)) - 32;
+        vals[l] = ds * float(q6);
+      }
+    } else if (pc.mode == 2u) {
+      // FP16: 64 B / 32 要素
+      uint blkByte = pc.srcByteOffset + (sbIdx * 8u + sub) * 64u;
+      for (uint w = 0u; w < 16u; ++w) {
+        vec2 v = unpackHalf2x16(readU32LE(blkByte + w * 4u));
+        vals[w * 2u + 0u] = v.x;
+        vals[w * 2u + 1u] = v.y;
+      }
+    } else {
+      // BF16: 64 B / 32 要素
+      uint blkByte = pc.srcByteOffset + (sbIdx * 8u + sub) * 64u;
+      for (uint w = 0u; w < 16u; ++w) {
+        uint p = readU32LE(blkByte + w * 4u);
+        vals[w * 2u + 0u] = uintBitsToFloat((p & 0xFFFFu) << 16u);
+        vals[w * 2u + 1u] = uintBitsToFloat(p & 0xFFFF0000u);
+      }
+    }
+
+    float subMin = vals[0];
+    float subMax = vals[0];
+    for (uint i = 1u; i < 32u; ++i) {
+      subMin = min(subMin, vals[i]);
+      subMax = max(subMax, vals[i]);
+    }
+    minJ = max(0.0, -subMin);
+    scaleJ = max(0.0, subMax + minJ) * (1.0 / 15.0);
+  }
+
+  sScale[sbLocal][sub] = scaleJ;
+  sMin[sbLocal][sub] = minJ;
+  barrier();
+
+  uint dmPacked = 0u;
+  if (valid) {
+    float maxScale = sScale[sbLocal][0];
+    float maxMin = sMin[sbLocal][0];
+    for (uint k = 1u; k < 8u; ++k) {
+      maxScale = max(maxScale, sScale[sbLocal][k]);
+      maxMin = max(maxMin, sMin[sbLocal][k]);
+    }
+    dmPacked = packHalf2x16(vec2(maxScale * (1.0 / 63.0), maxMin * (1.0 / 63.0)));
+    vec2 dm = unpackHalf2x16(dmPacked);
+    float d = dm.x;
+    float dmin = dm.y;
+
+    uint sc = (d > 0.0) ? min(63u, uint(round(scaleJ / d))) : 0u;
+    uint mn = (dmin > 0.0) ? min(63u, uint(round(minJ / dmin))) : 0u;
+    sScU[sbLocal][sub] = sc;
+    sMnU[sbLocal][sub] = mn;
+
+    float effD = d * float(sc);
+    float effM = dmin * float(mn);
+    float invD = (effD > 0.0) ? (1.0 / effD) : 0.0;
+    for (uint w = 0u; w < 8u; ++w) {
+      uint q0 = uint(clamp(int(round((vals[w * 4u + 0u] + effM) * invD)), 0, 15));
+      uint q1 = uint(clamp(int(round((vals[w * 4u + 1u] + effM) * invD)), 0, 15));
+      uint q2 = uint(clamp(int(round((vals[w * 4u + 2u] + effM) * invD)), 0, 15));
+      uint q3 = uint(clamp(int(round((vals[w * 4u + 3u] + effM) * invD)), 0, 15));
+      sQ[sbLocal][sub][w] = q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+    }
+  }
+  barrier();
+
+  if (valid) {
+    uint dstBase = pc.dstWordOffset + sbIdx * 36u;
+    if (sub == 0u) {
+      dstU32[dstBase + 0u] = dmPacked;
+      uint sc0 = sScU[sbLocal][0];
+      uint sc1 = sScU[sbLocal][1];
+      uint sc2 = sScU[sbLocal][2];
+      uint sc3 = sScU[sbLocal][3];
+      uint sc4 = sScU[sbLocal][4];
+      uint sc5 = sScU[sbLocal][5];
+      uint sc6 = sScU[sbLocal][6];
+      uint sc7 = sScU[sbLocal][7];
+      uint m0 = sMnU[sbLocal][0];
+      uint m1 = sMnU[sbLocal][1];
+      uint m2 = sMnU[sbLocal][2];
+      uint m3 = sMnU[sbLocal][3];
+      uint m4 = sMnU[sbLocal][4];
+      uint m5 = sMnU[sbLocal][5];
+      uint m6 = sMnU[sbLocal][6];
+      uint m7 = sMnU[sbLocal][7];
+
+      uint b4 = sc0 | ((sc4 >> 4u) << 6u);
+      uint b5 = sc1 | ((sc5 >> 4u) << 6u);
+      uint b6 = sc2 | ((sc6 >> 4u) << 6u);
+      uint b7 = sc3 | ((sc7 >> 4u) << 6u);
+      uint b8 = m0 | ((m4 >> 4u) << 6u);
+      uint b9 = m1 | ((m5 >> 4u) << 6u);
+      uint b10 = m2 | ((m6 >> 4u) << 6u);
+      uint b11 = m3 | ((m7 >> 4u) << 6u);
+      uint b12 = (sc4 & 0x0Fu) | ((m4 & 0x0Fu) << 4u);
+      uint b13 = (sc5 & 0x0Fu) | ((m5 & 0x0Fu) << 4u);
+      uint b14 = (sc6 & 0x0Fu) | ((m6 & 0x0Fu) << 4u);
+      uint b15 = (sc7 & 0x0Fu) | ((m7 & 0x0Fu) << 4u);
+
+      dstU32[dstBase + 1u] = b4 | (b5 << 8u) | (b6 << 16u) | (b7 << 24u);
+      dstU32[dstBase + 2u] = b8 | (b9 << 8u) | (b10 << 16u) | (b11 << 24u);
+      dstU32[dstBase + 3u] = b12 | (b13 << 8u) | (b14 << 16u) | (b15 << 24u);
+    }
+
+    uint subPair = sub >> 1u;
+    uint halfW = (sub & 1u) * 4u;
+    for (uint k = 0u; k < 4u; ++k) {
+      uint wIdx = halfW + k;
+      uint lo = sQ[sbLocal][subPair * 2u][wIdx];
+      uint hi = sQ[sbLocal][subPair * 2u + 1u][wIdx];
+      dstU32[dstBase + 4u + subPair * 8u + wIdx] = lo | (hi << 4u);
+    }
+  }
+}

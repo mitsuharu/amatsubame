@@ -541,6 +541,16 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       }
     }
 
+    internal var currentAllocatedBytes: UInt64 {
+      bufferLock.lock()
+      defer { bufferLock.unlock() }
+      var total: UInt64 = 0
+      for alloc in allocations.values {
+        total &+= UInt64(max(0, alloc.allocatedByteCount))
+      }
+      return total
+    }
+
     deinit {
       try? flushPendingCommands()
       vkDeviceWaitIdle(device)
@@ -640,6 +650,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     public let supportsRequiredSubgroupSize32 = false
     public var supportsWave32: Bool { false }
     public let pushDescriptorEnabled = false
+    internal var currentAllocatedBytes: UInt64 { 0 }
 
     public init(
       preference: VulkanDevicePreference = .automatic,

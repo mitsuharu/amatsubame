@@ -381,6 +381,13 @@ public protocol ComputeBackend: CoreComputeBackend {
 
   // 指定範囲をデバイス上でゼロ初期化する（VulkanBackend は vkCmdFillBuffer で PCIe 転送ゼロ実行）。
   func clearBuffer(_ buffer: DeviceBuffer, offset: Int, byteCount: Int) throws
+
+  // MTP 投機ドラフト用の軽量 Q4_K 重みコピーをデバイス上でオンザフライ生成する。
+  // 非対応バックエンド・VRAM 余裕不足・対象外形式では nil を返し、呼び出し側は元の重みをそのまま使う。
+  func makeDraftQ4KWeight(
+    from weight: MatrixWeightView,
+    minFreeVRAMMarginBytes: UInt64
+  ) throws -> MatrixWeightView?
 }
 public protocol AsyncStageHandoffBackend: ComputeBackend {
   func beginAsyncStageDownload(from view: TensorView) throws -> (any Sendable)?

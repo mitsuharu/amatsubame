@@ -274,6 +274,7 @@ public struct Qwen4Model: Sendable {
   public let layers: [Qwen4DecoderLayer]
   public let finalMixer: HyperConnection
   public let lmHead: MatrixWeightView
+  public let mtpDraftLMHead: MatrixWeightView?
   public let mtp: Qwen4MTPModule?
   public var hasMTP: Bool { mtp != nil }
   internal let kickAfterLayer: [Bool]
@@ -698,6 +699,19 @@ public struct Qwen4Model: Sendable {
     self.finalMixer = loadedFinalMixer
     self.lmHead = loadedLMHead
     self.mtp = loadedMTP
+    // MTP ドラフト推測時の lm_head 帯域（Q8_0 540 MB × draft 回）を約半減するため、
+    // VRAM に十分な余裕（>= 1 GiB）がある場合のみデバイス上で軽量 Q4_K コピー（約 273 MiB）を生成する。
+    // 本体の検証（verify）は引き続き厳密な lmHead を使うため、出力の数値・トークン一致性は不変。
+    if loadedMTP != nil && moeOffloadContext == nil
+      && ProcessInfo.processInfo.environment["AMATSUBAME_MTP_DRAFT_LMHEAD"] != "0"
+    {
+      self.mtpDraftLMHead = try? outputBackend.makeDraftQ4KWeight(
+        from: loadedLMHead,
+        minFreeVRAMMarginBytes: 1_024 * 1_024 * 1_024
+      )
+    } else {
+      self.mtpDraftLMHead = nil
+    }
 
     // 単 GPU / スピル構成でオフロード対象層がある場合のみ、ロード完了直後に
     // バックグラウンドで OS ページキャッシュ先行ウォームアップ（madvise / PrefetchVirtualMemory）を開始する。
