@@ -385,6 +385,7 @@ for src in "${GLSL_DIR}"/*.comp; do
     gated_deltanet_step|causal_conv1d_silu) variants+=("_snap") ;;
     kv_cache_append) variants+=("_vec4") ;;
     gqa_attention_gqa8|gqa_attention_splitk_gqa8_stage1|gqa_attention_sparse_gqa8|gqa_attention_sparse_splitk_gqa8_stage1) variants+=("_q8") ;;
+    gqa_attention_gqa8_coopmat) variants+=("_q8" "_sparse" "_sparse_q8") ;;
     linear_q2_k_dp4a|linear_q3_k_dp4a|linear_q4_k_dp4a|linear_q5_k_dp4a|linear_q6_k_dp4a|linear_q8_0_dp4a|linear_iq4_xs_dp4a) variants+=("_id" "_gate_up_id" "_grouped_id" "_gate_up_grouped_id") ;;
   esac
   for suffix in "${variants[@]}"; do
@@ -407,6 +408,8 @@ for src in "${GLSL_DIR}"/*.comp; do
     if [[ "$suffix" == "_m64" ]]; then flags+=(-DTILE_M64); fi
     if [[ "$suffix" == "_snap" ]]; then flags+=(-DCAPTURE_SNAPSHOTS); fi
     if [[ "$suffix" == "_q8" ]]; then flags+=(-DKV_Q8); fi
+    if [[ "$suffix" == "_sparse" ]]; then flags+=(-DSPARSE_ATTN); fi
+    if [[ "$suffix" == "_sparse_q8" ]]; then flags+=(-DSPARSE_ATTN -DKV_Q8); fi
     if [[ "$suffix" == "_gate_up_id" ]]; then flags+=(-DEXPERT_ID -DFUSED_GATE_UP); fi
     if [[ "$suffix" == "_grouped_id" ]]; then flags+=(-DEXPERT_ID -DGROUPED_TILES); fi
     if [[ "$suffix" == "_gate_up_grouped_id" ]]; then flags+=(-DEXPERT_ID -DFUSED_GATE_UP -DGROUPED_TILES); fi

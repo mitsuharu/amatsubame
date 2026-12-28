@@ -210,8 +210,18 @@ import Foundation
         && v.byteOffset.isMultiple(of: 16)
         && output.byteOffset.isMultiple(of: 16)
 
+      // 中〜長文 Prefill（totalKVLen > 256, seqLen >= 16）で Tensor Core FlashAttention-2 を有効化する。
+      // 短文（pp64 / pp256）は Attention 自体が 1 ms 未満のため FP32 Q 精度・高 WG 数の gqa_attention_gqa8 を維持する。
+      let useGQA8CoopMat =
+        useGQA8
+        && seqLen >= 16
+        && totalKVLen > 256
+        && device.cooperativeMatrixF16F32Tile16Enabled
+
       let densePipeName: String
-      if useGQA8 {
+      if useGQA8CoopMat {
+        densePipeName = kvIsQ8 ? "gqa_attention_gqa8_coopmat_q8" : "gqa_attention_gqa8_coopmat"
+      } else if useGQA8 {
         densePipeName = kvIsQ8 ? "gqa_attention_gqa8_q8" : "gqa_attention_gqa8"
       } else {
         densePipeName = "gqa_attention"
@@ -235,11 +245,12 @@ import Foundation
         scale: scale,
         kvIsF16: kvMode
       )
+      let groupCountY: UInt32 = useGQA8CoopMat ? UInt32((seqLen + 1) / 2) : UInt32(seqLen)
       try pipe.dispatch4(
         qVk, kVk, vVk, oVk,
         pushConstants: pc,
         groupCountX: UInt32(useGQA8 ? numKVHeads : numQHeads),
-        groupCountY: UInt32(seqLen),
+        groupCountY: groupCountY,
         writeBindingMask: (1 << 3)
       )
     }
@@ -577,8 +588,17 @@ import Foundation
         && k.byteOffset.isMultiple(of: 16)
         && v.byteOffset.isMultiple(of: 16)
         && output.byteOffset.isMultiple(of: 16)
+      let useSparseGQA8CoopMat =
+        useSparseGQA8
+        && seqLen >= 16
+        && device.cooperativeMatrixF16F32Tile16Enabled
       let sparsePipeName: String
-      if useSparseGQA8 {
+      if useSparseGQA8CoopMat {
+        sparsePipeName =
+          kvIsQ8
+          ? "gqa_attention_gqa8_coopmat_sparse_q8"
+          : "gqa_attention_gqa8_coopmat_sparse"
+      } else if useSparseGQA8 {
         sparsePipeName = kvIsQ8 ? "gqa_attention_sparse_gqa8_q8" : "gqa_attention_sparse_gqa8"
       } else {
         sparsePipeName = "gqa_attention_sparse"

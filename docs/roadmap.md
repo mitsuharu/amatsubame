@@ -419,9 +419,22 @@ Phase 20 完了時点の `AMATSUBAME_GPU_TIMING=1` / `AMATSUBAME_PROFILE=1` 実�
 
 ---
 
+## Phase 22: FlashAttention-2 CoopMat・`Q8_0`/MoE CoopMat 刷新・MTP 150+ tok/s ＆ ロード短縮（進行中）
+
+クロスベンダー Vulkan 1.3 のまま `llama.cpp` Vulkan（`NV_coopmat2v`）を全項目で完全逆転し、さらに長文 Prefill・MTP 投機・モデル起動速度を引き上げるフェーズです。
+
+| 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
+| **22-1** | 完了（PR #173） | **Prefill Attention（Dense / Sparse）の Tensor Core CoopMat（FlashAttention-2）化** | Split-D 4-Warp `VK_KHR_cooperative_matrix` カーネル（`gqa_attention_gqa8_coopmat.comp`・Dense/Sparse × FP16/Q8_0 全 4 変種・`25.6 KiB < 32 KiB` SMEM・スピル 0・32 キーあたり 3 バリア・`totalKVLen > 256` ゲート）を実装。Dense Attention **`41.4 → 15.1 ms`（2.74×）**・Sparse `-13%`、2× `UD-Q4_K_M` **`pp2048` `3,258.6 tok/s`（`628.5 ms`, `llama.cpp` 比 140.9%!!）**、1× `UD-IQ2_M` **`pp2048` `1,849.0 tok/s`（+4.4%）** を達成 | `101-coopmat-flash-attention-prefill.md` | **Neon** |
+| **22-2** | 予定 | **非 MoE `64×64` `Q8_0` CoopMat 刷新（直接 `coopMatStore`＋`BK=64`＋ベクトル化）** | `linear_q8_0_coopmat.comp`（`pp256` の 24% = `33.6 ms`）の `sC` 往復撤廃・直接 `coopMatStore`・`BK=64` バリア半減・不要 `clamp` 削除で `pp256` 逆転の土台を作る | `102-q80-coopmat64-direct-store-and-bk64.md` | **Neon** |
+| **22-3** | 予定 | **MoE Prefill CoopMat32（`IQ4_XS` / `Q6_K` / `Q5_K Down`）の詰め** | `IQ4_XS`（`1.59 ms/層`）・`Q6_K Down`（スカラー読込）および `Down` 直接書き出し等の最適化で `pp256` 1,900+ tok/s（全項目 `llama.cpp` Vulkan 完全逆転）を狙う | `103-moe-coopmat32-iq4xs-q6k-optimization.md` | **Neon** |
+| **22-4** | 予定 | **MTP 投機検証（`seq=2..4`）追加高速化 & 2× GPU モデルロード短縮** | `seq=2..4` 4 行重み共有・MoE Decode 4 行バッチ最適化（MTP `150+ tok/s` 狙い）と Windows 2× GPU ロード先読みパイプライン化（`4.8 s → ~2.5–3.0 s`） | `104-mtp-batch4-and-parallel-model-load.md` | **Neon** |
+
+---
+
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜21 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
+完了済み Phase 0〜21・進行中 Phase 22 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
 
 ### X-1. ベンダー固有 GPU 最適化・研究項目（対象実機検証要 / 優先度低）
 
