@@ -179,7 +179,17 @@ struct VulkanFastPathTests {
         byteOffset: 0
       ) == .baselineQ80
     )
-    // BF16 Prefill (rows >= 16, inFeatures % 2 == 0, byteOffset % 4 == 0) -> Cooperative Matrix BF16 経路
+    // BF16 Prefill (tileCount64 >= 8, inFeatures % 2 == 0, byteOffset % 4 == 0) -> Cooperative Matrix BF16 経路
+    #expect(
+      try rtxDispatcher.selectLinearKernel(
+        rows: 200,
+        outFeatures: 129,
+        inFeatures: 70,
+        format: .none(.bfloat16),
+        byteOffset: 8
+      ) == .cooperativeMatrixBF16
+    )
+    // BF16 細長 Prefill (tileCount64 < 8) -> SM 遊休を避けて Baseline Half (linear_bf16_f16_vec4) 経路
     #expect(
       try rtxDispatcher.selectLinearKernel(
         rows: 19,
@@ -187,7 +197,7 @@ struct VulkanFastPathTests {
         inFeatures: 70,
         format: .none(.bfloat16),
         byteOffset: 8
-      ) == .cooperativeMatrixBF16
+      ) == .baselineHalf
     )
     // BF16 byteOffset 非4倍数または Decode -> Baseline Half 経路
     #expect(
