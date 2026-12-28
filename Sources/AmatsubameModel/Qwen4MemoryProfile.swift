@@ -55,6 +55,8 @@ public struct Qwen4MemoryProfile: Sendable, Equatable {
   public let layerResidentBytes: [UInt64]
   /// 各デコーダ層（`0 ..< numHiddenLayers`）の Routed MoE Expert 重みバイト数。
   public let layerExpertBytes: [UInt64]
+  /// 各デコーダ層（`0 ..< numHiddenLayers`）の相対 Prefill 計算コスト重み（量子化形式の展開負荷を反映、基準 1.0）。
+  public let layerPrefillCosts: [Double]
   /// 先頭 GPU（stage 0）に常駐する埋め込み重みバイト数（量子化埋め込みは CPU 常駐のため 0）。
   public let headResidentBytes: UInt64
   /// 最終 GPU（outputBackend）に常駐する末尾重みバイト数（`lm_head` + `finalMixer` + `MTP`）。
@@ -98,6 +100,7 @@ public struct Qwen4MemoryProfile: Sendable, Equatable {
   public init(
     layerResidentBytes: [UInt64],
     layerExpertBytes: [UInt64]? = nil,
+    layerPrefillCosts: [Double]? = nil,
     headResidentBytes: UInt64,
     tailResidentBytes: UInt64,
     tailExpertBytes: UInt64 = 0,
@@ -108,6 +111,8 @@ public struct Qwen4MemoryProfile: Sendable, Equatable {
     self.layerResidentBytes = layerResidentBytes
     self.layerExpertBytes =
       layerExpertBytes ?? [UInt64](repeating: 0, count: layerResidentBytes.count)
+    self.layerPrefillCosts =
+      layerPrefillCosts ?? [Double](repeating: 1.0, count: layerResidentBytes.count)
     self.headResidentBytes = headResidentBytes
     self.tailResidentBytes = tailResidentBytes
     self.tailExpertBytes = tailExpertBytes
@@ -134,6 +139,7 @@ public struct Qwen4MemoryProfile: Sendable, Equatable {
     let layerCount = max(0, rawLayerCount)
     var layerBytes = [UInt64](repeating: 0, count: layerCount)
     var layerExperts = [UInt64](repeating: 0, count: layerCount)
+    var layerPrefillCosts = [Double](repeating: 1.0, count: layerCount)
     var headBytes: UInt64 = 0
     var tailBytes: UInt64 = 0
     var tailExperts: UInt64 = 0
@@ -194,8 +200,32 @@ public struct Qwen4MemoryProfile: Sendable, Equatable {
       return 0
     }
 
+    func prefillCostBonus(for format: QuantFormat, isDown: Bool) -> Double {
+      switch format {
+      case .ggmlIQ4XS:
+        return isDown ? 0.08 : 0.18
+      case .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S:
+        return isDown ? 0.12 : 0.22
+      case .ggmlQ6K:
+        return isDown ? 0.04 : 0.06
+      default:
+        return 0.0
+      }
+    }
+
     for i in 0..<layerCount {
-      layerExperts[i] = measureExpertGroup(prefix: "model.language_model.layers.\(i).mlp.experts")
+      let prefix = "model.language_model.layers.\(i).mlp.experts"
+      layerExperts[i] = measureExpertGroup(prefix: prefix)
+      var cost = 1.0
+      if let guMeta = store.metadata(for: "\(prefix).gate_up_proj") {
+        cost += prefillCostBonus(for: guMeta.quantFormat, isDown: false)
+      } else if let gMeta = store.metadata(for: "\(prefix).gate_proj") {
+        cost += prefillCostBonus(for: gMeta.quantFormat, isDown: false)
+      }
+      if let downMeta = store.metadata(for: "\(prefix).down_proj") {
+        cost += prefillCostBonus(for: downMeta.quantFormat, isDown: true)
+      }
+      layerPrefillCosts[i] = cost
     }
     if mtpLayerCount > 0 {
       for i in 0..<mtpLayerCount {
@@ -206,6 +236,7 @@ public struct Qwen4MemoryProfile: Sendable, Equatable {
     return Qwen4MemoryProfile(
       layerResidentBytes: layerBytes,
       layerExpertBytes: layerExperts,
+      layerPrefillCosts: layerPrefillCosts,
       headResidentBytes: headBytes,
       tailResidentBytes: tailBytes,
       tailExpertBytes: tailExperts,

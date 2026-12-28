@@ -147,6 +147,7 @@ public struct GPUPlacement: Sendable {
       expertBytes: memoryProfile.totalExpertBytes,
       maxLayerBytes: memoryProfile.maxLayerResidentBytes,
       layerBytes: memoryProfile.layerResidentBytes,
+      layerPrefillCosts: memoryProfile.layerPrefillCosts,
       headBytes: memoryProfile.headResidentBytes &+ extraHeadBytes,
       tailBytes: memoryProfile.tailResidentBytes,
       memoryProfile: memoryProfile,
@@ -166,6 +167,7 @@ public struct GPUPlacement: Sendable {
     expertBytes: UInt64,
     maxLayerBytes: UInt64,
     layerBytes: [UInt64]? = nil,
+    layerPrefillCosts: [Double]? = nil,
     headBytes: UInt64 = 0,
     tailBytes: UInt64 = 0,
     memoryProfile: Qwen4MemoryProfile? = nil,
@@ -213,6 +215,7 @@ public struct GPUPlacement: Sendable {
         plan = Self.planWeightedStages(
           candidates: candidates,
           layerBytes: exactLayers,
+          layerPrefillCosts: layerPrefillCosts,
           headBytes: headBytes,
           tailBytes: tailBytes,
           workspaceReserve: workspaceReserve,
@@ -353,6 +356,7 @@ public struct GPUPlacement: Sendable {
   private static func planWeightedStages(
     candidates: [GPUHardwareMetrics],
     layerBytes: [UInt64],
+    layerPrefillCosts: [Double]? = nil,
     headBytes: UInt64,
     tailBytes: UInt64,
     workspaceReserve: UInt64,
@@ -419,16 +423,29 @@ public struct GPUPlacement: Sendable {
       }
       let sumWeightedCap = weightedCapacity.reduce(0.0, +)
 
+      // 層別 Prefill コスト累積和（未指定時は各層 1.0 で従来の層数均等と一致）。
+      var costPrefix = [Double](repeating: 0.0, count: count + 1)
+      for i in 0..<count {
+        let c: Double
+        if let costs = layerPrefillCosts, costs.count == count, costs[i].isFinite, costs[i] > 0 {
+          c = costs[i]
+        } else {
+          c = 1.0
+        }
+        costPrefix[i + 1] = costPrefix[i] + c
+      }
+      let totalCost = costPrefix[count]
+
       var targetLayerBytes = [Double](repeating: 0, count: stageCount)
-      var cumTargetLayers = [Double](repeating: 0, count: stageCount)
-      var runningLayers = 0.0
+      var cumTargetCosts = [Double](repeating: 0, count: stageCount)
+      var runningCost = 0.0
       for k in 0..<stageCount {
         let perfRatio =
           sumPerfScores > 0
           ? (perfScores[k] / sumPerfScores)
           : (1.0 / Double(stageCount))
-        runningLayers += Double(count) * perfRatio
-        cumTargetLayers[k] = runningLayers
+        runningCost += totalCost * perfRatio
+        cumTargetCosts[k] = runningCost
 
         let ratio =
           sumWeightedCap > 0
@@ -472,7 +489,7 @@ public struct GPUPlacement: Sendable {
           }
           let err: Double
           if sameHardwareClass {
-            err = abs(Double(end) - cumTargetLayers[k])
+            err = abs(costPrefix[end] - cumTargetCosts[k])
           } else {
             err = abs(Double(segBytes) - targetLayerBytes[k])
           }

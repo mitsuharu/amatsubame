@@ -444,4 +444,101 @@ struct GPUPlacementTests {
       + placementWithVision.stages[0].recommendedOffloadSlabs
     #expect(withCap < withoutCap)
   }
+
+  @Test("量子化形式別 Prefill コスト重みにより異量子化混在モデルで 2x GPU 層境界が 19/21 へ自動均衡し、VRAM 上限も厳守される")
+  func quantAwarePrefillLayerBalance() throws {
+    let mib: UInt64 = 1024 * 1024
+    let gib: UInt64 = 1024 * mib
+    let qwen4Layers: [UInt64] = (0..<40).map { i in
+      if i < 8 { return 525 * mib }
+      if i < 32 { return 542 * mib }
+      return 644 * mib
+    }
+    let tailBytes: UInt64 = 1100 * mib
+    let totalLayerBytes = qwen4Layers.reduce(0, +)
+
+    // 1. Qwen4MemoryProfile.measure が量子化形式（IQ4_XS > Q6_K > Q4_K/Q5_K）に応じたコスト重みを算出する。
+    func meta(_ name: String, bytes: Int, format: QuantFormat) throws -> TensorMetadata {
+      TensorMetadata(
+        name: name,
+        shape: try TensorShape([bytes]),
+        quantFormat: format,
+        byteOffset: 0,
+        byteLength: bytes
+      )
+    }
+    let mixedStore = StubWeightStore(metas: [
+      "model.language_model.layers.0.mlp.experts.gate_proj": try meta(
+        "model.language_model.layers.0.mlp.experts.gate_proj", bytes: 400_000, format: .ggmlIQ4XS),
+      "model.language_model.layers.0.mlp.experts.up_proj": try meta(
+        "model.language_model.layers.0.mlp.experts.up_proj", bytes: 400_000, format: .ggmlIQ4XS),
+      "model.language_model.layers.0.mlp.experts.down_proj": try meta(
+        "model.language_model.layers.0.mlp.experts.down_proj", bytes: 480_000, format: .ggmlQ5K),
+      "model.language_model.layers.1.mlp.experts.gate_proj": try meta(
+        "model.language_model.layers.1.mlp.experts.gate_proj", bytes: 420_000, format: .ggmlQ4K),
+      "model.language_model.layers.1.mlp.experts.up_proj": try meta(
+        "model.language_model.layers.1.mlp.experts.up_proj", bytes: 420_000, format: .ggmlQ4K),
+      "model.language_model.layers.1.mlp.experts.down_proj": try meta(
+        "model.language_model.layers.1.mlp.experts.down_proj", bytes: 480_000, format: .ggmlQ5K),
+      "model.language_model.layers.2.mlp.experts.gate_proj": try meta(
+        "model.language_model.layers.2.mlp.experts.gate_proj", bytes: 480_000, format: .ggmlQ5K),
+      "model.language_model.layers.2.mlp.experts.up_proj": try meta(
+        "model.language_model.layers.2.mlp.experts.up_proj", bytes: 480_000, format: .ggmlQ5K),
+      "model.language_model.layers.2.mlp.experts.down_proj": try meta(
+        "model.language_model.layers.2.mlp.experts.down_proj", bytes: 560_000, format: .ggmlQ6K),
+    ])
+    let measured = Qwen4MemoryProfile.measure(
+      layerCount: 3, numExperts: 4, mtpLayerCount: 0, store: mixedStore)
+    #expect(measured.layerPrefillCosts.count == 3)
+    #expect(measured.layerPrefillCosts[0] > measured.layerPrefillCosts[2])
+    #expect(measured.layerPrefillCosts[2] > measured.layerPrefillCosts[1])
+    #expect(measured.layerPrefillCosts[1] == 1.0)
+
+    // 2. UD-Q4_K_M 相当のコスト重み（0..<8 IQ4_XS=1.18 / 8..<32 Q4_K=1.00 / 32..<40 Q5_K+Q6_K=1.04）では
+    //    同一 2x 16 GiB GPU で 20/20 -> 19/21 へ自動調整され、GPU 0 の重負荷を緩和する。
+    let udCosts: [Double] = (0..<40).map { i in
+      if i < 8 { return 1.18 }
+      if i < 32 { return 1.00 }
+      return 1.04
+    }
+    let equalDual = [
+      GPUHardwareMetrics(
+        name: "RTX 5060 Ti", index: 0, uuid: "g0", vramUsedBytes: 400 * mib,
+        vramTotalBytes: 16 * gib),
+      GPUHardwareMetrics(
+        name: "RTX 5060 Ti", index: 1, uuid: "g1", vramUsedBytes: 400 * mib,
+        vramTotalBytes: 16 * gib),
+    ]
+    let balanced = try #require(
+      GPUPlacement(
+        devices: equalDual, selected: nil, layerCount: 40,
+        expertBytes: totalLayerBytes, maxLayerBytes: 644 * mib,
+        layerBytes: qwen4Layers, layerPrefillCosts: udCosts,
+        headBytes: 0, tailBytes: tailBytes))
+    #expect(balanced.fullyResident)
+    #expect(balanced.stages.count == 2)
+    #expect(balanced.stages[0].layers == 0..<19)
+    #expect(balanced.stages[1].layers == 19..<40)
+    #expect(balanced.stages[1].estimatedWeightBytes <= (16 * gib - 400 * mib - 2 * gib))
+
+    // 3. GPU 1 の空き VRAM が少ない場合はコスト目標より VRAM 上限を優先して安全クランプされる。
+    let tightDesktop = [
+      GPUHardwareMetrics(
+        name: "RTX 5060 Ti", index: 0, uuid: "g0", vramUsedBytes: 400 * mib,
+        vramTotalBytes: 16 * gib),
+      GPUHardwareMetrics(
+        name: "RTX 5060 Ti", index: 1, uuid: "g1", vramUsedBytes: 1800 * mib,
+        vramTotalBytes: 16 * gib),
+    ]
+    let clamped = try #require(
+      GPUPlacement(
+        devices: tightDesktop, selected: nil, layerCount: 40,
+        expertBytes: totalLayerBytes, maxLayerBytes: 644 * mib,
+        layerBytes: qwen4Layers, layerPrefillCosts: udCosts,
+        headBytes: 0, tailBytes: tailBytes))
+    #expect(clamped.fullyResident)
+    #expect(clamped.stages[0].layers == 0..<21)
+    #expect(clamped.stages[1].layers == 21..<40)
+    #expect(clamped.stages[1].estimatedWeightBytes <= (16 * gib - 1800 * mib - 2 * gib))
+  }
 }

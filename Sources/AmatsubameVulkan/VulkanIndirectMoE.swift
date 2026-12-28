@@ -870,28 +870,27 @@ import AmatsubameCore
       let dw = down.first
       let act = try allocateTensor(shape: try TensorShape([totalSlots, gw.outFeatures]))
       defer { release(act.buffer) }
-      let out = try allocateTensor(shape: try TensorShape([totalSlots, dw.outFeatures]))
-      defer { release(out.buffer) }
 
-      // gate+up+SiLU と down の双方が CoopMat K-Quant 対象なら、
-      // moe_group_tiles を 1 回だけ発行して tilesBuf を両射影で共有する。
-      // seqLen <= 64 では 1 Expert あたり平均 <= 2 行となるため、
-      // 実測比較用に dp4a 4 行グルーピング経路へフォールバックする閾値を制御できる。
+      // Gate と Up をそれぞれ非融合 CoopMat（sB 単独・アキュムレータ 2 個）で並列ディスパッチし、
+      // tilesBuf を Gate / Up / Down の 3 射影で 1 回だけ生成して共有する。
+      // FUSED_GATE_UP は TILE_M32 時に SMEM > 16 KiB かつ 4 アキュムレータによるレジスタ圧迫で
+      // 実効帯域が 55%（IQ4_XS は 41%）まで落ちる一方、非融合経路は 88〜90% の GDDR7 帯域を引き出し、
+      // Gate/Up 間のデータ依存も無いためバリアなしでウェーブ末尾を重ねて実行できる。
       if seqLen >= 16, gate.count <= 256, totalSlots <= 8192,
-        gw.quantFormat == uw.quantFormat,
         let gateCoopBase = coopMatMoEKQuantBaseName(
           for: gw.quantFormat, inFeatures: gw.inFeatures,
           byteOffset: gw.byteOffset, expertStride: gate.stride,
           inputByteOffset: input.byteOffset),
-        coopMatMoEKQuantBaseName(
+        let upCoopBase = coopMatMoEKQuantBaseName(
           for: uw.quantFormat, inFeatures: uw.inFeatures,
           byteOffset: uw.byteOffset, expertStride: up.stride,
-          inputByteOffset: input.byteOffset) != nil,
+          inputByteOffset: input.byteOffset),
         let downCoopBase = coopMatMoEKQuantBaseName(
           for: dw.quantFormat, inFeatures: dw.inFeatures,
           byteOffset: dw.byteOffset, expertStride: down.stride)
       {
         let useTile32 = seqLen >= 128 || totalSlots > 2048
+        let tileSuffix = useTile32 ? "_coopmat32" : "_coopmat"
         let gateGroupsX = UInt32((gw.outFeatures + 63) / 64)
         let downGroupsX = UInt32((dw.outFeatures + 63) / 64)
         let (tilesBuf, _) =
@@ -904,48 +903,84 @@ import AmatsubameCore
             gateGroupsX: gateGroupsX, downGroupsX: downGroupsX)
         defer { device.releaseBuffer(tilesBuf) }
 
-        struct CoopFusedPC {
-          let outFeatures, inFeatures, xOffset, wByteOffset: UInt32
-          let yOffset, expertStride, inputFlags: UInt32
-          let upByteOffset, upExpertStride: UInt32
-        }
-        let fusedPC = CoopFusedPC(
-          outFeatures: UInt32(gw.outFeatures), inFeatures: UInt32(gw.inFeatures),
-          xOffset: UInt32(input.byteOffset / 4), wByteOffset: UInt32(gw.byteOffset),
-          yOffset: UInt32(act.byteOffset / 4), expertStride: UInt32(gate.stride),
-          inputFlags: UInt32(topK),
-          upByteOffset: UInt32(uw.byteOffset), upExpertStride: UInt32(up.stride))
-        let (inVk, gwVk, actVk, tilesVk, uwVk) = try device.lookupBuffers(
-          input.buffer, gw.buffer, act.buffer, tilesBuf, uw.buffer)
-        let fusedName = gateCoopBase + (useTile32 ? "_gate_up_coopmat32" : "_gate_up_coopmat")
-        if Self.usesIQGridBuffer(gw.quantFormat) {
-          let iqGridVk = try device.iqGridVkBuffer()
-          let fusedPipe = try pipelines.pipeline(
-            named: fusedName, bindingCount: 6,
-            pushConstantSize: MemoryLayout<CoopFusedPC>.size)
-          try fusedPipe.dispatchIndirect(
-            buffers: [inVk, gwVk, actVk, tilesVk, uwVk, iqGridVk], pushConstants: fusedPC,
-            indirectBuffer: tilesVk, indirectOffset: 4, writeBindingMask: 4)
-        } else {
-          let fusedPipe = try pipelines.pipeline(
-            named: fusedName, bindingCount: 5,
-            pushConstantSize: MemoryLayout<CoopFusedPC>.size)
-          try fusedPipe.dispatchIndirect(
-            buffers: [inVk, gwVk, actVk, tilesVk, uwVk], pushConstants: fusedPC,
-            indirectBuffer: tilesVk, indirectOffset: 4, writeBindingMask: 4)
-        }
-
         struct CoopPC {
           let outFeatures, inFeatures, xOffset, wByteOffset: UInt32
           let yOffset, expertStride, inputFlags: UInt32
         }
+
+        // gateOut / upOut は siluMul 完了直後に解放してから out を確保するため、
+        // ピーク VRAM 消費量は従来（act + out）より増えない。
+        // TILE_M16・TILE_M32 双方で非融合（sB 単独・SMEM 最小・Gate/Up 末尾重複）が融合経路を上回る。
+        do {
+          let gateOut = try allocateTensor(shape: act.shape)
+          defer { release(gateOut.buffer) }
+          let upOut = try allocateTensor(shape: act.shape)
+          defer { release(upOut.buffer) }
+
+          let (inVk, gwVk, gateOutVk, tilesVk, uwVk) = try device.lookupBuffers(
+            input.buffer, gw.buffer, gateOut.buffer, tilesBuf, uw.buffer)
+          let upOutVk = try device.lookupAllocation(for: upOut.buffer).buffer
+
+          let gatePC = CoopPC(
+            outFeatures: UInt32(gw.outFeatures), inFeatures: UInt32(gw.inFeatures),
+            xOffset: UInt32(input.byteOffset / 4), wByteOffset: UInt32(gw.byteOffset),
+            yOffset: UInt32(gateOut.byteOffset / 4), expertStride: UInt32(gate.stride),
+            inputFlags: UInt32(topK))
+          let gateName = gateCoopBase + tileSuffix
+          if Self.usesIQGridBuffer(gw.quantFormat) {
+            let iqGridVk = try device.iqGridVkBuffer()
+            let gatePipe = try pipelines.pipeline(
+              named: gateName, bindingCount: 5,
+              pushConstantSize: MemoryLayout<CoopPC>.size)
+            try gatePipe.dispatchIndirect(
+              buffers: [inVk, gwVk, gateOutVk, tilesVk, iqGridVk], pushConstants: gatePC,
+              indirectBuffer: tilesVk, indirectOffset: 4, writeBindingMask: 4)
+          } else {
+            let gatePipe = try pipelines.pipeline(
+              named: gateName, bindingCount: 4,
+              pushConstantSize: MemoryLayout<CoopPC>.size)
+            try gatePipe.dispatchIndirect(
+              buffers: [inVk, gwVk, gateOutVk, tilesVk], pushConstants: gatePC,
+              indirectBuffer: tilesVk, indirectOffset: 4, writeBindingMask: 4)
+          }
+
+          let upPC = CoopPC(
+            outFeatures: UInt32(uw.outFeatures), inFeatures: UInt32(uw.inFeatures),
+            xOffset: UInt32(input.byteOffset / 4), wByteOffset: UInt32(uw.byteOffset),
+            yOffset: UInt32(upOut.byteOffset / 4), expertStride: UInt32(up.stride),
+            inputFlags: UInt32(topK))
+          let upName = upCoopBase + tileSuffix
+          if Self.usesIQGridBuffer(uw.quantFormat) {
+            let iqGridVk = try device.iqGridVkBuffer()
+            let upPipe = try pipelines.pipeline(
+              named: upName, bindingCount: 5,
+              pushConstantSize: MemoryLayout<CoopPC>.size)
+            try upPipe.dispatchIndirect(
+              buffers: [inVk, uwVk, upOutVk, tilesVk, iqGridVk], pushConstants: upPC,
+              indirectBuffer: tilesVk, indirectOffset: 4, writeBindingMask: 4)
+          } else {
+            let upPipe = try pipelines.pipeline(
+              named: upName, bindingCount: 4,
+              pushConstantSize: MemoryLayout<CoopPC>.size)
+            try upPipe.dispatchIndirect(
+              buffers: [inVk, uwVk, upOutVk, tilesVk], pushConstants: upPC,
+              indirectBuffer: tilesVk, indirectOffset: 4, writeBindingMask: 4)
+          }
+
+          try siluMul(gate: gateOut, up: upOut, output: act)
+        }
+
+        let out = try allocateTensor(shape: try TensorShape([totalSlots, dw.outFeatures]))
+        defer { release(out.buffer) }
+
         let downPC = CoopPC(
           outFeatures: UInt32(dw.outFeatures), inFeatures: UInt32(dw.inFeatures),
           xOffset: UInt32(act.byteOffset / 4), wByteOffset: UInt32(dw.byteOffset),
           yOffset: UInt32(out.byteOffset / 4), expertStride: UInt32(down.stride),
           inputFlags: UInt32(topK) | 0x8000_0000)
-        let (dwVk, outVk) = try device.lookupBuffers(dw.buffer, out.buffer)
-        let downName = downCoopBase + (useTile32 ? "_coopmat32" : "_coopmat")
+        let (actVk, dwVk, outVk, tilesVk) = try device.lookupBuffers(
+          act.buffer, dw.buffer, out.buffer, tilesBuf)
+        let downName = downCoopBase + tileSuffix
         if Self.usesIQGridBuffer(dw.quantFormat) {
           let iqGridVk = try device.iqGridVkBuffer()
           let downPipe = try pipelines.pipeline(
@@ -967,6 +1002,9 @@ import AmatsubameCore
           accum: accum, expertOutputs: out, topkPacked: topkPacked, topK: topK)
         return
       }
+
+      let out = try allocateTensor(shape: try TensorShape([totalSlots, dw.outFeatures]))
+      defer { release(out.buffer) }
 
       // MTP 検証バッチ（seqLen = 2..15）では dp4a 4 行グルーピング経路でも
       // moe_group_tiles を 1 回だけ生成して Gate+Up と Down で tilesBuf を共有し、
