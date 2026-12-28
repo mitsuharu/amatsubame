@@ -208,7 +208,15 @@ import AmatsubameCore
       struct LinearQuantPC {
         let rows, outFeatures, inFeatures, xOffset, wByteOffset, yOffset, outColStride: UInt32
       }
-      let colGroups = (weight.outFeatures + 3) / 4
+      let useKQuant2Col =
+        (dp4aName == "linear_q4_k_dp4a" || dp4aName == "linear_q5_k_dp4a")
+        && (1...4).contains(rows)
+        && weight.outFeatures >= 1024
+        && weight.byteOffset.isMultiple(of: 16)
+        && device.supportsWave32
+      let resolvedName = useKQuant2Col ? "\(dp4aName)_2col" : dp4aName
+      let colGroups =
+        useKQuant2Col ? (weight.outFeatures + 7) / 8 : (weight.outFeatures + 3) / 4
       let tiledColStride = min(colGroups, 32768)
       let tiledGroupsX = UInt32(tiledColStride)
       let tiledGroupsY = UInt32((colGroups + tiledColStride - 1) / tiledColStride)
@@ -226,7 +234,7 @@ import AmatsubameCore
       if kernel.usesIQGridBuffer {
         let iqGridVk = try device.iqGridVkBuffer()
         let pipe = try pipelines.pipeline(
-          named: dp4aName,
+          named: resolvedName,
           bindingCount: 4,
           pushConstantSize: MemoryLayout<LinearQuantPC>.size
         )
@@ -238,11 +246,11 @@ import AmatsubameCore
           groupCountZ: tiledGroupsZ,
           writeBindingMask: (1 << 2),
           timingLabel: device.isGPUTimingEnabled
-            ? "\(dp4aName)[\(weight.outFeatures)x\(weight.inFeatures)]" : nil
+            ? "\(resolvedName)[\(weight.outFeatures)x\(weight.inFeatures)]" : nil
         )
       } else {
         let pipe = try pipelines.pipeline(
-          named: dp4aName,
+          named: resolvedName,
           bindingCount: 3,
           pushConstantSize: MemoryLayout<LinearQuantPC>.size
         )
@@ -253,7 +261,7 @@ import AmatsubameCore
           groupCountY: tiledGroupsY,
           groupCountZ: tiledGroupsZ,
           timingLabel: device.isGPUTimingEnabled
-            ? "\(dp4aName)[\(weight.outFeatures)x\(weight.inFeatures)]" : nil
+            ? "\(resolvedName)[\(weight.outFeatures)x\(weight.inFeatures)]" : nil
         )
       }
       dispatcher.recordDispatch(kernel)

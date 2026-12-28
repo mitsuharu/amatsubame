@@ -1017,7 +1017,16 @@ import Foundation
           defer { device.releaseBuffer(qBuf) }
           let qAlloc = try device.lookupAllocation(for: qBuf)
 
-          let colGroups = (outFeatures + 3) / 4
+          // Q4_K / Q5_K 16B 整列大行列（outFeatures >= 1024, rows = 1..4）は
+          // Wave32 2 列/ワープ（8 列/WG）・128-bit uvec4 ロード経路へ振り分けて xQ8 読込と WG 数を半減する。
+          let useKQuant2Col =
+            (dp4aName == "linear_q4_k_dp4a" || dp4aName == "linear_q5_k_dp4a")
+            && (1...4).contains(rows)
+            && outFeatures >= 1024
+            && weight.byteOffset.isMultiple(of: 16)
+            && device.supportsWave32
+          let resolvedName = useKQuant2Col ? "\(dp4aName)_2col" : dp4aName
+          let colGroups = useKQuant2Col ? (outFeatures + 7) / 8 : (outFeatures + 3) / 4
           let tiledColStride = min(colGroups, 32768)
           let tiledGroupsX = UInt32(tiledColStride)
           let tiledGroupsY = UInt32((colGroups + tiledColStride - 1) / tiledColStride)
@@ -1034,7 +1043,7 @@ import Foundation
           if selectedKernel.usesIQGridBuffer {
             let iqGridVk = try device.iqGridVkBuffer()
             let pipe = try pipelines.pipeline(
-              named: dp4aName,
+              named: resolvedName,
               bindingCount: 4,
               pushConstantSize: MemoryLayout<LinearQuantPC>.size
             )
@@ -1051,7 +1060,7 @@ import Foundation
             )
           } else {
             let pipe = try pipelines.pipeline(
-              named: dp4aName,
+              named: resolvedName,
               bindingCount: 3,
               pushConstantSize: MemoryLayout<LinearQuantPC>.size
             )
@@ -1064,7 +1073,7 @@ import Foundation
               groupCountY: tiledGroupsY,
               groupCountZ: tiledGroupsZ,
               timingLabel: device.isGPUTimingEnabled
-                ? "\(dp4aName)[\(outFeatures)x\(inDim)]" : nil
+                ? "\(resolvedName)[\(outFeatures)x\(inDim)]" : nil
             )
           }
         } else if selectedKernel == .baselineQ80,
