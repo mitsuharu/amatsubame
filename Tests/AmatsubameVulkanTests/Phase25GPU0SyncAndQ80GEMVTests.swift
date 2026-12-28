@@ -189,16 +189,20 @@ import Testing
         gpu.release(gpuOutView.buffer)
       }
 
-      // Slot 0 を先行 kickPendingWork() で投入し、Slot 1 に後続演算＋非同期ダウンロードを積んで
-      // 2 スロット同時飛行状態から finishAsyncStageDownload（単一 2-fence 待機）で結果を受け取る。
+      // Slot 0 を先行 kickPendingWork() で投入し、Slot 1 に後続演算を積んで
+      // 2 スロット同時飛行状態から単一 2-fence 待機（finishAsyncStageDownload または HOST_VISIBLE 環境の
+      // flushBatchLocked）経由で結果を受け取る。
       try gpu.linear(input: gpuX, weight: gpuW1, output: gpuMid)
       try gpu.kickPendingWork()
       try gpu.linear(input: gpuMid, weight: gpuW2, output: gpuOutView)
 
-      let token = try #require(try gpu.beginAsyncStageDownload(from: gpuOutView))
       var gpuOut = [Float](repeating: 0, count: outF)
-      try gpuOut.withUnsafeMutableBytes { raw in
-        try gpu.finishAsyncStageDownload(token, into: raw)
+      if let token = try gpu.beginAsyncStageDownload(from: gpuOutView) {
+        try gpuOut.withUnsafeMutableBytes { raw in
+          try gpu.finishAsyncStageDownload(token, into: raw)
+        }
+      } else {
+        gpuOut = try gpu.downloadFloat32(gpuOutView)
       }
 
       // CPU 参照計算と比較して 2 スロット間のバリア・メモリ可視性に欠損がないことを保証する。
