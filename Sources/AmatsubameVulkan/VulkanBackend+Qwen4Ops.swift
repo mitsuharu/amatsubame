@@ -859,8 +859,14 @@ import Foundation
         let convOffset: UInt32
         let outOffset: UInt32
       }
+      let useVec4 =
+        device.supportsWave32
+        && headKDim == 128
+        && headVDim.isMultiple(of: 32)
+        && state.byteOffset.isMultiple(of: 16)
+        && output.byteOffset.isMultiple(of: 16)
       let pipe = try pipelines.pipeline(
-        named: "gated_deltanet_step",
+        named: useVec4 ? "gated_deltanet_step_vec4" : "gated_deltanet_step",
         bindingCount: 7,
         pushConstantSize: MemoryLayout<DeltaNetPC>.size
       )
@@ -989,8 +995,15 @@ import Foundation
         let convOffset: UInt32
         let outOffset: UInt32
       }
+      let useVec4 =
+        device.supportsWave32
+        && headKDim == 128
+        && headVDim.isMultiple(of: 32)
+        && state.byteOffset.isMultiple(of: 16)
+        && output.byteOffset.isMultiple(of: 16)
+        && snapshotStates.allSatisfy { $0.byteOffset.isMultiple(of: 16) }
       let pipe = try pipelines.pipeline(
-        named: "gated_deltanet_step_snap",
+        named: useVec4 ? "gated_deltanet_step_vec4_snap" : "gated_deltanet_step_snap",
         bindingCount: 10,
         pushConstantSize: MemoryLayout<DeltaNetPC>.size
       )

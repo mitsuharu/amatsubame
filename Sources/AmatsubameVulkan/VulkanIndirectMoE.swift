@@ -371,7 +371,7 @@ import AmatsubameCore
         gate.outFeatures == up.outFeatures,
         gate.outFeatures >= 32,
         gate.outFeatures.isMultiple(of: 32),
-        rows * (gate.outFeatures / 32) >= 32,
+        rows * (gate.outFeatures / 32) >= 16,
         gate.inFeatures == up.inFeatures,
         gate.inFeatures >= 256,
         gate.inFeatures.isMultiple(of: 256),
