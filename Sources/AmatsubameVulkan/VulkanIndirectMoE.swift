@@ -1226,6 +1226,8 @@ import AmatsubameCore
         switch gw.quantFormat {
         case .ggmlQ4K, .ggmlQ5K: smallGrouped2ColAlign = 16
         case .ggmlIQ4XS: smallGrouped2ColAlign = 8
+        case .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S:
+          smallGrouped2ColAlign = 1
         default: smallGrouped2ColAlign = 0
         }
         let useSmallGrouped2Col =
@@ -1253,14 +1255,12 @@ import AmatsubameCore
           smallGateDp4a = nil
         }
 
-        // 小トークン Expert（1 <= count <= 4）は融合 dp4a 4 行タイル（~4.3 us/tile）へ逃がして
-        // CoopMat16/32（~8.4 us/tile）の 16 行ゼロパディング無駄を排除しつつ、
-        // count > 4 は非融合 CoopMat（Tensor Core）＋ silu_mul_tiles で処理し、
-        // 長文 Prefill の Q6_K Down は 64 行タイル（TILE_M64）で重み再読込を半減する。
-        // IQ2/IQ3 系（LUT 参照あり）は長文タイル（useTile32）で SMEM キャッシュ付き CoopMat32 が
-        // グローバル LUT 読込の dp4a を上回るため、短文（!useTile32）のみ dp4a 分割を適用する。
-        let allowSmallSplit =
-          smallGateDp4a != nil && (!useTile32 || !Self.usesIQGridBuffer(gw.quantFormat))
+        // 小トークン Expert（1 <= count <= 4）は融合 dp4a 4 行タイルへ逃がして
+        // CoopMat16/32 のゼロパディング無駄を排除しつつ、count > 4 は非融合 CoopMat（Tensor Core）
+        // ＋ silu_mul_tiles で処理し、長文 Prefill の Q6_K Down は 64 行タイル（TILE_M64）で重み再読込を半減する。
+        // Phase 27-4 で IQ2/IQ3 系も Wave32 1-Load コアレス 2-col 融合カーネルへ刷新されたため、
+        // useTile32 時も smallGateDp4a 分割を有効化する。
+        let allowSmallSplit = smallGateDp4a != nil
         let smallThresh = allowSmallSplit ? 4 : 0
         let useSplitGrouping = (smallThresh > 0) || useDownTile64
 
@@ -1383,8 +1383,12 @@ import AmatsubameCore
                 qBuf, act.buffer, smallTilesBuf)
               if gKernel.usesIQGridBuffer {
                 let iqGridVk = try device.iqGridVkBuffer()
+                let smallPipeName =
+                  useSmallGrouped2Col
+                  ? (gateDp4a + "_gate_up_grouped_2col_id")
+                  : (gateDp4a + "_gate_up_grouped_id")
                 let smallPipe = try pipelines.pipeline(
-                  named: gateDp4a + "_gate_up_grouped_id", bindingCount: 6,
+                  named: smallPipeName, bindingCount: 6,
                   pushConstantSize: MemoryLayout<FusedSmallPC>.size)
                 try smallPipe.dispatchIndirect(
                   buffers: [qInVk, gwVk, actVk, smallTilesVk, uwVk, iqGridVk],
