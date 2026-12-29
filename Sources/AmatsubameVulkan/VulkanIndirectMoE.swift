@@ -1213,7 +1213,22 @@ import AmatsubameCore
         let gKernel = try dispatcher.selectLinearKernel(
           rows: 1, outFeatures: gw.outFeatures, inFeatures: gw.inFeatures, format: gw.quantFormat,
           byteOffset: gw.byteOffset)
-        let guSmallGroups = (gw.outFeatures + 3) / 4
+        let smallGrouped2ColAlign: Int
+        switch gw.quantFormat {
+        case .ggmlQ4K, .ggmlQ5K: smallGrouped2ColAlign = 16
+        case .ggmlIQ4XS: smallGrouped2ColAlign = 8
+        default: smallGrouped2ColAlign = 0
+        }
+        let useSmallGrouped2Col =
+          smallGrouped2ColAlign > 0
+          && gw.quantFormat == uw.quantFormat
+          && device.supportsWave32
+          && gw.byteOffset.isMultiple(of: smallGrouped2ColAlign)
+          && uw.byteOffset.isMultiple(of: smallGrouped2ColAlign)
+          && gate.stride.isMultiple(of: smallGrouped2ColAlign)
+          && up.stride.isMultiple(of: smallGrouped2ColAlign)
+        let guSmallGroups =
+          useSmallGrouped2Col ? (gw.outFeatures + 7) / 8 : (gw.outFeatures + 3) / 4
         let smallGateDp4a: String?
         if gw.quantFormat == uw.quantFormat,
           guSmallGroups <= 32768,
@@ -1367,8 +1382,12 @@ import AmatsubameCore
                   pushConstants: smallPC,
                   indirectBuffer: smallTilesVk, indirectOffset: 4, writeBindingMask: 4)
               } else {
+                let smallPipeName =
+                  useSmallGrouped2Col
+                  ? (gateDp4a + "_gate_up_grouped_2col_id")
+                  : (gateDp4a + "_gate_up_grouped_id")
                 let smallPipe = try pipelines.pipeline(
-                  named: gateDp4a + "_gate_up_grouped_id", bindingCount: 5,
+                  named: smallPipeName, bindingCount: 5,
                   pushConstantSize: MemoryLayout<FusedSmallPC>.size)
                 try smallPipe.dispatchIndirect(
                   buffers: [qInVk, gwVk, actVk, smallTilesVk, uwVk],

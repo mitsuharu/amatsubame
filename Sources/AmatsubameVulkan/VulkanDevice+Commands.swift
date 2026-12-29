@@ -183,9 +183,9 @@ import Foundation
         vkCmdResetQueryPool(
           cmd, qp, UInt32(activeBatchSlot * Self.queriesPerSlot), UInt32(Self.queriesPerSlot))
       }
-      // 前スロットが GPU で飛行中の場合、先頭にバリアを置いてサブミッション間 RAW/WAW 整合性を保証する。
+      // 前スロットが GPU で飛行中の場合、先頭にバリアを置いてサブミッション間 RAW/WAW 整合性（間接ディスパッチ含む）を保証する。
       if slotInFlight[1 - activeBatchSlot] {
-        insertFullPipelineBarrier(cmd: cmd, includeTransfer: true)
+        insertFullPipelineBarrier(cmd: cmd, includeTransfer: true, includeIndirect: true)
       }
     }
 
