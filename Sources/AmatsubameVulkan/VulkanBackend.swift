@@ -1017,14 +1017,15 @@ import Foundation
           defer { device.releaseBuffer(qBuf) }
           let qAlloc = try device.lookupAllocation(for: qBuf)
 
-          // Q4_K / Q5_K 16B 整列大行列（outFeatures >= 1024, rows = 1..4）は
-          // Wave32 2 列/ワープ（8 列/WG）・128-bit uvec4 ロード経路へ振り分けて xQ8 読込と WG 数を半減する。
+          // Q4_K / Q5_K（16B 整列）および Q6_K 大行列（outFeatures >= 1024, rows = 1..4）は
+          // Wave32 2 列/ワープ（8 列/WG）経路へ振り分けて xQ8 読込と WG 数を半減する。
           let useKQuant2Col =
-            (dp4aName == "linear_q4_k_dp4a" || dp4aName == "linear_q5_k_dp4a")
-            && (1...4).contains(rows)
+            (1...4).contains(rows)
             && outFeatures >= 1024
-            && weight.byteOffset.isMultiple(of: 16)
             && device.supportsWave32
+            && (((dp4aName == "linear_q4_k_dp4a" || dp4aName == "linear_q5_k_dp4a")
+              && weight.byteOffset.isMultiple(of: 16))
+              || dp4aName == "linear_q6_k_dp4a")
           let resolvedName = useKQuant2Col ? "\(dp4aName)_2col" : dp4aName
           let colGroups = useKQuant2Col ? (outFeatures + 7) / 8 : (outFeatures + 3) / 4
           let tiledColStride = min(colGroups, 32768)
