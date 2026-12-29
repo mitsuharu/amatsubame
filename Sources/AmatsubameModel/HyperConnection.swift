@@ -316,7 +316,7 @@ public struct HyperConnection: Sendable {
       let mixedInput = try backend.allocateTensor(shape: try TensorShape([seqLen, hiddenSize]))
       let mixedQ81: DeviceBuffer?
       do {
-        if emitQ81, seqLen == 1,
+        if emitQ81, (1...4).contains(seqLen),
           let q81 = try backend.hyperConnectionUpSigmoidMulMeanWithQ81(
             downInput: downRaw,
             downScale: downAlreadyActivated ? 0.0 : invHcCount,

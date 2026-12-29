@@ -184,7 +184,7 @@ import Foundation
       let seqLen = downInput.shape.dimensions[0]
       let inDim = downInput.shape.dimensions[1]
       let hcWidth = normed.shape.dimensions[1]
-      guard hcCount == 4, inDim == 256, seqLen == 1,
+      guard hcCount == 4, inDim == 256, (1...4).contains(seqLen),
         hcWidth % hcCount == 0,
         device.supportsWave32,
         device.integerDotProduct4x8Enabled,
@@ -256,7 +256,7 @@ import Foundation
             downScale: downScale
           ),
           groupCountX: UInt32(numQ81Blocks),
-          groupCountY: UInt32(seqLen),
+          groupCountY: UInt32((seqLen + 3) / 4),
           writeBindingMask: (1 << 3) | (1 << 4),
           timingLabel: device.isGPUTimingEnabled
             ? "\(pipeName)[\(hcWidth)x\(inDim)]" : nil

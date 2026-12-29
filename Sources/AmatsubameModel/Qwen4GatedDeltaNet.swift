@@ -401,7 +401,16 @@ public struct Qwen4GatedDeltaNet: Sendable {
       let combined = try backend.allocateTensor(
         shape: try TensorShape([seqLen, convDim + valueDim + numVHeads * 2])
       )
-      try backend.linear(input: hiddenStates, weight: fusedAll, output: combined)
+      let usedPreQ: Bool
+      if let q81 = preQuantizedQ81 {
+        usedPreQ = try backend.tryLinearPreQuantized(
+          q81Input: q81, rows: seqLen, weight: fusedAll, output: combined)
+      } else {
+        usedPreQ = false
+      }
+      if !usedPreQ {
+        try backend.linear(input: hiddenStates, weight: fusedAll, output: combined)
+      }
       if seqLen == 1 {
         fusedAllOut = combined
         fusedQKVZOut = nil

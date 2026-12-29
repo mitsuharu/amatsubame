@@ -2,11 +2,12 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
-// Hyper-Connections 融合＋直接 Q8_1 同時出力カーネル（Q6_K 重み・hcCount == 4・inFeatures == 256・Wave32 専用）:
-// - 1 WG（8 ワープ = 256 スレッド）がちょうど 1 Q8_1 ブロック（32 出力次元）を担当する。
-// - 各ワープは 2-Load コアレス Q6_K（w0, w1 のわずか 2 u32/ブロック）で担当 4 次元 × 4 ストリームを計算し、
-//   x の読込＋SiLU(exp) を 16 倍再利用しながら FP32 yData と quantize_q8_1 完全一致の Q8_1 を同時出力する。
-layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+// Hyper-Connections 融合＋直接 Q8_1 同時出力カーネル（Q6_K 重み・hcCount == 4・inFeatures == 256・Wave32 専用・seq=1..4 対応）:
+// - 1 WG（16 ワープ = 512 スレッド）がちょうど 1 Q8_1 ブロック（32 出力次元）× 最大 4 行を担当し、
+//   64 WG × 16 ワープ = 1,024 ワープで SM 占有率を倍増しつつ各ワープ反復を 2 回へ半減する。
+// - rCount = 2..4（MTP 検証バッチ）はバンクコンフリクト 0 の SoA 共有メモリ sX[4][8][32]（4 KiB）へ
+//   入力 x を 1 回だけ読込・活性化し、2-Load コアレス Q6_K 重みを全行で再利用して FP32 と Q8_1 を同時出力する。
+layout(local_size_x = 32, local_size_y = 16, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InputBuf {
   vec4 xData4[];
@@ -36,7 +37,8 @@ layout(push_constant) uniform PushConstants {
   float downScale;
 } pc;
 
-shared float sY[32];
+shared float sX[4][8][32];
+shared float sY[4][32];
 
 vec4 applyDownAct4(vec4 raw) {
   if (pc.downScale > 0.0) {
@@ -101,32 +103,119 @@ void decodeQ6KCoalesced(
 
 void main() {
   uint blockIdx = gl_WorkGroupID.x;
-  uint row = gl_WorkGroupID.y;
+  uint rowBase = gl_WorkGroupID.y * 4u;
   uint numBlocks = pc.hiddenSize >> 5u;
-  if (row >= pc.seqLen || blockIdx >= numBlocks) {
+  if (rowBase >= pc.seqLen || blockIdx >= numBlocks) {
     return;
   }
+  uint rCount = min(4u, pc.seqLen - rowBase);
 
   uint laneId = gl_LocalInvocationID.x;
-  uint warpId = gl_LocalInvocationID.y; // 0..7
+  uint warpId = gl_LocalInvocationID.y; // 0..15
   uint halfIdx = laneId >> 4u;
   uint sub = (laneId >> 3u) & 1u;
   uint lWord = laneId & 7u;
   uint w1Lane = min(laneId, 20u);
 
-  uint xVecBase = (pc.xOffset >> 2u) + row * 64u;
   uint xOffA = (halfIdx << 5u) + (sub << 3u) + lWord;
   uint xOffB = xOffA + 16u;
-  vec4 xA = applyDownAct4(xData4[xVecBase + xOffA]);
-  vec4 xB = applyDownAct4(xData4[xVecBase + xOffB]);
-
   uint streamStrideBytes = pc.hiddenSize * 210u;
-  uint normedRowBase = pc.normedOffset + row * 4u * pc.hiddenSize;
-  uint yRowBase = pc.yOffset + row * pc.hiddenSize;
   uint dBase = blockIdx << 5u;
 
-  for (uint iter = 0u; iter < 4u; ++iter) {
-    uint localD = (iter << 3u) + warpId;
+  if (rCount == 1u) {
+    uint row = rowBase;
+    uint xVecBase = (pc.xOffset >> 2u) + row * 64u;
+    vec4 xA = applyDownAct4(xData4[xVecBase + xOffA]);
+    vec4 xB = applyDownAct4(xData4[xVecBase + xOffB]);
+    uint normedRowBase = pc.normedOffset + row * 4u * pc.hiddenSize;
+    uint yRowBase = pc.yOffset + row * pc.hiddenSize;
+
+    for (uint iter = 0u; iter < 2u; ++iter) {
+      uint localD = (iter << 4u) + warpId;
+      uint d = dBase + localD;
+      uint bb0 = pc.wByteOffset + d * 210u;
+      uint bb1 = bb0 + streamStrideBytes;
+      uint bb2 = bb0 + streamStrideBytes * 2u;
+      uint bb3 = bb0 + streamStrideBytes * 3u;
+
+      uint wb0 = bb0 >> 2u; bool r0 = (bb0 & 2u) != 0u;
+      uint wb1 = bb1 >> 2u; bool r1 = (bb1 & 2u) != 0u;
+      uint w0a = wU32[wb0 + laneId]; uint w1a = wU32[wb0 + 32u + w1Lane];
+      uint w0b = wU32[wb1 + laneId]; uint w1b = wU32[wb1 + 32u + w1Lane];
+
+      vec4 wAa, wBa, wAb, wBb;
+      decodeQ6KCoalesced(w0a, w1a, r0, laneId, halfIdx, sub, lWord, wAa, wBa);
+      float v0 = subgroupAdd(dot(xA, wAa) + dot(xB, wBa));
+      decodeQ6KCoalesced(w0b, w1b, r1, laneId, halfIdx, sub, lWord, wAb, wBb);
+      float v1 = subgroupAdd(dot(xA, wAb) + dot(xB, wBb));
+
+      uint wb2 = bb2 >> 2u; bool r2 = (bb2 & 2u) != 0u;
+      uint wb3 = bb3 >> 2u; bool r3 = (bb3 & 2u) != 0u;
+      uint w0c = wU32[wb2 + laneId]; uint w1c = wU32[wb2 + 32u + w1Lane];
+      uint w0d = wU32[wb3 + laneId]; uint w1d = wU32[wb3 + 32u + w1Lane];
+
+      decodeQ6KCoalesced(w0c, w1c, r2, laneId, halfIdx, sub, lWord, wAa, wBa);
+      float v2 = subgroupAdd(dot(xA, wAa) + dot(xB, wBa));
+      decodeQ6KCoalesced(w0d, w1d, r3, laneId, halfIdx, sub, lWord, wAb, wBb);
+      float v3 = subgroupAdd(dot(xA, wAb) + dot(xB, wBb));
+
+      if (laneId == 0u) {
+        float sv0 = (1.0 / (1.0 + exp(-v0))) * normedData[normedRowBase + d];
+        float sv1 = (1.0 / (1.0 + exp(-v1))) * normedData[normedRowBase + pc.hiddenSize + d];
+        float sv2 = (1.0 / (1.0 + exp(-v2))) * normedData[normedRowBase + pc.hiddenSize * 2u + d];
+        float sv3 = (1.0 / (1.0 + exp(-v3))) * normedData[normedRowBase + pc.hiddenSize * 3u + d];
+        float y = (((sv0 + sv1) + sv2) + sv3) * 0.25;
+        yData[yRowBase + d] = y;
+        sY[0][localD] = y;
+      }
+    }
+
+    barrier();
+
+    if (warpId == 0u) {
+      float v = sY[0][laneId];
+      float maxAbs = subgroupMax(abs(v));
+      float d = maxAbs / 127.0;
+      float invD = (maxAbs > 0.0) ? (127.0 / maxAbs) : 0.0;
+      int qi = clamp(int(roundEven(v * invD)), -127, 127);
+      float sumQ = subgroupAdd(float(qi));
+      uint qb = uint(qi) & 0xFFu;
+      uint baseIdx = (laneId & 7u) << 2u;
+      uint b0 = subgroupShuffle(qb, baseIdx + 0u);
+      uint b1 = subgroupShuffle(qb, baseIdx + 1u);
+      uint b2 = subgroupShuffle(qb, baseIdx + 2u);
+      uint b3 = subgroupShuffle(qb, baseIdx + 3u);
+
+      uint outBase = (row * numBlocks + blockIdx) * 10u;
+      if (laneId == 0u) {
+        qOut[outBase] = floatBitsToUint(d);
+        qOut[outBase + 1u] = floatBitsToUint(d * sumQ);
+      }
+      if (laneId < 8u) {
+        qOut[outBase + 2u + laneId] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+      }
+    }
+    return;
+  }
+
+  // rCount = 2..4（MTP 検証バッチ）: 先頭 rCount ワープが SoA sX へ入力 x を 1 回だけ展開。
+  if (warpId < rCount) {
+    uint xVecBase = (pc.xOffset >> 2u) + (rowBase + warpId) * 64u;
+    vec4 vxA = applyDownAct4(xData4[xVecBase + xOffA]);
+    vec4 vxB = applyDownAct4(xData4[xVecBase + xOffB]);
+    sX[warpId][0][laneId] = vxA.x;
+    sX[warpId][1][laneId] = vxA.y;
+    sX[warpId][2][laneId] = vxA.z;
+    sX[warpId][3][laneId] = vxA.w;
+    sX[warpId][4][laneId] = vxB.x;
+    sX[warpId][5][laneId] = vxB.y;
+    sX[warpId][6][laneId] = vxB.z;
+    sX[warpId][7][laneId] = vxB.w;
+  }
+  barrier();
+
+  for (uint iter = 0u; iter < 2u; ++iter) {
+    uint localD = (iter << 4u) + warpId;
     uint d = dBase + localD;
     uint bb0 = pc.wByteOffset + d * 210u;
     uint bb1 = bb0 + streamStrideBytes;
@@ -140,9 +229,34 @@ void main() {
 
     vec4 wAa, wBa, wAb, wBb;
     decodeQ6KCoalesced(w0a, w1a, r0, laneId, halfIdx, sub, lWord, wAa, wBa);
-    float v0 = subgroupAdd(dot(xA, wAa) + dot(xB, wBa));
     decodeQ6KCoalesced(w0b, w1b, r1, laneId, halfIdx, sub, lWord, wAb, wBb);
-    float v1 = subgroupAdd(dot(xA, wAb) + dot(xB, wBb));
+
+    float v0_0 = 0.0, v1_0 = 0.0, v0_1 = 0.0, v1_1 = 0.0;
+    float v0_2 = 0.0, v1_2 = 0.0, v0_3 = 0.0, v1_3 = 0.0;
+    {
+      vec4 xA = vec4(sX[0][0][laneId], sX[0][1][laneId], sX[0][2][laneId], sX[0][3][laneId]);
+      vec4 xB = vec4(sX[0][4][laneId], sX[0][5][laneId], sX[0][6][laneId], sX[0][7][laneId]);
+      v0_0 = subgroupAdd(dot(xA, wAa) + dot(xB, wBa));
+      v1_0 = subgroupAdd(dot(xA, wAb) + dot(xB, wBb));
+    }
+    if (rCount > 1u) {
+      vec4 xA = vec4(sX[1][0][laneId], sX[1][1][laneId], sX[1][2][laneId], sX[1][3][laneId]);
+      vec4 xB = vec4(sX[1][4][laneId], sX[1][5][laneId], sX[1][6][laneId], sX[1][7][laneId]);
+      v0_1 = subgroupAdd(dot(xA, wAa) + dot(xB, wBa));
+      v1_1 = subgroupAdd(dot(xA, wAb) + dot(xB, wBb));
+    }
+    if (rCount > 2u) {
+      vec4 xA = vec4(sX[2][0][laneId], sX[2][1][laneId], sX[2][2][laneId], sX[2][3][laneId]);
+      vec4 xB = vec4(sX[2][4][laneId], sX[2][5][laneId], sX[2][6][laneId], sX[2][7][laneId]);
+      v0_2 = subgroupAdd(dot(xA, wAa) + dot(xB, wBa));
+      v1_2 = subgroupAdd(dot(xA, wAb) + dot(xB, wBb));
+    }
+    if (rCount > 3u) {
+      vec4 xA = vec4(sX[3][0][laneId], sX[3][1][laneId], sX[3][2][laneId], sX[3][3][laneId]);
+      vec4 xB = vec4(sX[3][4][laneId], sX[3][5][laneId], sX[3][6][laneId], sX[3][7][laneId]);
+      v0_3 = subgroupAdd(dot(xA, wAa) + dot(xB, wBa));
+      v1_3 = subgroupAdd(dot(xA, wAb) + dot(xB, wBb));
+    }
 
     uint wb2 = bb2 >> 2u; bool r2 = (bb2 & 2u) != 0u;
     uint wb3 = bb3 >> 2u; bool r3 = (bb3 & 2u) != 0u;
@@ -150,25 +264,83 @@ void main() {
     uint w0d = wU32[wb3 + laneId]; uint w1d = wU32[wb3 + 32u + w1Lane];
 
     decodeQ6KCoalesced(w0c, w1c, r2, laneId, halfIdx, sub, lWord, wAa, wBa);
-    float v2 = subgroupAdd(dot(xA, wAa) + dot(xB, wBa));
     decodeQ6KCoalesced(w0d, w1d, r3, laneId, halfIdx, sub, lWord, wAb, wBb);
-    float v3 = subgroupAdd(dot(xA, wAb) + dot(xB, wBb));
+
+    float v2_0 = 0.0, v3_0 = 0.0, v2_1 = 0.0, v3_1 = 0.0;
+    float v2_2 = 0.0, v3_2 = 0.0, v2_3 = 0.0, v3_3 = 0.0;
+    {
+      vec4 xA = vec4(sX[0][0][laneId], sX[0][1][laneId], sX[0][2][laneId], sX[0][3][laneId]);
+      vec4 xB = vec4(sX[0][4][laneId], sX[0][5][laneId], sX[0][6][laneId], sX[0][7][laneId]);
+      v2_0 = subgroupAdd(dot(xA, wAa) + dot(xB, wBa));
+      v3_0 = subgroupAdd(dot(xA, wAb) + dot(xB, wBb));
+    }
+    if (rCount > 1u) {
+      vec4 xA = vec4(sX[1][0][laneId], sX[1][1][laneId], sX[1][2][laneId], sX[1][3][laneId]);
+      vec4 xB = vec4(sX[1][4][laneId], sX[1][5][laneId], sX[1][6][laneId], sX[1][7][laneId]);
+      v2_1 = subgroupAdd(dot(xA, wAa) + dot(xB, wBa));
+      v3_1 = subgroupAdd(dot(xA, wAb) + dot(xB, wBb));
+    }
+    if (rCount > 2u) {
+      vec4 xA = vec4(sX[2][0][laneId], sX[2][1][laneId], sX[2][2][laneId], sX[2][3][laneId]);
+      vec4 xB = vec4(sX[2][4][laneId], sX[2][5][laneId], sX[2][6][laneId], sX[2][7][laneId]);
+      v2_2 = subgroupAdd(dot(xA, wAa) + dot(xB, wBa));
+      v3_2 = subgroupAdd(dot(xA, wAb) + dot(xB, wBb));
+    }
+    if (rCount > 3u) {
+      vec4 xA = vec4(sX[3][0][laneId], sX[3][1][laneId], sX[3][2][laneId], sX[3][3][laneId]);
+      vec4 xB = vec4(sX[3][4][laneId], sX[3][5][laneId], sX[3][6][laneId], sX[3][7][laneId]);
+      v2_3 = subgroupAdd(dot(xA, wAa) + dot(xB, wBa));
+      v3_3 = subgroupAdd(dot(xA, wAb) + dot(xB, wBb));
+    }
 
     if (laneId == 0u) {
-      float sv0 = (1.0 / (1.0 + exp(-v0))) * normedData[normedRowBase + d];
-      float sv1 = (1.0 / (1.0 + exp(-v1))) * normedData[normedRowBase + pc.hiddenSize + d];
-      float sv2 = (1.0 / (1.0 + exp(-v2))) * normedData[normedRowBase + pc.hiddenSize * 2u + d];
-      float sv3 = (1.0 / (1.0 + exp(-v3))) * normedData[normedRowBase + pc.hiddenSize * 3u + d];
-      float y = (((sv0 + sv1) + sv2) + sv3) * 0.25;
-      yData[yRowBase + d] = y;
-      sY[localD] = y;
+      {
+        uint nb = pc.normedOffset + rowBase * 4u * pc.hiddenSize + d;
+        float sv0 = (1.0 / (1.0 + exp(-v0_0))) * normedData[nb];
+        float sv1 = (1.0 / (1.0 + exp(-v1_0))) * normedData[nb + pc.hiddenSize];
+        float sv2 = (1.0 / (1.0 + exp(-v2_0))) * normedData[nb + pc.hiddenSize * 2u];
+        float sv3 = (1.0 / (1.0 + exp(-v3_0))) * normedData[nb + pc.hiddenSize * 3u];
+        float y = (((sv0 + sv1) + sv2) + sv3) * 0.25;
+        yData[pc.yOffset + rowBase * pc.hiddenSize + d] = y;
+        sY[0][localD] = y;
+      }
+      if (rCount > 1u) {
+        uint nb = pc.normedOffset + (rowBase + 1u) * 4u * pc.hiddenSize + d;
+        float sv0 = (1.0 / (1.0 + exp(-v0_1))) * normedData[nb];
+        float sv1 = (1.0 / (1.0 + exp(-v1_1))) * normedData[nb + pc.hiddenSize];
+        float sv2 = (1.0 / (1.0 + exp(-v2_1))) * normedData[nb + pc.hiddenSize * 2u];
+        float sv3 = (1.0 / (1.0 + exp(-v3_1))) * normedData[nb + pc.hiddenSize * 3u];
+        float y = (((sv0 + sv1) + sv2) + sv3) * 0.25;
+        yData[pc.yOffset + (rowBase + 1u) * pc.hiddenSize + d] = y;
+        sY[1][localD] = y;
+      }
+      if (rCount > 2u) {
+        uint nb = pc.normedOffset + (rowBase + 2u) * 4u * pc.hiddenSize + d;
+        float sv0 = (1.0 / (1.0 + exp(-v0_2))) * normedData[nb];
+        float sv1 = (1.0 / (1.0 + exp(-v1_2))) * normedData[nb + pc.hiddenSize];
+        float sv2 = (1.0 / (1.0 + exp(-v2_2))) * normedData[nb + pc.hiddenSize * 2u];
+        float sv3 = (1.0 / (1.0 + exp(-v3_2))) * normedData[nb + pc.hiddenSize * 3u];
+        float y = (((sv0 + sv1) + sv2) + sv3) * 0.25;
+        yData[pc.yOffset + (rowBase + 2u) * pc.hiddenSize + d] = y;
+        sY[2][localD] = y;
+      }
+      if (rCount > 3u) {
+        uint nb = pc.normedOffset + (rowBase + 3u) * 4u * pc.hiddenSize + d;
+        float sv0 = (1.0 / (1.0 + exp(-v0_3))) * normedData[nb];
+        float sv1 = (1.0 / (1.0 + exp(-v1_3))) * normedData[nb + pc.hiddenSize];
+        float sv2 = (1.0 / (1.0 + exp(-v2_3))) * normedData[nb + pc.hiddenSize * 2u];
+        float sv3 = (1.0 / (1.0 + exp(-v3_3))) * normedData[nb + pc.hiddenSize * 3u];
+        float y = (((sv0 + sv1) + sv2) + sv3) * 0.25;
+        yData[pc.yOffset + (rowBase + 3u) * pc.hiddenSize + d] = y;
+        sY[3][localD] = y;
+      }
     }
   }
 
   barrier();
 
-  if (warpId == 0u) {
-    float v = sY[laneId];
+  if (warpId < rCount) {
+    float v = sY[warpId][laneId];
     float maxAbs = subgroupMax(abs(v));
     float d = maxAbs / 127.0;
     float invD = (maxAbs > 0.0) ? (127.0 / maxAbs) : 0.0;
@@ -181,7 +353,7 @@ void main() {
     uint b2 = subgroupShuffle(qb, baseIdx + 2u);
     uint b3 = subgroupShuffle(qb, baseIdx + 3u);
 
-    uint outBase = (row * numBlocks + blockIdx) * 10u;
+    uint outBase = ((rowBase + warpId) * numBlocks + blockIdx) * 10u;
     if (laneId == 0u) {
       qOut[outBase] = floatBitsToUint(d);
       qOut[outBase + 1u] = floatBitsToUint(d * sumQ);
