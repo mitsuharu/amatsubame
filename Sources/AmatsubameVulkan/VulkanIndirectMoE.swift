@@ -177,6 +177,15 @@ import AmatsubameCore
       }
     }
 
+    public func tryLinearPreQuantized(
+      q81Input: DeviceBuffer,
+      rows: Int,
+      weight: MatrixWeightView,
+      output: TensorView
+    ) throws -> Bool {
+      try tryLinearPreQuantizedQ81(qBuf: q81Input, rows: rows, weight: weight, output: output)
+    }
+
     // 既に quantizeInputQ81 済みのバッファ qBuf を再利用して非間接 dp4a 線形射影を実行する。
     // 非 Q8_0 Shared Expert（UD-IQ2_M の Q5_K 等）で同一 hiddenStates の三重 Q8_1 量子化を排除する。
     internal func tryLinearPreQuantizedQ81(
@@ -2094,7 +2103,8 @@ import AmatsubameCore
       routedUp: ExpertMatrix,
       routedDown: ExpertMatrix,
       topK: Int,
-      normalizeWeights: Bool
+      normalizeWeights: Bool,
+      preQuantizedInputQ81: DeviceBuffer? = nil
     ) throws -> TensorView? {
       let gw = routedGate.first
       let uw = routedUp.first
@@ -2200,8 +2210,16 @@ import AmatsubameCore
       if !useDualRouterSharedGate {
         try linear(input: hiddenStates, weight: sharedExpertGate, output: sGateRaw)
       }
-      let qHidden = try quantizeInputQ81(input: hiddenStates, rows: 1, inDim: hiddenSize)
-      defer { device.releaseBuffer(qHidden) }
+      let qHidden: DeviceBuffer
+      let ownsQHidden: Bool
+      if let preQ = preQuantizedInputQ81 {
+        qHidden = preQ
+        ownsQHidden = false
+      } else {
+        qHidden = try quantizeInputQ81(input: hiddenStates, rows: 1, inDim: hiddenSize)
+        ownsQHidden = true
+      }
+      defer { if ownsQHidden { device.releaseBuffer(qHidden) } }
       var sGateFallback: TensorView? = nil
       var sUpFallback: TensorView? = nil
       var sharedQ81Act: DeviceBuffer? = nil
@@ -2216,7 +2234,7 @@ import AmatsubameCore
           let rows, outFeatures, inFeatures, xOffset, gateByteOffset, upByteOffset, yOffset: UInt32
         }
         let sguPipe = try pipelines.pipeline(
-          named: "linear_q8_0_gate_up_silu_vec4",
+          named: "linear_q8_0_gate_up_silu_1warp",
           bindingCount: 4,
           pushConstantSize: MemoryLayout<SharedGateUpPC>.size
         )
@@ -2234,10 +2252,10 @@ import AmatsubameCore
             upByteOffset: UInt32(sharedUpProj.byteOffset),
             yOffset: UInt32(sAct.byteOffset / 4)
           ),
-          groupCountX: UInt32((sharedInter + 1) / 2),
+          groupCountX: UInt32((sharedInter + 3) / 4),
           writeBindingMask: (1 << 3),
           timingLabel: device.isGPUTimingEnabled
-            ? "linear_q8_0_gate_up_silu_vec4[\(sharedInter)x\(hiddenSize)]" : nil
+            ? "linear_q8_0_gate_up_silu_1warp[\(sharedInter)x\(hiddenSize)]" : nil
         )
       } else if let qSAct = try tryFusedSharedGateUpQ81Dp4a(
         qBuf: qHidden, rows: 1, gate: sharedGateProj, up: sharedUpProj, down: sharedDownProj)
@@ -2474,7 +2492,8 @@ import AmatsubameCore
       routedUp: ExpertMatrix,
       routedDown: ExpertMatrix,
       topK: Int,
-      normalizeWeights: Bool
+      normalizeWeights: Bool,
+      preQuantizedInputQ81: DeviceBuffer? = nil
     ) throws -> TensorView? {
       let seqLen = hiddenStates.shape.dimensions[0]
       let hiddenSize = hiddenStates.shape.dimensions[1]
@@ -2590,8 +2609,16 @@ import AmatsubameCore
         try linear(input: hiddenStates, weight: sharedExpertGate, output: sGateRaw)
       }
 
-      let qInBuf = try quantizeInputQ81(input: hiddenStates, rows: seqLen, inDim: gw.inFeatures)
-      defer { device.releaseBuffer(qInBuf) }
+      let qInBuf: DeviceBuffer
+      let ownsQInBuf: Bool
+      if let preQ = preQuantizedInputQ81 {
+        qInBuf = preQ
+        ownsQInBuf = false
+      } else {
+        qInBuf = try quantizeInputQ81(input: hiddenStates, rows: seqLen, inDim: gw.inFeatures)
+        ownsQInBuf = true
+      }
+      defer { if ownsQInBuf { device.releaseBuffer(qInBuf) } }
       var sGateFallback: TensorView? = nil
       var sUpFallback: TensorView? = nil
       var sharedQ81Act: DeviceBuffer? = nil

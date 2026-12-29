@@ -350,12 +350,19 @@ extension Qwen4Model {
       let sHC1 = profile ? BackendProfileCounters.seconds : 0.0
       let attnNormed = precomputedNormed
       precomputedNormed = nil
+      let attnNeedsQ81: Bool
+      if seqLen == 1, case .linear(let deltaNet) = layer.attention {
+        attnNeedsQ81 = deltaNet.acceptsPreQuantizedQ81Input
+      } else {
+        attnNeedsQ81 = false
+      }
       let attnMix: HyperConnectionMixResult
       do {
         attnMix = try layer.attnHyperConnection.mix(
           hyperInput: hiddenStates,
           precomputedNormed: attnNormed,
           deferInjectActivation: true,
+          emitQ81: attnNeedsQ81,
           backend: backend
         )
         if let n = attnNormed { backend.release(n.buffer) }
@@ -366,6 +373,7 @@ extension Qwen4Model {
       if profile { tHC += (BackendProfileCounters.seconds - sHC1) * 1000.0 }
       defer {
         backend.release(attnMix.mixedInput.buffer)
+        if let q = attnMix.mixedInputQ81 { backend.release(q) }
         if let w = attnMix.injectionWeights { backend.release(w.buffer) }
       }
 
@@ -380,6 +388,7 @@ extension Qwen4Model {
           state: &deltaState,
           stepCheckpoints: &deltaCheckpoints,
           deviceStateBox: cache?.deltaNetDeviceStatesByLayer[layer.layerIndex],
+          preQuantizedQ81: attnMix.mixedInputQ81,
           backend: backend
         )
         if let updated = deltaState {
@@ -422,12 +431,14 @@ extension Qwen4Model {
       hiddenStates = afterAttn
 
       // MoE サブブロック
+      let mlpNeedsQ81 = seqLen == 1 && !layer.mlp.isOffloaded && layer.secondary == nil
       let mlpMix: HyperConnectionMixResult
       do {
         mlpMix = try layer.mlpHyperConnection.mix(
           hyperInput: hiddenStates,
           precomputedNormed: mlpNormed,
           deferInjectActivation: true,
+          emitQ81: mlpNeedsQ81,
           backend: backend
         )
         backend.release(mlpNormed.buffer)
@@ -438,11 +449,13 @@ extension Qwen4Model {
       if profile { tHC += (BackendProfileCounters.seconds - sHC2) * 1000.0 }
       defer {
         backend.release(mlpMix.mixedInput.buffer)
+        if let q = mlpMix.mixedInputQ81 { backend.release(q) }
         if let w = mlpMix.injectionWeights { backend.release(w.buffer) }
       }
 
       let sMoE = profile ? BackendProfileCounters.seconds : 0.0
-      let mlpOut = try layer.forwardMoE(mlpMix.mixedInput, primary: backend)
+      let mlpOut = try layer.forwardMoE(
+        mlpMix.mixedInput, preQuantizedQ81: mlpMix.mixedInputQ81, primary: backend)
       if profile { tMoE += (BackendProfileCounters.seconds - sMoE) * 1000.0 }
       defer { backend.release(mlpOut.buffer) }
 

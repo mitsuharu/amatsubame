@@ -754,6 +754,26 @@ extension ComputeBackend {
     return false
   }
 
+  public func hyperConnectionUpSigmoidMulMeanWithQ81(
+    downInput: TensorView,
+    downScale: Float,
+    upWeight: MatrixWeightView,
+    normed: TensorView,
+    hcCount: Int,
+    output: TensorView
+  ) throws -> DeviceBuffer? {
+    return nil
+  }
+
+  public func tryLinearPreQuantized(
+    q81Input: DeviceBuffer,
+    rows: Int,
+    weight: MatrixWeightView,
+    output: TensorView
+  ) throws -> Bool {
+    return false
+  }
+
   public func causalGQAAttention(
     q: TensorView,
     k: TensorView,

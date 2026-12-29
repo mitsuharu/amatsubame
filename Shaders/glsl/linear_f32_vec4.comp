@@ -71,6 +71,18 @@ void main() {
       float acc0 = 0.0;
       float acc1 = 0.0;
       uint k4 = tid;
+      for (; k4 + 384u < pc.inFeatures4; k4 += 512u) {
+        vec4 x0 = xData4[xBase0 + k4];
+        vec4 w0 = wShared4[wSBase + k4];
+        vec4 x1 = xData4[xBase0 + k4 + 128u];
+        vec4 w1 = wShared4[wSBase + k4 + 128u];
+        vec4 x2 = xData4[xBase0 + k4 + 256u];
+        vec4 w2 = wShared4[wSBase + k4 + 256u];
+        vec4 x3 = xData4[xBase0 + k4 + 384u];
+        vec4 w3 = wShared4[wSBase + k4 + 384u];
+        acc0 += dot(x0, w0) + dot(x1, w1);
+        acc1 += dot(x2, w2) + dot(x3, w3);
+      }
       for (; k4 + 128u < pc.inFeatures4; k4 += 256u) {
         acc0 += dot(xData4[xBase0 + k4], wShared4[wSBase + k4]);
         acc1 += dot(xData4[xBase0 + k4 + 128u], wShared4[wSBase + k4 + 128u]);
@@ -128,6 +140,18 @@ void main() {
     float acc0 = 0.0;
     float acc1 = 0.0;
     uint k4 = tid;
+    for (; k4 + 384u < pc.inFeatures4; k4 += 512u) {
+      vec4 x0 = xData4[xBase0 + k4];
+      vec4 w0 = wData4[wBase + k4];
+      vec4 x1 = xData4[xBase0 + k4 + 128u];
+      vec4 w1 = wData4[wBase + k4 + 128u];
+      vec4 x2 = xData4[xBase0 + k4 + 256u];
+      vec4 w2 = wData4[wBase + k4 + 256u];
+      vec4 x3 = xData4[xBase0 + k4 + 384u];
+      vec4 w3 = wData4[wBase + k4 + 384u];
+      acc0 += dot(x0, w0) + dot(x1, w1);
+      acc1 += dot(x2, w2) + dot(x3, w3);
+    }
     for (; k4 + 128u < pc.inFeatures4; k4 += 256u) {
       vec4 x0 = xData4[xBase0 + k4];
       vec4 w0 = wData4[wBase + k4];

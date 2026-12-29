@@ -168,6 +168,107 @@ import Foundation
       )
     }
 
+    // Decode（seqLen == 1）および MTP 検証バッチ（seqLen = 2..4）で FP32 + Q8_1 を同時出力する。
+    // 非対応条件は nil を返し呼び出し側で通常の hyperConnectionUpSigmoidMulMean へフォールバックする。
+    public func hyperConnectionUpSigmoidMulMeanWithQ81(
+      downInput: TensorView,
+      downScale: Float,
+      upWeight: MatrixWeightView,
+      normed: TensorView,
+      hcCount: Int,
+      output: TensorView
+    ) throws -> DeviceBuffer? {
+      try requireFloat32(downInput, operation: "hyperConnectionUpSigmoidMulMeanWithQ81.downInput")
+      try requireFloat32(normed, operation: "hyperConnectionUpSigmoidMulMeanWithQ81.normed")
+      try requireFloat32(output, operation: "hyperConnectionUpSigmoidMulMeanWithQ81.output")
+      let seqLen = downInput.shape.dimensions[0]
+      let inDim = downInput.shape.dimensions[1]
+      let hcWidth = normed.shape.dimensions[1]
+      guard hcCount == 4, inDim == 256, seqLen == 1,
+        hcWidth % hcCount == 0,
+        device.supportsWave32,
+        device.integerDotProduct4x8Enabled,
+        downInput.byteOffset.isMultiple(of: 16),
+        normed.byteOffset.isMultiple(of: 4),
+        output.byteOffset.isMultiple(of: 4)
+      else {
+        return nil
+      }
+      let hiddenSize = hcWidth / hcCount
+      guard hiddenSize >= 32, hiddenSize.isMultiple(of: 32) else {
+        return nil
+      }
+
+      let isQ80 =
+        upWeight.quantFormat == .ggmlQ80 && upWeight.byteOffset.isMultiple(of: 4)
+      let isQ6K =
+        upWeight.quantFormat == .ggmlQ6K && upWeight.byteOffset.isMultiple(of: 2)
+      guard isQ80 || isQ6K else {
+        return nil
+      }
+
+      let numQ81Blocks = hiddenSize / 32
+      let qOutBuf = try device.allocateBuffer(
+        bytes: seqLen * numQ81Blocks * 40,
+        usage: .storage
+      )
+      do {
+        let (xBuf, wBuf, nBuf, yBuf, qBuf) = try device.lookupBuffers(
+          downInput.buffer,
+          upWeight.buffer,
+          normed.buffer,
+          output.buffer,
+          qOutBuf
+        )
+        struct HCUpQ81PC {
+          let seqLen: UInt32
+          let hcCount: UInt32
+          let hiddenSize: UInt32
+          let inFeatures: UInt32
+          let xOff: UInt32
+          let wByteOffset: UInt32
+          let normedOffset: UInt32
+          let yOffset: UInt32
+          let downScale: Float
+        }
+        let pipeName =
+          isQ80 ? "hc_up_sigmoid_mul_mean_q8_0_q81" : "hc_up_sigmoid_mul_mean_q6_k_q81"
+        let pipe = try pipelines.pipeline(
+          named: pipeName,
+          bindingCount: 5,
+          pushConstantSize: MemoryLayout<HCUpQ81PC>.size
+        )
+        try pipe.dispatch5(
+          xBuf,
+          wBuf,
+          nBuf,
+          yBuf,
+          qBuf,
+          pushConstants: HCUpQ81PC(
+            seqLen: UInt32(seqLen),
+            hcCount: UInt32(hcCount),
+            hiddenSize: UInt32(hiddenSize),
+            inFeatures: UInt32(inDim),
+            xOff: UInt32(isQ80 ? (downInput.byteOffset / 16) : (downInput.byteOffset / 4)),
+            wByteOffset: UInt32(upWeight.byteOffset),
+            normedOffset: UInt32(normed.byteOffset / 4),
+            yOffset: UInt32(output.byteOffset / 4),
+            downScale: downScale
+          ),
+          groupCountX: UInt32(numQ81Blocks),
+          groupCountY: UInt32(seqLen),
+          writeBindingMask: (1 << 3) | (1 << 4),
+          timingLabel: device.isGPUTimingEnabled
+            ? "\(pipeName)[\(hcWidth)x\(inDim)]" : nil
+        )
+        dispatcher.recordDispatch(isQ80 ? .baselineQ80 : .baselineQ6K)
+        return qOutBuf
+      } catch {
+        device.releaseBuffer(qOutBuf)
+        throw error
+      }
+    }
+
     public func hyperConnectionUpSigmoidMulMean(
       downAct: TensorView,
       upWeight: MatrixWeightView,

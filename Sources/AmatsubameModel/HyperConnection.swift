@@ -4,16 +4,19 @@ import AmatsubameWeights
 
 public struct HyperConnectionMixResult: Sendable {
   public let mixedInput: TensorView
+  public let mixedInputQ81: DeviceBuffer?
   public let injectionWeights: TensorView?
   // true の場合、injectionWeights は活性化前の生ロジット（combine 側で 2*sigmoid(x/hcCount) を融合計算）
   public let injectionWeightsAreRawLogits: Bool
 
   public init(
     mixedInput: TensorView,
+    mixedInputQ81: DeviceBuffer? = nil,
     injectionWeights: TensorView?,
     injectionWeightsAreRawLogits: Bool = false
   ) {
     self.mixedInput = mixedInput
+    self.mixedInputQ81 = mixedInputQ81
     self.injectionWeights = injectionWeights
     self.injectionWeightsAreRawLogits = injectionWeightsAreRawLogits
   }
@@ -163,6 +166,7 @@ public struct HyperConnection: Sendable {
     hyperInput: TensorView,
     precomputedNormed: TensorView? = nil,
     deferInjectActivation: Bool = false,
+    emitQ81: Bool = false,
     backend: any ComputeBackend
   ) throws -> HyperConnectionMixResult {
     guard hyperInput.shape.rank == 2, hyperInput.shape.dimensions[1] == hcWidth else {
@@ -310,15 +314,30 @@ public struct HyperConnection: Sendable {
     //    81 回の downAct 確保・scaledSilu ディスパッチ・フルバリアを撤廃する。
     do {
       let mixedInput = try backend.allocateTensor(shape: try TensorShape([seqLen, hiddenSize]))
+      let mixedQ81: DeviceBuffer?
       do {
-        try backend.hyperConnectionUpSigmoidMulMean(
-          downInput: downRaw,
-          downScale: downAlreadyActivated ? 0.0 : invHcCount,
-          upWeight: inputMixWeightUp,
-          normed: normed,
-          hcCount: hcCount,
-          output: mixedInput
-        )
+        if emitQ81, seqLen == 1,
+          let q81 = try backend.hyperConnectionUpSigmoidMulMeanWithQ81(
+            downInput: downRaw,
+            downScale: downAlreadyActivated ? 0.0 : invHcCount,
+            upWeight: inputMixWeightUp,
+            normed: normed,
+            hcCount: hcCount,
+            output: mixedInput
+          )
+        {
+          mixedQ81 = q81
+        } else {
+          try backend.hyperConnectionUpSigmoidMulMean(
+            downInput: downRaw,
+            downScale: downAlreadyActivated ? 0.0 : invHcCount,
+            upWeight: inputMixWeightUp,
+            normed: normed,
+            hcCount: hcCount,
+            output: mixedInput
+          )
+          mixedQ81 = nil
+        }
       } catch {
         backend.release(mixedInput.buffer)
         throw error
@@ -332,6 +351,7 @@ public struct HyperConnection: Sendable {
       }
       return HyperConnectionMixResult(
         mixedInput: mixedInput,
+        mixedInputQ81: mixedQ81,
         injectionWeights: injectionWeights,
         injectionWeightsAreRawLogits: rawLogitsMode
       )

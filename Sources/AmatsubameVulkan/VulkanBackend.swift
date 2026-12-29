@@ -1078,6 +1078,46 @@ import Foundation
             )
           }
         } else if selectedKernel == .baselineQ80,
+          rows == 1,
+          outFeatures >= 128,
+          outFeatures <= 512,
+          inDim >= 4096,
+          inDim.isMultiple(of: 64),
+          weight.byteOffset.isMultiple(of: 4),
+          input.byteOffset.isMultiple(of: 16),
+          device.supportsWave32
+        {
+          // 小 outFeatures・長 inFeatures（[260x8192] 等）の単発 Decode では 1 列/WG・4 ワープ・
+          // 2 ペア先発行で 260 WG（7.22 WG/SM）を発火し、2 列/256 スレッド版のテール遊休を解消する。
+          let tiledColStride = min(outFeatures, 32768)
+          let tiledGroupsX = UInt32(tiledColStride)
+          let tiledGroupsY = UInt32((outFeatures + tiledColStride - 1) / tiledColStride)
+          let pipe = try pipelines.pipeline(
+            named: "linear_q8_0_vec1_1col_vec4",
+            bindingCount: 3,
+            pushConstantSize: MemoryLayout<LinearQuantPC>.size
+          )
+          let pc = LinearQuantPC(
+            rows: 1,
+            outFeatures: UInt32(outFeatures),
+            inFeatures: UInt32(inDim),
+            xOffset: UInt32(input.byteOffset / 4),
+            wByteOffset: UInt32(weight.byteOffset),
+            yOffset: UInt32(output.byteOffset / 4),
+            outColStride: UInt32(tiledColStride)
+          )
+          try pipe.dispatch3(
+            xBuf,
+            wBuf,
+            yBuf,
+            pushConstants: pc,
+            groupCountX: tiledGroupsX,
+            groupCountY: tiledGroupsY,
+            groupCountZ: 1,
+            timingLabel: device.isGPUTimingEnabled
+              ? "linear_q8_0_vec1_1col_vec4[\(outFeatures)x\(inDim)]" : nil
+          )
+        } else if selectedKernel == .baselineQ80,
           (1...4).contains(rows),
           rows == 1 ? outFeatures >= 128 : outFeatures >= 4,
           outFeatures <= 512,

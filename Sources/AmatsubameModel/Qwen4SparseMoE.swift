@@ -341,6 +341,7 @@ public struct Qwen4SparseMoE: Sendable {
 
   public func forward(
     hiddenStates: TensorView,
+    preQuantizedQ81: DeviceBuffer? = nil,
     backend: any ComputeBackend
   ) throws -> TensorView {
     guard hiddenStates.shape.rank == 2, hiddenStates.shape.dimensions[1] == hiddenSize else {
@@ -368,7 +369,8 @@ public struct Qwen4SparseMoE: Sendable {
         routedUp: indirect.up,
         routedDown: indirect.down,
         topK: kCount,
-        normalizeWeights: normTopKProb
+        normalizeWeights: normTopKProb,
+        preQuantizedInputQ81: preQuantizedQ81
       )
     {
       return fastOut
@@ -389,7 +391,8 @@ public struct Qwen4SparseMoE: Sendable {
         routedUp: indirect.up,
         routedDown: indirect.down,
         topK: kCount,
-        normalizeWeights: normTopKProb
+        normalizeWeights: normTopKProb,
+        preQuantizedInputQ81: preQuantizedQ81
       )
     {
       return fastBatchOut

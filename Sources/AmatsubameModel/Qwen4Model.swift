@@ -98,8 +98,15 @@ public struct Qwen4DecoderLayer: Sendable {
     )
   }
 
-  func forwardMoE(_ input: TensorView, primary: any ComputeBackend) throws -> TensorView {
-    guard let secondary else { return try mlp.forward(hiddenStates: input, backend: primary) }
+  func forwardMoE(
+    _ input: TensorView,
+    preQuantizedQ81: DeviceBuffer? = nil,
+    primary: any ComputeBackend
+  ) throws -> TensorView {
+    guard let secondary else {
+      return try mlp.forward(
+        hiddenStates: input, preQuantizedQ81: preQuantizedQ81, backend: primary)
+    }
     // 別の Vulkan デバイスにバッファを渡せないため、重みは常駐させて活性値だけを往復する。
     let remote = try secondary.uploadFloat32(primary.downloadFloat32(input), shape: input.shape)
     defer { secondary.release(remote.buffer) }
