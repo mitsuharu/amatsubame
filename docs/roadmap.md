@@ -504,22 +504,26 @@ Phase 25 完了後の実測プロファイルから特定した 4 つのボト�
 
 ---
 
-## Phase 27: グループ化 2 列 128-bit MoE・`HC+Q8_1` 融合＆小 `N` GEMV・MTP 重複 Expert 共有 ＆ 低ビット IQ2/IQ3 Prefill（進行中）
+## Phase 27: グループ化 2 列 128-bit MoE・`HC+Q8_1` 融合＆小 `N` GEMV・MTP 重複 Expert 共有 ＆ 低ビット IQ2/IQ3 Prefill（完了・PR #193〜#196）
 
-Phase 26 完了後の実機プロファイルから特定した 4 つの残余ボトルネックを 1 項目 = 1 PR で解消するフェーズです。
+Phase 26 完了後の実機プロファイルから特定した 4 つの残余ボトルネックを 1 項目 = 1 PR で完遂したフェーズです。
 
 | 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
 | **27-1** | 完了（PR #193） | **グループ化小バッチ MoE 2 列 128-bit `dp4a`（`Q4_K`/`Q5_K`/`IQ4_XS`）＆ `Q5_K` `TILE_M64`・`20/20` 分割 A/B 実証** | Wave32・2 列/ワープ・128-bit `uvec4` / 64-bit `uvec2` 4 方向先発行＋`rCount==1` 専用経路＆`col0`/`col1` 分離展開によるレジスタ軽量化（`linear_kquant_grouped_gate_up_dp4a_2col.comp`）とスロット間間接ディスパッチバリア `includeIndirect: true` を実装（`IQ4_XS` -18.3%・`Q4_K` -12.4%・`Q5_K` Top 12 消滅；`Q5_K` `TILE_M64` / `chunk=512` / `20/20` 分割は実機 A/B により不採用実証）。2× `UD-Q4_K_M` **`pp64` `960.2 tok/s`（123.3%）・`pp256` `2,124.4 tok/s`（112.0%）・`pp2048` `3,935.3 tok/s`（`520.4 ms`, 170.1%!!）・`pp4096` `3,376.2 tok/s`（`1,213.2 ms`, 163.1%!!）** を達成 | `121-grouped-moe-dp4a-2col-and-q5k-m64-ab.md` | **Neon** |
 | **27-2** | 完了（PR #194） | **`HC Up` + `Q8_1` 同時出力融合 ＆ 小 `N` SM 飢餓 Decode GEMV（`[260×8192]` / `[256×2048]` / `[512×2048]`）帯域解放** | `hc_up_sigmoid_mul_mean_{q8_0,q6_k}_q81.comp`（`seqLen==1` 限定 FP32+`Q8_1` 同時出力融合・`quantize_q8_1` `111→41` 回/-70 バリア）、`linear_q8_0_vec1_1col_vec4.comp`（4 ワープ/1 列・260 WG SM 飽和）、`linear_q8_0_gate_up_silu_1warp.comp`（ゼロ SMEM/ゼロバリア）、`linear_f32_vec4` 4-way 先読みバーストを実装。**2× `UD-Q4_K_M` GPU 0 `5.14→4.93 ms`（初 5 ms 切り）・GPU 1 `7.13→6.85 ms`（初 7 ms 切り）・`tg64` `95.23 tok/s`（`tg128`: `95.88`, 初 95 超・112.5%!!）・`pp2048` `3,966.9 tok/s`（171.5%）**、**1× `UD-IQ2_M` GPU sum `10.71→10.20 ms`（`-0.51 ms`）・`tg64` `104.38–105.04 tok/s`（単機初 105 超!!）・`d=2048` `97.44 tok/s`** を達成 | `122-hc-up-q81-fusion-and-small-n-gemv.md` | **Neon** |
-| **27-3** | 完了（本 PR） | **MTP `seq=2..4` 重複 Expert 重み 1 回読込統合 ＆ `seq=2..4` `QKVZ+BA` 結合回復** | 1 WG・4 ワープ・アトミック 0 の重複圧縮 `moe_topk_dedup_batch4.comp` ＋ 全 9 形式（`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/5 IQ2・IQ3）対応 `linear_*_moe_{gate_up_q81,down_reduce}_dp4a_b4.comp`（2 列並列先発行＋インライン L1 `xQ8` 読込、1-col 版は実機 A/B で排除）＋ 4 分割 `split_columns4_vec4.comp` による `seq=2..4` `QKVZ+BA` 結合回復（-60 発火/verify）を実装。`Q5_K Gate+Up` -40.8%・`IQ3_XXS Gate+Up` -24.6%・`Q6_K Down` -14.0%、**2× `UD-Q4_K_M` `MTP d=3 tg128` `193.74 tok/s`（初 190 超!!）・`MTP d=2` `161.67 tok/s`**、**1× `UD-IQ2_M` `MTP d=3 tg64` `135.90 tok/s`（`-7.64 ms`）・`tg128` `160.74 tok/s`（単機初 160 超!!）** を達成 | `123-mtp-batch4-dedup-moe-and-qkvzba-fusion.md` | **Neon** |
-| **27-4** | 未着手 | **低ビット（`1× UD-IQ2_M`）1-Load コアレス IQ2/IQ3 `grouped_id` 解放 ＆ `IQ3_S`/`IQ2_S` `TILE_M64` 最適化** | Phase 26-3 の 1-Load コアレス `subgroupShuffle` を `linear_iq_dp4a`（`_gate_up_grouped_id`）へ移植して `pp256`/`pp2048` へもハイブリッド分割を解放し、`IQ3_S`/`IQ2_S` Down `TILE_M64` を検証して `1× IQ2 pp2048` 2,800+ tok/s 圏を狙う | `124-*.md` | **Neon** |
+| **27-3** | 完了（PR #195） | **MTP `seq=2..4` 重複 Expert 重み 1 回読込統合 ＆ `seq=2..4` `QKVZ+BA` 結合回復** | 1 WG・4 ワープ・アトミック 0 の重複圧縮 `moe_topk_dedup_batch4.comp` ＋ 全 9 形式（`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/5 IQ2・IQ3）対応 `linear_*_moe_{gate_up_q81,down_reduce}_dp4a_b4.comp`（2 列並列先発行＋インライン L1 `xQ8` 読込、1-col 版は実機 A/B で排除）＋ 4 分割 `split_columns4_vec4.comp` による `seq=2..4` `QKVZ+BA` 結合回復（-60 発火/verify）を実装。`Q5_K Gate+Up` -40.8%・`IQ3_XXS Gate+Up` -24.6%・`Q6_K Down` -14.0%、**2× `UD-Q4_K_M` `MTP d=3 tg128` `193.74 tok/s`（初 190 超!!）・`MTP d=2` `161.67 tok/s`**、**1× `UD-IQ2_M` `MTP d=3 tg64` `135.90 tok/s`（`-7.64 ms`）・`tg128` `160.74 tok/s`（単機初 160 超!!）** を達成 | `123-mtp-batch4-dedup-moe-and-qkvzba-fusion.md` | **Neon** |
+| **27-4** | 完了（本 PR） | **低ビット（`1× UD-IQ2_M`）1-Load コアレス 2-col IQ2/IQ3 グループ化 Prefill ＆ `useTile32` 小タイル分割解放（`IQ3` `TILE_M64` A/B 実証）** | 全 5 種 IQ2/IQ3 形式向け Wave32 1-Load コアレス `subgroupShuffle` 2 列/ワープ融合カーネル（`linear_iq_grouped_gate_up_dp4a_2col.comp`：`IQ3_XXS` -9.3%・`IQ2_S` -3.6%、任意バイト境界ガード付き）を実装し、`useTile32`（`pp256`/`pp2048`）へも小タイル分割（`smallThresh = 4`）を解放（`IQ3_S`/`IQ3_XXS` Down `TILE_M64` はレジスタ占有率低下による後退を実機 A/B 実証し不採用）。**1× `UD-IQ2_M` `pp64` `1,296.9–1,304.2 tok/s`（初の 1,300 超!!）・`pp256` `2,406.5 tok/s`（初の 2,400 超!!）・`pp2048` `2,581.5 tok/s`（`793.3 ms`, 単機最速更新!!）** を達成 | `124-iq-coalesced-grouped-prefill-and-m64-ab.md` | **Neon** |
+
+> **マイルストーン 22 達成（Phase 27 全 4 項目完了 — 2× GPU Decode `95.88 tok/s`・Prefill `3,967 tok/s`・MTP `193.74 tok/s`、単機 16 GB Decode `105.04 tok/s`・Prefill `2,581 tok/s`・MTP `160.74 tok/s`!!）**:
+> - **2× RTX 5060 Ti `UD-Q4_K_M`（汎用 Vulkan 1.3）**: **`tg64 @ d=64` `95.23 tok/s` / `tg128` `95.88 tok/s`（初の 95 tok/s 突破・`llama.cpp` Vulkan 比 112.5%・CUDA `94.39` 超過!!）・GPU 0 `4.93 ms`（初 5 ms 切り）・GPU 1 `6.85 ms`（初 7 ms 切り）・`MTP d=3 tg128` `193.74 tok/s`（`5.16 ms/tok`, 初の 190 tok/s 突破!!）・`MTP d=3 @ d=4096` `171.28 tok/s`（初の 170 tok/s 突破!!）・`pp64` `960.2`（123.3%）・`pp256` `2,124.4`（112.0%）・`pp2048` `3,966.9`（`516.3 ms`, 171.5%!!）・`pp4096` `3,376.2 tok/s`（163.1%!!）**。
+> - **1× RTX 5060 Ti 16 GB `UD-IQ2_M`（単機全 40 層常駐・オフロード 0）**: **`pp64` `1,304.2 tok/s`（初の 1,300 tok/s 突破!!）・`pp256` `2,406.5 tok/s`（初の 2,400 tok/s 突破!!）・`pp2048` `2,581.5 tok/s`（`793.3 ms`）・`tg64` `104.38–105.04 tok/s`（単機初の 105 tok/s 突破!!）・`d=2048` `97.44 tok/s`・`MTP d=3 tg64` `135.90 tok/s` / `tg128` `160.74 tok/s`（単機初の 160 tok/s 突破!!）**。
 
 ---
 
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜26 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
+完了済み Phase 0〜27 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
 
 ### X-0. 次世代アーキテクチャ・大規模構造拡張（中〜大テーマ・推奨: Neon）
 
