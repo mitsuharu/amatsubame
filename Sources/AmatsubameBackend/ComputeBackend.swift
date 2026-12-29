@@ -207,6 +207,22 @@ public protocol ComputeBackend: CoreComputeBackend {
     output: TensorView
   ) throws
 
+  func hyperConnectionUpSigmoidMulMeanWithQ81(
+    downInput: TensorView,
+    downScale: Float,
+    upWeight: MatrixWeightView,
+    normed: TensorView,
+    hcCount: Int,
+    output: TensorView
+  ) throws -> DeviceBuffer?
+
+  func tryLinearPreQuantized(
+    q81Input: DeviceBuffer,
+    rows: Int,
+    weight: MatrixWeightView,
+    output: TensorView
+  ) throws -> Bool
+
   func hyperConnectionStreamInject(
     residual: TensorView,
     blockOutput: TensorView,

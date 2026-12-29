@@ -145,7 +145,8 @@ public protocol IndirectMoEBackend: ComputeBackend {
     routedUp: ExpertMatrix,
     routedDown: ExpertMatrix,
     topK: Int,
-    normalizeWeights: Bool
+    normalizeWeights: Bool,
+    preQuantizedInputQ81: DeviceBuffer?
   ) throws -> TensorView?
 
   // MTP 検証バッチ（seqLen = 2..4）向け並列 MoE 実行。
@@ -162,7 +163,8 @@ public protocol IndirectMoEBackend: ComputeBackend {
     routedUp: ExpertMatrix,
     routedDown: ExpertMatrix,
     topK: Int,
-    normalizeWeights: Bool
+    normalizeWeights: Bool,
+    preQuantizedInputQ81: DeviceBuffer?
   ) throws -> TensorView?
 
   // 単 GPU ハイブリッドオフロード層の Decode（seqLen == 1）向けに、
@@ -241,7 +243,54 @@ extension IndirectMoEBackend {
     routedUp: ExpertMatrix,
     routedDown: ExpertMatrix,
     topK: Int,
+    normalizeWeights: Bool,
+    preQuantizedInputQ81: DeviceBuffer?
+  ) throws -> TensorView? {
+    nil
+  }
+
+  public func forwardIndirectMoEDecode(
+    hiddenStates: TensorView,
+    routerGate: MatrixWeightView,
+    sharedGateProj: MatrixWeightView,
+    sharedUpProj: MatrixWeightView,
+    sharedDownProj: MatrixWeightView,
+    sharedExpertGate: MatrixWeightView,
+    routedGate: ExpertMatrix,
+    routedUp: ExpertMatrix,
+    routedDown: ExpertMatrix,
+    topK: Int,
     normalizeWeights: Bool
+  ) throws -> TensorView? {
+    try forwardIndirectMoEDecode(
+      hiddenStates: hiddenStates,
+      routerGate: routerGate,
+      sharedGateProj: sharedGateProj,
+      sharedUpProj: sharedUpProj,
+      sharedDownProj: sharedDownProj,
+      sharedExpertGate: sharedExpertGate,
+      routedGate: routedGate,
+      routedUp: routedUp,
+      routedDown: routedDown,
+      topK: topK,
+      normalizeWeights: normalizeWeights,
+      preQuantizedInputQ81: nil
+    )
+  }
+
+  public func forwardIndirectMoEBatch4(
+    hiddenStates: TensorView,
+    routerGate: MatrixWeightView,
+    sharedGateProj: MatrixWeightView,
+    sharedUpProj: MatrixWeightView,
+    sharedDownProj: MatrixWeightView,
+    sharedExpertGate: MatrixWeightView,
+    routedGate: ExpertMatrix,
+    routedUp: ExpertMatrix,
+    routedDown: ExpertMatrix,
+    topK: Int,
+    normalizeWeights: Bool,
+    preQuantizedInputQ81: DeviceBuffer?
   ) throws -> TensorView? {
     nil
   }
@@ -259,7 +308,20 @@ extension IndirectMoEBackend {
     topK: Int,
     normalizeWeights: Bool
   ) throws -> TensorView? {
-    nil
+    try forwardIndirectMoEBatch4(
+      hiddenStates: hiddenStates,
+      routerGate: routerGate,
+      sharedGateProj: sharedGateProj,
+      sharedUpProj: sharedUpProj,
+      sharedDownProj: sharedDownProj,
+      sharedExpertGate: sharedExpertGate,
+      routedGate: routedGate,
+      routedUp: routedUp,
+      routedDown: routedDown,
+      topK: topK,
+      normalizeWeights: normalizeWeights,
+      preQuantizedInputQ81: nil
+    )
   }
 
   public func forwardOffloadedMoEDecode(

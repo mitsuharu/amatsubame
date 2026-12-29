@@ -353,11 +353,23 @@ public struct Qwen4GatedDeltaNet: Sendable {
     )
   }
 
+  /// Decode/MTP 時に `inProjQKVZ` が K-Quant（dp4a 経路）で事前 Q8_1 量子化を受け取れるか。
+  public var acceptsPreQuantizedQ81Input: Bool {
+    guard let w = inProjQKVZFused ?? inProjQKVZBAFused else { return false }
+    switch w.quantFormat {
+    case .ggmlQ4K, .ggmlQ5K, .ggmlQ6K, .ggmlQ3K, .ggmlQ2K, .ggmlIQ4XS:
+      return true
+    default:
+      return false
+    }
+  }
+
   public func forward(
     hiddenStates: TensorView,
     state: inout GatedDeltaNetState?,
     stepCheckpoints: inout [GatedDeltaNetState]?,
     deviceStateBox: DeltaNetDeviceStateBox? = nil,
+    preQuantizedQ81: DeviceBuffer? = nil,
     backend: any ComputeBackend
   ) throws -> TensorView {
     guard hiddenStates.shape.rank == 2, hiddenStates.shape.dimensions[1] == hiddenSize else {
@@ -422,7 +434,16 @@ public struct Qwen4GatedDeltaNet: Sendable {
       if let fusedQKVZ = inProjQKVZFused, seqLen <= 16 {
         let combined = try backend.allocateTensor(
           shape: try TensorShape([seqLen, convDim + valueDim]))
-        try backend.linear(input: hiddenStates, weight: fusedQKVZ, output: combined)
+        let usedPreQ: Bool
+        if let q81 = preQuantizedQ81 {
+          usedPreQ = try backend.tryLinearPreQuantized(
+            q81Input: q81, rows: seqLen, weight: fusedQKVZ, output: combined)
+        } else {
+          usedPreQ = false
+        }
+        if !usedPreQ {
+          try backend.linear(input: hiddenStates, weight: fusedQKVZ, output: combined)
+        }
         if seqLen == 1 {
           fusedQKVZOut = combined
           qkvView = try TensorView(
