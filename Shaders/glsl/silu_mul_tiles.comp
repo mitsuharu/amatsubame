@@ -1,0 +1,73 @@
+#version 450
+
+// CoopMat タイル（coopTiles）に含まれる行のみを対象に silu(gate) * up を計算し act へ書き出すカーネル。
+// 小トークン Expert（smallTiles）が直接 act へ書き出した行を上書きせず、
+// かつ不要な行のメモリ帯域を完全にスキップする。
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef COOP_M32
+const uint COOP_STRIDE = 36u;
+#else
+const uint COOP_STRIDE = 20u;
+#endif
+
+layout(set = 0, binding = 0) readonly buffer GateBuf {
+  float gateData[];
+};
+layout(set = 0, binding = 1) readonly buffer UpBuf {
+  float upData[];
+};
+layout(set = 0, binding = 2) writeonly buffer ActBuf {
+  float actData[];
+};
+layout(set = 0, binding = 3) readonly buffer CoopTilesBuf {
+  uint coopTiles[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint interDim;
+  uint gateOffset;
+  uint upOffset;
+  uint actOffset;
+} pc;
+
+void main() {
+  uint tileIdx = gl_WorkGroupID.z;
+  if (tileIdx >= coopTiles[0]) {
+    return;
+  }
+  uint colBase = (gl_WorkGroupID.x * 128u + gl_LocalInvocationID.x) * 4u;
+  if (colBase >= pc.interDim) {
+    return;
+  }
+  uint tileOff = (tileIdx + 1u) * COOP_STRIDE;
+  uint rCount = coopTiles[tileOff + 1u];
+  bool fullVec = (colBase + 3u) < pc.interDim;
+
+  for (uint r = 0u; r < rCount; ++r) {
+    uint row = coopTiles[tileOff + 2u + r];
+    uint rowOff = row * pc.interDim + colBase;
+    if (fullVec) {
+      float g0 = gateData[pc.gateOffset + rowOff + 0u];
+      float g1 = gateData[pc.gateOffset + rowOff + 1u];
+      float g2 = gateData[pc.gateOffset + rowOff + 2u];
+      float g3 = gateData[pc.gateOffset + rowOff + 3u];
+      float u0 = upData[pc.upOffset + rowOff + 0u];
+      float u1 = upData[pc.upOffset + rowOff + 1u];
+      float u2 = upData[pc.upOffset + rowOff + 2u];
+      float u3 = upData[pc.upOffset + rowOff + 3u];
+      actData[pc.actOffset + rowOff + 0u] = (g0 / (1.0 + exp(-g0))) * u0;
+      actData[pc.actOffset + rowOff + 1u] = (g1 / (1.0 + exp(-g1))) * u1;
+      actData[pc.actOffset + rowOff + 2u] = (g2 / (1.0 + exp(-g2))) * u2;
+      actData[pc.actOffset + rowOff + 3u] = (g3 / (1.0 + exp(-g3))) * u3;
+    } else {
+      for (uint k = 0u; k < 4u; ++k) {
+        if (colBase + k < pc.interDim) {
+          float g = gateData[pc.gateOffset + rowOff + k];
+          float u = upData[pc.upOffset + rowOff + k];
+          actData[pc.actOffset + rowOff + k] = (g / (1.0 + exp(-g))) * u;
+        }
+      }
+    }
+  }
+}

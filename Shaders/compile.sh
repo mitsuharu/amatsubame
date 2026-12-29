@@ -135,7 +135,11 @@ for src in "${GLSL_DIR}"/*.comp; do
       fmt="${fmt_pair%%:*}"
       macro="${fmt_pair##*:}"
       for mode in "" "_gate_up"; do
-        for mTile in "" "32"; do
+        mTiles=("" "32")
+        if [[ "$mode" == "" && "$fmt" == "q6_k" ]]; then
+          mTiles+=("64")
+        fi
+        for mTile in "${mTiles[@]}"; do
           base="linear_${fmt}_moe${mode}_coopmat${mTile}"
           flags=("-D${macro}")
           if [[ "$fmt" == iq2_* || "$fmt" == iq3_* ]]; then
@@ -146,6 +150,8 @@ for src in "${GLSL_DIR}"/*.comp; do
           fi
           if [[ "$mTile" == "32" ]]; then
             flags+=("-DTILE_M32")
+          elif [[ "$mTile" == "64" ]]; then
+            flags+=("-DTILE_M64")
           fi
           if [[ "${CHECK_MODE}" -eq 1 ]]; then
             target="${TMP_DIR}/${base}.spv"
@@ -436,6 +442,8 @@ for src in "${GLSL_DIR}"/*.comp; do
     linear_q8_0_vec1) variants+=("_vec4") ;;
     linear_q8_0_vec1_2col_vec4) variants+=("_r4") ;;
     linear_q8_0_coopmat32) variants+=("_m64") ;;
+    moe_group_tiles_split) variants=("_16" "_32" "_32_d64") ;;
+    silu_mul_tiles) variants=("_16" "_32") ;;
     rmsnorm|elementwise_unary|elementwise_binary|reduce_splitk_f32) variants+=("_vec4") ;;
     hc_stream_inject_rmsnorm) variants+=("_vec4" "_vec4_ms4") ;;
     hc_up_sigmoid_mul_mean_q8_0) variants+=("_4warp") ;;
@@ -464,6 +472,9 @@ for src in "${GLSL_DIR}"/*.comp; do
     if [[ "$suffix" == "_4warp" ]]; then flags+=(-DSTREAM_PARALLEL); fi
     if [[ "$suffix" == "_r4" ]]; then flags+=(-DBATCH4); fi
     if [[ "$suffix" == "_m64" ]]; then flags+=(-DTILE_M64); fi
+    if [[ "$suffix" == "_16" ]]; then flags+=(); fi
+    if [[ "$suffix" == "_32" ]]; then flags+=(-DCOOP_M32 -DDOWN_M32); fi
+    if [[ "$suffix" == "_32_d64" ]]; then flags+=(-DCOOP_M32 -DDOWN_M64); fi
     if [[ "$suffix" == "_snap" ]]; then flags+=(-DCAPTURE_SNAPSHOTS); fi
     if [[ "$suffix" == "_q8" ]]; then flags+=(-DKV_Q8); fi
     if [[ "$suffix" == "_sparse" ]]; then flags+=(-DSPARSE_ATTN); fi
@@ -479,7 +490,7 @@ for src in "${GLSL_DIR}"/*.comp; do
     fi
 
     target_env="vulkan1.2"
-    if [[ "${base}" == *_coopmat || "${base}" == *_coopmat_* || "${base}" == *_coopmat32 || "${base}" == *_coopmat32_* || "${base}" == *_dp4a || "${base}" == *_dp4a_* ]]; then
+    if [[ "${base}" == *_coopmat || "${base}" == *_coopmat_* || "${base}" == *_coopmat32 || "${base}" == *_coopmat32_* || "${base}" == *_coopmat64 || "${base}" == *_dp4a || "${base}" == *_dp4a_* ]]; then
       target_env="vulkan1.3"
     fi
 

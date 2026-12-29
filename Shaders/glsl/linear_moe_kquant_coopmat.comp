@@ -96,7 +96,10 @@ const uint TILE_STRIDE = 72u;
 #else
 const uint TILE_STRIDE = 40u;
 #endif
-#ifdef TILE_M32
+#if defined(TILE_M64)
+const uint TILE_M = 64u;
+const uint TILE_DESC_STRIDE = 68u;
+#elif defined(TILE_M32)
 const uint TILE_M = 32u;
 const uint TILE_DESC_STRIDE = 36u;
 #else
@@ -622,9 +625,17 @@ void main() {
   uint warpCol = warpId * 16u;
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> accGate =
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-#ifdef TILE_M32
+#if defined(TILE_M32) || defined(TILE_M64)
   bool hasSecondHalf = rCount > 16u;
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> accGate1 =
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+#endif
+#ifdef TILE_M64
+  bool hasThirdHalf = rCount > 32u;
+  bool hasFourthHalf = rCount > 48u;
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> accGate2 =
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> accGate3 =
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 #endif
 #ifdef FUSED_GATE_UP
@@ -878,7 +889,7 @@ void main() {
         sA[sABase + 2u] = float16_t(xv.z);
         sA[sABase + 3u] = float16_t(xv.w);
       }
-#ifdef TILE_M32
+#if defined(TILE_M32) || defined(TILE_M64)
       if (hasSecondHalf) {
         for (uint iter = 0u; iter < 2u; ++iter) {
           uint r2 = 16u + xRowIdx + iter * 8u;
@@ -887,6 +898,36 @@ void main() {
             xv = xData4[sXBase4[r2] + kTile4 + xVec4Col];
           }
           uint sABase = r2 * TILE_STRIDE + (xVec4Col << 2u);
+          sA[sABase + 0u] = float16_t(xv.x);
+          sA[sABase + 1u] = float16_t(xv.y);
+          sA[sABase + 2u] = float16_t(xv.z);
+          sA[sABase + 3u] = float16_t(xv.w);
+        }
+      }
+#endif
+#ifdef TILE_M64
+      if (hasThirdHalf) {
+        for (uint iter = 0u; iter < 2u; ++iter) {
+          uint r3 = 32u + xRowIdx + iter * 8u;
+          vec4 xv = vec4(0.0);
+          if (r3 < rCount) {
+            xv = xData4[sXBase4[r3] + kTile4 + xVec4Col];
+          }
+          uint sABase = r3 * TILE_STRIDE + (xVec4Col << 2u);
+          sA[sABase + 0u] = float16_t(xv.x);
+          sA[sABase + 1u] = float16_t(xv.y);
+          sA[sABase + 2u] = float16_t(xv.z);
+          sA[sABase + 3u] = float16_t(xv.w);
+        }
+      }
+      if (hasFourthHalf) {
+        for (uint iter = 0u; iter < 2u; ++iter) {
+          uint r4 = 48u + xRowIdx + iter * 8u;
+          vec4 xv = vec4(0.0);
+          if (r4 < rCount) {
+            xv = xData4[sXBase4[r4] + kTile4 + xVec4Col];
+          }
+          uint sABase = r4 * TILE_STRIDE + (xVec4Col << 2u);
           sA[sABase + 0u] = float16_t(xv.x);
           sA[sABase + 1u] = float16_t(xv.y);
           sA[sABase + 2u] = float16_t(xv.z);
@@ -962,11 +1003,23 @@ void main() {
         coopMatLoad(matB0, sB, warpCol * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         accGate = coopMatMulAdd(matA0, matB0, accGate);
 
-#ifdef TILE_M32
+#if defined(TILE_M32) || defined(TILE_M64)
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
         if (hasSecondHalf) {
           coopMatLoad(matA1, sA, 16u * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
           accGate1 = coopMatMulAdd(matA1, matB0, accGate1);
+        }
+#endif
+#ifdef TILE_M64
+        if (hasThirdHalf) {
+          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA2;
+          coopMatLoad(matA2, sA, 32u * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          accGate2 = coopMatMulAdd(matA2, matB0, accGate2);
+        }
+        if (hasFourthHalf) {
+          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA3;
+          coopMatLoad(matA3, sA, 48u * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          accGate3 = coopMatMulAdd(matA3, matB0, accGate3);
         }
 #endif
 
@@ -1639,7 +1692,7 @@ void main() {
       yData[pc.yOffset + sYRow[lr] * pc.outFeatures + c] = sC[warpId][e];
     }
   }
-#ifdef TILE_M32
+#if defined(TILE_M32) || defined(TILE_M64)
   if (hasSecondHalf) {
     subgroupMemoryBarrierShared();
     subgroupBarrier();
@@ -1649,6 +1702,40 @@ void main() {
     for (uint i = 0u; i < 8u; ++i) {
       uint e = laneId + i * 32u;
       uint lr = 16u + (e >> 4u);
+      uint lc = e & 15u;
+      uint c = outColBase + lc;
+      if (lr < rCount && c < pc.outFeatures) {
+        yData[pc.yOffset + sYRow[lr] * pc.outFeatures + c] = sC[warpId][e];
+      }
+    }
+  }
+#endif
+#ifdef TILE_M64
+  if (hasThirdHalf) {
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    coopMatStore(accGate2, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint i = 0u; i < 8u; ++i) {
+      uint e = laneId + i * 32u;
+      uint lr = 32u + (e >> 4u);
+      uint lc = e & 15u;
+      uint c = outColBase + lc;
+      if (lr < rCount && c < pc.outFeatures) {
+        yData[pc.yOffset + sYRow[lr] * pc.outFeatures + c] = sC[warpId][e];
+      }
+    }
+  }
+  if (hasFourthHalf) {
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    coopMatStore(accGate3, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint i = 0u; i < 8u; ++i) {
+      uint e = laneId + i * 32u;
+      uint lr = 48u + (e >> 4u);
       uint lc = e & 15u;
       uint c = outColBase + lc;
       if (lr < rCount && c < pc.outFeatures) {
