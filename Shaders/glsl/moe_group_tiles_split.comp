@@ -154,7 +154,7 @@ void main() {
       uint outIdx = (exclSmall + 1u) << 3u;
       smallTiles[outIdx + 0u] = tid;
       smallTiles[outIdx + 1u] = myCount;
-      for (uint r = myCount; r < 4u; ++r) {
+      for (uint r = myCount; r < 6u; ++r) {
         smallTiles[outIdx + 2u + r] = 0u;
       }
     } else {

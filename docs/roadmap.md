@@ -536,22 +536,24 @@ Phase 27 完了後の実機フルプロファイル（`2× UD-Q4_K_M` & `1× UD-
 
 ---
 
-## Phase 29: Dense/MoE K-Quant CoopMat 先発行・Prefill `QKVZ+BA` & `HC/MoE Reduce` 最適化・小タイル MoE 刷新（進行中）
+## Phase 29: Dense/MoE K-Quant CoopMat 先発行・`GDN uvec4`/MoE Reduce 9 並列 MLP ＆ 小タイル MoE 6 行刷新（完了・PR #201〜#204）
 
-Phase 28 完了後の `2× UD-Q4_K_M` ＆ `1× UD-IQ2_M` `pp256` 実測プロファイルから特定した Prefill 4 大ボトルネック（Dense K-Quant CoopMat `23.2%`・MoE CoopMat `37–46%`・Prefill `QKVZ+BA` 分割＋`hc_stream_inject_rmsnorm_vec4_ms4`＋`moe_reduce_weighted_id`・グループ化小タイル MoE）を 1 項目 = 1 PR で解消するフェーズです。
+Phase 28 完了後の `2× UD-Q4_K_M` ＆ `1× UD-IQ2_M` `pp256` 実測プロファイルから特定した Prefill 4 大ボトルネック（Dense K-Quant CoopMat・MoE CoopMat・GDN Chunkwise Stage 2＋`moe_reduce_weighted_id`・グループ化小タイル MoE）を 1 項目 = 1 PR で完遂したフェーズです。
 
 | 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
 | **29-1** | 完了（PR #201） | **Dense K-Quant CoopMat `BK=64` 統一・`TILE_N=32` 4 スレッド/行化・MMA 重複重み先発行** | `linear_kquant_coopmat.comp`（`Q4_K`/`Q5_K`/`Q6_K` × `64×64`/`64×32`）で全 3 形式の `BK=64` 統一（`Q4_K`/`Q5_K` バリア `16→8` 半減）、`TILE_N=32` の 4 スレッド/行（全 128 スレッド稼働）、MMA 直前重み先発行、および `Q6_K` `ql` 重複ロード排除（`if (!nIsB)`）を実装（新規 SPIR-V 0・Lavapipe 互換、`Q5_K_m64n32[512×2048]` `2.56→<1.83 ms` [>-28.5%]・`Q4_K` -5.1〜-6.0%・`Q6_K` -4.4〜-5.9%）。**1× `UD-IQ2_M` `pp64` `1,381.1 tok/s`（`46.34 ms`, +3.4%）・`pp256` `2,527.8 tok/s`（`101.27 ms`, 単機初 2,500 超!!）・`pp2048` `2,688.2 tok/s`（`761.85 ms`, `-15.0 ms`）** を達成 | `129-dense-kquant-coopmat-bk64-and-mma-prefetch.md` | **Neon** |
 | **29-2** | 完了（PR #202） | **MoE K-Quant / IQ CoopMat（`linear_moe_kquant_coopmat.comp`）MMA 重複重み先発行 ＆ `Q6_K` `ql` 再利用** | `linear_moe_kquant_coopmat.comp` へ追加レジスタ 0 の MMA 直前重み先発行（`Q4_K`/`Q5_K`/`IQ4_XS`/`Q6_K`＋遅延 `subgroupShuffleXor` `IQ2_S`）と `Q6_K` `subPair=1,3` `ql` 重複ロード排除（50% 削減）を実装（新規 SPIR-V 0、`IQ3_XXS`/`IQ3_S` はレジスタ占有率崖 A/B 実証により既存維持）。`2× UD-Q4_K_M` `pp256` GPU sum **`-5.13 ms`**（`Q4_K` `-1.42 ms`・`Q5_K` `-0.94 ms`・`IQ4_XS` `-0.50 ms`・`Q6_K` `-0.30 ms`）、**`pp64` `1,035.3 tok/s`（`61.82 ms`, 133.0%!!）・`pp2048` `4,415.7 tok/s`（`463.80 ms`, 初の 4,400 超・190.9%!!）・`pp4096` `3,692.4 tok/s`（`1,109.31 ms`, 178.3%!!）** を達成 | `130-moe-coopmat-mma-prefetch-and-iq3-occupancy-ab.md` | **Neon** |
-| **29-3** | 完了（本 PR） | **`moe_reduce_weighted_id_vec4` 9 並列 MLP ＆ GDN Chunkwise Stage 2 128-bit `uvec4` 先発行** | `gated_deltanet_chunk_state_coopmat.comp` の `packedHalf` を 128-bit `uvec4`（`LDG.E.128`）へ昇格し `W`/`M`/`Q`/`K` を 4 ステージ完全重複先発行（GDN Stage 2 ~50% 短縮・Top 12 消滅、`2× Q4` GPU 0 初 70 ms 切り / GPU 1 初 55 ms 切り、`1× IQ2` `68.76→67.82 ms`）、さらに `moe_reduce_weighted_id_vec4`（128-bit `vec4`＋`k==8` 9 並列 MLP 高速経路・ゼロ重み NaN スキップ保護、WG 数 1/4）を実装。**2× `UD-Q4_K_M` `pp64` `1,044.8 tok/s`（134.2%）・`pp2048` `4,430.2 tok/s`（191.5%）・`pp4096` `3,742.9 tok/s`（`1,094.33 ms`, 初 1.10s 切り・180.8%!!）**、**1× `UD-IQ2_M` `pp2048` `2,723.2 tok/s`（`752.06 ms`, 単機初 2,700 超!!）** を達成 | `131-moe-reduce-vec4-mlp-and-gdn-chunk-uvec4-prefetch.md` | **Neon** |
-| **29-4** | 未着手 | **グループ化小タイル MoE `dp4a_2col` 最適化 ＆ `smallThresh` チューニング（Milestone 24）** | `2× UD-Q4_K_M` で `13.88 ms`・`1× UD-IQ2_M` で `7.26 ms` を占めるグループ化小タイル MoE（`linear_kquant_grouped_gate_up_dp4a_2col` / `linear_iq_grouped_gate_up_dp4a_2col`）と小タイル閾値（`smallThresh`）を A/B 実測最適化し、Phase 29（Milestone 24）を完結する | `132-*.md` | **Neon** |
+| **29-3** | 完了（PR #203） | **`moe_reduce_weighted_id_vec4` 9 並列 MLP ＆ GDN Chunkwise Stage 2 128-bit `uvec4` 先発行** | `gated_deltanet_chunk_state_coopmat.comp` の `packedHalf` を 128-bit `uvec4`（`LDG.E.128`）へ昇格し `W`/`M`/`Q`/`K` を 4 ステージ完全重複先発行（GDN Stage 2 ~50% 短縮・Top 12 消滅、`2× Q4` GPU 0 初 70 ms 切り / GPU 1 初 55 ms 切り、`1× IQ2` `68.76→67.82 ms`）、さらに `moe_reduce_weighted_id_vec4`（128-bit `vec4`＋`k==8` 9 並列 MLP 高速経路・ゼロ重み NaN スキップ保護、WG 数 1/4）を実装。**2× `UD-Q4_K_M` `pp64` `1,044.8 tok/s`（134.2%）・`pp2048` `4,430.2 tok/s`（191.5%）・`pp4096` `3,742.9 tok/s`（`1,094.33 ms`, 初 1.10s 切り・180.8%!!）**、**1× `UD-IQ2_M` `pp2048` `2,723.2 tok/s`（`752.06 ms`, 単機初 2,700 超!!）** を達成 | `131-moe-reduce-vec4-mlp-and-gdn-chunk-uvec4-prefetch.md` | **Neon** |
+| **29-4** | 完了（本 PR） | **グループ化小タイル MoE 6 行拡張（`smallThresh=6`）＆ フォーマット別最適閾値（Milestone 24）** | `moe_group_tiles_split.comp` 既存 32 B（8 `uint32`）レイアウトの余剰 2 行スロット（`r4, r5`）を解放し、`linear_kquant_grouped_gate_up_dp4a_2col.comp`（`Q4_K`/`Q5_K`/`IQ4_XS`）を 6 行（`rCount=1..6`）対応へ拡張（新規 SPIR-V 0・追加 VRAM 0 B）。全 7 段階 `smallThresh=0..6` A/B 実測に基づき K-Quant/`IQ4_XS`=`6`（GPU sum `-2.12 ms` vs `4`, `-16.17 ms` vs `0`）・IQ2/IQ3 LUT 系=`4`（`67.82 ms` 大域最小維持）をフォーマット別自動選択（`wU32` 単一 `xQ8` 読込・IQ 6 行化は A/B により不採用実証）。**2× `UD-Q4_K_M` `pp64` `1,070.8 tok/s`（`59.77 ms`, 初 60 ms 切り・137.5%!!）・`pp2048` `4,524.3 tok/s`（`452.66 ms`, 初 4,500 超・195.6%!!）・`pp4096` `3,746.7 tok/s`（`1,093.22 ms`, 181.0%!!）**、**1× `UD-IQ2_M` `pp64` `1,391.6 tok/s`（`45.99 ms`, 初 46 ms 切り）・`pp2048` `2,728.5 tok/s`（`750.61 ms`）** を達成 | `132-grouped-moe-6row-small-tile-and-format-aware-thresh.md` | **Neon** |
+
+> **Milestone 24（Phase 29 完了）**: Dense K-Quant CoopMat の `BK=64` 統一・`TILE_N=32` 4 スレッド/行化・MMA 重複重み先発行、MoE K-Quant/IQ CoopMat の追加レジスタ 0 MMA 先発行＆`Q6_K` `ql` 半減、GDN Chunkwise Stage 2 128-bit `uvec4` 4 段先発行＆`moe_reduce_weighted_id_vec4` 9 並列 MLP、およびグループ化小タイル MoE 6 行拡張＋フォーマット別最適 `smallThresh`（K-Quant/`IQ4_XS`=`6`, IQ2/IQ3=`4`）を完遂。**2× `UD-Q4_K_M` `pp64` `1,070.8 tok/s`（`59.77 ms`・`llama.cpp` Vulkan 比 137.5%）・`pp2048` `4,524.3 tok/s`（`452.66 ms`・195.6%）・`pp4096` `3,746.7 tok/s`（`1,093.22 ms`・181.0%）**、**1× `UD-IQ2_M` `pp64` `1,391.6 tok/s`（`45.99 ms`）・`pp256` `2,527.8 tok/s`（`101.27 ms`）・`pp2048` `2,728.5 tok/s`（`750.61 ms`）** と Prefill 全領域で新記録を樹立。
 
 ---
 
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜28 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
+完了済み Phase 0〜29 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
 
 ### X-0. 次世代アーキテクチャ・大規模構造拡張（中〜大テーマ・推奨: Neon）
 

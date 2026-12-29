@@ -1273,13 +1273,20 @@ import AmatsubameCore
           smallGateDp4a = nil
         }
 
-        // 小トークン Expert（1 <= count <= 4）は融合 dp4a 4 行タイルへ逃がして
-        // CoopMat16/32 のゼロパディング無駄を排除しつつ、count > 4 は非融合 CoopMat（Tensor Core）
-        // ＋ silu_mul_tiles で処理し、長文 Prefill の Q6_K Down は 64 行タイル（TILE_M64）で重み再読込を半減する。
-        // Phase 27-4 で IQ2/IQ3 系も Wave32 1-Load コアレス 2-col 融合カーネルへ刷新されたため、
-        // useTile32 時も smallGateDp4a 分割を有効化する。
+        // 小トークン Expert は融合 dp4a タイルへ逃がして CoopMat16/32 のゼロパディング無駄を排除しつつ、
+        // count > smallThresh は非融合 CoopMat（Tensor Core）＋ silu_mul_tiles で処理する。
+        // - Q4_K / Q5_K / IQ4_XS の Wave32 2-col 融合カーネル（帯域律速）は smallTiles（8 u32）の
+        //   既存 6 行スロットをすべて活用する smallThresh = 6 が最速（2× Q4 pp256 GPU sum -2.12 ms）。
+        // - IQ2 / IQ3 系（LUT 参照律速）および非 2-col フォールバックは実機 A/B より smallThresh = 4 が最適。
         let allowSmallSplit = smallGateDp4a != nil
-        let smallThresh = allowSmallSplit ? 4 : 0
+        let smallThresh: Int
+        if !allowSmallSplit {
+          smallThresh = 0
+        } else if useSmallGrouped2Col && !Self.usesIQGridBuffer(gw.quantFormat) {
+          smallThresh = 6
+        } else {
+          smallThresh = 4
+        }
         let useSplitGrouping = (smallThresh > 0) || useDownTile64
 
         struct CoopPC {
