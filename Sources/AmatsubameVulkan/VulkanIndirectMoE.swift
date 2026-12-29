@@ -209,11 +209,12 @@ import AmatsubameCore
         let rows, outFeatures, inFeatures, xOffset, wByteOffset, yOffset, outColStride: UInt32
       }
       let useKQuant2Col =
-        (dp4aName == "linear_q4_k_dp4a" || dp4aName == "linear_q5_k_dp4a")
-        && (1...4).contains(rows)
+        (1...4).contains(rows)
         && weight.outFeatures >= 1024
-        && weight.byteOffset.isMultiple(of: 16)
         && device.supportsWave32
+        && (((dp4aName == "linear_q4_k_dp4a" || dp4aName == "linear_q5_k_dp4a")
+          && weight.byteOffset.isMultiple(of: 16))
+          || dp4aName == "linear_q6_k_dp4a")
       let resolvedName = useKQuant2Col ? "\(dp4aName)_2col" : dp4aName
       let colGroups =
         useKQuant2Col ? (weight.outFeatures + 7) / 8 : (weight.outFeatures + 3) / 4
@@ -1563,10 +1564,10 @@ import AmatsubameCore
       case .ggmlQ3K:
         return "q3_k"
       case .ggmlQ4K:
-        guard byteOffset.isMultiple(of: 4), expertStride.isMultiple(of: 4) else { return nil }
+        guard byteOffset.isMultiple(of: 16), expertStride.isMultiple(of: 16) else { return nil }
         return "q4_k"
       case .ggmlQ5K:
-        guard byteOffset.isMultiple(of: 4), expertStride.isMultiple(of: 4) else { return nil }
+        guard byteOffset.isMultiple(of: 16), expertStride.isMultiple(of: 16) else { return nil }
         return "q5_k"
       case .ggmlQ6K:
         return "q6_k"
