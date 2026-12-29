@@ -121,14 +121,6 @@ shared uvec2 sIqGrid[256];
 shared uvec2 sIqGrid[512];
 #elif defined(FORMAT_IQ2_S)
 shared uvec2 sIqGrid[1024];
-#elif defined(FORMAT_IQ2_S)
-    // IQ2_S の qs[0..31] と signs[0..31] を wHalf=0/1 で分担して read4U32LE 連読し subgroupShuffleXor で交換する。
-    uint iq2Q0 = 0u, iq2Q1 = 0u, iq2Q2 = 0u, iq2Q3 = 0u;
-    uint iq2S0 = 0u, iq2S1 = 0u, iq2S2 = 0u, iq2S3 = 0u;
-#ifdef FUSED_GATE_UP
-    uint iq2Q0U = 0u, iq2Q1U = 0u, iq2Q2U = 0u, iq2Q3U = 0u;
-    uint iq2S0U = 0u, iq2S1U = 0u, iq2S2U = 0u, iq2S3U = 0u;
-#endif
 #elif defined(FORMAT_IQ3_XXS)
 shared uint sIqGrid[256];
 #elif defined(FORMAT_IQ3_S)
@@ -603,14 +595,6 @@ void main() {
   for (uint i = tid; i < 1024u; i += 128u) {
     sIqGrid[i] = uvec2(iqGridU32[1536u + (i << 1u)], iqGridU32[1536u + (i << 1u) + 1u]);
   }
-#elif defined(FORMAT_IQ2_S)
-    // IQ2_S の qs[0..31] と signs[0..31] を wHalf=0/1 で分担して read4U32LE 連読し subgroupShuffleXor で交換する。
-    uint iq2Q0 = 0u, iq2Q1 = 0u, iq2Q2 = 0u, iq2Q3 = 0u;
-    uint iq2S0 = 0u, iq2S1 = 0u, iq2S2 = 0u, iq2S3 = 0u;
-#ifdef FUSED_GATE_UP
-    uint iq2Q0U = 0u, iq2Q1U = 0u, iq2Q2U = 0u, iq2Q3U = 0u;
-    uint iq2S0U = 0u, iq2S1U = 0u, iq2S2U = 0u, iq2S3U = 0u;
-#endif
 #elif defined(FORMAT_IQ3_XXS)
   for (uint i = tid; i < 256u; i += 128u) {
     sIqGrid[i] = iqGridU32[3584u + i];
@@ -718,19 +702,341 @@ void main() {
 #endif
 #endif
 
+#ifdef USE_BK64
+  // Q6_K（BK=64）: subPair = 1, 3 では subPair = 0, 2 の ql/qh レジスタをそのまま再利用して
+  // グローバル読込を半減し、次ステップ重みロードを 4 ステップ MMA の直前に先発行する。
+  uint totalSteps = numSuperBlocks * 4u;
+  float curD = 0.0;
+  uint curQh0 = 0u, curQh1 = 0u, curQh2 = 0u, curQh3 = 0u;
+  uint curQlA0 = 0u, curQlA1 = 0u, curQlA2 = 0u, curQlA3 = 0u;
+  uint curQlB0 = 0u, curQlB1 = 0u, curQlB2 = 0u, curQlB3 = 0u;
+  float curScA = 0.0, curScB = 0.0;
+#ifdef FUSED_GATE_UP
+  float curDU = 0.0;
+  uint curQh0U = 0u, curQh1U = 0u, curQh2U = 0u, curQh3U = 0u;
+  uint curQlA0U = 0u, curQlA1U = 0u, curQlA2U = 0u, curQlA3U = 0u;
+  uint curQlB0U = 0u, curQlB1U = 0u, curQlB2U = 0u, curQlB3U = 0u;
+  float curScAU = 0.0, curScBU = 0.0;
+#endif
+  if (totalSteps > 0u && validN) {
+    uint sbByte0 = wRowByte;
+    curD = unpackHalf2x16(readU16LE(sbByte0 + 208u)).x;
+    read4U32LE(sbByte0 + 128u + (wHalf << 4u), curQh0, curQh1, curQh2, curQh3);
+    read4U32LE(sbByte0 + (wHalf << 4u), curQlA0, curQlA1, curQlA2, curQlA3);
+    read4U32LE(sbByte0 + 32u + (wHalf << 4u), curQlB0, curQlB1, curQlB2, curQlB3);
+    curScA = curD * readI8(sbByte0 + 192u + wHalf);
+    curScB = curD * readI8(sbByte0 + 194u + wHalf);
+#ifdef FUSED_GATE_UP
+    uint sbUpByte0 = wUpRowByte;
+    curDU = unpackHalf2x16(readUpU16LE(sbUpByte0 + 208u)).x;
+    readUp4U32LE(sbUpByte0 + 128u + (wHalf << 4u), curQh0U, curQh1U, curQh2U, curQh3U);
+    readUp4U32LE(sbUpByte0 + (wHalf << 4u), curQlA0U, curQlA1U, curQlA2U, curQlA3U);
+    readUp4U32LE(sbUpByte0 + 32u + (wHalf << 4u), curQlB0U, curQlB1U, curQlB2U, curQlB3U);
+    curScAU = curDU * readUpI8(sbUpByte0 + 192u + wHalf);
+    curScBU = curDU * readUpI8(sbUpByte0 + 194u + wHalf);
+#endif
+  }
+
+  for (uint step = 0u; step < totalSteps; ++step) {
+    uint sb = step >> 2u;
+    uint subPair = step & 3u;
+    uint kTile4 = (sb << 6u) + (subPair << 4u);
+
+    // 1. 入力 X[0..<rCount, kTile..+64] (FP32) を 128-bit vec4 ロードで sA[TILE_M x 72] へ格納。
+    for (uint iter = 0u; iter < 2u; ++iter) {
+      uint r = xRowIdx + iter * 8u;
+      vec4 xv = vec4(0.0);
+      if (r < rCount) {
+        xv = xData4[sXBase4[r] + kTile4 + xVec4Col];
+      }
+      uint sABase = r * TILE_STRIDE + (xVec4Col << 2u);
+      sA[sABase + 0u] = float16_t(xv.x);
+      sA[sABase + 1u] = float16_t(xv.y);
+      sA[sABase + 2u] = float16_t(xv.z);
+      sA[sABase + 3u] = float16_t(xv.w);
+    }
+#if defined(TILE_M32) || defined(TILE_M64)
+    if (hasSecondHalf) {
+      for (uint iter = 0u; iter < 2u; ++iter) {
+        uint r2 = 16u + xRowIdx + iter * 8u;
+        vec4 xv = vec4(0.0);
+        if (r2 < rCount) {
+          xv = xData4[sXBase4[r2] + kTile4 + xVec4Col];
+        }
+        uint sABase = r2 * TILE_STRIDE + (xVec4Col << 2u);
+        sA[sABase + 0u] = float16_t(xv.x);
+        sA[sABase + 1u] = float16_t(xv.y);
+        sA[sABase + 2u] = float16_t(xv.z);
+        sA[sABase + 3u] = float16_t(xv.w);
+      }
+    }
+#endif
+#ifdef TILE_M64
+    if (hasThirdHalf) {
+      for (uint iter = 0u; iter < 2u; ++iter) {
+        uint r3 = 32u + xRowIdx + iter * 8u;
+        vec4 xv = vec4(0.0);
+        if (r3 < rCount) {
+          xv = xData4[sXBase4[r3] + kTile4 + xVec4Col];
+        }
+        uint sABase = r3 * TILE_STRIDE + (xVec4Col << 2u);
+        sA[sABase + 0u] = float16_t(xv.x);
+        sA[sABase + 1u] = float16_t(xv.y);
+        sA[sABase + 2u] = float16_t(xv.z);
+        sA[sABase + 3u] = float16_t(xv.w);
+      }
+    }
+    if (hasFourthHalf) {
+      for (uint iter = 0u; iter < 2u; ++iter) {
+        uint r4 = 48u + xRowIdx + iter * 8u;
+        vec4 xv = vec4(0.0);
+        if (r4 < rCount) {
+          xv = xData4[sXBase4[r4] + kTile4 + xVec4Col];
+        }
+        uint sABase = r4 * TILE_STRIDE + (xVec4Col << 2u);
+        sA[sABase + 0u] = float16_t(xv.x);
+        sA[sABase + 1u] = float16_t(xv.y);
+        sA[sABase + 2u] = float16_t(xv.z);
+        sA[sABase + 3u] = float16_t(xv.w);
+      }
+    }
+#endif
+
+    // 2. 事前ロード済み Q6_K 重み（レジスタ常駐）を sB / sBUp へ展開。
+    if (validN) {
+      bool isB = (subPair & 1u) != 0u;
+      uint qhShift0 = isB ? 4u : 0u;
+      uint qhShift1 = isB ? 6u : 2u;
+      uint dstLo = sBDstBase;
+      uint dstHi = sBDstBase + 32u;
+      store4Q6Scaled(dstLo + 0u,  curQlA0, curQh0, isB, qhShift0, curScA);
+      store4Q6Scaled(dstLo + 4u,  curQlA1, curQh1, isB, qhShift0, curScA);
+      store4Q6Scaled(dstLo + 8u,  curQlA2, curQh2, isB, qhShift0, curScA);
+      store4Q6Scaled(dstLo + 12u, curQlA3, curQh3, isB, qhShift0, curScA);
+      store4Q6Scaled(dstHi + 0u,  curQlB0, curQh0, isB, qhShift1, curScB);
+      store4Q6Scaled(dstHi + 4u,  curQlB1, curQh1, isB, qhShift1, curScB);
+      store4Q6Scaled(dstHi + 8u,  curQlB2, curQh2, isB, qhShift1, curScB);
+      store4Q6Scaled(dstHi + 12u, curQlB3, curQh3, isB, qhShift1, curScB);
+#ifdef FUSED_GATE_UP
+      store4Q6ScaledUp(dstLo + 0u,  curQlA0U, curQh0U, isB, qhShift0, curScAU);
+      store4Q6ScaledUp(dstLo + 4u,  curQlA1U, curQh1U, isB, qhShift0, curScAU);
+      store4Q6ScaledUp(dstLo + 8u,  curQlA2U, curQh2U, isB, qhShift0, curScAU);
+      store4Q6ScaledUp(dstLo + 12u, curQlA3U, curQh3U, isB, qhShift0, curScAU);
+      store4Q6ScaledUp(dstHi + 0u,  curQlB0U, curQh0U, isB, qhShift1, curScBU);
+      store4Q6ScaledUp(dstHi + 4u,  curQlB1U, curQh1U, isB, qhShift1, curScBU);
+      store4Q6ScaledUp(dstHi + 8u,  curQlB2U, curQh2U, isB, qhShift1, curScBU);
+      store4Q6ScaledUp(dstHi + 12u, curQlB3U, curQh3U, isB, qhShift1, curScBU);
+#endif
+    } else {
+      uint dstBase0 = wN * TILE_STRIDE + wHalf * 32u;
+      for (uint i = 0u; i < 32u; ++i) {
+        sB[dstBase0 + i] = float16_t(0.0);
+#ifdef FUSED_GATE_UP
+        sBUp[dstBase0 + i] = float16_t(0.0);
+#endif
+      }
+    }
+
+    barrier();
+
+    // 3. 次ステップ（step + 1）の重みロードを Tensor Core MMA 直前に先発行。
+    //    nIsB == true (subPair = 1, 3) は ql/qh を再利用し scales のみ更新する。
+    uint nextStep = step + 1u;
+    if (nextStep < totalSteps && validN) {
+      uint nextSb = nextStep >> 2u;
+      uint nextSubPair = nextStep & 3u;
+      uint nsbByte = wRowByte + nextSb * 210u;
+      uint nHalfIdx = nextSubPair >> 1u;
+      bool nIsB = (nextSubPair & 1u) != 0u;
+      if (nextSubPair == 0u) {
+        curD = unpackHalf2x16(readU16LE(nsbByte + 208u)).x;
+      }
+      if (!nIsB) {
+        read4U32LE(nsbByte + 128u + nHalfIdx * 32u + (wHalf << 4u), curQh0, curQh1, curQh2, curQh3);
+        read4U32LE(nsbByte + nHalfIdx * 64u + (wHalf << 4u), curQlA0, curQlA1, curQlA2, curQlA3);
+        read4U32LE(nsbByte + nHalfIdx * 64u + 32u + (wHalf << 4u), curQlB0, curQlB1, curQlB2, curQlB3);
+      }
+      uint nSub0 = nextSubPair << 1u;
+      curScA = curD * readI8(nsbByte + 192u + (nSub0 << 1u) + wHalf);
+      curScB = curD * readI8(nsbByte + 192u + ((nSub0 + 1u) << 1u) + wHalf);
+#ifdef FUSED_GATE_UP
+      uint nsbUpByte = wUpRowByte + nextSb * 210u;
+      if (nextSubPair == 0u) {
+        curDU = unpackHalf2x16(readUpU16LE(nsbUpByte + 208u)).x;
+      }
+      if (!nIsB) {
+        readUp4U32LE(nsbUpByte + 128u + nHalfIdx * 32u + (wHalf << 4u), curQh0U, curQh1U, curQh2U, curQh3U);
+        readUp4U32LE(nsbUpByte + nHalfIdx * 64u + (wHalf << 4u), curQlA0U, curQlA1U, curQlA2U, curQlA3U);
+        readUp4U32LE(nsbUpByte + nHalfIdx * 64u + 32u + (wHalf << 4u), curQlB0U, curQlB1U, curQlB2U, curQlB3U);
+      }
+      curScAU = curDU * readUpI8(nsbUpByte + 192u + (nSub0 << 1u) + wHalf);
+      curScBU = curDU * readUpI8(nsbUpByte + 192u + ((nSub0 + 1u) << 1u) + wHalf);
+#endif
+    }
+
+    // 4. Tensor Core 16x16x16 MMA × 4 ステップ (kOff = 0, 16, 32, 48) を 1 バリアで連続実行。
+    for (uint kOff = 0u; kOff < 64u; kOff += 16u) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB0;
+
+      coopMatLoad(matA0, sA, kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(matB0, sB, warpCol * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+      accGate = coopMatMulAdd(matA0, matB0, accGate);
+
+#if defined(TILE_M32) || defined(TILE_M64)
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
+      if (hasSecondHalf) {
+        coopMatLoad(matA1, sA, 16u * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        accGate1 = coopMatMulAdd(matA1, matB0, accGate1);
+      }
+#endif
+#ifdef TILE_M64
+      if (hasThirdHalf) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA2;
+        coopMatLoad(matA2, sA, 32u * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        accGate2 = coopMatMulAdd(matA2, matB0, accGate2);
+      }
+      if (hasFourthHalf) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA3;
+        coopMatLoad(matA3, sA, 48u * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        accGate3 = coopMatMulAdd(matA3, matB0, accGate3);
+      }
+#endif
+
+#ifdef FUSED_GATE_UP
+      coopMatLoad(matB0, sBUp, warpCol * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+      accUp = coopMatMulAdd(matA0, matB0, accUp);
+#ifdef TILE_M32
+      if (hasSecondHalf) {
+        accUp1 = coopMatMulAdd(matA1, matB0, accUp1);
+      }
+#endif
+#endif
+    }
+
+    barrier();
+  }
+#else
+  // --- 初回スーパーブロック (sb = 0, sub = 0) の重みを事前ロード（追加レジスタ 0 方式） ---
+#if defined(FORMAT_Q4_K)
+  vec2 dm = vec2(0.0);
+  uint s0 = 0u, s1 = 0u, s2 = 0u;
+  uvec4 cachedQv = uvec4(0u);
+  float cachedDSc2 = 0.0;
+  float cachedDMin2 = 0.0;
+#ifdef FUSED_GATE_UP
+  vec2 dmU = vec2(0.0);
+  uint s0U = 0u, s1U = 0u, s2U = 0u;
+  uvec4 cachedQvU = uvec4(0u);
+  float cachedDSc2U = 0.0;
+  float cachedDMin2U = 0.0;
+#endif
+  if (numSuperBlocks > 0u && validN) {
+    uvec4 h = wU32x4[wRowVec4];
+    dm = unpackHalf2x16(h.x);
+    s0 = h.y; s1 = h.z; s2 = h.w;
+    cachedQv = wU32x4[wRowVec4 + 1u + wHalf];
+#ifdef FUSED_GATE_UP
+    uvec4 hU = wUpU32x4[wUpRowVec4];
+    dmU = unpackHalf2x16(hU.x);
+    s0U = hU.y; s1U = hU.z; s2U = hU.w;
+    cachedQvU = wUpU32x4[wUpRowVec4 + 1u + wHalf];
+#endif
+  }
+#elif defined(FORMAT_Q5_K)
+  vec2 dm = vec2(0.0);
+  uint s0 = 0u, s1 = 0u, s2 = 0u;
+  uvec4 qhV = uvec4(0u);
+  uvec4 cachedQv = uvec4(0u);
+  float cachedDSc2 = 0.0;
+  float cachedDMin2 = 0.0;
+#ifdef FUSED_GATE_UP
+  vec2 dmU = vec2(0.0);
+  uint s0U = 0u, s1U = 0u, s2U = 0u;
+  uvec4 qhVU = uvec4(0u);
+  uvec4 cachedQvU = uvec4(0u);
+  float cachedDSc2U = 0.0;
+  float cachedDMin2U = 0.0;
+#endif
+  if (numSuperBlocks > 0u && validN) {
+    uvec4 h = wU32x4[wRowVec4];
+    dm = unpackHalf2x16(h.x);
+    s0 = h.y; s1 = h.z; s2 = h.w;
+    qhV = wU32x4[wRowVec4 + 1u + wHalf];
+    cachedQv = wU32x4[wRowVec4 + 3u + wHalf];
+#ifdef FUSED_GATE_UP
+    uvec4 hU = wUpU32x4[wUpRowVec4];
+    dmU = unpackHalf2x16(hU.x);
+    s0U = hU.y; s1U = hU.z; s2U = hU.w;
+    qhVU = wUpU32x4[wUpRowVec4 + 1u + wHalf];
+    cachedQvU = wUpU32x4[wUpRowVec4 + 3u + wHalf];
+#endif
+  }
+#elif defined(FORMAT_IQ4_XS)
+  float d = 0.0;
+  uint scalesH = 0u, scalesL = 0u;
+  uvec2 curIq4Qv = uvec2(0u);
+  uvec2 cachedIq4Qv = uvec2(0u);
+#ifdef FUSED_GATE_UP
+  float dU = 0.0;
+  uint scalesHU = 0u, scalesLU = 0u;
+  uvec2 curIq4QvU = uvec2(0u);
+  uvec2 cachedIq4QvU = uvec2(0u);
+#endif
+  if (numSuperBlocks > 0u && validN) {
+    uvec2 hdr = wU32x2[wRowVec2];
+    d = unpackHalf2x16(hdr.x).x;
+    scalesH = hdr.x >> 16u;
+    scalesL = hdr.y;
+    curIq4Qv = wU32x2[wRowVec2 + 1u + wHalf];
+    cachedIq4Qv = wU32x2[wRowVec2 + 3u + wHalf];
+#ifdef FUSED_GATE_UP
+    uvec2 hdrU = wUpU32x2[wUpRowVec2];
+    dU = unpackHalf2x16(hdrU.x).x;
+    scalesHU = hdrU.x >> 16u;
+    scalesLU = hdrU.y;
+    curIq4QvU = wUpU32x2[wUpRowVec2 + 1u + wHalf];
+    cachedIq4QvU = wUpU32x2[wUpRowVec2 + 3u + wHalf];
+#endif
+  }
+#elif defined(FORMAT_IQ2_S)
+  uint dRaw = 0u;
+  float d = 0.0;
+  uint iqQh0 = 0u, iqQh1 = 0u, iqSc0 = 0u, iqSc1 = 0u;
+  uint iq2Q0 = 0u, iq2Q1 = 0u, iq2Q2 = 0u, iq2Q3 = 0u;
+  uint iq2S0 = 0u, iq2S1 = 0u, iq2S2 = 0u, iq2S3 = 0u;
+#ifdef FUSED_GATE_UP
+  uint dRawU = 0u;
+  float dU = 0.0;
+  uint iqQh0U = 0u, iqQh1U = 0u, iqSc0U = 0u, iqSc1U = 0u;
+  uint iq2Q0U = 0u, iq2Q1U = 0u, iq2Q2U = 0u, iq2Q3U = 0u;
+  uint iq2S0U = 0u, iq2S1U = 0u, iq2S2U = 0u, iq2S3U = 0u;
+#endif
+  if (numSuperBlocks > 0u && validN) {
+    dRaw = readU16LE(wRowByte);
+    iqQh0 = readU32LE(wRowByte + 66u);
+    iqQh1 = readU32LE(wRowByte + 70u);
+    iqSc0 = readU32LE(wRowByte + 74u);
+    iqSc1 = readU32LE(wRowByte + 78u);
+    uint baseOff = (wHalf == 0u) ? (wRowByte + 2u) : (wRowByte + 34u);
+    read4U32LE(baseOff, iq2Q0, iq2Q1, iq2Q2, iq2Q3);
+#ifdef FUSED_GATE_UP
+    dRawU = readUpU16LE(wUpRowByte);
+    iqQh0U = readUpU32LE(wUpRowByte + 66u);
+    iqQh1U = readUpU32LE(wUpRowByte + 70u);
+    iqSc0U = readUpU32LE(wUpRowByte + 74u);
+    iqSc1U = readUpU32LE(wUpRowByte + 78u);
+    uint baseOffU = (wHalf == 0u) ? (wUpRowByte + 2u) : (wUpRowByte + 34u);
+    readUp4U32LE(baseOffU, iq2Q0U, iq2Q1U, iq2Q2U, iq2Q3U);
+#endif
+  }
+#endif
+
   for (uint sb = 0u; sb < numSuperBlocks; ++sb) {
-#ifdef USE_IQ_GRID
+#if defined(FORMAT_IQ2_XXS) || defined(FORMAT_IQ2_XS) || defined(FORMAT_IQ3_XXS) || defined(FORMAT_IQ3_S)
     uint sbByte = wRowByte + sb * IQ_BLOCK_BYTES;
     float d = validN ? unpackHalf2x16(readU16LE(sbByte)).x : 0.0;
-#if defined(FORMAT_IQ2_S)
-    uint iqQh0 = 0u, iqQh1 = 0u, iqSc0 = 0u, iqSc1 = 0u;
-    if (validN) {
-      iqQh0 = readU32LE(sbByte + 66u);
-      iqQh1 = readU32LE(sbByte + 70u);
-      iqSc0 = readU32LE(sbByte + 74u);
-      iqSc1 = readU32LE(sbByte + 78u);
-    }
-#elif defined(FORMAT_IQ3_S)
+#if defined(FORMAT_IQ3_S)
     uint iqQh0 = 0u, iqQh1 = 0u, iqSc32 = 0u;
     if (validN) {
       iqQh0 = readU32LE(sbByte + 66u);
@@ -741,21 +1047,29 @@ void main() {
 #ifdef FUSED_GATE_UP
     uint sbUpByte = wUpRowByte + sb * IQ_BLOCK_BYTES;
     float dU = validN ? unpackHalf2x16(readUpU16LE(sbUpByte)).x : 0.0;
-#if defined(FORMAT_IQ2_S)
-    uint iqQh0U = 0u, iqQh1U = 0u, iqSc0U = 0u, iqSc1U = 0u;
-    if (validN) {
-      iqQh0U = readUpU32LE(sbUpByte + 66u);
-      iqQh1U = readUpU32LE(sbUpByte + 70u);
-      iqSc0U = readUpU32LE(sbUpByte + 74u);
-      iqSc1U = readUpU32LE(sbUpByte + 78u);
-    }
-#elif defined(FORMAT_IQ3_S)
+#if defined(FORMAT_IQ3_S)
     uint iqQh0U = 0u, iqQh1U = 0u, iqSc32U = 0u;
     if (validN) {
       iqQh0U = readUpU32LE(sbUpByte + 66u);
       iqQh1U = readUpU32LE(sbUpByte + 70u);
       iqSc32U = readUpU32LE(sbUpByte + 106u);
     }
+#endif
+#endif
+#if defined(FORMAT_IQ3_XXS)
+    // IQ3_XXS は外ループ跨ぎ先読みにするとレジスタ占有率崖（13.45 -> 14.9 ms）を踏むため、
+    // sb スコープ内で 4 サブブロック連読 + subgroupShuffleXor を行う。
+    uint iq3Aux0 = 0u, iq3Aux1 = 0u, iq3Aux2 = 0u, iq3Aux3 = 0u;
+    uint iq3Q0 = 0u, iq3Q1 = 0u, iq3Q2 = 0u, iq3Q3 = 0u;
+#ifdef FUSED_GATE_UP
+    uint iq3Aux0U = 0u, iq3Aux1U = 0u, iq3Aux2U = 0u, iq3Aux3U = 0u;
+    uint iq3Q0U = 0u, iq3Q1U = 0u, iq3Q2U = 0u, iq3Q3U = 0u;
+#endif
+#elif defined(FORMAT_IQ3_S)
+    // IQ3_S も同様に sb スコープ内レジスタで占有率を維持する（8.95 ms 維持）。
+    uint iq3Q0 = 0u, iq3Q1 = 0u, iq3Q2 = 0u, iq3Q3 = 0u;
+#ifdef FUSED_GATE_UP
+    uint iq3Q0U = 0u, iq3Q1U = 0u, iq3Q2U = 0u, iq3Q3U = 0u;
 #endif
 #endif
 #elif defined(FORMAT_Q2_K)
@@ -792,291 +1106,23 @@ void main() {
 #endif
 #elif defined(FORMAT_Q4_K)
     uint bVec4 = wRowVec4 + sb * 9u;
-    vec2 dm = vec2(0.0);
-    uint s0 = 0u, s1 = 0u, s2 = 0u;
-    if (validN) {
-      uvec4 h = wU32x4[bVec4];
-      dm = unpackHalf2x16(h.x);
-      s0 = h.y;
-      s1 = h.z;
-      s2 = h.w;
-    }
 #ifdef FUSED_GATE_UP
     uint uVec4 = wUpRowVec4 + sb * 9u;
-    vec2 dmU = vec2(0.0);
-    uint s0U = 0u, s1U = 0u, s2U = 0u;
-    if (validN) {
-      uvec4 hU = wUpU32x4[uVec4];
-      dmU = unpackHalf2x16(hU.x);
-      s0U = hU.y;
-      s1U = hU.z;
-      s2U = hU.w;
-    }
 #endif
 #elif defined(FORMAT_Q5_K)
     uint bVec4 = wRowVec4 + sb * 11u;
-    vec2 dm = vec2(0.0);
-    uint s0 = 0u, s1 = 0u, s2 = 0u;
-    uvec4 qhV = uvec4(0u);
-    if (validN) {
-      uvec4 h = wU32x4[bVec4];
-      dm = unpackHalf2x16(h.x);
-      s0 = h.y;
-      s1 = h.z;
-      s2 = h.w;
-      qhV = wU32x4[bVec4 + 1u + wHalf];
-    }
 #ifdef FUSED_GATE_UP
     uint uVec4 = wUpRowVec4 + sb * 11u;
-    vec2 dmU = vec2(0.0);
-    uint s0U = 0u, s1U = 0u, s2U = 0u;
-    uvec4 qhVU = uvec4(0u);
-    if (validN) {
-      uvec4 hU = wUpU32x4[uVec4];
-      dmU = unpackHalf2x16(hU.x);
-      s0U = hU.y;
-      s1U = hU.z;
-      s2U = hU.w;
-      qhVU = wUpU32x4[uVec4 + 1u + wHalf];
-    }
 #endif
 #elif defined(FORMAT_IQ4_XS)
     uint bVec2 = wRowVec2 + sb * 17u;
-    float d = 0.0;
-    uint scalesH = 0u, scalesL = 0u;
-    if (validN) {
-      uvec2 hdr = wU32x2[bVec2];
-      d = unpackHalf2x16(hdr.x).x;
-      scalesH = hdr.x >> 16u;
-      scalesL = hdr.y;
-    }
 #ifdef FUSED_GATE_UP
     uint uVec2 = wUpRowVec2 + sb * 17u;
-    float dU = 0.0;
-    uint scalesHU = 0u, scalesLU = 0u;
-    if (validN) {
-      uvec2 hdrU = wUpU32x2[uVec2];
-      dU = unpackHalf2x16(hdrU.x).x;
-      scalesHU = hdrU.x >> 16u;
-      scalesLU = hdrU.y;
-    }
-#endif
-#elif defined(FORMAT_Q6_K)
-    uint sbByte = wRowByte + sb * 210u;
-    float d = validN ? unpackHalf2x16(readU16LE(sbByte + 208u)).x : 0.0;
-    uint qh0 = 0u, qh1 = 0u, qh2 = 0u, qh3 = 0u;
-#ifdef FUSED_GATE_UP
-    uint sbUpByte = wUpRowByte + sb * 210u;
-    float dU = validN ? unpackHalf2x16(readUpU16LE(sbUpByte + 208u)).x : 0.0;
-    uint qh0U = 0u, qh1U = 0u, qh2U = 0u, qh3U = 0u;
-#endif
-#endif
-
-#ifdef USE_BK64
-    for (uint subPair = 0u; subPair < 4u; ++subPair) {
-      uint kTile4 = (sb << 6u) + (subPair << 4u);
-
-      // 1. 入力 X[0..<rCount, kTile..+64] (FP32) を 128-bit vec4 ロードで sA[TILE_M x 72] へ格納。
-      for (uint iter = 0u; iter < 2u; ++iter) {
-        uint r = xRowIdx + iter * 8u;
-        vec4 xv = vec4(0.0);
-        if (r < rCount) {
-          xv = xData4[sXBase4[r] + kTile4 + xVec4Col];
-        }
-        uint sABase = r * TILE_STRIDE + (xVec4Col << 2u);
-        sA[sABase + 0u] = float16_t(xv.x);
-        sA[sABase + 1u] = float16_t(xv.y);
-        sA[sABase + 2u] = float16_t(xv.z);
-        sA[sABase + 3u] = float16_t(xv.w);
-      }
-#if defined(TILE_M32) || defined(TILE_M64)
-      if (hasSecondHalf) {
-        for (uint iter = 0u; iter < 2u; ++iter) {
-          uint r2 = 16u + xRowIdx + iter * 8u;
-          vec4 xv = vec4(0.0);
-          if (r2 < rCount) {
-            xv = xData4[sXBase4[r2] + kTile4 + xVec4Col];
-          }
-          uint sABase = r2 * TILE_STRIDE + (xVec4Col << 2u);
-          sA[sABase + 0u] = float16_t(xv.x);
-          sA[sABase + 1u] = float16_t(xv.y);
-          sA[sABase + 2u] = float16_t(xv.z);
-          sA[sABase + 3u] = float16_t(xv.w);
-        }
-      }
-#endif
-#ifdef TILE_M64
-      if (hasThirdHalf) {
-        for (uint iter = 0u; iter < 2u; ++iter) {
-          uint r3 = 32u + xRowIdx + iter * 8u;
-          vec4 xv = vec4(0.0);
-          if (r3 < rCount) {
-            xv = xData4[sXBase4[r3] + kTile4 + xVec4Col];
-          }
-          uint sABase = r3 * TILE_STRIDE + (xVec4Col << 2u);
-          sA[sABase + 0u] = float16_t(xv.x);
-          sA[sABase + 1u] = float16_t(xv.y);
-          sA[sABase + 2u] = float16_t(xv.z);
-          sA[sABase + 3u] = float16_t(xv.w);
-        }
-      }
-      if (hasFourthHalf) {
-        for (uint iter = 0u; iter < 2u; ++iter) {
-          uint r4 = 48u + xRowIdx + iter * 8u;
-          vec4 xv = vec4(0.0);
-          if (r4 < rCount) {
-            xv = xData4[sXBase4[r4] + kTile4 + xVec4Col];
-          }
-          uint sABase = r4 * TILE_STRIDE + (xVec4Col << 2u);
-          sA[sABase + 0u] = float16_t(xv.x);
-          sA[sABase + 1u] = float16_t(xv.y);
-          sA[sABase + 2u] = float16_t(xv.z);
-          sA[sABase + 3u] = float16_t(xv.w);
-        }
-      }
-#endif
-
-      // 2. Q6_K 重み 64 要素（sub0 + sub1 = 1 subPair）を一括展開。
-      //    qh 32B（128 要素分）を 2 subPair（4 サブブロック）でレジスタ再利用し、5 ワード連読で unaligned 読込を削減する。
-      if (validN) {
-        uint halfIdx = subPair >> 1u;
-        bool isB = (subPair & 1u) != 0u;
-        if (!isB) {
-          uint qhBase = sbByte + 128u + halfIdx * 32u + (wHalf << 4u);
-          read4U32LE(qhBase, qh0, qh1, qh2, qh3);
-#ifdef FUSED_GATE_UP
-          uint qhBaseU = sbUpByte + 128u + halfIdx * 32u + (wHalf << 4u);
-          readUp4U32LE(qhBaseU, qh0U, qh1U, qh2U, qh3U);
-#endif
-        }
-        uint sub0 = subPair << 1u;
-        uint sub1 = sub0 + 1u;
-        uint qhShift0 = isB ? 4u : 0u;
-        uint qhShift1 = isB ? 6u : 2u;
-        float ds0 = d * readI8(sbByte + 192u + (sub0 << 1u) + wHalf);
-        float ds1 = d * readI8(sbByte + 192u + (sub1 << 1u) + wHalf);
-        uint ql0, ql1, ql2, ql3;
-        read4U32LE(sbByte + halfIdx * 64u + (wHalf << 4u), ql0, ql1, ql2, ql3);
-        uint dstLo = sBDstBase;
-        uint dstHi = sBDstBase + 32u;
-        store4Q6Scaled(dstLo + 0u,  ql0, qh0, isB, qhShift0, ds0);
-        store4Q6Scaled(dstLo + 4u,  ql1, qh1, isB, qhShift0, ds0);
-        store4Q6Scaled(dstLo + 8u,  ql2, qh2, isB, qhShift0, ds0);
-        store4Q6Scaled(dstLo + 12u, ql3, qh3, isB, qhShift0, ds0);
-        read4U32LE(sbByte + halfIdx * 64u + 32u + (wHalf << 4u), ql0, ql1, ql2, ql3);
-        store4Q6Scaled(dstHi + 0u,  ql0, qh0, isB, qhShift1, ds1);
-        store4Q6Scaled(dstHi + 4u,  ql1, qh1, isB, qhShift1, ds1);
-        store4Q6Scaled(dstHi + 8u,  ql2, qh2, isB, qhShift1, ds1);
-        store4Q6Scaled(dstHi + 12u, ql3, qh3, isB, qhShift1, ds1);
-#ifdef FUSED_GATE_UP
-        float ds0U = dU * readUpI8(sbUpByte + 192u + (sub0 << 1u) + wHalf);
-        float ds1U = dU * readUpI8(sbUpByte + 192u + (sub1 << 1u) + wHalf);
-        readUp4U32LE(sbUpByte + halfIdx * 64u + (wHalf << 4u), ql0, ql1, ql2, ql3);
-        store4Q6ScaledUp(dstLo + 0u,  ql0, qh0U, isB, qhShift0, ds0U);
-        store4Q6ScaledUp(dstLo + 4u,  ql1, qh1U, isB, qhShift0, ds0U);
-        store4Q6ScaledUp(dstLo + 8u,  ql2, qh2U, isB, qhShift0, ds0U);
-        store4Q6ScaledUp(dstLo + 12u, ql3, qh3U, isB, qhShift0, ds0U);
-        readUp4U32LE(sbUpByte + halfIdx * 64u + 32u + (wHalf << 4u), ql0, ql1, ql2, ql3);
-        store4Q6ScaledUp(dstHi + 0u,  ql0, qh0U, isB, qhShift1, ds1U);
-        store4Q6ScaledUp(dstHi + 4u,  ql1, qh1U, isB, qhShift1, ds1U);
-        store4Q6ScaledUp(dstHi + 8u,  ql2, qh2U, isB, qhShift1, ds1U);
-        store4Q6ScaledUp(dstHi + 12u, ql3, qh3U, isB, qhShift1, ds1U);
-#endif
-      } else {
-        uint dstBase0 = wN * TILE_STRIDE + wHalf * 32u;
-        for (uint i = 0u; i < 32u; ++i) {
-          sB[dstBase0 + i] = float16_t(0.0);
-#ifdef FUSED_GATE_UP
-          sBUp[dstBase0 + i] = float16_t(0.0);
-#endif
-        }
-      }
-
-      barrier();
-
-      // 3. Tensor Core 16x16x16 MMA × 4 ステップ (kOff = 0, 16, 32, 48) を 1 バリアで連続実行。
-      for (uint kOff = 0u; kOff < 64u; kOff += 16u) {
-        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
-        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB0;
-
-        coopMatLoad(matA0, sA, kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(matB0, sB, warpCol * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-        accGate = coopMatMulAdd(matA0, matB0, accGate);
-
-#if defined(TILE_M32) || defined(TILE_M64)
-        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
-        if (hasSecondHalf) {
-          coopMatLoad(matA1, sA, 16u * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-          accGate1 = coopMatMulAdd(matA1, matB0, accGate1);
-        }
-#endif
-#ifdef TILE_M64
-        if (hasThirdHalf) {
-          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA2;
-          coopMatLoad(matA2, sA, 32u * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-          accGate2 = coopMatMulAdd(matA2, matB0, accGate2);
-        }
-        if (hasFourthHalf) {
-          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA3;
-          coopMatLoad(matA3, sA, 48u * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-          accGate3 = coopMatMulAdd(matA3, matB0, accGate3);
-        }
-#endif
-
-#ifdef FUSED_GATE_UP
-        coopMatLoad(matB0, sBUp, warpCol * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-        accUp = coopMatMulAdd(matA0, matB0, accUp);
-#ifdef TILE_M32
-        if (hasSecondHalf) {
-          accUp1 = coopMatMulAdd(matA1, matB0, accUp1);
-        }
-#endif
-#endif
-      }
-
-      barrier();
-    }
-#else
-#if defined(FORMAT_Q4_K) || defined(FORMAT_Q5_K)
-    // Q4_K / Q5_K 向け 2 サブブロック（subPair）レジスタキャッシュ変数:
-    // sub = 2*subPair で 1 回だけ wU32x4 と decodeScaleMinK4 を読み込み、
-    // sub = 2*subPair+1 ではレジスタ上の qv / sc2 / m2 を再利用してグローバル読込とスケール展開を半減する。
-    uvec4 cachedQv = uvec4(0u);
-    float cachedDSc2 = 0.0;
-    float cachedDMin2 = 0.0;
-#ifdef FUSED_GATE_UP
-    uvec4 cachedQvU = uvec4(0u);
-    float cachedDSc2U = 0.0;
-    float cachedDMin2U = 0.0;
 #endif
 #elif defined(FORMAT_IQ2_S)
-    // IQ2_S の qs[0..31] と signs[0..31] を wHalf=0/1 で分担して read4U32LE 連読し subgroupShuffleXor で交換する。
-    uint iq2Q0 = 0u, iq2Q1 = 0u, iq2Q2 = 0u, iq2Q3 = 0u;
-    uint iq2S0 = 0u, iq2S1 = 0u, iq2S2 = 0u, iq2S3 = 0u;
+    uint sbByte = wRowByte + sb * IQ_BLOCK_BYTES;
 #ifdef FUSED_GATE_UP
-    uint iq2Q0U = 0u, iq2Q1U = 0u, iq2Q2U = 0u, iq2Q3U = 0u;
-    uint iq2S0U = 0u, iq2S1U = 0u, iq2S2U = 0u, iq2S3U = 0u;
-#endif
-#elif defined(FORMAT_IQ3_XXS)
-    // IQ3_XXS の aux[0..31]（32B）および qs[0..63]（64B）を 4 サブブロック単位で read4U32LE 連読し、
-    // 隣接レーン（wHalf=0/1）間で subgroupShuffleXor 交換して非整列 2 ワード読込とロード遅延を大幅削減する。
-    uint iq3Aux0 = 0u, iq3Aux1 = 0u, iq3Aux2 = 0u, iq3Aux3 = 0u;
-    uint iq3Q0 = 0u, iq3Q1 = 0u, iq3Q2 = 0u, iq3Q3 = 0u;
-#ifdef FUSED_GATE_UP
-    uint iq3Aux0U = 0u, iq3Aux1U = 0u, iq3Aux2U = 0u, iq3Aux3U = 0u;
-    uint iq3Q0U = 0u, iq3Q1U = 0u, iq3Q2U = 0u, iq3Q3U = 0u;
-#endif
-#elif defined(FORMAT_IQ3_S)
-    // IQ3_S の qs[0..63]（64B）も 4 サブブロック単位で read4U32LE + subgroupShuffleXor 連読化する。
-    uint iq3Q0 = 0u, iq3Q1 = 0u, iq3Q2 = 0u, iq3Q3 = 0u;
-#ifdef FUSED_GATE_UP
-    uint iq3Q0U = 0u, iq3Q1U = 0u, iq3Q2U = 0u, iq3Q3U = 0u;
-#endif
-#elif defined(FORMAT_IQ4_XS)
-    // 2 サブブロック（32B 連続）を偶数 sub でまとめて読み込み、L2 32B セクタ利用率を 50% -> 100% へ引き上げる。
-    uvec2 cachedIq4Qv = uvec2(0u);
-#ifdef FUSED_GATE_UP
-    uvec2 cachedIq4QvU = uvec2(0u);
+    uint sbUpByte = wUpRowByte + sb * IQ_BLOCK_BYTES;
 #endif
 #endif
     for (uint sub = 0u; sub < 8u; ++sub) {
@@ -1114,12 +1160,11 @@ void main() {
 #ifdef USE_IQ_GRID
 #if defined(FORMAT_IQ2_S)
         uint iq2Lane = sub & 3u;
+        if (sub == 0u) {
+          d = unpackHalf2x16(dRaw).x;
+        }
         if (iq2Lane == 0u) {
-          uint baseOff = (wHalf == 0u)
-            ? (sbByte + 2u + (sub << 2u))
-            : (sbByte + 34u + (sub << 2u));
-          uint t0, t1, t2, t3;
-          read4U32LE(baseOff, t0, t1, t2, t3);
+          uint t0 = iq2Q0, t1 = iq2Q1, t2 = iq2Q2, t3 = iq2Q3;
           uint o0 = subgroupShuffleXor(t0, 1u);
           uint o1 = subgroupShuffleXor(t1, 1u);
           uint o2 = subgroupShuffleXor(t2, 1u);
@@ -1152,12 +1197,11 @@ void main() {
         store4IQSignedScaled(sBDstBase + 8u,  iqApplySign4x8(g1.x, signs1),       sc);
         store4IQSignedScaled(sBDstBase + 12u, iqApplySign4x8(g1.y, signs1 >> 4u), sc);
 #ifdef FUSED_GATE_UP
+        if (sub == 0u) {
+          dU = unpackHalf2x16(dRawU).x;
+        }
         if (iq2Lane == 0u) {
-          uint baseOffU = (wHalf == 0u)
-            ? (sbUpByte + 2u + (sub << 2u))
-            : (sbUpByte + 34u + (sub << 2u));
-          uint t0U, t1U, t2U, t3U;
-          readUp4U32LE(baseOffU, t0U, t1U, t2U, t3U);
+          uint t0U = iq2Q0U, t1U = iq2Q1U, t2U = iq2Q2U, t3U = iq2Q3U;
           uint o0U = subgroupShuffleXor(t0U, 1u);
           uint o1U = subgroupShuffleXor(t1U, 1u);
           uint o2U = subgroupShuffleXor(t2U, 1u);
@@ -1187,14 +1231,6 @@ void main() {
         store4IQSignedScaledUp(sBDstBase + 4u,  iqApplySign4x8(g0U.y, signs0U >> 4u), scU);
         store4IQSignedScaledUp(sBDstBase + 8u,  iqApplySign4x8(g1U.x, signs1U),       scU);
         store4IQSignedScaledUp(sBDstBase + 12u, iqApplySign4x8(g1U.y, signs1U >> 4u), scU);
-#endif
-#elif defined(FORMAT_IQ2_S)
-    // IQ2_S の qs[0..31] と signs[0..31] を wHalf=0/1 で分担して read4U32LE 連読し subgroupShuffleXor で交換する。
-    uint iq2Q0 = 0u, iq2Q1 = 0u, iq2Q2 = 0u, iq2Q3 = 0u;
-    uint iq2S0 = 0u, iq2S1 = 0u, iq2S2 = 0u, iq2S3 = 0u;
-#ifdef FUSED_GATE_UP
-    uint iq2Q0U = 0u, iq2Q1U = 0u, iq2Q2U = 0u, iq2Q3U = 0u;
-    uint iq2S0U = 0u, iq2S1U = 0u, iq2S2U = 0u, iq2S3U = 0u;
 #endif
 #elif defined(FORMAT_IQ3_XXS)
         uint auxLane = sub & 3u;
@@ -1424,7 +1460,6 @@ void main() {
           dMin = dm.y * float(m1);
           cachedDSc2 = dm.x * float(sc2);
           cachedDMin2 = dm.y * float(m2);
-          cachedQv = wU32x4[bVec4 + 1u + (subPair << 1u) + wHalf];
         } else {
           dSc = cachedDSc2;
           dMin = cachedDMin2;
@@ -1443,7 +1478,6 @@ void main() {
           dMinU = dmU.y * float(m1U);
           cachedDSc2U = dmU.x * float(sc2U);
           cachedDMin2U = dmU.y * float(m2U);
-          cachedQvU = wUpU32x4[uVec4 + 1u + (subPair << 1u) + wHalf];
         } else {
           dScU = cachedDSc2U;
           dMinU = cachedDMin2U;
@@ -1465,7 +1499,6 @@ void main() {
           dMin = dm.y * float(m1);
           cachedDSc2 = dm.x * float(sc2);
           cachedDMin2 = dm.y * float(m2);
-          cachedQv = wU32x4[bVec4 + 3u + (subPair << 1u) + wHalf];
         } else {
           dSc = cachedDSc2;
           dMin = cachedDMin2;
@@ -1484,7 +1517,6 @@ void main() {
           dMinU = dmU.y * float(m1U);
           cachedDSc2U = dmU.x * float(sc2U);
           cachedDMin2U = dmU.y * float(m2U);
-          cachedQvU = wUpU32x4[uVec4 + 3u + (subPair << 1u) + wHalf];
         } else {
           dScU = cachedDSc2U;
           dMinU = cachedDMin2U;
@@ -1497,14 +1529,7 @@ void main() {
 #elif defined(FORMAT_IQ4_XS)
         uint ls = ((scalesL >> (4u * sub)) & 0x0Fu) | (((scalesH >> (2u * sub)) & 0x03u) << 4u);
         float dl = d * float(int(ls) - 32);
-        uvec2 qv;
-        if ((sub & 1u) == 0u) {
-          uint pairBase = bVec2 + 1u + (sub << 1u) + wHalf;
-          qv = wU32x2[pairBase];
-          cachedIq4Qv = wU32x2[pairBase + 2u];
-        } else {
-          qv = cachedIq4Qv;
-        }
+        uvec2 qv = ((sub & 1u) == 0u) ? curIq4Qv : cachedIq4Qv;
         uint dstLo = wN * TILE_STRIDE + (wHalf << 3u);
         uint dstHi = dstLo + 16u;
         if (useShuffleLut) {
@@ -1517,14 +1542,7 @@ void main() {
 #ifdef FUSED_GATE_UP
         uint lsU = ((scalesLU >> (4u * sub)) & 0x0Fu) | (((scalesHU >> (2u * sub)) & 0x03u) << 4u);
         float dlU = dU * float(int(lsU) - 32);
-        uvec2 qvU;
-        if ((sub & 1u) == 0u) {
-          uint pairBaseU = uVec2 + 1u + (sub << 1u) + wHalf;
-          qvU = wUpU32x2[pairBaseU];
-          cachedIq4QvU = wUpU32x2[pairBaseU + 2u];
-        } else {
-          qvU = cachedIq4QvU;
-        }
+        uvec2 qvU = ((sub & 1u) == 0u) ? curIq4QvU : cachedIq4QvU;
         if (useShuffleLut) {
           store4IQ4PairScaledUpShfl(dstLo + 0u, dstHi + 0u, qvU.x, dlU, iq4LutLane);
           store4IQ4PairScaledUpShfl(dstLo + 4u, dstHi + 4u, qvU.y, dlU, iq4LutLane);
@@ -1576,6 +1594,122 @@ void main() {
 
       barrier();
 
+      // 2.5. 追加レジスタ 0 方式の次チャンク重み先発行（Tensor Core MMA 直前に発行し GDDR7 レイテンシを完全隠蔽）。
+      if (validN) {
+#if defined(FORMAT_Q4_K)
+        if ((sub & 1u) != 0u) {
+          if (sub < 7u) {
+            uint nextPair = (sub >> 1u) + 1u;
+            cachedQv = wU32x4[bVec4 + 1u + (nextPair << 1u) + wHalf];
+#ifdef FUSED_GATE_UP
+            cachedQvU = wUpU32x4[uVec4 + 1u + (nextPair << 1u) + wHalf];
+#endif
+          } else if (sb + 1u < numSuperBlocks) {
+            uint nbVec4 = bVec4 + 9u;
+            uvec4 h = wU32x4[nbVec4];
+            dm = unpackHalf2x16(h.x);
+            s0 = h.y; s1 = h.z; s2 = h.w;
+            cachedQv = wU32x4[nbVec4 + 1u + wHalf];
+#ifdef FUSED_GATE_UP
+            uint nuVec4 = uVec4 + 9u;
+            uvec4 hU = wUpU32x4[nuVec4];
+            dmU = unpackHalf2x16(hU.x);
+            s0U = hU.y; s1U = hU.z; s2U = hU.w;
+            cachedQvU = wUpU32x4[nuVec4 + 1u + wHalf];
+#endif
+          }
+        }
+#elif defined(FORMAT_Q5_K)
+        if ((sub & 1u) != 0u) {
+          if (sub < 7u) {
+            uint nextPair = (sub >> 1u) + 1u;
+            cachedQv = wU32x4[bVec4 + 3u + (nextPair << 1u) + wHalf];
+#ifdef FUSED_GATE_UP
+            cachedQvU = wUpU32x4[uVec4 + 3u + (nextPair << 1u) + wHalf];
+#endif
+          } else if (sb + 1u < numSuperBlocks) {
+            uint nbVec4 = bVec4 + 11u;
+            uvec4 h = wU32x4[nbVec4];
+            dm = unpackHalf2x16(h.x);
+            s0 = h.y; s1 = h.z; s2 = h.w;
+            qhV = wU32x4[nbVec4 + 1u + wHalf];
+            cachedQv = wU32x4[nbVec4 + 3u + wHalf];
+#ifdef FUSED_GATE_UP
+            uint nuVec4 = uVec4 + 11u;
+            uvec4 hU = wUpU32x4[nuVec4];
+            dmU = unpackHalf2x16(hU.x);
+            s0U = hU.y; s1U = hU.z; s2U = hU.w;
+            qhVU = wUpU32x4[nuVec4 + 1u + wHalf];
+            cachedQvU = wUpU32x4[nuVec4 + 3u + wHalf];
+#endif
+          }
+        }
+#elif defined(FORMAT_IQ4_XS)
+        if ((sub & 1u) != 0u) {
+          if (sub < 7u) {
+            uint pairBase = bVec2 + 1u + ((sub + 1u) << 1u) + wHalf;
+            curIq4Qv = wU32x2[pairBase];
+            cachedIq4Qv = wU32x2[pairBase + 2u];
+#ifdef FUSED_GATE_UP
+            uint pairBaseU = uVec2 + 1u + ((sub + 1u) << 1u) + wHalf;
+            curIq4QvU = wUpU32x2[pairBaseU];
+            cachedIq4QvU = wUpU32x2[pairBaseU + 2u];
+#endif
+          } else if (sb + 1u < numSuperBlocks) {
+            uint nbVec2 = bVec2 + 17u;
+            uvec2 hdr = wU32x2[nbVec2];
+            d = unpackHalf2x16(hdr.x).x;
+            scalesH = hdr.x >> 16u;
+            scalesL = hdr.y;
+            curIq4Qv = wU32x2[nbVec2 + 1u + wHalf];
+            cachedIq4Qv = wU32x2[nbVec2 + 3u + wHalf];
+#ifdef FUSED_GATE_UP
+            uint nuVec2 = uVec2 + 17u;
+            uvec2 hdrU = wUpU32x2[nuVec2];
+            dU = unpackHalf2x16(hdrU.x).x;
+            scalesHU = hdrU.x >> 16u;
+            scalesLU = hdrU.y;
+            curIq4QvU = wUpU32x2[nuVec2 + 1u + wHalf];
+            cachedIq4QvU = wUpU32x2[nuVec2 + 3u + wHalf];
+#endif
+          }
+        }
+#elif defined(FORMAT_IQ2_S)
+        if ((sub & 3u) == 3u) {
+          bool nextSbFlag = (sub == 7u);
+          if (!nextSbFlag || (sb + 1u < numSuperBlocks)) {
+            uint nsbByte = nextSbFlag ? (sbByte + IQ_BLOCK_BYTES) : sbByte;
+            uint nSub = nextSbFlag ? 0u : 4u;
+            if (nextSbFlag) {
+              dRaw = readU16LE(nsbByte);
+              iqQh0 = readU32LE(nsbByte + 66u);
+              iqQh1 = readU32LE(nsbByte + 70u);
+              iqSc0 = readU32LE(nsbByte + 74u);
+              iqSc1 = readU32LE(nsbByte + 78u);
+            }
+            uint baseOff = (wHalf == 0u)
+              ? (nsbByte + 2u + (nSub << 2u))
+              : (nsbByte + 34u + (nSub << 2u));
+            read4U32LE(baseOff, iq2Q0, iq2Q1, iq2Q2, iq2Q3);
+#ifdef FUSED_GATE_UP
+            uint nsbUpByte = nextSbFlag ? (sbUpByte + IQ_BLOCK_BYTES) : sbUpByte;
+            if (nextSbFlag) {
+              dRawU = readUpU16LE(nsbUpByte);
+              iqQh0U = readUpU32LE(nsbUpByte + 66u);
+              iqQh1U = readUpU32LE(nsbUpByte + 70u);
+              iqSc0U = readUpU32LE(nsbUpByte + 74u);
+              iqSc1U = readUpU32LE(nsbUpByte + 78u);
+            }
+            uint baseOffU = (wHalf == 0u)
+              ? (nsbUpByte + 2u + (nSub << 2u))
+              : (nsbUpByte + 34u + (nSub << 2u));
+            readUp4U32LE(baseOffU, iq2Q0U, iq2Q1U, iq2Q2U, iq2Q3U);
+#endif
+          }
+        }
+#endif
+      }
+
       // 3. Tensor Core 16x16x16 MMA × 2 ステップ (kOff = 0, 16) で累積。
       //    TILE_M32 時は展開済み重み matB0/matB1 をレジスタ上で後半 16 行（rows 16..31）へ再利用する。
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
@@ -1618,8 +1752,8 @@ void main() {
 
       barrier();
     }
-#endif
   }
+#endif
 
   // 4. ワープ専用バッファ sC[warpId] 経由で各フラットスロットの出力行へスキャッタ書き出し。
   uint outColBase = tileCol + warpCol;
