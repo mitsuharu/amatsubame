@@ -353,6 +353,14 @@ public protocol ComputeBackend: CoreComputeBackend {
     second: TensorView
   ) throws
 
+  func splitLastDim4(
+    input: TensorView,
+    first: TensorView,
+    second: TensorView,
+    third: TensorView,
+    fourth: TensorView
+  ) throws
+
   func quantizedEmbeddingLookup(
     table: MatrixWeightView,
     tokenIds: [Int],

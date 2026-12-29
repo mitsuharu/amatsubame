@@ -1338,6 +1338,57 @@ extension ComputeBackend {
     try dstB.withUnsafeBytes { try upload($0, to: second.buffer, offset: second.byteOffset) }
   }
 
+  public func splitLastDim4(
+    input: TensorView,
+    first: TensorView,
+    second: TensorView,
+    third: TensorView,
+    fourth: TensorView
+  ) throws {
+    guard input.shape.rank == 2 else {
+      throw BackendError.shapeMismatch(
+        operation: "splitLastDim4",
+        expected: "rank 2",
+        actual: "\(input.shape)"
+      )
+    }
+    let rows = input.shape.dimensions[0]
+    let totalCols = input.shape.dimensions[1]
+    let c0 = first.shape.dimensions[1]
+    let c1 = second.shape.dimensions[1]
+    let c2 = third.shape.dimensions[1]
+    let c3 = fourth.shape.dimensions[1]
+    guard first.shape.rank == 2, second.shape.rank == 2, third.shape.rank == 2,
+      fourth.shape.rank == 2,
+      first.shape.dimensions[0] == rows, second.shape.dimensions[0] == rows,
+      third.shape.dimensions[0] == rows, fourth.shape.dimensions[0] == rows,
+      c0 + c1 + c2 + c3 == totalCols
+    else {
+      throw BackendError.shapeMismatch(
+        operation: "splitLastDim4",
+        expected: "[\(rows), \(totalCols)] split into 4 rank-2 tensors",
+        actual: "\(first.shape) + \(second.shape) + \(third.shape) + \(fourth.shape)"
+      )
+    }
+    if rows == 0 || totalCols == 0 { return }
+    let src = try downloadFloat32(input)
+    var d0 = [Float](repeating: 0, count: rows * c0)
+    var d1 = [Float](repeating: 0, count: rows * c1)
+    var d2 = [Float](repeating: 0, count: rows * c2)
+    var d3 = [Float](repeating: 0, count: rows * c3)
+    for r in 0..<rows {
+      let sBase = r * totalCols
+      for c in 0..<c0 { d0[r * c0 + c] = src[sBase + c] }
+      for c in 0..<c1 { d1[r * c1 + c] = src[sBase + c0 + c] }
+      for c in 0..<c2 { d2[r * c2 + c] = src[sBase + c0 + c1 + c] }
+      for c in 0..<c3 { d3[r * c3 + c] = src[sBase + c0 + c1 + c2 + c] }
+    }
+    try d0.withUnsafeBytes { try upload($0, to: first.buffer, offset: first.byteOffset) }
+    try d1.withUnsafeBytes { try upload($0, to: second.buffer, offset: second.byteOffset) }
+    try d2.withUnsafeBytes { try upload($0, to: third.buffer, offset: third.byteOffset) }
+    try d3.withUnsafeBytes { try upload($0, to: fourth.buffer, offset: fourth.byteOffset) }
+  }
+
   public func quantizedEmbeddingLookup(
     table: MatrixWeightView,
     tokenIds: [Int],

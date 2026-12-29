@@ -1,0 +1,195 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+
+// Wave32 専用 MTP Batch-4（seqLen = 2..4, numExperts <= 256, topK <= 16, seqLen*topK <= 32）向け
+// 融合 Softmax + Top-K + 重複 Expert グルーピングカーネル（1 WG・4 ワープ・単一 barrier）。
+// - 4 ワープが並列に各トークン r = 0..<seqLen の厳密 Top-K を計算（moe_topk_warp と完全同一）。
+// - 単一 barrier() 後、ワープ 0 の 32 レーンが subgroupShuffle + subgroupBallot で全スロット
+//   （最大 32）の重複 Expert をアトミック 0・ループ 15 命令で一意リスト dedupBuf へ圧縮する。
+// dedupBuf レイアウト:
+//   [0]: uniqueCount (<= seqLen * topK <= 32)
+//   [4 + u*8 + 0]: expertId
+//   [4 + u*8 + 1]: rCount (1..4)
+//   [4 + u*8 + 2]: packedTok  (tok0 | tok1<<8 | tok2<<16 | tok3<<24)
+//   [4 + u*8 + 3]: packedSlot (slot0 | slot1<<8 | slot2<<16 | slot3<<24)
+//   [4 + u*8 + 4..7]: floatBitsToUint(weight[0..3])
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer LogitsBuf {
+  float logitsData[];
+};
+layout(set = 0, binding = 1) writeonly buffer OutPackedBuf {
+  uint outPacked[];
+};
+layout(set = 0, binding = 2) writeonly buffer DedupBuf {
+  uint dedupBuf[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint numExperts;
+  uint topK;
+  uint normalizeWeights;
+  uint logitsOffset;
+} pc;
+
+shared uint sExp[32];
+shared float sWeight[32];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint row = gl_LocalInvocationID.y;
+  uint kLimit = min(pc.topK, min(pc.numExperts, 16u));
+
+  if (row < pc.seqLen) {
+    uint base = pc.logitsOffset + row * pc.numExperts;
+    float negInf = uintBitsToFloat(0xFF800000u);
+
+    float vals[8];
+    uint validMask = 0u;
+    uint availMask = 0u;
+    float localMax = -3.402823466e38;
+    for (uint i = 0u; i < 8u; ++i) {
+      uint e = tid + (i << 5u);
+      if (e < pc.numExperts) {
+        availMask |= (1u << i);
+        float v = logitsData[base + e];
+        vals[i] = v;
+        if (!isnan(v)) {
+          validMask |= (1u << i);
+          localMax = max(localMax, v);
+        }
+      } else {
+        vals[i] = negInf;
+      }
+    }
+    float maxVal = subgroupMax(localMax);
+
+    float localSum = 0.0;
+    for (uint i = 0u; i < 8u; ++i) {
+      if ((validMask & (1u << i)) != 0u) {
+        localSum += exp(vals[i] - maxVal);
+      }
+    }
+    float sumExp = subgroupAdd(localSum);
+    float invSum = (sumExp > 0.0) ? (1.0 / sumExp) : 0.0;
+
+    uint pickedIdx[16];
+    float pickedProb[16];
+    for (uint k = 0u; k < kLimit; ++k) {
+      bool hasCand = (validMask != 0u);
+      float bestVal = negInf;
+      uint bestIdx = 0xFFFFFFFFu;
+      if (hasCand) {
+        for (uint i = 0u; i < 8u; ++i) {
+          if ((validMask & (1u << i)) != 0u) {
+            float v = vals[i];
+            uint e = tid + (i << 5u);
+            if (bestIdx == 0xFFFFFFFFu || v > bestVal) {
+              bestVal = v;
+              bestIdx = e;
+            }
+          }
+        }
+      }
+
+      if (subgroupAny(hasCand)) {
+        float winVal = subgroupMax(hasCand ? bestVal : negInf);
+        uint candIdx = (hasCand && bestVal == winVal) ? bestIdx : 0xFFFFFFFFu;
+        uint picked = subgroupMin(candIdx);
+        if ((picked & 31u) == tid) {
+          uint bit = 1u << (picked >> 5u);
+          validMask &= ~bit;
+          availMask &= ~bit;
+        }
+        if (tid == 0u) {
+          pickedIdx[k] = picked;
+          pickedProb[k] = exp(winVal - maxVal) * invSum;
+        }
+      } else {
+        uint candIdx = (availMask != 0u) ? (tid + (uint(findLSB(availMask)) << 5u)) : 0xFFFFFFFFu;
+        uint picked = subgroupMin(candIdx);
+        if ((picked & 31u) == tid) {
+          availMask &= ~(1u << (picked >> 5u));
+        }
+        if (tid == 0u) {
+          pickedIdx[k] = (picked == 0xFFFFFFFFu) ? 0u : picked;
+          pickedProb[k] = 0.0;
+        }
+      }
+    }
+
+    if (tid == 0u) {
+      float normScale = 1.0;
+      if (pc.normalizeWeights != 0u) {
+        float sumW = 0.0;
+        for (uint k = 0u; k < kLimit; ++k) {
+          sumW += pickedProb[k];
+        }
+        normScale = (sumW > 0.0) ? (1.0 / sumW) : 0.0;
+      }
+      uint outBase = row * (pc.topK * 2u);
+      uint slotBase = row * pc.topK;
+      for (uint k = 0u; k < kLimit; ++k) {
+        uint expId = pickedIdx[k];
+        float w = pickedProb[k] * normScale;
+        outPacked[outBase + k] = expId;
+        outPacked[outBase + pc.topK + k] = floatBitsToUint(w);
+        sExp[slotBase + k] = expId;
+        sWeight[slotBase + k] = w;
+      }
+      for (uint k = kLimit; k < pc.topK; ++k) {
+        outPacked[outBase + k] = 0u;
+        outPacked[outBase + pc.topK + k] = 0u;
+        sExp[slotBase + k] = 0u;
+        sWeight[slotBase + k] = 0.0;
+      }
+    }
+  }
+
+  barrier();
+
+  // ワープ 0 の 32 レーンで重複 Expert を一意記述子へ圧縮（アトミック 0・全レーン一様 shuffle）。
+  if (row == 0u) {
+    uint totalSlots = pc.seqLen * pc.topK;
+    uint myExp = (tid < totalSlots) ? sExp[tid] : 0xFFFFFFFFu;
+    uint sameMask = 0u;
+    for (uint j = 0u; j < totalSlots; ++j) {
+      uint ej = subgroupShuffle(myExp, j);
+      if (tid < totalSlots && ej == myExp) {
+        sameMask |= (1u << j);
+      }
+    }
+    bool isRep = (tid < totalSlots) && (uint(findLSB(sameMask)) == tid);
+    uint repMask = subgroupBallot(isRep).x;
+    uint uniqueCount = bitCount(repMask);
+    if (tid == 0u) {
+      dedupBuf[0] = uniqueCount;
+    }
+    if (isRep) {
+      uint u = bitCount(repMask & ((1u << tid) - 1u));
+      uint dBase = 4u + u * 8u;
+      uint rCount = 0u;
+      uint pTok = 0u;
+      uint pSlot = 0u;
+      uint m = sameMask;
+      while (m != 0u && rCount < 4u) {
+        uint j = uint(findLSB(m));
+        m &= m - 1u;
+        uint tok = j / pc.topK;
+        uint sh = rCount * 8u;
+        pTok |= (tok << sh);
+        pSlot |= (j << sh);
+        dedupBuf[dBase + 4u + rCount] = floatBitsToUint(sWeight[j]);
+        rCount++;
+      }
+      dedupBuf[dBase + 0u] = myExp;
+      dedupBuf[dBase + 1u] = rCount;
+      dedupBuf[dBase + 2u] = pTok;
+      dedupBuf[dBase + 3u] = pSlot;
+    }
+  }
+}

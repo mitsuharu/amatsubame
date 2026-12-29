@@ -394,41 +394,79 @@ public struct Qwen4GatedDeltaNet: Sendable {
     let fusedQKVZOut: TensorView?
     let fusedBAOut: TensorView?
 
-    if seqLen == 1, let fusedAll = inProjQKVZBAFused {
-      // Decode（seqLen == 1）かつ全 4 射影が同一量子化形式の場合は単一 linear [12352x2048] で一括計算し、
-      // 極小 1-WG [64x2048] カーネル 30 回/tok の発火とバリアを完全に排除する。
+    if (1...4).contains(seqLen), let fusedAll = inProjQKVZBAFused {
+      // Decode（seqLen == 1）および MTP 検証バッチ（seqLen = 2..4）で全 4 射影が同一量子化形式の場合は
+      // 単一 linear [12352x2048] で一括計算し、極小 1-WG [64x2048] カーネル 30 回/step＋2 回目の
+      // splitLastDim（計 60 発火/verify）を完全に排除する。
       let combined = try backend.allocateTensor(
-        shape: try TensorShape([1, convDim + valueDim + numVHeads * 2])
+        shape: try TensorShape([seqLen, convDim + valueDim + numVHeads * 2])
       )
       try backend.linear(input: hiddenStates, weight: fusedAll, output: combined)
-      fusedAllOut = combined
-      fusedQKVZOut = nil
-      fusedBAOut = nil
-      qkvView = try TensorView(
-        buffer: combined.buffer,
-        shape: try TensorShape([1, convDim]),
-        dtype: .float32,
-        byteOffset: combined.byteOffset
-      )
-      zView = try TensorView(
-        buffer: combined.buffer,
-        shape: try TensorShape([1, valueDim]),
-        dtype: .float32,
-        byteOffset: combined.byteOffset + convDim * 4
-      )
-      let baOffset = combined.byteOffset + (convDim + valueDim) * 4
-      bView = try TensorView(
-        buffer: combined.buffer,
-        shape: try TensorShape([1, numVHeads]),
-        dtype: .float32,
-        byteOffset: baOffset
-      )
-      aView = try TensorView(
-        buffer: combined.buffer,
-        shape: try TensorShape([1, numVHeads]),
-        dtype: .float32,
-        byteOffset: baOffset + numVHeads * 4
-      )
+      if seqLen == 1 {
+        fusedAllOut = combined
+        fusedQKVZOut = nil
+        fusedBAOut = nil
+        qkvView = try TensorView(
+          buffer: combined.buffer,
+          shape: try TensorShape([1, convDim]),
+          dtype: .float32,
+          byteOffset: combined.byteOffset
+        )
+        zView = try TensorView(
+          buffer: combined.buffer,
+          shape: try TensorShape([1, valueDim]),
+          dtype: .float32,
+          byteOffset: combined.byteOffset + convDim * 4
+        )
+        let baOffset = combined.byteOffset + (convDim + valueDim) * 4
+        bView = try TensorView(
+          buffer: combined.buffer,
+          shape: try TensorShape([1, numVHeads]),
+          dtype: .float32,
+          byteOffset: baOffset
+        )
+        aView = try TensorView(
+          buffer: combined.buffer,
+          shape: try TensorShape([1, numVHeads]),
+          dtype: .float32,
+          byteOffset: baOffset + numVHeads * 4
+        )
+      } else {
+        defer { backend.release(combined.buffer) }
+        fusedAllOut = nil
+        fusedQKVZOut = nil
+        fusedBAOut = nil
+        let qv = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
+        do {
+          let zv = try backend.allocateTensor(shape: try TensorShape([seqLen, valueDim]))
+          do {
+            let bv = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads]))
+            do {
+              let av = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads]))
+              do {
+                try backend.splitLastDim4(
+                  input: combined, first: qv, second: zv, third: bv, fourth: av)
+                qkvView = qv
+                zView = zv
+                bView = bv
+                aView = av
+              } catch {
+                backend.release(av.buffer)
+                throw error
+              }
+            } catch {
+              backend.release(bv.buffer)
+              throw error
+            }
+          } catch {
+            backend.release(zv.buffer)
+            throw error
+          }
+        } catch {
+          backend.release(qv.buffer)
+          throw error
+        }
+      }
     } else {
       fusedAllOut = nil
       if let fusedQKVZ = inProjQKVZFused, seqLen <= 16 {
