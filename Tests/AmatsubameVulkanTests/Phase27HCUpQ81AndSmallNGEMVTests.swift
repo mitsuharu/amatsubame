@@ -303,6 +303,11 @@ import Testing
         normalizeWeights: true,
         preQuantizedInputQ81: q81Opt
       )
+      guard gpu.device.supportsWave32 && gpu.device.integerDotProduct4x8Enabled else {
+        #expect(
+          outPreOpt == nil, "非 Wave32 環境（Lavapipe 等）では forwardIndirectMoEDecode は nil フォールバックすべき")
+        return
+      }
       let outPre = try #require(outPreOpt)
       defer { gpu.release(outPre.buffer) }
 
