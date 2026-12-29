@@ -351,7 +351,7 @@ extension Qwen4Model {
       let attnNormed = precomputedNormed
       precomputedNormed = nil
       let attnNeedsQ81: Bool
-      if seqLen == 1, case .linear(let deltaNet) = layer.attention {
+      if (1...4).contains(seqLen), case .linear(let deltaNet) = layer.attention {
         attnNeedsQ81 = deltaNet.acceptsPreQuantizedQ81Input
       } else {
         attnNeedsQ81 = false
@@ -431,7 +431,8 @@ extension Qwen4Model {
       hiddenStates = afterAttn
 
       // MoE サブブロック
-      let mlpNeedsQ81 = seqLen == 1 && !layer.mlp.isOffloaded && layer.secondary == nil
+      let mlpNeedsQ81 =
+        (1...4).contains(seqLen) && !layer.mlp.isOffloaded && layer.secondary == nil
       let mlpMix: HyperConnectionMixResult
       do {
         mlpMix = try layer.mlpHyperConnection.mix(

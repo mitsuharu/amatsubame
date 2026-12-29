@@ -661,30 +661,30 @@ import Testing
             "\(label) scale=\(downScale) Q8_1 linear vs std maxDiff=\(q81LinearDiff)")
         }
 
-        // seqLen >= 2（MTP 検証バッチ）は 4 行重み共有を優先し nil を返す仕様を検証
-        let d2 = try gpu.allocate(bytes: 2 * inDim * 4, usage: .storage)
-        let n2 = try gpu.allocate(bytes: 2 * hcWidth * 4, usage: .storage)
-        let w2 = try gpu.allocate(bytes: upBytes.count, usage: .weights)
-        let y2 = try gpu.allocate(bytes: 2 * hiddenSize * 4, usage: .storage)
+        // seqLen > 4（Prefill 領域）は nil を返す仕様を検証（Phase 28-2 で seq=1..4 を 4 行重み共有対応済み）
+        let d5 = try gpu.allocate(bytes: 5 * inDim * 4, usage: .storage)
+        let n5 = try gpu.allocate(bytes: 5 * hcWidth * 4, usage: .storage)
+        let w5 = try gpu.allocate(bytes: upBytes.count, usage: .weights)
+        let y5 = try gpu.allocate(bytes: 5 * hiddenSize * 4, usage: .storage)
         defer {
-          gpu.release(d2)
-          gpu.release(n2)
-          gpu.release(w2)
-          gpu.release(y2)
+          gpu.release(d5)
+          gpu.release(n5)
+          gpu.release(w5)
+          gpu.release(y5)
         }
-        let res2 = try gpu.hyperConnectionUpSigmoidMulMeanWithQ81(
+        let res5 = try gpu.hyperConnectionUpSigmoidMulMeanWithQ81(
           downInput: try TensorView(
-            buffer: d2, shape: try TensorShape([2, inDim]), dtype: .float32),
+            buffer: d5, shape: try TensorShape([5, inDim]), dtype: .float32),
           downScale: 0.0,
           upWeight: try MatrixWeightView(
-            buffer: w2, outFeatures: hcWidth, inFeatures: inDim, quantFormat: fmt),
+            buffer: w5, outFeatures: hcWidth, inFeatures: inDim, quantFormat: fmt),
           normed: try TensorView(
-            buffer: n2, shape: try TensorShape([2, hcWidth]), dtype: .float32),
+            buffer: n5, shape: try TensorShape([5, hcWidth]), dtype: .float32),
           hcCount: hcCount,
           output: try TensorView(
-            buffer: y2, shape: try TensorShape([2, hiddenSize]), dtype: .float32)
+            buffer: y5, shape: try TensorShape([5, hiddenSize]), dtype: .float32)
         )
-        #expect(res2 == nil, "\(label) seq=2 must return nil to preserve 4-row weight sharing")
+        #expect(res5 == nil, "\(label) seq=5 must return nil and fall back to prefill path")
       }
     }
   }
