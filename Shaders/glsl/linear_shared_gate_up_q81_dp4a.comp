@@ -3,11 +3,12 @@
 #extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_EXT_integer_dot_product : enable
 
-// 非 Q8_0 Shared Expert（Q4_K / Q5_K）向け Gate+Up+SiLU 直接 Q8_1 出力カーネル（Decode seq=1..4 両対応）。
-// - 1 Workgroup（16 ワープ = 512 スレッド）で連続 32 出力列（ちょうど 1 Q8_1 ブロック）を計算し、
-//   各ワープが 2 列同時処理して qHidden 読込を半減、末尾の単一 barrier() で Q8_1（10 u32 = 40 B）を直接書き出す。
-// - これにより UD-IQ2_M 等で毎層発生していた FP32 sAct 書込・quantize_q8_1 ディスパッチ（40 回/tok）・
-//   フルバリア（40 回/tok）を完全撤廃し、次段 sharedDownProj へゼロコピー Q8_1 で直結する。
+// 非 Q8_0 Shared Expert（Q4_K / Q5_K）向け Gate+Up+SiLU 直接 Q8_1 出力カーネル（Decode / MTP rows = 1..4 両対応）。
+// - 1 Workgroup（16 ワープ = 512 スレッド）で連続 32 出力列（ちょうど 1 Q8_1 ブロック）× 最大 2 入力行を計算する。
+// - rows = 4（MTP 検証バッチ）では 16 ブロック × 2 行組 = 32 WG を 36 SM 上へ単一ウェーブ配置でき、
+//   従来の 64 WG（2 ウェーブ・重み 4 回読込）および 16 WG（20 SM 遊休）双方の欠点を解消する。
+// - 1 ワープあたり 2 列 × 2 行（Gate+Up 計 8 累算器）で xQ8 を 4 行列共有しつつ重み読込も半減し、
+//   末尾の単一 barrier() 後に warpId < rCount が並列で Q8_1（10 u32 = 40 B）を書き出す。
 layout(local_size_x = 32, local_size_y = 16, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer QuantInputBuf {
@@ -24,13 +25,14 @@ layout(set = 0, binding = 3) readonly buffer UpWeightBuf {
 };
 
 layout(push_constant) uniform PushConstants {
+  uint rows;
   uint outFeatures;
   uint inFeatures;
   uint gateByteOffset;
   uint upByteOffset;
 } pc;
 
-shared float sBlock[32];
+shared float sBlock[2][32];
 
 void decodeScaleMinK4(uint s0, uint s1, uint s2, uint subPair,
                       out uint sc1, out uint m1, out uint sc2, out uint m2) {
@@ -50,22 +52,19 @@ void decodeScaleMinK4(uint s0, uint s1, uint s2, uint subPair,
 
 void main() {
   uint blockIdx = gl_WorkGroupID.x;
-  uint t = gl_WorkGroupID.y;
+  uint rowBase = gl_WorkGroupID.y * 2u;
   uint numOutBlocks = pc.outFeatures >> 5u;
-  if (blockIdx >= numOutBlocks) {
+  if (blockIdx >= numOutBlocks || rowBase >= pc.rows) {
     return;
   }
+  uint rCount = min(2u, pc.rows - rowBase);
 
   uint laneId = gl_LocalInvocationID.x;
   uint warpId = gl_LocalInvocationID.y;
   uint colBase = (blockIdx << 5u) + (warpId << 1u);
   uint numBlocks = pc.inFeatures >> 8u;
-  uint xTokenBase = t * ((pc.inFeatures >> 5u) * 10u);
-
-  float accG[2];
-  float accU[2];
-  accG[0] = 0.0; accG[1] = 0.0;
-  accU[0] = 0.0; accU[1] = 0.0;
+  uint xRowWords = (pc.inFeatures >> 5u) * 10u;
+  uint xTokenBase0 = rowBase * xRowWords;
 
   uint subPair = laneId >> 3u;
   uint lWord = laneId & 7u;
@@ -75,41 +74,6 @@ void main() {
   uint gBaseWord = (pc.gateByteOffset >> 2u) + colBase * rowWords;
   uint uBaseWord = (pc.upByteOffset >> 2u) + colBase * rowWords;
   uint qOff = 4u + (subPair << 3u) + lWord;
-
-  for (uint b = 0u; b < numBlocks; ++b) {
-    uint xBlkLo = xTokenBase + (b * 8u + subPair * 2u) * 10u;
-    uint xBlkHi = xBlkLo + 10u;
-    float dxLo = uintBitsToFloat(xQ8[xBlkLo]);
-    int xLo = int(xQ8[xBlkLo + 2u + lWord]);
-    float dxHi = uintBitsToFloat(xQ8[xBlkHi]);
-    int xHi = int(xQ8[xBlkHi + 2u + lWord]);
-    float sxLo = (lWord == 0u) ? uintBitsToFloat(xQ8[xBlkLo + 1u]) : 0.0;
-    float sxHi = (lWord == 0u) ? uintBitsToFloat(xQ8[xBlkHi + 1u]) : 0.0;
-
-    for (uint c = 0u; c < 2u; ++c) {
-      uint gw = gBaseWord + c * rowWords + b * 36u;
-      vec2 dmG = unpackHalf2x16(wU32[gw]);
-      uint sc1G, m1G, sc2G, m2G;
-      decodeScaleMinK4(wU32[gw + 1u], wU32[gw + 2u], wU32[gw + 3u], subPair, sc1G, m1G, sc2G, m2G);
-      uint qG = wU32[gw + qOff];
-      accG[c] += (dmG.x * float(sc1G) * dxLo) * float(dotPacked4x8EXT(int(qG & 0x0F0F0F0Fu), xLo))
-               + (dmG.x * float(sc2G) * dxHi) * float(dotPacked4x8EXT(int((qG >> 4u) & 0x0F0F0F0Fu), xHi));
-      if (lWord == 0u) {
-        accG[c] -= (dmG.y * float(m1G)) * sxLo + (dmG.y * float(m2G)) * sxHi;
-      }
-
-      uint uw = uBaseWord + c * rowWords + b * 36u;
-      vec2 dmU = unpackHalf2x16(wUpU32[uw]);
-      uint sc1U, m1U, sc2U, m2U;
-      decodeScaleMinK4(wUpU32[uw + 1u], wUpU32[uw + 2u], wUpU32[uw + 3u], subPair, sc1U, m1U, sc2U, m2U);
-      uint qU = wUpU32[uw + qOff];
-      accU[c] += (dmU.x * float(sc1U) * dxLo) * float(dotPacked4x8EXT(int(qU & 0x0F0F0F0Fu), xLo))
-               + (dmU.x * float(sc2U) * dxHi) * float(dotPacked4x8EXT(int((qU >> 4u) & 0x0F0F0F0Fu), xHi));
-      if (lWord == 0u) {
-        accU[c] -= (dmU.y * float(m1U)) * sxLo + (dmU.y * float(m2U)) * sxHi;
-      }
-    }
-  }
 #elif defined(FORMAT_Q5_K)
   uint rowWords = numBlocks * 44u;
   uint gBaseWord = (pc.gateByteOffset >> 2u) + colBase * rowWords;
@@ -118,60 +82,221 @@ void main() {
   uint u2Shift = u1Shift + 1u;
   uint qhOff = 4u + lWord;
   uint qlOff = 12u + (subPair << 3u) + lWord;
-
-  for (uint b = 0u; b < numBlocks; ++b) {
-    uint xBlkLo = xTokenBase + (b * 8u + subPair * 2u) * 10u;
-    uint xBlkHi = xBlkLo + 10u;
-    float dxLo = uintBitsToFloat(xQ8[xBlkLo]);
-    int xLo = int(xQ8[xBlkLo + 2u + lWord]);
-    float dxHi = uintBitsToFloat(xQ8[xBlkHi]);
-    int xHi = int(xQ8[xBlkHi + 2u + lWord]);
-    float sxLo = (lWord == 0u) ? uintBitsToFloat(xQ8[xBlkLo + 1u]) : 0.0;
-    float sxHi = (lWord == 0u) ? uintBitsToFloat(xQ8[xBlkHi + 1u]) : 0.0;
-
-    for (uint c = 0u; c < 2u; ++c) {
-      uint gw = gBaseWord + c * rowWords + b * 44u;
-      vec2 dmG = unpackHalf2x16(wU32[gw]);
-      uint sc1G, m1G, sc2G, m2G;
-      decodeScaleMinK4(wU32[gw + 1u], wU32[gw + 2u], wU32[gw + 3u], subPair, sc1G, m1G, sc2G, m2G);
-      uint qhG = wU32[gw + qhOff];
-      uint qlG = wU32[gw + qlOff];
-      int qLoG = int((qlG & 0x0F0F0F0Fu) | (((qhG >> u1Shift) & 0x01010101u) << 4u));
-      int qHiG = int(((qlG >> 4u) & 0x0F0F0F0Fu) | (((qhG >> u2Shift) & 0x01010101u) << 4u));
-      accG[c] += (dmG.x * float(sc1G) * dxLo) * float(dotPacked4x8EXT(qLoG, xLo))
-               + (dmG.x * float(sc2G) * dxHi) * float(dotPacked4x8EXT(qHiG, xHi));
-      if (lWord == 0u) {
-        accG[c] -= (dmG.y * float(m1G)) * sxLo + (dmG.y * float(m2G)) * sxHi;
-      }
-
-      uint uw = uBaseWord + c * rowWords + b * 44u;
-      vec2 dmU = unpackHalf2x16(wUpU32[uw]);
-      uint sc1U, m1U, sc2U, m2U;
-      decodeScaleMinK4(wUpU32[uw + 1u], wUpU32[uw + 2u], wUpU32[uw + 3u], subPair, sc1U, m1U, sc2U, m2U);
-      uint qhU = wUpU32[uw + qhOff];
-      uint qlU = wUpU32[uw + qlOff];
-      int qLoU = int((qlU & 0x0F0F0F0Fu) | (((qhU >> u1Shift) & 0x01010101u) << 4u));
-      int qHiU = int(((qlU >> 4u) & 0x0F0F0F0Fu) | (((qhU >> u2Shift) & 0x01010101u) << 4u));
-      accU[c] += (dmU.x * float(sc1U) * dxLo) * float(dotPacked4x8EXT(qLoU, xLo))
-               + (dmU.x * float(sc2U) * dxHi) * float(dotPacked4x8EXT(qHiU, xHi));
-      if (lWord == 0u) {
-        accU[c] -= (dmU.y * float(m1U)) * sxLo + (dmU.y * float(m2U)) * sxHi;
-      }
-    }
-  }
 #endif
 
-  for (uint c = 0u; c < 2u; ++c) {
-    float sg = subgroupAdd(accG[c]);
-    float su = subgroupAdd(accU[c]);
-    if (laneId == 0u) {
-      sBlock[warpId * 2u + c] = (sg / (1.0 + exp(-sg))) * su;
+  if (rCount == 1u) {
+    float accG[2];
+    float accU[2];
+    accG[0] = 0.0; accG[1] = 0.0;
+    accU[0] = 0.0; accU[1] = 0.0;
+
+    for (uint b = 0u; b < numBlocks; ++b) {
+      uint xBlkLo = xTokenBase0 + (b * 8u + subPair * 2u) * 10u;
+      uint xBlkHi = xBlkLo + 10u;
+      float dxLo = uintBitsToFloat(xQ8[xBlkLo]);
+      int xLo = int(xQ8[xBlkLo + 2u + lWord]);
+      float dxHi = uintBitsToFloat(xQ8[xBlkHi]);
+      int xHi = int(xQ8[xBlkHi + 2u + lWord]);
+      float sxLo = (lWord == 0u) ? uintBitsToFloat(xQ8[xBlkLo + 1u]) : 0.0;
+      float sxHi = (lWord == 0u) ? uintBitsToFloat(xQ8[xBlkHi + 1u]) : 0.0;
+
+      for (uint c = 0u; c < 2u; ++c) {
+#if defined(FORMAT_Q4_K)
+        uint gw = gBaseWord + c * rowWords + b * 36u;
+        vec2 dmG = unpackHalf2x16(wU32[gw]);
+        uint sc1G, m1G, sc2G, m2G;
+        decodeScaleMinK4(wU32[gw + 1u], wU32[gw + 2u], wU32[gw + 3u], subPair, sc1G, m1G, sc2G, m2G);
+        uint qG = wU32[gw + qOff];
+        accG[c] += (dmG.x * float(sc1G) * dxLo) * float(dotPacked4x8EXT(int(qG & 0x0F0F0F0Fu), xLo))
+                 + (dmG.x * float(sc2G) * dxHi) * float(dotPacked4x8EXT(int((qG >> 4u) & 0x0F0F0F0Fu), xHi));
+        if (lWord == 0u) {
+          accG[c] -= (dmG.y * float(m1G)) * sxLo + (dmG.y * float(m2G)) * sxHi;
+        }
+
+        uint uw = uBaseWord + c * rowWords + b * 36u;
+        vec2 dmU = unpackHalf2x16(wUpU32[uw]);
+        uint sc1U, m1U, sc2U, m2U;
+        decodeScaleMinK4(wUpU32[uw + 1u], wUpU32[uw + 2u], wUpU32[uw + 3u], subPair, sc1U, m1U, sc2U, m2U);
+        uint qU = wUpU32[uw + qOff];
+        accU[c] += (dmU.x * float(sc1U) * dxLo) * float(dotPacked4x8EXT(int(qU & 0x0F0F0F0Fu), xLo))
+                 + (dmU.x * float(sc2U) * dxHi) * float(dotPacked4x8EXT(int((qU >> 4u) & 0x0F0F0F0Fu), xHi));
+        if (lWord == 0u) {
+          accU[c] -= (dmU.y * float(m1U)) * sxLo + (dmU.y * float(m2U)) * sxHi;
+        }
+#elif defined(FORMAT_Q5_K)
+        uint gw = gBaseWord + c * rowWords + b * 44u;
+        vec2 dmG = unpackHalf2x16(wU32[gw]);
+        uint sc1G, m1G, sc2G, m2G;
+        decodeScaleMinK4(wU32[gw + 1u], wU32[gw + 2u], wU32[gw + 3u], subPair, sc1G, m1G, sc2G, m2G);
+        uint qhG = wU32[gw + qhOff];
+        uint qlG = wU32[gw + qlOff];
+        int qLoG = int((qlG & 0x0F0F0F0Fu) | (((qhG >> u1Shift) & 0x01010101u) << 4u));
+        int qHiG = int(((qlG >> 4u) & 0x0F0F0F0Fu) | (((qhG >> u2Shift) & 0x01010101u) << 4u));
+        accG[c] += (dmG.x * float(sc1G) * dxLo) * float(dotPacked4x8EXT(qLoG, xLo))
+                 + (dmG.x * float(sc2G) * dxHi) * float(dotPacked4x8EXT(qHiG, xHi));
+        if (lWord == 0u) {
+          accG[c] -= (dmG.y * float(m1G)) * sxLo + (dmG.y * float(m2G)) * sxHi;
+        }
+
+        uint uw = uBaseWord + c * rowWords + b * 44u;
+        vec2 dmU = unpackHalf2x16(wUpU32[uw]);
+        uint sc1U, m1U, sc2U, m2U;
+        decodeScaleMinK4(wUpU32[uw + 1u], wUpU32[uw + 2u], wUpU32[uw + 3u], subPair, sc1U, m1U, sc2U, m2U);
+        uint qhU = wUpU32[uw + qhOff];
+        uint qlU = wUpU32[uw + qlOff];
+        int qLoU = int((qlU & 0x0F0F0F0Fu) | (((qhU >> u1Shift) & 0x01010101u) << 4u));
+        int qHiU = int(((qlU >> 4u) & 0x0F0F0F0Fu) | (((qhU >> u2Shift) & 0x01010101u) << 4u));
+        accU[c] += (dmU.x * float(sc1U) * dxLo) * float(dotPacked4x8EXT(qLoU, xLo))
+                 + (dmU.x * float(sc2U) * dxHi) * float(dotPacked4x8EXT(qHiU, xHi));
+        if (lWord == 0u) {
+          accU[c] -= (dmU.y * float(m1U)) * sxLo + (dmU.y * float(m2U)) * sxHi;
+        }
+#endif
+      }
+    }
+
+    for (uint c = 0u; c < 2u; ++c) {
+      float sg = subgroupAdd(accG[c]);
+      float su = subgroupAdd(accU[c]);
+      if (laneId == 0u) {
+        sBlock[0][warpId * 2u + c] = (sg / (1.0 + exp(-sg))) * su;
+      }
+    }
+  } else {
+    // 2 行共有（rCount == 2）: 32 WG 単一ウェーブで 2 行の xQ8 を 2 列 × (Gate+Up) = 4 回共有しつつ
+    // 重み読込も半減させる。
+    float accG0[2], accG1[2];
+    float accU0[2], accU1[2];
+    accG0[0] = 0.0; accG0[1] = 0.0;
+    accG1[0] = 0.0; accG1[1] = 0.0;
+    accU0[0] = 0.0; accU0[1] = 0.0;
+    accU1[0] = 0.0; accU1[1] = 0.0;
+
+    uint xTokenBase1 = xTokenBase0 + xRowWords;
+
+    for (uint b = 0u; b < numBlocks; ++b) {
+      uint blkOff = (b * 8u + subPair * 2u) * 10u;
+      uint xBlkLo0 = xTokenBase0 + blkOff;
+      uint xBlkHi0 = xBlkLo0 + 10u;
+      float dxLo0 = uintBitsToFloat(xQ8[xBlkLo0]);
+      int xLo0 = int(xQ8[xBlkLo0 + 2u + lWord]);
+      float dxHi0 = uintBitsToFloat(xQ8[xBlkHi0]);
+      int xHi0 = int(xQ8[xBlkHi0 + 2u + lWord]);
+      float sxLo0 = (lWord == 0u) ? uintBitsToFloat(xQ8[xBlkLo0 + 1u]) : 0.0;
+      float sxHi0 = (lWord == 0u) ? uintBitsToFloat(xQ8[xBlkHi0 + 1u]) : 0.0;
+
+      uint xBlkLo1 = xTokenBase1 + blkOff;
+      uint xBlkHi1 = xBlkLo1 + 10u;
+      float dxLo1 = uintBitsToFloat(xQ8[xBlkLo1]);
+      int xLo1 = int(xQ8[xBlkLo1 + 2u + lWord]);
+      float dxHi1 = uintBitsToFloat(xQ8[xBlkHi1]);
+      int xHi1 = int(xQ8[xBlkHi1 + 2u + lWord]);
+      float sxLo1 = (lWord == 0u) ? uintBitsToFloat(xQ8[xBlkLo1 + 1u]) : 0.0;
+      float sxHi1 = (lWord == 0u) ? uintBitsToFloat(xQ8[xBlkHi1 + 1u]) : 0.0;
+
+      for (uint c = 0u; c < 2u; ++c) {
+#if defined(FORMAT_Q4_K)
+        uint gw = gBaseWord + c * rowWords + b * 36u;
+        vec2 dmG = unpackHalf2x16(wU32[gw]);
+        uint sc1G, m1G, sc2G, m2G;
+        decodeScaleMinK4(wU32[gw + 1u], wU32[gw + 2u], wU32[gw + 3u], subPair, sc1G, m1G, sc2G, m2G);
+        float dSc1G = dmG.x * float(sc1G);
+        float dSc2G = dmG.x * float(sc2G);
+        uint qG = wU32[gw + qOff];
+        int qLoG = int(qG & 0x0F0F0F0Fu);
+        int qHiG = int((qG >> 4u) & 0x0F0F0F0Fu);
+        accG0[c] += (dSc1G * dxLo0) * float(dotPacked4x8EXT(qLoG, xLo0))
+                  + (dSc2G * dxHi0) * float(dotPacked4x8EXT(qHiG, xHi0));
+        accG1[c] += (dSc1G * dxLo1) * float(dotPacked4x8EXT(qLoG, xLo1))
+                  + (dSc2G * dxHi1) * float(dotPacked4x8EXT(qHiG, xHi1));
+        if (lWord == 0u) {
+          float dM1G = dmG.y * float(m1G);
+          float dM2G = dmG.y * float(m2G);
+          accG0[c] -= dM1G * sxLo0 + dM2G * sxHi0;
+          accG1[c] -= dM1G * sxLo1 + dM2G * sxHi1;
+        }
+
+        uint uw = uBaseWord + c * rowWords + b * 36u;
+        vec2 dmU = unpackHalf2x16(wUpU32[uw]);
+        uint sc1U, m1U, sc2U, m2U;
+        decodeScaleMinK4(wUpU32[uw + 1u], wUpU32[uw + 2u], wUpU32[uw + 3u], subPair, sc1U, m1U, sc2U, m2U);
+        float dSc1U = dmU.x * float(sc1U);
+        float dSc2U = dmU.x * float(sc2U);
+        uint qU = wUpU32[uw + qOff];
+        int qLoU = int(qU & 0x0F0F0F0Fu);
+        int qHiU = int((qU >> 4u) & 0x0F0F0F0Fu);
+        accU0[c] += (dSc1U * dxLo0) * float(dotPacked4x8EXT(qLoU, xLo0))
+                  + (dSc2U * dxHi0) * float(dotPacked4x8EXT(qHiU, xHi0));
+        accU1[c] += (dSc1U * dxLo1) * float(dotPacked4x8EXT(qLoU, xLo1))
+                  + (dSc2U * dxHi1) * float(dotPacked4x8EXT(qHiU, xHi1));
+        if (lWord == 0u) {
+          float dM1U = dmU.y * float(m1U);
+          float dM2U = dmU.y * float(m2U);
+          accU0[c] -= dM1U * sxLo0 + dM2U * sxHi0;
+          accU1[c] -= dM1U * sxLo1 + dM2U * sxHi1;
+        }
+#elif defined(FORMAT_Q5_K)
+        uint gw = gBaseWord + c * rowWords + b * 44u;
+        vec2 dmG = unpackHalf2x16(wU32[gw]);
+        uint sc1G, m1G, sc2G, m2G;
+        decodeScaleMinK4(wU32[gw + 1u], wU32[gw + 2u], wU32[gw + 3u], subPair, sc1G, m1G, sc2G, m2G);
+        float dSc1G = dmG.x * float(sc1G);
+        float dSc2G = dmG.x * float(sc2G);
+        uint qhG = wU32[gw + qhOff];
+        uint qlG = wU32[gw + qlOff];
+        int qLoG = int((qlG & 0x0F0F0F0Fu) | (((qhG >> u1Shift) & 0x01010101u) << 4u));
+        int qHiG = int(((qlG >> 4u) & 0x0F0F0F0Fu) | (((qhG >> u2Shift) & 0x01010101u) << 4u));
+        accG0[c] += (dSc1G * dxLo0) * float(dotPacked4x8EXT(qLoG, xLo0))
+                  + (dSc2G * dxHi0) * float(dotPacked4x8EXT(qHiG, xHi0));
+        accG1[c] += (dSc1G * dxLo1) * float(dotPacked4x8EXT(qLoG, xLo1))
+                  + (dSc2G * dxHi1) * float(dotPacked4x8EXT(qHiG, xHi1));
+        if (lWord == 0u) {
+          float dM1G = dmG.y * float(m1G);
+          float dM2G = dmG.y * float(m2G);
+          accG0[c] -= dM1G * sxLo0 + dM2G * sxHi0;
+          accG1[c] -= dM1G * sxLo1 + dM2G * sxHi1;
+        }
+
+        uint uw = uBaseWord + c * rowWords + b * 44u;
+        vec2 dmU = unpackHalf2x16(wUpU32[uw]);
+        uint sc1U, m1U, sc2U, m2U;
+        decodeScaleMinK4(wUpU32[uw + 1u], wUpU32[uw + 2u], wUpU32[uw + 3u], subPair, sc1U, m1U, sc2U, m2U);
+        float dSc1U = dmU.x * float(sc1U);
+        float dSc2U = dmU.x * float(sc2U);
+        uint qhU = wUpU32[uw + qhOff];
+        uint qlU = wUpU32[uw + qlOff];
+        int qLoU = int((qlU & 0x0F0F0F0Fu) | (((qhU >> u1Shift) & 0x01010101u) << 4u));
+        int qHiU = int(((qlU >> 4u) & 0x0F0F0F0Fu) | (((qhU >> u2Shift) & 0x01010101u) << 4u));
+        accU0[c] += (dSc1U * dxLo0) * float(dotPacked4x8EXT(qLoU, xLo0))
+                  + (dSc2U * dxHi0) * float(dotPacked4x8EXT(qHiU, xHi0));
+        accU1[c] += (dSc1U * dxLo1) * float(dotPacked4x8EXT(qLoU, xLo1))
+                  + (dSc2U * dxHi1) * float(dotPacked4x8EXT(qHiU, xHi1));
+        if (lWord == 0u) {
+          float dM1U = dmU.y * float(m1U);
+          float dM2U = dmU.y * float(m2U);
+          accU0[c] -= dM1U * sxLo0 + dM2U * sxHi0;
+          accU1[c] -= dM1U * sxLo1 + dM2U * sxHi1;
+        }
+#endif
+      }
+    }
+
+    for (uint c = 0u; c < 2u; ++c) {
+      uint colSlot = warpId * 2u + c;
+      float sg0 = subgroupAdd(accG0[c]);
+      float su0 = subgroupAdd(accU0[c]);
+      float sg1 = subgroupAdd(accG1[c]);
+      float su1 = subgroupAdd(accU1[c]);
+      if (laneId == 0u) {
+        sBlock[0][colSlot] = (sg0 / (1.0 + exp(-sg0))) * su0;
+        sBlock[1][colSlot] = (sg1 / (1.0 + exp(-sg1))) * su1;
+      }
     }
   }
   barrier();
 
-  if (warpId == 0u) {
-    float v = sBlock[laneId];
+  if (warpId < rCount) {
+    float v = sBlock[warpId][laneId];
     float maxAbs = subgroupMax(abs(v));
     float d = maxAbs / 127.0;
     float invD = (maxAbs > 0.0) ? (127.0 / maxAbs) : 0.0;
@@ -184,7 +309,7 @@ void main() {
     uint b2 = subgroupShuffle(qb, baseIdx + 2u);
     uint b3 = subgroupShuffle(qb, baseIdx + 3u);
 
-    uint outBase = (t * numOutBlocks + blockIdx) * 10u;
+    uint outBase = ((rowBase + warpId) * numOutBlocks + blockIdx) * 10u;
     if (laneId == 0u) {
       qOut[outBase] = floatBitsToUint(d);
       qOut[outBase + 1u] = floatBitsToUint(d * sumQ);
