@@ -112,6 +112,7 @@ uint readU8(uint byteIdx) {
 #endif
 
 #if defined(USE_IQ_GRID)
+#define IQ_USE_SHUFFLE_LOAD
 #include "common/iq_unpack.glsl"
 #endif
 
@@ -146,6 +147,58 @@ float readI8(uint byteIdx) {
 int sub32Packed6(uint u) {
   uint negMask = (~u) & 0x20202020u;
   return int((u & 0x1F1F1F1Fu) | negMask | (negMask << 1u) | (negMask << 2u));
+}
+
+void unpackQ6Block(
+  uint w0, uint w1, uint bOff, uint laneId, uint qhWordIdx, uint scByteOff,
+  uint qhShiftA, uint qhShiftB,
+  out float dScA, out float dScB, out int qA, out int qB
+) {
+  uint sh = bOff << 3u;
+  uint ql;
+  if (bOff == 0u) {
+    ql = w0;
+  } else {
+    uint shufW0 = subgroupShuffle(w0, min(laneId + 1u, 31u));
+    uint shufW1_0 = subgroupShuffle(w1, 0u);
+    uint w0Next = (laneId < 31u) ? shufW0 : shufW1_0;
+    ql = (w0 >> sh) | (w0Next << (32u - sh));
+  }
+
+  uint qhLo = subgroupShuffle(w1, qhWordIdx);
+  uint qh;
+  if (bOff == 0u) {
+    qh = qhLo;
+  } else {
+    uint qhHi = subgroupShuffle(w1, qhWordIdx + 1u);
+    qh = (qhLo >> sh) | (qhHi << (32u - sh));
+  }
+
+  uint scPosA = bOff + scByteOff;
+  uint scW_A = subgroupShuffle(w1, (scPosA >> 2u) - 32u);
+  float scA = float(bitfieldExtract(int(scW_A), int((scPosA & 3u) << 3u), 8));
+
+  uint scPosB = scPosA + 4u;
+  uint scW_B = subgroupShuffle(w1, (scPosB >> 2u) - 32u);
+  float scB = float(bitfieldExtract(int(scW_B), int((scPosB & 3u) << 3u), 8));
+
+  uint dPos = bOff + 208u;
+  uint dWi = (dPos >> 2u) - 32u;
+  uint dRem = dPos & 3u;
+  uint dLo = subgroupShuffle(w1, dWi);
+  uint dRaw;
+  if (dRem <= 2u) {
+    dRaw = (dLo >> (dRem << 3u)) & 0xFFFFu;
+  } else {
+    uint dHi = subgroupShuffle(w1, dWi + 1u);
+    dRaw = (dLo >> 24u) | ((dHi & 0xFFu) << 8u);
+  }
+  float d = unpackHalf2x16(dRaw).x;
+
+  dScA = d * scA;
+  dScB = d * scB;
+  qA = sub32Packed6((ql & 0x0F0F0F0Fu) | (((qh >> qhShiftA) & 0x03030303u) << 4u));
+  qB = sub32Packed6(((ql >> 4u) & 0x0F0F0F0Fu) | (((qh >> qhShiftB) & 0x03030303u) << 4u));
 }
 #endif
 
@@ -217,34 +270,35 @@ void main() {
 #if defined(USE_IQ_GRID)
     uint rowBytes = numBlocks * IQ_BLOCK_BYTES;
     uint wBase0 = pc.wByteOffset + expertId * pc.expertStride + colBase * rowBytes;
+    uint wBase1 = wBase0 + (valid1 ? rowBytes : 0u);
     uint ib32 = laneId >> 2u;
     uint l = laneId & 3u;
     uint xWordOff = 2u + (l << 1u);
     for (uint b = 0u; b < numBlocks; ++b) {
+      uint bOffBytes = b * IQ_BLOCK_BYTES;
+      uint gb0 = wBase0 + bOffBytes;
+      uint gb1 = wBase1 + bOffBytes;
+      uint bOff0 = gb0 & 3u;
+      uint bOff1 = gb1 & 3u;
+
+      // 2 列分のスーパーブロックを 1-Load コアレスで同時先発行し、DRAM 遅延と xQ8 読込を重ねる。
+      uint w0 = (laneId < ((bOff0 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wU32[(gb0 >> 2u) + laneId] : 0u;
+      uint w1 = (laneId < ((bOff1 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wU32[(gb1 >> 2u) + laneId] : 0u;
+
       uint xBlk = xSlotBase + (b * 8u + ib32) * 10u;
       float dx = uintBitsToFloat(xQ8[xBlk]);
       int xLo = int(xQ8[xBlk + xWordOff]);
       int xHi = int(xQ8[xBlk + xWordOff + 1u]);
 
-      uint gb0 = wBase0 + b * IQ_BLOCK_BYTES;
-      float d0 = unpackHalf2x16(readU16LE(gb0)).x;
-      uint gLo0, gHi0, signs0;
-      float sc0;
-      iqDecode8(gb0, d0, ib32, l, gLo0, gHi0, signs0, sc0);
-      int qLo0 = iqApplySign4x8(gLo0, signs0);
-      int qHi0 = iqApplySign4x8(gHi0, signs0 >> 4u);
-      acc0 += (sc0 * dx) * float(dotPacked4x8EXT(qLo0, xLo) + dotPacked4x8EXT(qHi0, xHi));
+      uint gLo, gHi, signs;
+      float sc;
+      iqDecode8Shfl(w0, bOff0, ib32, l, gLo, gHi, signs, sc);
+      acc0 += (sc * dx) * float(dotPacked4x8EXT(iqApplySign4x8(gLo, signs), xLo)
+                              + dotPacked4x8EXT(iqApplySign4x8(gHi, signs >> 4u), xHi));
 
-      if (valid1) {
-        uint gb1 = gb0 + rowBytes;
-        float d1 = unpackHalf2x16(readU16LE(gb1)).x;
-        uint gLo1, gHi1, signs1;
-        float sc1;
-        iqDecode8(gb1, d1, ib32, l, gLo1, gHi1, signs1, sc1);
-        int qLo1 = iqApplySign4x8(gLo1, signs1);
-        int qHi1 = iqApplySign4x8(gHi1, signs1 >> 4u);
-        acc1 += (sc1 * dx) * float(dotPacked4x8EXT(qLo1, xLo) + dotPacked4x8EXT(qHi1, xHi));
-      }
+      iqDecode8Shfl(w1, bOff1, ib32, l, gLo, gHi, signs, sc);
+      acc1 += (sc * dx) * float(dotPacked4x8EXT(iqApplySign4x8(gLo, signs), xLo)
+                              + dotPacked4x8EXT(iqApplySign4x8(gHi, signs >> 4u), xHi));
     }
 #elif defined(FORMAT_Q2_K)
     uint rowWords = numBlocks * 21u;
@@ -450,16 +504,32 @@ void main() {
 #elif defined(FORMAT_Q6_K)
     uint rowBytes = numBlocks * 210u;
     uint wBase0 = pc.wByteOffset + expertId * pc.expertStride + colBase * rowBytes;
+    uint wBase1 = wBase0 + (valid1 ? rowBytes : 0u);
     uint halfIdx = laneId >> 4u;
     uint sub = (laneId >> 3u) & 1u;
     uint lWord = laneId & 7u;
     uint isIdx = lWord >> 2u;
     uint qhShiftA = sub * 2u;
     uint qhShiftB = 4u + sub * 2u;
-    uint qlLocal = halfIdx * 64u + sub * 32u + (lWord << 2u);
-    uint qhLocal = 128u + halfIdx * 32u + (lWord << 2u);
-    uint scLocal = 192u + halfIdx * 8u + sub * 2u + isIdx;
+    uint qhWordIdx = halfIdx * 8u + lWord;
+    uint scByteOff = 192u + halfIdx * 8u + sub * 2u + isIdx;
     for (uint b = 0u; b < numBlocks; ++b) {
+      uint bOffBytes = b * 210u;
+      uint gb0 = wBase0 + bOffBytes;
+      uint gb1 = wBase1 + bOffBytes;
+      uint ws0 = gb0 >> 2u;
+      uint ws1 = gb1 >> 2u;
+      uint bOff0 = gb0 & 3u;
+      uint bOff1 = gb1 & 3u;
+      uint w1Lim0 = ((213u + bOff0) >> 2u) - 32u;
+      uint w1Lim1 = ((213u + bOff1) >> 2u) - 32u;
+
+      // 2 列分の 210B Q6_K ブロックを 2-Load コアレスで同時先発行し、分岐レスにシャッフル展開する。
+      uint w0_0 = wU32[ws0 + laneId];
+      uint w1_0 = (laneId < w1Lim0) ? wU32[ws0 + 32u + laneId] : 0u;
+      uint w0_1 = wU32[ws1 + laneId];
+      uint w1_1 = (laneId < w1Lim1) ? wU32[ws1 + 32u + laneId] : 0u;
+
       uint xBlkA = xSlotBase + (b * 8u + halfIdx * 4u + sub) * 10u;
       uint xBlkB = xBlkA + 20u;
       float dxA = uintBitsToFloat(xQ8[xBlkA]);
@@ -467,34 +537,17 @@ void main() {
       float dxB = uintBitsToFloat(xQ8[xBlkB]);
       int xB = int(xQ8[xBlkB + 2u + lWord]);
 
-      uint gb0 = wBase0 + b * 210u;
-      float d0 = unpackHalf2x16(readU16LE(gb0 + 208u)).x;
-      float scA0 = readI8(gb0 + scLocal);
-      float scB0 = readI8(gb0 + scLocal + 4u);
-      uint ql0 = readU32LE(gb0 + qlLocal);
-      uint qh0 = readU32LE(gb0 + qhLocal);
+      float dScA, dScB;
+      int qA, qB;
+      unpackQ6Block(w0_0, w1_0, bOff0, laneId, qhWordIdx, scByteOff, qhShiftA, qhShiftB,
+                    dScA, dScB, qA, qB);
+      acc0 += (dScA * dxA) * float(dotPacked4x8EXT(qA, xA))
+            + (dScB * dxB) * float(dotPacked4x8EXT(qB, xB));
 
-      float d1 = 0.0, scA1 = 0.0, scB1 = 0.0;
-      uint ql1 = 0u, qh1 = 0u;
-      if (valid1) {
-        uint gb1 = gb0 + rowBytes;
-        d1 = unpackHalf2x16(readU16LE(gb1 + 208u)).x;
-        scA1 = readI8(gb1 + scLocal);
-        scB1 = readI8(gb1 + scLocal + 4u);
-        ql1 = readU32LE(gb1 + qlLocal);
-        qh1 = readU32LE(gb1 + qhLocal);
-      }
-
-      int qA0 = sub32Packed6((ql0 & 0x0F0F0F0Fu) | (((qh0 >> qhShiftA) & 0x03030303u) << 4u));
-      int qB0 = sub32Packed6(((ql0 >> 4u) & 0x0F0F0F0Fu) | (((qh0 >> qhShiftB) & 0x03030303u) << 4u));
-      acc0 += (d0 * scA0 * dxA) * float(dotPacked4x8EXT(qA0, xA))
-            + (d0 * scB0 * dxB) * float(dotPacked4x8EXT(qB0, xB));
-      if (valid1) {
-        int qA1 = sub32Packed6((ql1 & 0x0F0F0F0Fu) | (((qh1 >> qhShiftA) & 0x03030303u) << 4u));
-        int qB1 = sub32Packed6(((ql1 >> 4u) & 0x0F0F0F0Fu) | (((qh1 >> qhShiftB) & 0x03030303u) << 4u));
-        acc1 += (d1 * scA1 * dxA) * float(dotPacked4x8EXT(qA1, xA))
-              + (d1 * scB1 * dxB) * float(dotPacked4x8EXT(qB1, xB));
-      }
+      unpackQ6Block(w0_1, w1_1, bOff1, laneId, qhWordIdx, scByteOff, qhShiftA, qhShiftB,
+                    dScA, dScB, qA, qB);
+      acc1 += (dScA * dxA) * float(dotPacked4x8EXT(qA, xA))
+            + (dScB * dxB) * float(dotPacked4x8EXT(qB, xB));
     }
 #elif defined(FORMAT_IQ4_XS)
     uint rowWords = numBlocks * 34u;

@@ -720,6 +720,40 @@ extension ComputeBackend {
     try siluMul(gate: gate, up: normed, output: output)
   }
 
+  public func rmsNormSigmoidMul(
+    input: TensorView,
+    weight: TensorView,
+    gate: TensorView,
+    eps: Float,
+    weightOffset: Float,
+    output: TensorView
+  ) throws {
+    let normed = try allocateTensor(shape: input.shape)
+    defer { release(normed.buffer) }
+    try rmsNorm(
+      input: input,
+      weight: weight,
+      eps: eps,
+      weightOffset: weightOffset,
+      groupSize: nil,
+      output: normed
+    )
+    try sigmoidMul(lhs: normed, gate: gate, output: output)
+  }
+
+  public func tryRMSNormSiLUMulLinear(
+    input: TensorView,
+    weight: TensorView,
+    gate: TensorView,
+    eps: Float,
+    weightOffset: Float,
+    useSigmoid: Bool,
+    outProj: MatrixWeightView,
+    output: TensorView
+  ) throws -> Bool {
+    return false
+  }
+
   public func causalGQAAttention(
     q: TensorView,
     k: TensorView,

@@ -750,40 +750,57 @@ public struct Qwen4GatedDeltaNet: Sendable {
       dtype: .float32,
       byteOffset: zView.byteOffset
     )
-    let gatedView = try backend.allocateTensor(shape: normShape)
-    defer { backend.release(gatedView.buffer) }
-    if outputGateType == "sigmoid" {
-      let normedView = try backend.allocateTensor(shape: normShape)
-      defer { backend.release(normedView.buffer) }
-      try backend.rmsNorm(
-        input: coreView,
-        weight: normWeight,
-        eps: rmsNormEps,
-        weightOffset: 0.0,
-        groupSize: nil,
-        output: normedView
-      )
-      try backend.sigmoidMul(lhs: normedView, gate: zReshaped, output: gatedView)
-    } else {
-      // RMSNorm(core) * SiLU(z) を 1 パス融合（層あたり 1 ディスパッチ・1 バリア・中間バッファを削減）
-      try backend.rmsNormSiLUMul(
+    let outputView = try backend.allocateTensor(shape: try TensorShape([seqLen, hiddenSize]))
+    do {
+      let useSigmoidGate = (outputGateType == "sigmoid")
+      if try backend.tryRMSNormSiLUMulLinear(
         input: coreView,
         weight: normWeight,
         gate: zReshaped,
         eps: rmsNormEps,
         weightOffset: 0.0,
-        output: gatedView
-      )
-    }
+        useSigmoid: useSigmoidGate,
+        outProj: outProj,
+        output: outputView
+      ) {
+        return outputView
+      }
 
-    let flatGated = try TensorView(
-      buffer: gatedView.buffer,
-      shape: try TensorShape([seqLen, valueDim]),
-      dtype: .float32
-    )
-    let outputView = try backend.allocateTensor(shape: try TensorShape([seqLen, hiddenSize]))
-    try backend.linear(input: flatGated, weight: outProj, output: outputView)
-    return outputView
+      let gatedView = try backend.allocateTensor(shape: normShape)
+      defer { backend.release(gatedView.buffer) }
+      if useSigmoidGate {
+        // RMSNorm(core) * Sigmoid(z) を 1 パス融合（層あたり 1 ディスパッチ・1 バリア・中間バッファを削減）
+        try backend.rmsNormSigmoidMul(
+          input: coreView,
+          weight: normWeight,
+          gate: zReshaped,
+          eps: rmsNormEps,
+          weightOffset: 0.0,
+          output: gatedView
+        )
+      } else {
+        // RMSNorm(core) * SiLU(z) を 1 パス融合（層あたり 1 ディスパッチ・1 バリア・中間バッファを削減）
+        try backend.rmsNormSiLUMul(
+          input: coreView,
+          weight: normWeight,
+          gate: zReshaped,
+          eps: rmsNormEps,
+          weightOffset: 0.0,
+          output: gatedView
+        )
+      }
+
+      let flatGated = try TensorView(
+        buffer: gatedView.buffer,
+        shape: try TensorShape([seqLen, valueDim]),
+        dtype: .float32
+      )
+      try backend.linear(input: flatGated, weight: outProj, output: outputView)
+      return outputView
+    } catch {
+      backend.release(outputView.buffer)
+      throw error
+    }
   }
 
   private static func computeUpdatedConvHistory(

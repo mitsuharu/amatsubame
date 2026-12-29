@@ -1612,6 +1612,45 @@ import Foundation
       weightOffset: Float,
       output: TensorView
     ) throws {
+      try dispatchGDNRMSNormGateMul(
+        input: input,
+        weight: weight,
+        gate: gate,
+        eps: eps,
+        weightOffset: weightOffset,
+        useSigmoid: false,
+        output: output
+      )
+    }
+
+    public func rmsNormSigmoidMul(
+      input: TensorView,
+      weight: TensorView,
+      gate: TensorView,
+      eps: Float,
+      weightOffset: Float,
+      output: TensorView
+    ) throws {
+      try dispatchGDNRMSNormGateMul(
+        input: input,
+        weight: weight,
+        gate: gate,
+        eps: eps,
+        weightOffset: weightOffset,
+        useSigmoid: true,
+        output: output
+      )
+    }
+
+    private func dispatchGDNRMSNormGateMul(
+      input: TensorView,
+      weight: TensorView,
+      gate: TensorView,
+      eps: Float,
+      weightOffset: Float,
+      useSigmoid: Bool,
+      output: TensorView
+    ) throws {
       try requireMatchingFloat32(input, output, operation: "rmsNormSiLUMul")
       try requireMatchingFloat32(input, gate, operation: "rmsNormSiLUMul.gate")
       guard !input.shape.dimensions.isEmpty else { return }
@@ -1643,9 +1682,16 @@ import Foundation
         let wDtypeMode: UInt32
         let eps: Float
         let weightOffset: Float
+        let gateMode: UInt32
       }
+      let useVec4Warp =
+        device.supportsWave32
+        && rowWidth == 128
+        && input.byteOffset.isMultiple(of: 16)
+        && gate.byteOffset.isMultiple(of: 16)
+        && output.byteOffset.isMultiple(of: 16)
       let pipe = try pipelines.pipeline(
-        named: "gdn_rmsnorm_silu_mul",
+        named: useVec4Warp ? "gdn_rmsnorm_silu_mul_vec4" : "gdn_rmsnorm_silu_mul",
         bindingCount: 4,
         pushConstantSize: MemoryLayout<GDNNormSiLUPC>.size
       )
@@ -1658,13 +1704,136 @@ import Foundation
         yOffset: UInt32(output.byteOffset / 4),
         wDtypeMode: wDtypeMode,
         eps: eps,
-        weightOffset: weightOffset
+        weightOffset: weightOffset,
+        gateMode: useSigmoid ? 1 : 0
       )
       try pipe.dispatch(
         buffers: [xAlloc.buffer, wAlloc.buffer, zAlloc.buffer, yAlloc.buffer],
         pushConstants: pc,
-        groupCountX: UInt32(numRows),
+        groupCountX: UInt32(useVec4Warp ? ((numRows + 7) / 8) : numRows),
         writeBindingMask: (1 << 3)
+      )
+    }
+
+    // GatedDeltaNet の RMSNorm(core) * gate(z) から直接 Q8_1 を出力して次段 dp4a outProj へ直結し、
+    // 毎層の FP32 gatedView 往復・quantize_q8_1 ディスパッチ・バリアを完全撤廃する。
+    public func tryRMSNormSiLUMulLinear(
+      input: TensorView,
+      weight: TensorView,
+      gate: TensorView,
+      eps: Float,
+      weightOffset: Float,
+      useSigmoid: Bool,
+      outProj: MatrixWeightView,
+      output: TensorView
+    ) throws -> Bool {
+      guard device.supportsWave32,
+        device.integerDotProduct4x8Enabled,
+        input.dtype == .float32,
+        gate.dtype == .float32,
+        output.dtype == .float32,
+        input.shape == gate.shape,
+        input.shape.rank >= 2,
+        output.shape.rank == 2
+      else {
+        return false
+      }
+      let seqLen = output.shape.dimensions[0]
+      let rowWidth = input.shape.dimensions[input.shape.rank - 1]
+      let totalElems = input.shape.elementCount
+      guard (1...4).contains(seqLen),
+        rowWidth >= 64,
+        rowWidth.isMultiple(of: 64),
+        totalElems == seqLen * outProj.inFeatures,
+        outProj.inFeatures.isMultiple(of: rowWidth),
+        output.shape.dimensions[1] == outProj.outFeatures
+      else {
+        return false
+      }
+      let kernel = try dispatcher.selectLinearKernel(
+        rows: seqLen,
+        outFeatures: outProj.outFeatures,
+        inFeatures: outProj.inFeatures,
+        format: outProj.quantFormat,
+        byteOffset: outProj.byteOffset
+      )
+      guard
+        dp4aLinearKernelName(
+          for: kernel,
+          rows: seqLen,
+          outFeatures: outProj.outFeatures,
+          inFeatures: outProj.inFeatures,
+          byteOffset: outProj.byteOffset,
+          expertStride: 0,
+          isIndirect: false
+        ) != nil
+      else {
+        return false
+      }
+
+      let wDtypeMode: UInt32
+      switch weight.dtype {
+      case .float32: wDtypeMode = 0
+      case .bfloat16: wDtypeMode = 1
+      case .float16: wDtypeMode = 2
+      default:
+        return false
+      }
+
+      let numRows = totalElems / rowWidth
+      let qBytes = seqLen * (outProj.inFeatures / 32) * 40
+      let qBuf = try device.allocateBuffer(bytes: qBytes, usage: .storage)
+      defer { device.releaseBuffer(qBuf) }
+
+      let (xVk, wVk, zVk, qVk) = try device.lookupBuffers(
+        input.buffer, weight.buffer, gate.buffer, qBuf)
+      struct GDNNormSiLUPC {
+        let numRows: UInt32
+        let rowWidth: UInt32
+        let xOffset: UInt32
+        let wByteOffset: UInt32
+        let zOffset: UInt32
+        let yOffset: UInt32
+        let wDtypeMode: UInt32
+        let eps: Float
+        let weightOffset: Float
+        let gateMode: UInt32
+      }
+      let useVec4Warp =
+        rowWidth == 128
+        && input.byteOffset.isMultiple(of: 16)
+        && gate.byteOffset.isMultiple(of: 16)
+      let pipe = try pipelines.pipeline(
+        named: useVec4Warp ? "gdn_rmsnorm_silu_mul_vec4_q81" : "gdn_rmsnorm_silu_mul_q81",
+        bindingCount: 4,
+        pushConstantSize: MemoryLayout<GDNNormSiLUPC>.size
+      )
+      let pc = GDNNormSiLUPC(
+        numRows: UInt32(numRows),
+        rowWidth: UInt32(rowWidth),
+        xOffset: UInt32(input.byteOffset / 4),
+        wByteOffset: UInt32(weight.byteOffset),
+        zOffset: UInt32(gate.byteOffset / 4),
+        yOffset: 0,
+        wDtypeMode: wDtypeMode,
+        eps: eps,
+        weightOffset: weightOffset,
+        gateMode: useSigmoid ? 1 : 0
+      )
+      try pipe.dispatch4(
+        xVk,
+        wVk,
+        zVk,
+        qVk,
+        pushConstants: pc,
+        groupCountX: UInt32(useVec4Warp ? ((numRows + 7) / 8) : numRows),
+        writeBindingMask: (1 << 3)
+      )
+      return try tryLinearPreQuantizedQ81(
+        qBuf: qBuf,
+        rows: seqLen,
+        weight: outProj,
+        output: output
       )
     }
 
