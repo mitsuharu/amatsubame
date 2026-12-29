@@ -1,0 +1,206 @@
+#version 450
+
+// マルチトークン MoE の Top-K ルーティング結果（packedIds）を 1 パスで
+// (1) 小トークン Expert（1 <= count <= smallThresh）向け 4 行 dp4a タイル（smallTiles）
+// (2) 中〜大トークン Expert（count > smallThresh）向け CoopMat Gate/Up タイル（coopTiles）
+// (3) 全アクティブ Expert 向け CoopMat Down タイル（downTiles）
+// の 3 本へ分割グルーピングするカーネル。
+// 共有メモリは 5 KiB（5 × 256 u32）に収まり、totalSlots 上限なしで直接スキャッタする。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef COOP_M32
+const uint COOP_M = 32u;
+const uint COOP_SHIFT = 5u;
+const uint COOP_MASK = 31u;
+const uint COOP_STRIDE = 36u;
+#else
+const uint COOP_M = 16u;
+const uint COOP_SHIFT = 4u;
+const uint COOP_MASK = 15u;
+const uint COOP_STRIDE = 20u;
+#endif
+
+#ifdef DOWN_M64
+const uint DOWN_M = 64u;
+const uint DOWN_SHIFT = 6u;
+const uint DOWN_MASK = 63u;
+const uint DOWN_STRIDE = 68u;
+#elif defined(DOWN_M32)
+const uint DOWN_M = 32u;
+const uint DOWN_SHIFT = 5u;
+const uint DOWN_MASK = 31u;
+const uint DOWN_STRIDE = 36u;
+#else
+const uint DOWN_M = 16u;
+const uint DOWN_SHIFT = 4u;
+const uint DOWN_MASK = 15u;
+const uint DOWN_STRIDE = 20u;
+#endif
+
+layout(set = 0, binding = 0) readonly buffer SelectionBuf {
+  uint packedIds[];
+};
+layout(set = 0, binding = 1) writeonly buffer SmallTilesBuf {
+  uint smallTiles[];
+};
+layout(set = 0, binding = 2) writeonly buffer CoopTilesBuf {
+  uint coopTiles[];
+};
+layout(set = 0, binding = 3) writeonly buffer DownTilesBuf {
+  uint downTiles[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint topK;
+  uint numExperts;
+  uint smallThresh;
+  uint smallGateGroupsX;
+  uint coopGateGroupsX;
+  uint siluGroupsX;
+  uint downGroupsX;
+} pc;
+
+shared uint sCount[256];
+shared uint sSmallOff[256];
+shared uint sCoopOff[256];
+shared uint sDownOff[256];
+shared uint sCursor[256];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint totalSlots = pc.seqLen * pc.topK;
+
+  sCount[tid] = 0u;
+  sCursor[tid] = 0u;
+  barrier();
+
+  // 1. Expert ごとの選択スロット数をカウントする。
+  for (uint slotIdx = tid; slotIdx < totalSlots; slotIdx += 256u) {
+    uint tok = slotIdx / pc.topK;
+    uint k = slotIdx - tok * pc.topK;
+    uint eid = packedIds[tok * (pc.topK * 2u) + k];
+    if (eid < pc.numExperts) {
+      atomicAdd(sCount[eid], 1u);
+    }
+  }
+  barrier();
+
+  // 2. 小タイル（count <= smallThresh）・CoopMat タイル（count > smallThresh）・Down 全タイルの
+  //    3 系統の累積和を 1 回の Hillis-Steele スキャンで同時算出する。
+  uint myCount = (tid < pc.numExperts) ? sCount[tid] : 0u;
+  bool isSmall = (myCount > 0u) && (myCount <= pc.smallThresh);
+  uint mySmall = isSmall ? 1u : 0u;
+  uint myCoop = (myCount > pc.smallThresh) ? ((myCount + COOP_MASK) >> COOP_SHIFT) : 0u;
+  uint myDown = (myCount > 0u) ? ((myCount + DOWN_MASK) >> DOWN_SHIFT) : 0u;
+  sSmallOff[tid] = mySmall;
+  sCoopOff[tid] = myCoop;
+  sDownOff[tid] = myDown;
+  barrier();
+
+  for (uint stride = 1u; stride < 256u; stride <<= 1u) {
+    uint addS = (tid >= stride) ? sSmallOff[tid - stride] : 0u;
+    uint addC = (tid >= stride) ? sCoopOff[tid - stride] : 0u;
+    uint addD = (tid >= stride) ? sDownOff[tid - stride] : 0u;
+    barrier();
+    sSmallOff[tid] += addS;
+    sCoopOff[tid] += addC;
+    sDownOff[tid] += addD;
+    barrier();
+  }
+
+  uint exclSmall = sSmallOff[tid] - mySmall;
+  uint exclCoop = sCoopOff[tid] - myCoop;
+  uint exclDown = sDownOff[tid] - myDown;
+  uint totalSmall = sSmallOff[255];
+  uint totalCoop = sCoopOff[255];
+  uint totalDown = sDownOff[255];
+  barrier();
+
+  sSmallOff[tid] = exclSmall;
+  sCoopOff[tid] = exclCoop;
+  sDownOff[tid] = exclDown;
+  barrier();
+
+  // 3. 各バッファのヘッダ（totalTiles ＋ vkCmdDispatchIndirect 引数）とタイル末尾パディングを書き出す。
+  if (tid == 0u) {
+    smallTiles[0] = totalSmall;
+    smallTiles[1] = (pc.smallGateGroupsX > 0u) ? pc.smallGateGroupsX : 1u;
+    smallTiles[2] = 1u;
+    smallTiles[3] = totalSmall;
+    smallTiles[4] = 1u;
+    smallTiles[5] = 1u;
+    smallTiles[6] = 0u;
+
+    coopTiles[0] = totalCoop;
+    coopTiles[1] = (pc.coopGateGroupsX > 0u) ? pc.coopGateGroupsX : 1u;
+    coopTiles[2] = 1u;
+    coopTiles[3] = totalCoop;
+    coopTiles[4] = (pc.siluGroupsX > 0u) ? pc.siluGroupsX : 1u;
+    coopTiles[5] = 1u;
+    coopTiles[6] = totalCoop;
+
+    downTiles[0] = totalDown;
+    downTiles[1] = (pc.downGroupsX > 0u) ? pc.downGroupsX : 1u;
+    downTiles[2] = 1u;
+    downTiles[3] = totalDown;
+    downTiles[4] = (pc.downGroupsX > 0u) ? pc.downGroupsX : 1u;
+    downTiles[5] = 1u;
+    downTiles[6] = totalDown;
+  }
+
+  if (tid < pc.numExperts && myCount > 0u) {
+    if (isSmall) {
+      uint outIdx = (exclSmall + 1u) << 3u;
+      smallTiles[outIdx + 0u] = tid;
+      smallTiles[outIdx + 1u] = myCount;
+      for (uint r = myCount; r < 4u; ++r) {
+        smallTiles[outIdx + 2u + r] = 0u;
+      }
+    } else {
+      for (uint t = 0u; t < myCoop; ++t) {
+        uint off = t * COOP_M;
+        uint rCount = min(COOP_M, myCount - off);
+        uint outIdx = (exclCoop + t + 1u) * COOP_STRIDE;
+        coopTiles[outIdx + 0u] = tid;
+        coopTiles[outIdx + 1u] = rCount;
+        for (uint r = rCount; r < COOP_M; ++r) {
+          coopTiles[outIdx + 2u + r] = 0u;
+        }
+      }
+    }
+    for (uint t = 0u; t < myDown; ++t) {
+      uint off = t * DOWN_M;
+      uint rCount = min(DOWN_M, myCount - off);
+      uint outIdx = (exclDown + t + 1u) * DOWN_STRIDE;
+      downTiles[outIdx + 0u] = tid;
+      downTiles[outIdx + 1u] = rCount;
+      for (uint r = rCount; r < DOWN_M; ++r) {
+        downTiles[outIdx + 2u + r] = 0u;
+      }
+    }
+  }
+  barrier();
+
+  // 4. 各フラットスロットを対応する small/coop タイルと down タイルへ直接スキャッタする。
+  for (uint slotIdx = tid; slotIdx < totalSlots; slotIdx += 256u) {
+    uint tok = slotIdx / pc.topK;
+    uint k = slotIdx - tok * pc.topK;
+    uint eid = packedIds[tok * (pc.topK * 2u) + k];
+    if (eid < pc.numExperts) {
+      uint localIdx = atomicAdd(sCursor[eid], 1u);
+      uint cnt = sCount[eid];
+      if (cnt <= pc.smallThresh) {
+        uint sIdx = (sSmallOff[eid] + 1u) << 3u;
+        smallTiles[sIdx + 2u + localIdx] = slotIdx;
+      } else {
+        uint cTile = sCoopOff[eid] + (localIdx >> COOP_SHIFT);
+        uint cLane = localIdx & COOP_MASK;
+        coopTiles[(cTile + 1u) * COOP_STRIDE + 2u + cLane] = slotIdx;
+      }
+      uint dTile = sDownOff[eid] + (localIdx >> DOWN_SHIFT);
+      uint dLane = localIdx & DOWN_MASK;
+      downTiles[(dTile + 1u) * DOWN_STRIDE + 2u + dLane] = slotIdx;
+    }
+  }
+}
