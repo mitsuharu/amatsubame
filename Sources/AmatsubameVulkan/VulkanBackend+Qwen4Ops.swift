@@ -655,8 +655,10 @@ import Foundation
       }
       let useVec4IO =
         (hiddenSize & 3) == 0
+        && (normWMode == 0 || ((hcCount * hiddenSize) & 7) == 0)
         && (residual.byteOffset & 15) == 0
         && (blockOutput.byteOffset & 15) == 0
+        && (normWeight.byteOffset & 15) == 0
         && (outResidual.byteOffset & 15) == 0
         && (outNormed.byteOffset & 15) == 0
       // Prefill（seqLen >= 16）かつ 4 ストリーム（hiddenSize <= 2048）では 1 WG で全 4 ストリームを一括処理し、

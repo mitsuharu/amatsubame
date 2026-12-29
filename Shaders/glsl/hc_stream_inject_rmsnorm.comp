@@ -40,9 +40,15 @@ layout(set = 0, binding = 5) writeonly buffer OutNormedBuf {
 layout(set = 0, binding = 2) readonly buffer InjectWeightsBuf {
   float injectWeightData[];
 };
+#ifdef VEC4_IO
+layout(set = 0, binding = 3) readonly buffer NormWeightBuf4 {
+  uvec4 normWU4[];
+};
+#else
 layout(set = 0, binding = 3) readonly buffer NormWeightBuf {
   uint normWU32[];
 };
+#endif
 
 layout(push_constant) uniform PushConstants {
   uint seqLen;
@@ -67,6 +73,7 @@ shared vec4 sWarp4[8];
 #endif
 shared float sFallback[256];
 
+#ifndef VEC4_IO
 float loadNormWeight(uint elemIdx) {
   if (pc.normWDtypeMode == 0u) {
     uint idx = (pc.normWByteOffset >> 2u) + elemIdx;
@@ -81,38 +88,26 @@ float loadNormWeight(uint elemIdx) {
   }
   return unpackHalf2x16(bits16).x;
 }
+#endif
 
 #ifdef VEC4_IO
 vec4 loadNormWeight4(uint elemIdx) {
   if (pc.normWDtypeMode == 0u) {
-    uint idx = (pc.normWByteOffset >> 2u) + elemIdx;
+    uvec4 w4 = normWU4[(pc.normWByteOffset >> 4u) + (elemIdx >> 2u)];
+    return uintBitsToFloat(w4);
+  }
+  uvec4 w4 = normWU4[(pc.normWByteOffset >> 4u) + (elemIdx >> 3u)];
+  uint w0 = ((elemIdx & 4u) == 0u) ? w4.x : w4.z;
+  uint w1 = ((elemIdx & 4u) == 0u) ? w4.y : w4.w;
+  if (pc.normWDtypeMode == 1u) {
     return vec4(
-      uintBitsToFloat(normWU32[idx + 0u]),
-      uintBitsToFloat(normWU32[idx + 1u]),
-      uintBitsToFloat(normWU32[idx + 2u]),
-      uintBitsToFloat(normWU32[idx + 3u])
+      uintBitsToFloat((w0 & 0xFFFFu) << 16u),
+      uintBitsToFloat(w0 & 0xFFFF0000u),
+      uintBitsToFloat((w1 & 0xFFFFu) << 16u),
+      uintBitsToFloat(w1 & 0xFFFF0000u)
     );
   }
-  uint byteIdx = pc.normWByteOffset + elemIdx * 2u;
-  if ((byteIdx & 2u) == 0u) {
-    uint w0 = normWU32[byteIdx >> 2u];
-    uint w1 = normWU32[(byteIdx >> 2u) + 1u];
-    if (pc.normWDtypeMode == 1u) {
-      return vec4(
-        uintBitsToFloat((w0 & 0xFFFFu) << 16u),
-        uintBitsToFloat(w0 & 0xFFFF0000u),
-        uintBitsToFloat((w1 & 0xFFFFu) << 16u),
-        uintBitsToFloat(w1 & 0xFFFF0000u)
-      );
-    }
-    return vec4(unpackHalf2x16(w0), unpackHalf2x16(w1));
-  }
-  return vec4(
-    loadNormWeight(elemIdx + 0u),
-    loadNormWeight(elemIdx + 1u),
-    loadNormWeight(elemIdx + 2u),
-    loadNormWeight(elemIdx + 3u)
-  );
+  return vec4(unpackHalf2x16(w0), unpackHalf2x16(w1));
 }
 #endif
 
