@@ -2,10 +2,11 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
-// Decode（rows == 1）向け Shared Expert 融合 Gate+Up+SiLU Q8_0 ゼロバリア・1 ワープ/列カーネル。
+// Decode / MTP（rows = 1..4）向け Shared Expert 融合 Gate+Up+SiLU Q8_0 ゼロバリア・1 ワープ/列カーネル。
 // - local_size = (32, 4, 1) で 1 WG あたり 4 出力列を独立した 4 ワープが担当し、
 //   共有メモリ 0・barrier() 0（subgroupAdd のみ）で完結する。
-// - 各ワープが 2 ペア先発行（Gate + Up × 2 ペア同時ロード）で [512x2048] の帯域を引き上げる。
+// - rows == 1 は 2 ペア先発行、rows = 2..4（MTP 検証バッチ）は Gate+Up 重みを 1 回読込して
+//   Gate 展開→4 行累積、Up 展開→4 行累積の順に分離し、最大占有率（<= 40 レジスタ）を維持する。
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InputBuf {
@@ -43,9 +44,11 @@ vec4 unpackI8x4(uint word) {
 
 void main() {
   uint col = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
-  if (col >= pc.outFeatures) {
+  uint rowBase = gl_WorkGroupID.z * 4u;
+  if (col >= pc.outFeatures || rowBase >= pc.rows) {
     return;
   }
+  uint rCount = min(4u, pc.rows - rowBase);
 
   uint lane = gl_LocalInvocationID.x;
   uint pairBaseLane = lane & ~7u;
@@ -56,66 +59,109 @@ void main() {
   uint rowWords = numPairs * 17u;
   uint gRow = (pc.gateByteOffset >> 2u) + col * rowWords;
   uint uRow = (pc.upByteOffset >> 2u) + col * rowWords;
-  uint xVecBase = pc.xOffset >> 2u;
+  uint xRowVec4 = pc.inFeatures >> 2u;
+  uint xVecBase = (pc.xOffset >> 2u) + rowBase * xRowVec4;
 
-  float accG = 0.0;
-  float accU = 0.0;
+  if (rCount == 1u) {
+    float accG = 0.0;
+    float accU = 0.0;
 
-  uint p = lane >> 3u;
-  for (; p + 4u < numPairs; p += 8u) {
-    uint p1 = p + 4u;
-    uint pg0 = gRow + p * 17u;
-    uint pu0 = uRow + p * 17u;
-    uint pg1 = gRow + p1 * 17u;
-    uint pu1 = uRow + p1 * 17u;
+    uint p = lane >> 3u;
+    for (; p + 4u < numPairs; p += 8u) {
+      uint p1 = p + 4u;
+      uint pg0 = gRow + p * 17u;
+      uint pu0 = uRow + p * 17u;
+      uint pg1 = gRow + p1 * 17u;
+      uint pu1 = uRow + p1 * 17u;
 
-    uint g0a = wGateU32[pg0 + qIdx];
-    uint g8a = wGateU32[pg0 + 8u];
-    uint g2a = wGateU32[pg0 + 9u + qIdx];
-    uint u0a = wUpU32[pu0 + qIdx];
-    uint u8a = wUpU32[pu0 + 8u];
-    uint u2a = wUpU32[pu0 + 9u + qIdx];
+      uint g0a = wGateU32[pg0 + qIdx];
+      uint g8a = wGateU32[pg0 + 8u];
+      uint g2a = wGateU32[pg0 + 9u + qIdx];
+      uint u0a = wUpU32[pu0 + qIdx];
+      uint u8a = wUpU32[pu0 + 8u];
+      uint u2a = wUpU32[pu0 + 9u + qIdx];
 
-    uint g0b = wGateU32[pg1 + qIdx];
-    uint g8b = wGateU32[pg1 + 8u];
-    uint g2b = wGateU32[pg1 + 9u + qIdx];
-    uint u0b = wUpU32[pu1 + qIdx];
-    uint u8b = wUpU32[pu1 + 8u];
-    uint u2b = wUpU32[pu1 + 9u + qIdx];
+      uint g0b = wGateU32[pg1 + qIdx];
+      uint g8b = wGateU32[pg1 + 8u];
+      uint g2b = wGateU32[pg1 + 9u + qIdx];
+      uint u0b = wUpU32[pu1 + qIdx];
+      uint u8b = wUpU32[pu1 + 8u];
+      uint u2b = wUpU32[pu1 + 9u + qIdx];
 
-    uint xOff0 = xVecBase + (p << 4u) + qIdx;
-    uint xOff1 = xVecBase + (p1 << 4u) + qIdx;
-    vec4 x0a = xData4[xOff0];
-    vec4 x1a = xData4[xOff0 + 8u];
-    vec4 x0b = xData4[xOff1];
-    vec4 x1b = xData4[xOff1 + 8u];
+      uint xOff0 = xVecBase + (p << 4u) + qIdx;
+      uint xOff1 = xVecBase + (p1 << 4u) + qIdx;
+      vec4 x0a = xData4[xOff0];
+      vec4 x1a = xData4[xOff0 + 8u];
+      vec4 x0b = xData4[xOff1];
+      vec4 x1b = xData4[xOff1 + 8u];
 
-    float dg0a = unpackHalf2x16(subgroupShuffle(g0a, pairBaseLane)).x;
-    uint ng0a = subgroupShuffle(g0a, nextLane);
-    uint g1a = (qIdx == 7u) ? g8a : ng0a;
-    accG += dg0a * dot(x0a, unpackI8x4((g0a >> 16u) | (g1a << 16u)))
-          + unpackHalf2x16(g8a >> 16u).x * dot(x1a, unpackI8x4(g2a));
+      float dg0a = unpackHalf2x16(subgroupShuffle(g0a, pairBaseLane)).x;
+      uint ng0a = subgroupShuffle(g0a, nextLane);
+      uint g1a = (qIdx == 7u) ? g8a : ng0a;
+      accG += dg0a * dot(x0a, unpackI8x4((g0a >> 16u) | (g1a << 16u)))
+            + unpackHalf2x16(g8a >> 16u).x * dot(x1a, unpackI8x4(g2a));
 
-    float du0a = unpackHalf2x16(subgroupShuffle(u0a, pairBaseLane)).x;
-    uint nu0a = subgroupShuffle(u0a, nextLane);
-    uint u1a = (qIdx == 7u) ? u8a : nu0a;
-    accU += du0a * dot(x0a, unpackI8x4((u0a >> 16u) | (u1a << 16u)))
-          + unpackHalf2x16(u8a >> 16u).x * dot(x1a, unpackI8x4(u2a));
+      float du0a = unpackHalf2x16(subgroupShuffle(u0a, pairBaseLane)).x;
+      uint nu0a = subgroupShuffle(u0a, nextLane);
+      uint u1a = (qIdx == 7u) ? u8a : nu0a;
+      accU += du0a * dot(x0a, unpackI8x4((u0a >> 16u) | (u1a << 16u)))
+            + unpackHalf2x16(u8a >> 16u).x * dot(x1a, unpackI8x4(u2a));
 
-    float dg0b = unpackHalf2x16(subgroupShuffle(g0b, pairBaseLane)).x;
-    uint ng0b = subgroupShuffle(g0b, nextLane);
-    uint g1b = (qIdx == 7u) ? g8b : ng0b;
-    accG += dg0b * dot(x0b, unpackI8x4((g0b >> 16u) | (g1b << 16u)))
-          + unpackHalf2x16(g8b >> 16u).x * dot(x1b, unpackI8x4(g2b));
+      float dg0b = unpackHalf2x16(subgroupShuffle(g0b, pairBaseLane)).x;
+      uint ng0b = subgroupShuffle(g0b, nextLane);
+      uint g1b = (qIdx == 7u) ? g8b : ng0b;
+      accG += dg0b * dot(x0b, unpackI8x4((g0b >> 16u) | (g1b << 16u)))
+            + unpackHalf2x16(g8b >> 16u).x * dot(x1b, unpackI8x4(g2b));
 
-    float du0b = unpackHalf2x16(subgroupShuffle(u0b, pairBaseLane)).x;
-    uint nu0b = subgroupShuffle(u0b, nextLane);
-    uint u1b = (qIdx == 7u) ? u8b : nu0b;
-    accU += du0b * dot(x0b, unpackI8x4((u0b >> 16u) | (u1b << 16u)))
-          + unpackHalf2x16(u8b >> 16u).x * dot(x1b, unpackI8x4(u2b));
+      float du0b = unpackHalf2x16(subgroupShuffle(u0b, pairBaseLane)).x;
+      uint nu0b = subgroupShuffle(u0b, nextLane);
+      uint u1b = (qIdx == 7u) ? u8b : nu0b;
+      accU += du0b * dot(x0b, unpackI8x4((u0b >> 16u) | (u1b << 16u)))
+            + unpackHalf2x16(u8b >> 16u).x * dot(x1b, unpackI8x4(u2b));
+    }
+
+    for (; p < numPairs; p += 4u) {
+      uint pg = gRow + p * 17u;
+      uint pu = uRow + p * 17u;
+      uint g0 = wGateU32[pg + qIdx];
+      uint g8 = wGateU32[pg + 8u];
+      uint g2 = wGateU32[pg + 9u + qIdx];
+      uint u0 = wUpU32[pu + qIdx];
+      uint u8 = wUpU32[pu + 8u];
+      uint u2 = wUpU32[pu + 9u + qIdx];
+
+      uint xOff = xVecBase + (p << 4u) + qIdx;
+      vec4 x0 = xData4[xOff];
+      vec4 x1 = xData4[xOff + 8u];
+
+      float dg0 = unpackHalf2x16(subgroupShuffle(g0, pairBaseLane)).x;
+      uint ng0 = subgroupShuffle(g0, nextLane);
+      uint g1 = (qIdx == 7u) ? g8 : ng0;
+      accG += dg0 * dot(x0, unpackI8x4((g0 >> 16u) | (g1 << 16u)))
+            + unpackHalf2x16(g8 >> 16u).x * dot(x1, unpackI8x4(g2));
+
+      float du0 = unpackHalf2x16(subgroupShuffle(u0, pairBaseLane)).x;
+      uint nu0 = subgroupShuffle(u0, nextLane);
+      uint u1 = (qIdx == 7u) ? u8 : nu0;
+      accU += du0 * dot(x0, unpackI8x4((u0 >> 16u) | (u1 << 16u)))
+            + unpackHalf2x16(u8 >> 16u).x * dot(x1, unpackI8x4(u2));
+    }
+
+    float g = subgroupAdd(accG);
+    float u = subgroupAdd(accU);
+    if (lane == 0u) {
+      yData[pc.yOffset + rowBase * pc.outFeatures + col] = (g / (1.0 + exp(-g))) * u;
+    }
+    return;
   }
 
-  for (; p < numPairs; p += 4u) {
+  // MTP 検証バッチ（rows = 2..4）: ゼロバリア・1 ワープ/列で xData4 を Gate/Up 間で完全共有しつつ
+  // 次ペア (p + 4) の Gate/Up 重みを 4 行 dot 演算の前へ先発行する。
+  float accG0 = 0.0, accG1 = 0.0, accG2 = 0.0, accG3 = 0.0;
+  float accU0 = 0.0, accU1 = 0.0, accU2 = 0.0, accU3 = 0.0;
+
+  uint p = lane >> 3u;
+  if (p < numPairs) {
     uint pg = gRow + p * 17u;
     uint pu = uRow + p * 17u;
     uint g0 = wGateU32[pg + qIdx];
@@ -125,26 +171,91 @@ void main() {
     uint u8 = wUpU32[pu + 8u];
     uint u2 = wUpU32[pu + 9u + qIdx];
 
-    uint xOff = xVecBase + (p << 4u) + qIdx;
-    vec4 x0 = xData4[xOff];
-    vec4 x1 = xData4[xOff + 8u];
+    for (;;) {
+      float dg0 = unpackHalf2x16(subgroupShuffle(g0, pairBaseLane)).x;
+      uint ng0 = subgroupShuffle(g0, nextLane);
+      uint g1 = (qIdx == 7u) ? g8 : ng0;
+      float dg1 = unpackHalf2x16(g8 >> 16u).x;
+      vec4 sg0 = dg0 * unpackI8x4((g0 >> 16u) | (g1 << 16u));
+      vec4 sg1 = dg1 * unpackI8x4(g2);
 
-    float dg0 = unpackHalf2x16(subgroupShuffle(g0, pairBaseLane)).x;
-    uint ng0 = subgroupShuffle(g0, nextLane);
-    uint g1 = (qIdx == 7u) ? g8 : ng0;
-    accG += dg0 * dot(x0, unpackI8x4((g0 >> 16u) | (g1 << 16u)))
-          + unpackHalf2x16(g8 >> 16u).x * dot(x1, unpackI8x4(g2));
+      float du0 = unpackHalf2x16(subgroupShuffle(u0, pairBaseLane)).x;
+      uint nu0 = subgroupShuffle(u0, nextLane);
+      uint u1 = (qIdx == 7u) ? u8 : nu0;
+      float du1 = unpackHalf2x16(u8 >> 16u).x;
+      vec4 su0 = du0 * unpackI8x4((u0 >> 16u) | (u1 << 16u));
+      vec4 su1 = du1 * unpackI8x4(u2);
 
-    float du0 = unpackHalf2x16(subgroupShuffle(u0, pairBaseLane)).x;
-    uint nu0 = subgroupShuffle(u0, nextLane);
-    uint u1 = (qIdx == 7u) ? u8 : nu0;
-    accU += du0 * dot(x0, unpackI8x4((u0 >> 16u) | (u1 << 16u)))
-          + unpackHalf2x16(u8 >> 16u).x * dot(x1, unpackI8x4(u2));
+      uint nextP = p + 4u;
+      bool hasNext = nextP < numPairs;
+      if (hasNext) {
+        uint npg = gRow + nextP * 17u;
+        uint npu = uRow + nextP * 17u;
+        g0 = wGateU32[npg + qIdx];
+        g8 = wGateU32[npg + 8u];
+        g2 = wGateU32[npg + 9u + qIdx];
+        u0 = wUpU32[npu + qIdx];
+        u8 = wUpU32[npu + 8u];
+        u2 = wUpU32[npu + 9u + qIdx];
+      }
+
+      uint xOff = xVecBase + (p << 4u) + qIdx;
+      {
+        vec4 x0 = xData4[xOff];
+        vec4 x1 = xData4[xOff + 8u];
+        accG0 += dot(x0, sg0) + dot(x1, sg1);
+        accU0 += dot(x0, su0) + dot(x1, su1);
+      }
+      {
+        xOff += xRowVec4;
+        vec4 x0 = xData4[xOff];
+        vec4 x1 = xData4[xOff + 8u];
+        accG1 += dot(x0, sg0) + dot(x1, sg1);
+        accU1 += dot(x0, su0) + dot(x1, su1);
+      }
+      if (rCount >= 3u) {
+        xOff += xRowVec4;
+        vec4 x0 = xData4[xOff];
+        vec4 x1 = xData4[xOff + 8u];
+        accG2 += dot(x0, sg0) + dot(x1, sg1);
+        accU2 += dot(x0, su0) + dot(x1, su1);
+      }
+      if (rCount == 4u) {
+        xOff += xRowVec4;
+        vec4 x0 = xData4[xOff];
+        vec4 x1 = xData4[xOff + 8u];
+        accG3 += dot(x0, sg0) + dot(x1, sg1);
+        accU3 += dot(x0, su0) + dot(x1, su1);
+      }
+
+      if (!hasNext) {
+        break;
+      }
+      p = nextP;
+    }
   }
 
-  float g = subgroupAdd(accG);
-  float u = subgroupAdd(accU);
+  float g0 = subgroupAdd(accG0);
+  float u0 = subgroupAdd(accU0);
+  float g1 = subgroupAdd(accG1);
+  float u1 = subgroupAdd(accU1);
   if (lane == 0u) {
-    yData[pc.yOffset + col] = (g / (1.0 + exp(-g))) * u;
+    uint yBase = pc.yOffset + rowBase * pc.outFeatures + col;
+    yData[yBase] = (g0 / (1.0 + exp(-g0))) * u0;
+    yData[yBase + pc.outFeatures] = (g1 / (1.0 + exp(-g1))) * u1;
+  }
+  if (rCount >= 3u) {
+    float g2 = subgroupAdd(accG2);
+    float u2 = subgroupAdd(accU2);
+    if (lane == 0u) {
+      yData[pc.yOffset + (rowBase + 2u) * pc.outFeatures + col] = (g2 / (1.0 + exp(-g2))) * u2;
+    }
+  }
+  if (rCount == 4u) {
+    float g3 = subgroupAdd(accG3);
+    float u3 = subgroupAdd(accU3);
+    if (lane == 0u) {
+      yData[pc.yOffset + (rowBase + 3u) * pc.outFeatures + col] = (g3 / (1.0 + exp(-g3))) * u3;
+    }
   }
 }

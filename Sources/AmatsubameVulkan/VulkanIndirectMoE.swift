@@ -419,9 +419,10 @@ import AmatsubameCore
       )
       do {
         struct SharedGateUpQ81PC {
-          let outFeatures, inFeatures, gateByteOffset, upByteOffset: UInt32
+          let rows, outFeatures, inFeatures, gateByteOffset, upByteOffset: UInt32
         }
         let pc = SharedGateUpQ81PC(
+          rows: UInt32(rows),
           outFeatures: UInt32(gate.outFeatures),
           inFeatures: UInt32(gate.inFeatures),
           gateByteOffset: UInt32(gate.byteOffset),
@@ -438,7 +439,7 @@ import AmatsubameCore
           qVk, gVk, outVk, uVk,
           pushConstants: pc,
           groupCountX: UInt32(gate.outFeatures / 32),
-          groupCountY: UInt32(rows),
+          groupCountY: UInt32((rows + 1) / 2),
           writeBindingMask: (1 << 2),
           timingLabel: device.isGPUTimingEnabled
             ? "\(pipeName)[\(gate.outFeatures)x\(gate.inFeatures)]" : nil
@@ -2637,7 +2638,7 @@ import AmatsubameCore
           let rows, outFeatures, inFeatures, xOffset, gateByteOffset, upByteOffset, yOffset: UInt32
         }
         let sguPipe = try pipelines.pipeline(
-          named: "linear_q8_0_gate_up_silu_vec4",
+          named: "linear_q8_0_gate_up_silu_1warp",
           bindingCount: 4,
           pushConstantSize: MemoryLayout<SharedGateUpPC>.size
         )
@@ -2655,10 +2656,11 @@ import AmatsubameCore
             upByteOffset: UInt32(sharedUpProj.byteOffset),
             yOffset: UInt32(sAct.byteOffset / 4)
           ),
-          groupCountX: UInt32((sharedInter + 1) / 2),
+          groupCountX: UInt32((sharedInter + 3) / 4),
+          groupCountZ: UInt32((seqLen + 3) / 4),
           writeBindingMask: (1 << 3),
           timingLabel: device.isGPUTimingEnabled
-            ? "linear_q8_0_gate_up_silu_vec4[\(sharedInter)x\(hiddenSize)]" : nil
+            ? "linear_q8_0_gate_up_silu_1warp[\(sharedInter)x\(hiddenSize)]" : nil
         )
       } else if let qSAct = try tryFusedSharedGateUpQ81Dp4a(
         qBuf: qInBuf, rows: seqLen, gate: sharedGateProj, up: sharedUpProj, down: sharedDownProj)
@@ -3212,7 +3214,7 @@ import AmatsubameCore
           let rows, outFeatures, inFeatures, xOffset, gateByteOffset, upByteOffset, yOffset: UInt32
         }
         let sguPipe = try pipelines.pipeline(
-          named: "linear_q8_0_gate_up_silu_vec4",
+          named: "linear_q8_0_gate_up_silu_1warp",
           bindingCount: 4,
           pushConstantSize: MemoryLayout<SharedGateUpPC>.size
         )
@@ -3230,10 +3232,10 @@ import AmatsubameCore
             upByteOffset: UInt32(sharedUpProj.byteOffset),
             yOffset: UInt32(sAct.byteOffset / 4)
           ),
-          groupCountX: UInt32((sharedInter + 1) / 2),
+          groupCountX: UInt32((sharedInter + 3) / 4),
           writeBindingMask: (1 << 3),
           timingLabel: device.isGPUTimingEnabled
-            ? "linear_q8_0_gate_up_silu_vec4[\(sharedInter)x\(hiddenSize)]" : nil
+            ? "linear_q8_0_gate_up_silu_1warp[\(sharedInter)x\(hiddenSize)]" : nil
         )
       } else {
         let sGate = try allocateTensor(shape: try TensorShape([1, sharedInter]))
