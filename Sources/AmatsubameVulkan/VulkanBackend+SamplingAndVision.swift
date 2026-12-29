@@ -726,6 +726,101 @@ import Foundation
       )
     }
 
+    public func splitLastDim4(
+      input: TensorView,
+      first: TensorView,
+      second: TensorView,
+      third: TensorView,
+      fourth: TensorView
+    ) throws {
+      try requireFloat32(input, operation: "splitLastDim4.input")
+      try requireFloat32(first, operation: "splitLastDim4.first")
+      try requireFloat32(second, operation: "splitLastDim4.second")
+      try requireFloat32(third, operation: "splitLastDim4.third")
+      try requireFloat32(fourth, operation: "splitLastDim4.fourth")
+      guard input.shape.rank == 2,
+        first.shape.rank == 2, second.shape.rank == 2, third.shape.rank == 2,
+        fourth.shape.rank == 2
+      else {
+        throw BackendError.shapeMismatch(
+          operation: "splitLastDim4",
+          expected: "rank 2 tensors",
+          actual: "\(input.shape)"
+        )
+      }
+      let rows = input.shape.dimensions[0]
+      let totalCols = input.shape.dimensions[1]
+      let c0 = first.shape.dimensions[1]
+      let c1 = second.shape.dimensions[1]
+      let c2 = third.shape.dimensions[1]
+      let c3 = fourth.shape.dimensions[1]
+      guard first.shape.dimensions[0] == rows,
+        second.shape.dimensions[0] == rows,
+        third.shape.dimensions[0] == rows,
+        fourth.shape.dimensions[0] == rows,
+        c0 + c1 + c2 + c3 == totalCols
+      else {
+        throw BackendError.shapeMismatch(
+          operation: "splitLastDim4",
+          expected: "[\(rows), \(totalCols)] split into 4 tensors",
+          actual: "\(first.shape) + \(second.shape) + \(third.shape) + \(fourth.shape)"
+        )
+      }
+      if rows == 0 || totalCols == 0 { return }
+
+      if c0.isMultiple(of: 4), c1.isMultiple(of: 4), c2.isMultiple(of: 4), c3.isMultiple(of: 4),
+        input.byteOffset.isMultiple(of: 16),
+        first.byteOffset.isMultiple(of: 16),
+        second.byteOffset.isMultiple(of: 16),
+        third.byteOffset.isMultiple(of: 16),
+        fourth.byteOffset.isMultiple(of: 16)
+      {
+        struct SplitCols4PC {
+          let rows: UInt32
+          let c0Vec4, c1Vec4, c2Vec4, c3Vec4: UInt32
+          let srcOffset4, dst0Offset4, dst1Offset4, dst2Offset4, dst3Offset4: UInt32
+        }
+        let (srcBuf, d0Buf, d1Buf, d2Buf, d3Buf) = try device.lookupBuffers(
+          input.buffer, first.buffer, second.buffer, third.buffer, fourth.buffer
+        )
+        let totalCols4 = totalCols / 4
+        let pipe = try pipelines.pipeline(
+          named: "split_columns4_vec4",
+          bindingCount: 5,
+          pushConstantSize: MemoryLayout<SplitCols4PC>.size
+        )
+        try pipe.dispatch5(
+          srcBuf, d0Buf, d1Buf, d2Buf, d3Buf,
+          pushConstants: SplitCols4PC(
+            rows: UInt32(rows),
+            c0Vec4: UInt32(c0 / 4),
+            c1Vec4: UInt32(c1 / 4),
+            c2Vec4: UInt32(c2 / 4),
+            c3Vec4: UInt32(c3 / 4),
+            srcOffset4: UInt32(input.byteOffset / 16),
+            dst0Offset4: UInt32(first.byteOffset / 16),
+            dst1Offset4: UInt32(second.byteOffset / 16),
+            dst2Offset4: UInt32(third.byteOffset / 16),
+            dst3Offset4: UInt32(fourth.byteOffset / 16)
+          ),
+          groupCountX: UInt32((totalCols4 + 255) / 256),
+          groupCountY: UInt32(rows),
+          writeBindingMask: (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4)
+        )
+        return
+      }
+
+      let tmp01 = try allocateTensor(shape: try TensorShape([rows, c0 + c1]))
+      let tmp23 = try allocateTensor(shape: try TensorShape([rows, c2 + c3]))
+      defer {
+        release(tmp01.buffer)
+        release(tmp23.buffer)
+      }
+      try splitLastDim(input: input, firstCols: c0 + c1, first: tmp01, second: tmp23)
+      try splitLastDim(input: tmp01, firstCols: c0, first: first, second: second)
+      try splitLastDim(input: tmp23, firstCols: c2, first: third, second: fourth)
+    }
+
     public func splitLastDim(
       input: TensorView,
       firstCols: Int,

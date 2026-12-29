@@ -1,0 +1,60 @@
+#version 450
+
+// 2D テンソル [rows, c0 + c1 + c2 + c3] を最終次元で 4 つの連続テンソル
+// dst0 [rows, c0], dst1 [rows, c1], dst2 [rows, c2], dst3 [rows, c3] へ
+// 128-bit vec4 転送で 1 ディスパッチ分割コピーする高速カーネル。
+// GatedDeltaNet の seqLen = 2..4（MTP 検証バッチ）結合射影 [seqLen, 12352] から
+// qkv (8192) / z (4096) / b (32) / a (32) を単一ディスパッチで切り出し、
+// 別個の inProjBA 射影＋2 回目の splitLastDim（計 60 発火/verify）を排除する。
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer SrcBuf {
+  vec4 srcData[];
+};
+layout(set = 0, binding = 1) writeonly buffer Dst0Buf {
+  vec4 dst0Data[];
+};
+layout(set = 0, binding = 2) writeonly buffer Dst1Buf {
+  vec4 dst1Data[];
+};
+layout(set = 0, binding = 3) writeonly buffer Dst2Buf {
+  vec4 dst2Data[];
+};
+layout(set = 0, binding = 4) writeonly buffer Dst3Buf {
+  vec4 dst3Data[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint c0_4;
+  uint c1_4;
+  uint c2_4;
+  uint c3_4;
+  uint srcOffset4;
+  uint dst0Offset4;
+  uint dst1Offset4;
+  uint dst2Offset4;
+  uint dst3Offset4;
+} pc;
+
+void main() {
+  uint col4 = gl_GlobalInvocationID.x;
+  uint row = gl_WorkGroupID.y;
+  uint totalCols4 = pc.c0_4 + pc.c1_4 + pc.c2_4 + pc.c3_4;
+  if (row >= pc.rows || col4 >= totalCols4) {
+    return;
+  }
+  vec4 v = srcData[pc.srcOffset4 + row * totalCols4 + col4];
+  uint b1 = pc.c0_4;
+  uint b2 = b1 + pc.c1_4;
+  uint b3 = b2 + pc.c2_4;
+  if (col4 < b1) {
+    dst0Data[pc.dst0Offset4 + row * pc.c0_4 + col4] = v;
+  } else if (col4 < b2) {
+    dst1Data[pc.dst1Offset4 + row * pc.c1_4 + (col4 - b1)] = v;
+  } else if (col4 < b3) {
+    dst2Data[pc.dst2Offset4 + row * pc.c2_4 + (col4 - b2)] = v;
+  } else {
+    dst3Data[pc.dst3Offset4 + row * pc.c3_4 + (col4 - b3)] = v;
+  }
+}
