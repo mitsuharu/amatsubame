@@ -2,13 +2,15 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
 
 // VK_KHR_cooperative_matrix（Tensor Core 16x16x16 FP16 -> FP32 累積）細長・中規模 Q8_0 Prefill GEMM。
 // - 既定（linear_q8_0_coopmat32）: 32x32x64 タイル（4 Warp, 128 スレッド, BK=64 = 2 ブロック一括）。
 // - -DTILE_M64（linear_q8_0_coopmat32_m64）: 64x32x64 タイル（4 Warp, 128 スレッド, BK=64）。
-// - BK=64 化により barrier() 回数を半減し、Q8_0 ブロックあたりの担当スレッドを 4->2 へ半減（d 重複読込半減）。
+// - Phase 28-1 高速経路: 8 連続レーン/行 × 4 行/ワープ × 2 パス（計 32 行）のコアレス subgroupShuffle 読込＋
+//   Tensor Core MMA 直前の次反復重み先発行により、GDDR7 遅延と非コアレス読込を解消する。
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InputBuf {
@@ -50,6 +52,38 @@ void storeI8x4Scaled(uint dstIdx, uint qWord, float d) {
   sB[dstIdx + 1u] = float16_t(d * float(bitfieldExtract(iw, 8, 8)));
   sB[dstIdx + 2u] = float16_t(d * float(bitfieldExtract(iw, 16, 8)));
   sB[dstIdx + 3u] = float16_t(d * float(bitfieldExtract(iw, 24, 8)));
+}
+
+void unpackQ80PairToSB(
+  bool validN,
+  uint sBRowBase,
+  uint qIdx,
+  uint sgBase,
+  uint sgNext,
+  uint u0,
+  uint w8,
+  uint u1
+) {
+  uint uHead = subgroupShuffle(u0, sgBase);
+  uint nu0 = subgroupShuffle(u0, sgNext);
+  uint dst0 = sBRowBase + (qIdx << 2u);
+  uint dst1 = dst0 + 32u;
+  if (validN) {
+    float d0 = unpackHalf2x16(uHead).x;
+    uint q0 = (u0 >> 16u) | (((qIdx == 7u) ? w8 : nu0) << 16u);
+    float d1 = unpackHalf2x16(w8 >> 16u).x;
+    storeI8x4Scaled(dst0, q0, d0);
+    storeI8x4Scaled(dst1, u1, d1);
+  } else {
+    sB[dst0 + 0u] = float16_t(0.0);
+    sB[dst0 + 1u] = float16_t(0.0);
+    sB[dst0 + 2u] = float16_t(0.0);
+    sB[dst0 + 3u] = float16_t(0.0);
+    sB[dst1 + 0u] = float16_t(0.0);
+    sB[dst1 + 1u] = float16_t(0.0);
+    sB[dst1 + 2u] = float16_t(0.0);
+    sB[dst1 + 3u] = float16_t(0.0);
+  }
 }
 
 void storeSubtile16(
@@ -130,83 +164,164 @@ void main() {
   uint xVec4Col = tid & 15u;
   uint xRowGroup = tid >> 4u;
 
-  // 128 スレッド = 2 ブロック (Warps 0..1 が blk+0、Warps 2..3 が blk+1) × 4 スレッド/行（各 8 要素）× 2 パス（計 32 行）。
-  uint wBlk = tid >> 6u;
-  uint wLocalWarp = warpId & 1u;
-  uint wRowInGroup = laneId >> 2u;
-  uint wQuarter = laneId & 3u;
-  uint wNBase = wLocalWarp * 16u + wRowInGroup;
+  bool canUseCoalescedShfl =
+    (gl_SubgroupSize >= 8u) &&
+    ((pc.wByteOffset & 3u) == 0u) &&
+    ((numBlocks & 1u) == 0u) &&
+    ((blkBegin & 1u) == 0u) &&
+    ((blocksPerSplit & 1u) == 0u) &&
+    (blocksPerSplit > 0u);
 
-  for (uint blk = blkBegin; blk < blkEnd; blk += 2u) {
-    uint kTile4 = blk << 3u;
-    uint curBlk = blk + wBlk;
-    uint blkEndVec4 = blkEnd << 3u;
-    bool validXCol = (kTile4 + xVec4Col) < blkEndVec4;
+  if (canUseCoalescedShfl) {
+    uint qIdx = laneId & 7u;
+    uint rowInWarp = laneId >> 3u;
+    uint sgBase = gl_SubgroupInvocationID & ~7u;
+    uint sgNext = min(gl_SubgroupInvocationID + 1u, sgBase + 7u);
+    uint wBaseWord = (pc.wByteOffset >> 2u) + (blkBegin >> 1u) * 17u;
+    uint rowWeightWords = (numBlocks >> 1u) * 17u;
 
-    for (uint iter = 0u; iter < X_VEC4_ITERS; ++iter) {
-      uint r = xRowGroup + iter * 8u;
-      uint globalR = tileRow + r;
-      vec4 xv = vec4(0.0);
-      if (globalR < pc.rows && validXCol) {
-        xv = xData4[xOffset4 + globalR * inFeatures4 + kTile4 + xVec4Col];
+    uint n0 = warpId * 8u + rowInWarp;
+    uint n1 = n0 + 4u;
+    bool v0 = (tileCol + n0) < pc.outFeatures;
+    bool v1 = (tileCol + n1) < pc.outFeatures;
+
+    uint wA0 = wBaseWord + (tileCol + n0) * rowWeightWords;
+    uint wA1 = wBaseWord + (tileCol + n1) * rowWeightWords;
+    uint sB0 = n0 * TILE_STRIDE;
+    uint sB1 = n1 * TILE_STRIDE;
+
+    uint p0a = v0 ? wU32[wA0 + qIdx] : 0u;
+    uint p0b = v0 ? wU32[wA0 + 8u] : 0u;
+    uint p0c = v0 ? wU32[wA0 + 9u + qIdx] : 0u;
+    uint p1a = v1 ? wU32[wA1 + qIdx] : 0u;
+    uint p1b = v1 ? wU32[wA1 + 8u] : 0u;
+    uint p1c = v1 ? wU32[wA1 + 9u + qIdx] : 0u;
+
+    for (uint blk = blkBegin; blk < blkEnd; blk += 2u) {
+      uint kTile4 = blk << 3u;
+
+      for (uint iter = 0u; iter < X_VEC4_ITERS; ++iter) {
+        uint r = xRowGroup + iter * 8u;
+        uint globalR = tileRow + r;
+        vec4 xv = (globalR < pc.rows)
+          ? xData4[xOffset4 + globalR * inFeatures4 + kTile4 + xVec4Col]
+          : vec4(0.0);
+        uint sABase = r * TILE_STRIDE + (xVec4Col << 2u);
+        sA[sABase + 0u] = float16_t(xv.x);
+        sA[sABase + 1u] = float16_t(xv.y);
+        sA[sABase + 2u] = float16_t(xv.z);
+        sA[sABase + 3u] = float16_t(xv.w);
       }
-      uint sABase = r * TILE_STRIDE + (xVec4Col << 2u);
-      sA[sABase + 0u] = float16_t(xv.x);
-      sA[sABase + 1u] = float16_t(xv.y);
-      sA[sABase + 2u] = float16_t(xv.z);
-      sA[sABase + 3u] = float16_t(xv.w);
-    }
 
-    for (uint pass = 0u; pass < 2u; ++pass) {
-      uint wN = wNBase + pass * 8u;
-      uint globalN = tileCol + wN;
-      uint sBDstBase = wN * TILE_STRIDE + wBlk * 32u + wQuarter * 8u;
-      if (globalN < pc.outFeatures && curBlk < blkEnd) {
-        uint blkByte = pc.wByteOffset + globalN * rowWeightBytes + curBlk * 34u;
-        uint wIdx = blkByte >> 2u;
-        float d;
-        uint q0;
-        uint q1;
-        if ((blkByte & 2u) == 0u) {
-          uint uHead = wU32[wIdx];
-          d = unpackHalf2x16(uHead).x;
-          uint baseW = wIdx + (wQuarter << 1u);
-          uint u0 = (wQuarter == 0u) ? uHead : wU32[baseW];
-          uint u1 = wU32[baseW + 1u];
-          uint u2 = wU32[baseW + 2u];
-          q0 = (u0 >> 16u) | (u1 << 16u);
-          q1 = (u1 >> 16u) | (u2 << 16u);
-        } else {
-          d = unpackHalf2x16(wU32[wIdx]).y;
-          uint baseW = wIdx + 1u + (wQuarter << 1u);
-          q0 = wU32[baseW];
-          q1 = wU32[baseW + 1u];
-        }
-        storeI8x4Scaled(sBDstBase + 0u, q0, d);
-        storeI8x4Scaled(sBDstBase + 4u, q1, d);
-      } else {
-        for (uint j = 0u; j < 8u; ++j) {
-          sB[sBDstBase + j] = float16_t(0.0);
-        }
+      unpackQ80PairToSB(v0, sB0, qIdx, sgBase, sgNext, p0a, p0b, p0c);
+      unpackQ80PairToSB(v1, sB1, qIdx, sgBase, sgNext, p1a, p1b, p1c);
+
+      barrier();
+
+      if (blk + 2u < blkEnd) {
+        wA0 += 17u;
+        wA1 += 17u;
+        p0a = v0 ? wU32[wA0 + qIdx] : 0u;
+        p0b = v0 ? wU32[wA0 + 8u] : 0u;
+        p0c = v0 ? wU32[wA0 + 9u + qIdx] : 0u;
+        p1a = v1 ? wU32[wA1 + qIdx] : 0u;
+        p1b = v1 ? wU32[wA1 + 8u] : 0u;
+        p1c = v1 ? wU32[wA1 + 9u + qIdx] : 0u;
       }
-    }
 
-    barrier();
-
-    for (uint kOff = 0u; kOff < 64u; kOff += 16u) {
-      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
-      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
-      coopMatLoad(matA0, sA, warpRow * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-      coopMatLoad(matB, sB, warpCol * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-      acc0 = coopMatMulAdd(matA0, matB, acc0);
+      for (uint kOff = 0u; kOff < 64u; kOff += 16u) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+        coopMatLoad(matA0, sA, warpRow * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB, sB, warpCol * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        acc0 = coopMatMulAdd(matA0, matB, acc0);
 #ifdef TILE_M64
-      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
-      coopMatLoad(matA1, sA, (warpRow + 16u) * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-      acc1 = coopMatMulAdd(matA1, matB, acc1);
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
+        coopMatLoad(matA1, sA, (warpRow + 16u) * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        acc1 = coopMatMulAdd(matA1, matB, acc1);
 #endif
-    }
+      }
 
-    barrier();
+      barrier();
+    }
+  } else {
+    uint wBlk = tid >> 6u;
+    uint wLocalWarp = warpId & 1u;
+    uint wRowInGroup = laneId >> 2u;
+    uint wQuarter = laneId & 3u;
+    uint wNBase = wLocalWarp * 16u + wRowInGroup;
+
+    for (uint blk = blkBegin; blk < blkEnd; blk += 2u) {
+      uint kTile4 = blk << 3u;
+      uint curBlk = blk + wBlk;
+      uint blkEndVec4 = blkEnd << 3u;
+      bool validXCol = (kTile4 + xVec4Col) < blkEndVec4;
+
+      for (uint iter = 0u; iter < X_VEC4_ITERS; ++iter) {
+        uint r = xRowGroup + iter * 8u;
+        uint globalR = tileRow + r;
+        vec4 xv = vec4(0.0);
+        if (globalR < pc.rows && validXCol) {
+          xv = xData4[xOffset4 + globalR * inFeatures4 + kTile4 + xVec4Col];
+        }
+        uint sABase = r * TILE_STRIDE + (xVec4Col << 2u);
+        sA[sABase + 0u] = float16_t(xv.x);
+        sA[sABase + 1u] = float16_t(xv.y);
+        sA[sABase + 2u] = float16_t(xv.z);
+        sA[sABase + 3u] = float16_t(xv.w);
+      }
+
+      for (uint pass = 0u; pass < 2u; ++pass) {
+        uint wN = wNBase + pass * 8u;
+        uint globalN = tileCol + wN;
+        uint sBDstBase = wN * TILE_STRIDE + wBlk * 32u + wQuarter * 8u;
+        if (globalN < pc.outFeatures && curBlk < blkEnd) {
+          uint blkByte = pc.wByteOffset + globalN * rowWeightBytes + curBlk * 34u;
+          uint wIdx = blkByte >> 2u;
+          float d;
+          uint q0;
+          uint q1;
+          if ((blkByte & 2u) == 0u) {
+            uint uHead = wU32[wIdx];
+            d = unpackHalf2x16(uHead).x;
+            uint baseW = wIdx + (wQuarter << 1u);
+            uint u0 = (wQuarter == 0u) ? uHead : wU32[baseW];
+            uint u1 = wU32[baseW + 1u];
+            uint u2 = wU32[baseW + 2u];
+            q0 = (u0 >> 16u) | (u1 << 16u);
+            q1 = (u1 >> 16u) | (u2 << 16u);
+          } else {
+            d = unpackHalf2x16(wU32[wIdx]).y;
+            uint baseW = wIdx + 1u + (wQuarter << 1u);
+            q0 = wU32[baseW];
+            q1 = wU32[baseW + 1u];
+          }
+          storeI8x4Scaled(sBDstBase + 0u, q0, d);
+          storeI8x4Scaled(sBDstBase + 4u, q1, d);
+        } else {
+          for (uint j = 0u; j < 8u; ++j) {
+            sB[sBDstBase + j] = float16_t(0.0);
+          }
+        }
+      }
+
+      barrier();
+
+      for (uint kOff = 0u; kOff < 64u; kOff += 16u) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+        coopMatLoad(matA0, sA, warpRow * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB, sB, warpCol * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        acc0 = coopMatMulAdd(matA0, matB, acc0);
+#ifdef TILE_M64
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
+        coopMatLoad(matA1, sA, (warpRow + 16u) * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        acc1 = coopMatMulAdd(matA1, matB, acc1);
+#endif
+      }
+
+      barrier();
+    }
   }
 
   uint baseOutOffset = pc.yOffset + splitIdx * pc.rows * pc.outFeatures;
