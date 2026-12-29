@@ -224,17 +224,32 @@ import Testing
 
       let hGpuView = try TensorView(
         buffer: hGpuBuf, shape: try TensorShape([1, hiddenSize]), dtype: .float32)
+      let hcUpWeight = try MatrixWeightView(
+        buffer: wHcUp, outFeatures: hcWidth, inFeatures: inDim, quantFormat: .ggmlQ80)
       let q81Opt = try gpu.hyperConnectionUpSigmoidMulMeanWithQ81(
         downInput: dView,
         downScale: 1.0 / 16.0,
-        upWeight: try MatrixWeightView(
-          buffer: wHcUp, outFeatures: hcWidth, inFeatures: inDim, quantFormat: .ggmlQ80),
+        upWeight: hcUpWeight,
         normed: nView,
         hcCount: hcCount,
         output: hGpuView
       )
-      let q81Buf = try #require(q81Opt)
-      defer { gpu.release(q81Buf) }
+      defer {
+        if let q = q81Opt { gpu.release(q) }
+      }
+      if gpu.device.supportsWave32 && gpu.device.integerDotProduct4x8Enabled {
+        #expect(q81Opt != nil, "Wave32 + dp4a 環境では Q8_1 バッファを返すべき")
+      } else {
+        #expect(q81Opt == nil, "非 Wave32 環境（Lavapipe 等）では nil フォールバックすべき")
+        try gpu.hyperConnectionUpSigmoidMulMean(
+          downInput: dView,
+          downScale: 1.0 / 16.0,
+          upWeight: hcUpWeight,
+          normed: nView,
+          hcCount: hcCount,
+          output: hGpuView
+        )
+      }
 
       let rGateStride = rGateBytes.count / numExperts
       let rUpStride = rUpBytes.count / numExperts
@@ -286,7 +301,7 @@ import Testing
         routedDown: routedDownMat,
         topK: topK,
         normalizeWeights: true,
-        preQuantizedInputQ81: q81Buf
+        preQuantizedInputQ81: q81Opt
       )
       let outPre = try #require(outPreOpt)
       defer { gpu.release(outPre.buffer) }
@@ -570,6 +585,10 @@ import Testing
             hcCount: hcCount,
             output: yFusedView
           )
+          guard gpu.device.supportsWave32 && gpu.device.integerDotProduct4x8Enabled else {
+            #expect(q81Buf == nil, "\(label) non-Wave32 should safely fall back to nil")
+            continue
+          }
           let unwrappedQ81 = try #require(q81Buf, "\(label) seq=1 should return Q8_1 buffer")
           defer { gpu.release(unwrappedQ81) }
 
