@@ -51,11 +51,15 @@ shared uvec4 sK[16][32];
 shared uvec4 sV[16][32];
 #endif
 
-uint resolveSparseKeyIdx(uint sIdx, uint groupTokens, uint tailStart, bool pow2Ratio, uint ratioShift, uint ratioMask) {
+uint resolveSparseKeyIdx(
+  uint selBase, uint sIdx, uint groupTokens, uint tailStart,
+  bool pow2Ratio, uint ratioShift, uint ratioMask
+) {
   if (sIdx < groupTokens) {
     uint gSlot = pow2Ratio ? (sIdx >> ratioShift) : (sIdx / pc.compressRatio);
     uint gRem = pow2Ratio ? (sIdx & ratioMask) : (sIdx - gSlot * pc.compressRatio);
-    return (pow2Ratio ? (selectedGroups[gSlot] << ratioShift) : (selectedGroups[gSlot] * pc.compressRatio)) + gRem;
+    uint gId = selectedGroups[selBase + gSlot];
+    return (pow2Ratio ? (gId << ratioShift) : (gId * pc.compressRatio)) + gRem;
   }
   return tailStart + (sIdx - groupTokens);
 }
@@ -120,6 +124,7 @@ uint resolveSparseKeyIdx(uint sIdx, uint groupTokens, uint tailStart, bool pow2R
 void main() {
   uint kvHead = gl_WorkGroupID.x;
   uint splitIdx = gl_WorkGroupID.y;
+  uint tok = gl_WorkGroupID.z;
   if (kvHead >= pc.numKVHeads || splitIdx >= pc.numSplits) {
     return;
   }
@@ -127,14 +132,17 @@ void main() {
   uint lane = gl_LocalInvocationID.x;
   uint warpId = gl_LocalInvocationID.y; // 0..7
   uint qHead = kvHead * 8u + warpId;
-  uint splitSlot = qHead * pc.numSplits + splitIdx;
+  uint flatHead = tok * pc.numQHeads + qHead;
+  uint splitSlot = flatHead * pc.numSplits + splitIdx;
   uint partialOutVecBase = splitSlot * 64u;
 
-  uint completeGroups = pc.validTokens / pc.compressRatio;
+  uint tokValidTokens = min(pc.validTokens + tok, pc.totalKVLen);
+  uint selBase = tok * pc.groupBudget;
+  uint completeGroups = tokValidTokens / pc.compressRatio;
   uint numSelectedGroups = min(pc.groupBudget, completeGroups);
   uint groupTokens = numSelectedGroups * pc.compressRatio;
   uint tailStart = completeGroups * pc.compressRatio;
-  uint totalSelected = groupTokens + (pc.validTokens - tailStart);
+  uint totalSelected = groupTokens + (tokValidTokens - tailStart);
   bool pow2Ratio = (pc.compressRatio & (pc.compressRatio - 1u)) == 0u;
   uint ratioShift = pow2Ratio ? uint(findLSB(pc.compressRatio)) : 0u;
   uint ratioMask = pc.compressRatio - 1u;
@@ -153,7 +161,7 @@ void main() {
     return;
   }
 
-  uint qVecBase = (pc.qOffset >> 2u) + qHead * 64u;
+  uint qVecBase = (pc.qOffset >> 2u) + flatHead * 64u;
 #ifdef KV_Q8
   uint kVecOffset = pc.kOffset >> 2u;
   uint vVecOffset = pc.vOffset >> 2u;
@@ -182,28 +190,28 @@ void main() {
 
 #ifdef KV_Q8
     if (warpId < tileLen && lane < 17u) {
-      uint kIdx0 = resolveSparseKeyIdx(sTile + warpId, groupTokens, tailStart, pow2Ratio, ratioShift, ratioMask);
+      uint kIdx0 = resolveSparseKeyIdx(selBase, sTile + warpId, groupTokens, tailStart, pow2Ratio, ratioShift, ratioMask);
       uint kvRow0 = (kIdx0 * pc.numKVHeads + kvHead) * 17u;
       sK[warpId][lane] = kU4[kVecOffset + kvRow0 + lane];
       sV[warpId][lane] = vU4[vVecOffset + kvRow0 + lane];
     }
     uint slot1 = warpId + 8u;
     if (slot1 < tileLen && lane < 17u) {
-      uint kIdx1 = resolveSparseKeyIdx(sTile + slot1, groupTokens, tailStart, pow2Ratio, ratioShift, ratioMask);
+      uint kIdx1 = resolveSparseKeyIdx(selBase, sTile + slot1, groupTokens, tailStart, pow2Ratio, ratioShift, ratioMask);
       uint kvRow1 = (kIdx1 * pc.numKVHeads + kvHead) * 17u;
       sK[slot1][lane] = kU4[kVecOffset + kvRow1 + lane];
       sV[slot1][lane] = vU4[vVecOffset + kvRow1 + lane];
     }
 #else
     if (warpId < tileLen) {
-      uint kIdx0 = resolveSparseKeyIdx(sTile + warpId, groupTokens, tailStart, pow2Ratio, ratioShift, ratioMask);
+      uint kIdx0 = resolveSparseKeyIdx(selBase, sTile + warpId, groupTokens, tailStart, pow2Ratio, ratioShift, ratioMask);
       uint kvRow0 = (kIdx0 * pc.numKVHeads + kvHead) * 32u;
       sK[warpId][lane] = kU4[kVecOffset + kvRow0 + lane];
       sV[warpId][lane] = vU4[vVecOffset + kvRow0 + lane];
     }
     uint slot1 = warpId + 8u;
     if (slot1 < tileLen) {
-      uint kIdx1 = resolveSparseKeyIdx(sTile + slot1, groupTokens, tailStart, pow2Ratio, ratioShift, ratioMask);
+      uint kIdx1 = resolveSparseKeyIdx(selBase, sTile + slot1, groupTokens, tailStart, pow2Ratio, ratioShift, ratioMask);
       uint kvRow1 = (kIdx1 * pc.numKVHeads + kvHead) * 32u;
       sK[slot1][lane] = kU4[kVecOffset + kvRow1 + lane];
       sV[slot1][lane] = vU4[vVecOffset + kvRow1 + lane];

@@ -27,11 +27,13 @@ shared float sWeight[32];
 
 void main() {
   uint qHead = gl_WorkGroupID.x;
+  uint tok = gl_WorkGroupID.y;
   if (qHead >= pc.numQHeads) {
     return;
   }
   uint tid = gl_LocalInvocationID.x;
-  uint splitBase = qHead * pc.numSplits;
+  uint flatHead = tok * pc.numQHeads + qHead;
+  uint splitBase = flatHead * pc.numSplits;
 
   if (tid < 32u) {
     float m = -3.402823466e+38;
@@ -49,7 +51,7 @@ void main() {
   barrier();
 
   uint headDim4 = pc.headDim >> 2u;
-  uint outBase4 = (pc.outOffset >> 2u) + qHead * headDim4;
+  uint outBase4 = (pc.outOffset >> 2u) + flatHead * headDim4;
   for (uint d4 = tid; d4 < headDim4; d4 += 64u) {
     vec4 acc = vec4(0.0);
     for (uint sp = 0u; sp < pc.numSplits; ++sp) {
