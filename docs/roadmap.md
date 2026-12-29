@@ -521,22 +521,24 @@ Phase 26 完了後の実機プロファイルから特定した 4 つの残余�
 
 ---
 
-## Phase 28: `Q8_0` CoopMat 4,000+ tok/s 突破・MTP `HC+Q8_1` 重み 1 回読込・MTP `K-Quant`/`Q8_0` 小 `N` ＆ 単機 Shared Expert 融合（進行中）
+## Phase 28: `Q8_0` CoopMat 4,300+ tok/s 突破・MTP `HC+Q8_1` & Shared Expert 融合・`1× IQ2` Decode 107 tok/s ＆ `GDN vec4`（完了）
 
-Phase 27 完了後の実機フルプロファイル（`2× UD-Q4_K_M` & `1× UD-IQ2_M` の Decode / Prefill / MTP）から抽出した 4 つの実測ボトルネックを 1 項目 = 1 PR で解消するフェーズです。
+Phase 27 完了後の実機フルプロファイル（`2× UD-Q4_K_M` & `1× UD-IQ2_M` の Decode / Prefill / MTP）から抽出した 4 つの実測ボトルネックを 1 項目 = 1 PR で解消したフェーズです。
 
 | 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
 | **28-1** | 完了（PR #197） | **`Q8_0` CoopMat 8 連続レーン コアレス `subgroupShuffle` ＆ Tensor Core MMA 重複重み先発行** | `linear_q8_0_coopmat.comp` / `linear_q8_0_coopmat32.comp` の 8 行ストライド重複ロードを 8 連続レーン × 2 ブロック（17 `uint`）コアレス `subgroupShuffle` へ刷新し、MMA 直前に次反復重みを先発行（新規 SPIR-V 0・追加 VRAM 0、`[8192×2048]` -27.3%・`[4096×2048]` -25.6%・`[9216×2048]` -23.7%・`[2048×4096]` -19.8%・GPU 1 `seq=256` 合計 -10.0%）。**2× `UD-Q4_K_M` `pp64` `1,012.9–1,014.5 tok/s`（初 1,000 超・130.0%!!）・`pp256` `2,281.1 tok/s`（初 2,200 超・120.3%!!）・`pp2048` `4,030.3–4,304.8 tok/s`（`475.8 ms`, 初 4,300 超・186.1%!!）・`pp4096` `3,641.8 tok/s`（`-88.5 ms`, 175.9%!!）**、**1× `UD-IQ2_M` `pp64` `1,322.8–1,325.3`・`pp256` `2,468.2`・`pp2048` `2,635.1 tok/s`（単機初 2,600 超!!）** を達成 | `125-q80-coopmat-coalesced-prefetch.md` | **Neon** |
 | **28-2** | 完了（PR #198） | **16 ワープ SoA `HC Up + Q8_1` 同時出力融合の `seq=1..4` 展開（40/70 `quantize_q8_1` 撤廃）** | `hc_up_sigmoid_mul_mean_{q8_0,q6_k}_q81.comp` を 16 ワープ/WG（占有率 2 倍・反復半減）＋バンクコンフリクト 0 SoA `sX[4][8][32]`＋単一エピローグへ刷新し、`seq=1..4` へ解放＋`Qwen4GatedDeltaNet` `inProjQKVZBAFused` へ `preQuantizedQ81` を接続（`2× Q4` 40 回・`1× IQ2` 70 回の MTP `quantize_q8_1`＋バリアを完全撤廃、`hc_up_q8_0_q81` -37%・`hc_up_q6_k_q81` -26.2%、`hc_up_q8_0_4warp` 2 バリア化は A/B 不採用）。**2× `UD-Q4_K_M` `tg64 @ d=64` `96.00 tok/s`（`10.42 ms/tok`, 純 Vulkan `tg64` 初の 96.0 到達・113.4%!!）・GPU 0 `seq=4` `7.20 ms`・`MTP d=3 tg128` `193.27 tok/s`**、**1× `UD-IQ2_M` `tg64` `106.33 tok/s`（`9.40 ms/tok`, 単機初の 106 超!!）・`tg128` `104.25 tok/s`** を達成 | `126-mtp-hc-up-q81-16warp-soa-fusion.md` | **Neon** |
-| **28-3** | 完了（本 PR） | **MTP `seq=2..4` Shared Expert ゼロバリア 1 ワープ化 ＆ 単一ウェーブ 2 行共有 `Q8_1` 融合** | `linear_q8_0_gate_up_silu_1warp.comp` を `rows=1..4` ゼロ SMEM・ゼロバリア・1 ステップ重み先読みへ拡張し `forwardIndirectMoEBatch4` / `forwardOffloadedMoEDecode` へ接続（GPU 0 `0.31→0.25 ms` [-19.4%]・GPU 1 `<0.29 ms`・GPU 0 `seq=4` `6.98 ms` 初 7 ms 切り!!）、`linear_shared_gate_up_q81_dp4a.comp` を 2 行共有/WG（32 WG 単一ウェーブ・重み読込半減・並列 `Q8_1` 書き出し）へ刷新（`Q5_K[512×2048]` `0.75→0.69 ms` [-8.0%]・`1× IQ2` GPU 0 `seq=4` `19.38 ms` 過去最速!!）。`K-Quant` 分割/1-col/4-col・`[260×8192]` 1-col `r4`・`uvec4` 過先発行は Blackwell LSU/占有率 A/B 計測により不採用・教材化。**2× `UD-Q4_K_M` `MTP d=3 pp4096 tg64` `171.37 tok/s`（4K MTP 過去最速!!）**、新規 SPIR-V 0・128/128 完全一致 | `127-mtp-shared-expert-1warp-and-single-wave-q81.md` | **Neon** |
-| **28-4** | 未着手 | **`1× IQ2` Decode 残余 40 `quantize_q8_1` 撤廃（`seq=1` Shared Expert `Q5_K` `gate_up_q81` SM 飽和化）＆ Decode マイクロ最適化** | `1× IQ2` Decode で最後に残った 40 回の Shared Expert `quantize_q8_1`＋40 バリア（`41 → 1` 回/tok）を `seq=1` SM 飽和融合カーネルで撤廃し、Decode 帯域のさらなる底上げを図る | `128-*.md` | **Neon** |
+| **28-3** | 完了（PR #199） | **MTP `seq=2..4` Shared Expert ゼロバリア 1 ワープ化 ＆ 単一ウェーブ 2 行共有 `Q8_1` 融合** | `linear_q8_0_gate_up_silu_1warp.comp` を `rows=1..4` ゼロ SMEM・ゼロバリア・1 ステップ重み先読みへ拡張し `forwardIndirectMoEBatch4` / `forwardOffloadedMoEDecode` へ接続（GPU 0 `0.31→0.25 ms` [-19.4%]・GPU 1 `<0.29 ms`・GPU 0 `seq=4` `6.98 ms` 初 7 ms 切り!!）、`linear_shared_gate_up_q81_dp4a.comp` を 2 行共有/WG（32 WG 単一ウェーブ・重み読込半減・並列 `Q8_1` 書き出し）へ刷新（`Q5_K[512×2048]` `0.75→0.69 ms` [-8.0%]・`1× IQ2` GPU 0 `seq=4` `19.38 ms` 過去最速!!）。`K-Quant` 分割/1-col/4-col・`[260×8192]` 1-col `r4`・`uvec4` 過先発行は Blackwell LSU/占有率 A/B 計測により不採用・教材化。**2× `UD-Q4_K_M` `MTP d=3 pp4096 tg64` `171.37 tok/s`（4K MTP 過去最速!!）**、新規 SPIR-V 0・128/128 完全一致 | `127-mtp-shared-expert-1warp-and-single-wave-q81.md` | **Neon** |
+| **28-4** | 完了（本 PR） | **`1× IQ2` Decode 残余 40 `quantize_q8_1` 撤廃（Wave 1 並列融合）＆ `GatedDeltaNet` 128-bit `vec4` 化** | `tryFusedSharedGateUpQ81Dp4a` を `rows==1`（Wave 1 の 257-WG Router と並列実行）へ解放＋`rCount==1` Gate/Up 重み同時先発行により、`1× IQ2` Decode で最後に残った 40 回の `quantize_q8_1`＋40 フルバリアを完全撤廃（`41 → 1` 回/tok・`seq=1` GPU 合計 `10.07 → 9.90 ms` 初 10 ms 切り!!）。あわせて `gated_deltanet_step_vec4.comp`（通常 / `_snap`）で 128-bit `vec4` 状態更新＋ワープ内 `subgroupShuffle` ゼロ SMEM Q/K 化（SMEM `8.5→1.7 KiB` [-80.5%]・バリア `4→3`・メモリアクセス命令数 1/4）。**1× `UD-IQ2_M` `tg64 @ d=64` `107.19 tok/s`（`587.72 ms` / `9.33 ms/tok`, 単機初 107 超!!）・`tg128` `105.53 tok/s`（初 105 超!!）・`pp64` `1,335.2`・`pp2048` `2,636.2 tok/s`**、**2× `UD-Q4_K_M` `pp64` `1,020.0`（131.0%）・`pp2048` `4,329.1 tok/s`（187.1%!!）** を達成 | `128-seq1-shared-q81-and-gdn-vec4.md` | **Neon** |
+
+> **Milestone 23（Phase 28 完了）**: `Q8_0` CoopMat の 8 連続レーンコアレス先発行、16 ワープ SoA `HC Up + Q8_1` の `seq=1..4` 展開、Shared Expert ゼロバリア 1 ワープ化＋単一ウェーブ 2 行共有 `Q8_1`、`1× IQ2` Decode 残余 40 `quantize_q8_1` 完全撤廃（`41 → 1`）、および `GatedDeltaNet` 128-bit `vec4` 化を完了。**2× `UD-Q4_K_M` `pp64` `1,020.0`（131.0%）・`pp256` `2,281.1`（120.3%）・`pp2048` `4,329.1`（187.1%）・`pp4096` `3,641.8 tok/s`（175.9%）・`tg64` `96.00 tok/s`（113.4%）・`MTP d=3 d=4096` `171.37 tok/s`**、**1× `UD-IQ2_M` `pp64` `1,335.2`・`pp256` `2,468.2`・`pp2048` `2,636.2`・`tg64` `107.19 tok/s`（`9.33 ms/tok`）・`tg128` `105.53 tok/s`** へ全方位で新記録を更新。
 
 ---
 
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜27 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
+完了済み Phase 0〜28 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
 
 ### X-0. 次世代アーキテクチャ・大規模構造拡張（中〜大テーマ・推奨: Neon）
 

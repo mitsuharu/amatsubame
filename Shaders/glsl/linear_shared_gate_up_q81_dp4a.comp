@@ -103,21 +103,31 @@ void main() {
       for (uint c = 0u; c < 2u; ++c) {
 #if defined(FORMAT_Q4_K)
         uint gw = gBaseWord + c * rowWords + b * 36u;
-        vec2 dmG = unpackHalf2x16(wU32[gw]);
-        uint sc1G, m1G, sc2G, m2G;
-        decodeScaleMinK4(wU32[gw + 1u], wU32[gw + 2u], wU32[gw + 3u], subPair, sc1G, m1G, sc2G, m2G);
+        uint uw = uBaseWord + c * rowWords + b * 36u;
+        // Gate + Up 重みロードを同時先発行し、16 WG 実行時のメモリ並列度（MLP）を 2 倍化する。
+        uint g0 = wU32[gw];
+        uint g1 = wU32[gw + 1u];
+        uint g2 = wU32[gw + 2u];
+        uint g3 = wU32[gw + 3u];
         uint qG = wU32[gw + qOff];
+        uint u0 = wUpU32[uw];
+        uint u1 = wUpU32[uw + 1u];
+        uint u2 = wUpU32[uw + 2u];
+        uint u3 = wUpU32[uw + 3u];
+        uint qU = wUpU32[uw + qOff];
+
+        vec2 dmG = unpackHalf2x16(g0);
+        uint sc1G, m1G, sc2G, m2G;
+        decodeScaleMinK4(g1, g2, g3, subPair, sc1G, m1G, sc2G, m2G);
         accG[c] += (dmG.x * float(sc1G) * dxLo) * float(dotPacked4x8EXT(int(qG & 0x0F0F0F0Fu), xLo))
                  + (dmG.x * float(sc2G) * dxHi) * float(dotPacked4x8EXT(int((qG >> 4u) & 0x0F0F0F0Fu), xHi));
         if (lWord == 0u) {
           accG[c] -= (dmG.y * float(m1G)) * sxLo + (dmG.y * float(m2G)) * sxHi;
         }
 
-        uint uw = uBaseWord + c * rowWords + b * 36u;
-        vec2 dmU = unpackHalf2x16(wUpU32[uw]);
+        vec2 dmU = unpackHalf2x16(u0);
         uint sc1U, m1U, sc2U, m2U;
-        decodeScaleMinK4(wUpU32[uw + 1u], wUpU32[uw + 2u], wUpU32[uw + 3u], subPair, sc1U, m1U, sc2U, m2U);
-        uint qU = wUpU32[uw + qOff];
+        decodeScaleMinK4(u1, u2, u3, subPair, sc1U, m1U, sc2U, m2U);
         accU[c] += (dmU.x * float(sc1U) * dxLo) * float(dotPacked4x8EXT(int(qU & 0x0F0F0F0Fu), xLo))
                  + (dmU.x * float(sc2U) * dxHi) * float(dotPacked4x8EXT(int((qU >> 4u) & 0x0F0F0F0Fu), xHi));
         if (lWord == 0u) {
@@ -125,11 +135,23 @@ void main() {
         }
 #elif defined(FORMAT_Q5_K)
         uint gw = gBaseWord + c * rowWords + b * 44u;
-        vec2 dmG = unpackHalf2x16(wU32[gw]);
-        uint sc1G, m1G, sc2G, m2G;
-        decodeScaleMinK4(wU32[gw + 1u], wU32[gw + 2u], wU32[gw + 3u], subPair, sc1G, m1G, sc2G, m2G);
+        uint uw = uBaseWord + c * rowWords + b * 44u;
+        uint g0 = wU32[gw];
+        uint g1 = wU32[gw + 1u];
+        uint g2 = wU32[gw + 2u];
+        uint g3 = wU32[gw + 3u];
         uint qhG = wU32[gw + qhOff];
         uint qlG = wU32[gw + qlOff];
+        uint u0 = wUpU32[uw];
+        uint u1 = wUpU32[uw + 1u];
+        uint u2 = wUpU32[uw + 2u];
+        uint u3 = wUpU32[uw + 3u];
+        uint qhU = wUpU32[uw + qhOff];
+        uint qlU = wUpU32[uw + qlOff];
+
+        vec2 dmG = unpackHalf2x16(g0);
+        uint sc1G, m1G, sc2G, m2G;
+        decodeScaleMinK4(g1, g2, g3, subPair, sc1G, m1G, sc2G, m2G);
         int qLoG = int((qlG & 0x0F0F0F0Fu) | (((qhG >> u1Shift) & 0x01010101u) << 4u));
         int qHiG = int(((qlG >> 4u) & 0x0F0F0F0Fu) | (((qhG >> u2Shift) & 0x01010101u) << 4u));
         accG[c] += (dmG.x * float(sc1G) * dxLo) * float(dotPacked4x8EXT(qLoG, xLo))
@@ -138,12 +160,9 @@ void main() {
           accG[c] -= (dmG.y * float(m1G)) * sxLo + (dmG.y * float(m2G)) * sxHi;
         }
 
-        uint uw = uBaseWord + c * rowWords + b * 44u;
-        vec2 dmU = unpackHalf2x16(wUpU32[uw]);
+        vec2 dmU = unpackHalf2x16(u0);
         uint sc1U, m1U, sc2U, m2U;
-        decodeScaleMinK4(wUpU32[uw + 1u], wUpU32[uw + 2u], wUpU32[uw + 3u], subPair, sc1U, m1U, sc2U, m2U);
-        uint qhU = wUpU32[uw + qhOff];
-        uint qlU = wUpU32[uw + qlOff];
+        decodeScaleMinK4(u1, u2, u3, subPair, sc1U, m1U, sc2U, m2U);
         int qLoU = int((qlU & 0x0F0F0F0Fu) | (((qhU >> u1Shift) & 0x01010101u) << 4u));
         int qHiU = int(((qlU >> 4u) & 0x0F0F0F0Fu) | (((qhU >> u2Shift) & 0x01010101u) << 4u));
         accU[c] += (dmU.x * float(sc1U) * dxLo) * float(dotPacked4x8EXT(qLoU, xLo))
