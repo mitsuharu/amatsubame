@@ -123,6 +123,24 @@ public protocol ComputeBackend: CoreComputeBackend {
     weightOffset: Float,
     output: TensorView
   ) throws
+  func rmsNormSigmoidMul(
+    input: TensorView,
+    weight: TensorView,
+    gate: TensorView,
+    eps: Float,
+    weightOffset: Float,
+    output: TensorView
+  ) throws
+  func tryRMSNormSiLUMulLinear(
+    input: TensorView,
+    weight: TensorView,
+    gate: TensorView,
+    eps: Float,
+    weightOffset: Float,
+    useSigmoid: Bool,
+    outProj: MatrixWeightView,
+    output: TensorView
+  ) throws -> Bool
   func moeRouterTopK(
     logits: TensorView,
     topK: Int,

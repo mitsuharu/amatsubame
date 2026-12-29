@@ -1,10 +1,39 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#if defined(OUTPUT_Q8_1) || defined(VEC4_WARP)
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#endif
 
 // Qwen4 GatedDeltaNet 出力ゲート融合カーネル:
-// y[row, d] = RMSNorm(x[row, d], w[d], eps, weightOffset) * SiLU(z[row, d])
-// 1 Workgroup = 1 ヘッド行（headVDim 要素、実モデルでは 128）を 1 パスで処理し、
-// 層あたりの rmsnorm + siluMul の 2 ディスパッチ・1 バリア・中間バッファ確保を削減する。
+// y[row, d] = RMSNorm(x[row, d], w[d], eps, weightOffset) * gate(z[row, d])
+//   gateMode == 0: SiLU(z), gateMode == 1: Sigmoid(z)
+// - 既定: 任意 rowWidth 対応（1 WG = 1 ヘッド行 = 64 threads）。
+// - -DVEC4_WARP（Wave32・rowWidth == 128・16B アライン専用）:
+//   1 Warp = 1 ヘッド行（8 ヘッド/WG = 256 threads）・128-bit vec4 LDG/STG・
+//   共有メモリ 0 / barrier() 0 で rmsnorm_warp + sigmoidMul とビット完全一致の高速経路を実現する。
+// - -DOUTPUT_Q8_1: 直接 Q8_1 出力し、次段 dp4a outProj 前の FP32 往復と quantize_q8_1 を完全撤廃する。
+#ifdef VEC4_WARP
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  vec4 xData4[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  uint wU32[];
+};
+layout(set = 0, binding = 2) readonly buffer GateBuf {
+  vec4 zData4[];
+};
+#ifdef OUTPUT_Q8_1
+layout(set = 0, binding = 3) writeonly buffer QuantOutBuf {
+  uint qOut[];
+};
+#else
+layout(set = 0, binding = 3) writeonly buffer OutputBuf {
+  vec4 yData4[];
+};
+#endif
+#else
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InputBuf {
@@ -16,9 +45,16 @@ layout(set = 0, binding = 1) readonly buffer WeightBuf {
 layout(set = 0, binding = 2) readonly buffer GateBuf {
   float zData[];
 };
+#ifdef OUTPUT_Q8_1
+layout(set = 0, binding = 3) writeonly buffer QuantOutBuf {
+  uint qOut[];
+};
+#else
 layout(set = 0, binding = 3) writeonly buffer OutputBuf {
   float yData[];
 };
+#endif
+#endif
 
 layout(push_constant) uniform PushConstants {
   uint numRows;
@@ -30,9 +66,12 @@ layout(push_constant) uniform PushConstants {
   uint wDtypeMode; // 0 = F32, 1 = BF16, 2 = F16
   float eps;
   float weightOffset;
+  uint gateMode; // 0 = SiLU(z), 1 = Sigmoid(z)
 } pc;
 
+#ifndef VEC4_WARP
 shared float sdata[64];
+#endif
 
 float loadWeight(uint elemIdx) {
   if (pc.wDtypeMode == 0u) {
@@ -49,7 +88,87 @@ float loadWeight(uint elemIdx) {
   return unpackHalf2x16(bits16).x;
 }
 
+#ifdef VEC4_WARP
+vec4 loadWeight4(uint elemIdx) {
+  if (pc.wDtypeMode == 0u) {
+    uint idx = (pc.wByteOffset >> 2u) + elemIdx;
+    return vec4(
+      uintBitsToFloat(wU32[idx + 0u]),
+      uintBitsToFloat(wU32[idx + 1u]),
+      uintBitsToFloat(wU32[idx + 2u]),
+      uintBitsToFloat(wU32[idx + 3u])
+    );
+  }
+  uint byteIdx = pc.wByteOffset + elemIdx * 2u;
+  if ((byteIdx & 2u) == 0u) {
+    uint w0 = wU32[byteIdx >> 2u];
+    uint w1 = wU32[(byteIdx >> 2u) + 1u];
+    if (pc.wDtypeMode == 1u) {
+      return vec4(
+        uintBitsToFloat((w0 & 0xFFFFu) << 16u),
+        uintBitsToFloat(w0 & 0xFFFF0000u),
+        uintBitsToFloat((w1 & 0xFFFFu) << 16u),
+        uintBitsToFloat(w1 & 0xFFFF0000u)
+      );
+    }
+    return vec4(unpackHalf2x16(w0), unpackHalf2x16(w1));
+  }
+  return vec4(
+    loadWeight(elemIdx + 0u),
+    loadWeight(elemIdx + 1u),
+    loadWeight(elemIdx + 2u),
+    loadWeight(elemIdx + 3u)
+  );
+}
+#endif
+
 void main() {
+#ifdef VEC4_WARP
+  uint row = gl_WorkGroupID.x * 8u + gl_LocalInvocationID.y;
+  if (row >= pc.numRows) {
+    return;
+  }
+  uint lane = gl_LocalInvocationID.x;
+  uint rowVec = row * 32u + lane;
+  vec4 v = xData4[(pc.xOffset >> 2u) + rowVec];
+  vec4 z = zData4[(pc.zOffset >> 2u) + rowVec];
+  float sumSq = subgroupAdd(dot(v, v));
+  float invRms = inversesqrt(sumSq / 128.0 + pc.eps);
+  vec4 w = vec4(pc.weightOffset) + loadWeight4(lane << 2u);
+  vec4 normed = v * (invRms * w);
+  vec4 denom = vec4(1.0) + exp(-z);
+  vec4 out4 = (pc.gateMode != 0u) ? (normed / denom) : ((z / denom) * normed);
+#ifdef OUTPUT_Q8_1
+  // 8 連続レーン × 4 要素 = ちょうど 1 Q8_1 ブロック（32 要素）。
+  // 各レーンが自前の 4 要素を直接 1 u32 へパックするため、バイト詰めシャッフル不要・SMEM 0・barrier 0。
+  uint blk = lane >> 3u;
+  uint subLane = lane & 7u;
+  float m = max(max(abs(out4.x), abs(out4.y)), max(abs(out4.z), abs(out4.w)));
+  m = max(m, subgroupShuffleXor(m, 4u));
+  m = max(m, subgroupShuffleXor(m, 2u));
+  m = max(m, subgroupShuffleXor(m, 1u));
+  float d = m / 127.0;
+  float invD = (m > 0.0) ? (127.0 / m) : 0.0;
+  ivec4 q = clamp(ivec4(roundEven(out4 * invD)), ivec4(-127), ivec4(127));
+  float sq = float(q.x + q.y + q.z + q.w);
+  sq += subgroupShuffleXor(sq, 4u);
+  sq += subgroupShuffleXor(sq, 2u);
+  sq += subgroupShuffleXor(sq, 1u);
+  uint packed = (uint(q.x) & 0xFFu)
+              | ((uint(q.y) & 0xFFu) << 8u)
+              | ((uint(q.z) & 0xFFu) << 16u)
+              | ((uint(q.w) & 0xFFu) << 24u);
+  uint outBase = (row * 4u + blk) * 10u;
+  if (subLane == 0u) {
+    qOut[outBase] = floatBitsToUint(d);
+    qOut[outBase + 1u] = floatBitsToUint(d * sq);
+  }
+  qOut[outBase + 2u + subLane] = packed;
+#else
+  yData4[(pc.yOffset >> 2u) + rowVec] = out4;
+#endif
+  return;
+#else
   uint row = gl_WorkGroupID.x;
   if (row >= pc.numRows) {
     return;
@@ -85,11 +204,47 @@ void main() {
   }
 
   float invRms = inversesqrt(sumSq / float(pc.rowWidth) + pc.eps);
+#ifdef OUTPUT_Q8_1
+  uint lane = tid & 31u;
+  uint warp = tid >> 5u;
+  uint numBlocks = pc.rowWidth >> 5u;
+  uint baseIdx = (lane & 7u) << 2u;
+  for (uint blk = warp; blk < numBlocks; blk += 2u) {
+    uint i = (blk << 5u) + lane;
+    float scale = pc.weightOffset + loadWeight(i);
+    float normed = xData[pc.xOffset + base + i] * invRms * scale;
+    float zv = zData[pc.zOffset + base + i];
+    float denom = 1.0 + exp(-zv);
+    float v = (pc.gateMode != 0u) ? (normed / denom) : ((zv / denom) * normed);
+
+    float maxAbs = subgroupMax(abs(v));
+    float d = maxAbs / 127.0;
+    float invD = (maxAbs > 0.0) ? (127.0 / maxAbs) : 0.0;
+    int qi = clamp(int(roundEven(v * invD)), -127, 127);
+    float sumQ = subgroupAdd(float(qi));
+    uint qb = uint(qi) & 0xFFu;
+    uint b0 = subgroupShuffle(qb, baseIdx + 0u);
+    uint b1 = subgroupShuffle(qb, baseIdx + 1u);
+    uint b2 = subgroupShuffle(qb, baseIdx + 2u);
+    uint b3 = subgroupShuffle(qb, baseIdx + 3u);
+
+    uint outBase = (row * numBlocks + blk) * 10u;
+    if (lane == 0u) {
+      qOut[outBase] = floatBitsToUint(d);
+      qOut[outBase + 1u] = floatBitsToUint(d * sumQ);
+    }
+    if (lane < 8u) {
+      qOut[outBase + 2u + lane] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+    }
+  }
+#else
   for (uint i = tid; i < pc.rowWidth; i += 64u) {
     float scale = pc.weightOffset + loadWeight(i);
     float normed = xData[pc.xOffset + base + i] * invRms * scale;
     float zv = zData[pc.zOffset + base + i];
-    float siluZ = zv / (1.0 + exp(-zv));
-    yData[pc.yOffset + base + i] = normed * siluZ;
+    float denom = 1.0 + exp(-zv);
+    yData[pc.yOffset + base + i] = (pc.gateMode != 0u) ? (normed / denom) : ((zv / denom) * normed);
   }
+#endif
+#endif
 }

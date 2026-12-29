@@ -135,6 +135,7 @@ uint readUpU8(uint byteIdx) {
 
 #if defined(USE_IQ_GRID)
 #define IQ_HAS_UP_WEIGHTS
+#define IQ_USE_SHUFFLE_LOAD
 #include "common/iq_unpack.glsl"
 #endif
 
@@ -188,6 +189,58 @@ float readUpI8(uint byteIdx) {
 int sub32Packed6(uint u) {
   uint negMask = (~u) & 0x20202020u;
   return int((u & 0x1F1F1F1Fu) | negMask | (negMask << 1u) | (negMask << 2u));
+}
+
+void unpackQ6Block(
+  uint w0, uint w1, uint bOff, uint laneId, uint qhWordIdx, uint scByteOff,
+  uint qhShiftA, uint qhShiftB,
+  out float dScA, out float dScB, out int qA, out int qB
+) {
+  uint sh = bOff << 3u;
+  uint ql;
+  if (bOff == 0u) {
+    ql = w0;
+  } else {
+    uint shufW0 = subgroupShuffle(w0, min(laneId + 1u, 31u));
+    uint shufW1_0 = subgroupShuffle(w1, 0u);
+    uint w0Next = (laneId < 31u) ? shufW0 : shufW1_0;
+    ql = (w0 >> sh) | (w0Next << (32u - sh));
+  }
+
+  uint qhLo = subgroupShuffle(w1, qhWordIdx);
+  uint qh;
+  if (bOff == 0u) {
+    qh = qhLo;
+  } else {
+    uint qhHi = subgroupShuffle(w1, qhWordIdx + 1u);
+    qh = (qhLo >> sh) | (qhHi << (32u - sh));
+  }
+
+  uint scPosA = bOff + scByteOff;
+  uint scW_A = subgroupShuffle(w1, (scPosA >> 2u) - 32u);
+  float scA = float(bitfieldExtract(int(scW_A), int((scPosA & 3u) << 3u), 8));
+
+  uint scPosB = scPosA + 4u;
+  uint scW_B = subgroupShuffle(w1, (scPosB >> 2u) - 32u);
+  float scB = float(bitfieldExtract(int(scW_B), int((scPosB & 3u) << 3u), 8));
+
+  uint dPos = bOff + 208u;
+  uint dWi = (dPos >> 2u) - 32u;
+  uint dRem = dPos & 3u;
+  uint dLo = subgroupShuffle(w1, dWi);
+  uint dRaw;
+  if (dRem <= 2u) {
+    dRaw = (dLo >> (dRem << 3u)) & 0xFFFFu;
+  } else {
+    uint dHi = subgroupShuffle(w1, dWi + 1u);
+    dRaw = (dLo >> 24u) | ((dHi & 0xFFu) << 8u);
+  }
+  float d = unpackHalf2x16(dRaw).x;
+
+  dScA = d * scA;
+  dScB = d * scB;
+  qA = sub32Packed6((ql & 0x0F0F0F0Fu) | (((qh >> qhShiftA) & 0x03030303u) << 4u));
+  qB = sub32Packed6(((ql >> 4u) & 0x0F0F0F0Fu) | (((qh >> qhShiftB) & 0x03030303u) << 4u));
 }
 #endif
 
@@ -265,31 +318,45 @@ void main() {
   uint xWordOff = 2u + (l << 1u);
 
   for (uint b = 0u; b < numBlocks; ++b) {
+    uint bOff = b * IQ_BLOCK_BYTES;
+    uint gb0 = gBaseByte + bOff;
+    uint gb1 = gb0 + rowBytes;
+    uint ub0 = uBaseByte + bOff;
+    uint ub1 = ub0 + rowBytes;
+
+    // 1-Load コアレス（最大 29 u32 <= 32 レーン）で Gate/Up × 2 列の全 4 ブロックを一括先発行し、
+    // 末尾越境を防ぎつつ DRAM 遅延と xQ8 読込・LUT 参照を完全に重ねる。
+    uint bOffG0 = gb0 & 3u;
+    uint bOffU0 = ub0 & 3u;
+    uint bOffG1 = gb1 & 3u;
+    uint bOffU1 = ub1 & 3u;
+    uint wG0 = (laneId < ((bOffG0 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wU32[(gb0 >> 2u) + laneId] : 0u;
+    uint wU0 = (laneId < ((bOffU0 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wUpU32[(ub0 >> 2u) + laneId] : 0u;
+    uint wG1 = (laneId < ((bOffG1 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wU32[(gb1 >> 2u) + laneId] : 0u;
+    uint wU1 = (laneId < ((bOffU1 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wUpU32[(ub1 >> 2u) + laneId] : 0u;
+
     uint xBlk = xTokenBase + (b * 8u + ib32) * 10u;
     float dx = uintBitsToFloat(xQ8[xBlk]);
     int xLo = int(xQ8[xBlk + xWordOff]);
     int xHi = int(xQ8[xBlk + xWordOff + 1u]);
 
-    uint bOff = b * IQ_BLOCK_BYTES;
-    for (uint c = 0u; c < 2u; ++c) {
-      uint gb = gBaseByte + c * rowBytes + bOff;
-      float d = unpackHalf2x16(readU16LE(gb)).x;
-      uint gLo, gHi, signs;
-      float sc;
-      iqDecode8(gb, d, ib32, l, gLo, gHi, signs, sc);
-      int qLo = iqApplySign4x8(gLo, signs);
-      int qHi = iqApplySign4x8(gHi, signs >> 4u);
-      accG[c] += (sc * dx) * float(dotPacked4x8EXT(qLo, xLo) + dotPacked4x8EXT(qHi, xHi));
+    uint gLo, gHi, signs;
+    float sc;
+    iqDecode8Shfl(wG0, bOffG0, ib32, l, gLo, gHi, signs, sc);
+    accG[0] += (sc * dx) * float(dotPacked4x8EXT(iqApplySign4x8(gLo, signs), xLo)
+                               + dotPacked4x8EXT(iqApplySign4x8(gHi, signs >> 4u), xHi));
 
-      uint ub = uBaseByte + c * rowBytes + bOff;
-      float dU = unpackHalf2x16(readUpU16LE(ub)).x;
-      uint gLoU, gHiU, signsU;
-      float scU;
-      iqDecode8Up(ub, dU, ib32, l, gLoU, gHiU, signsU, scU);
-      int qLoU = iqApplySign4x8(gLoU, signsU);
-      int qHiU = iqApplySign4x8(gHiU, signsU >> 4u);
-      accU[c] += (scU * dx) * float(dotPacked4x8EXT(qLoU, xLo) + dotPacked4x8EXT(qHiU, xHi));
-    }
+    iqDecode8Shfl(wU0, bOffU0, ib32, l, gLo, gHi, signs, sc);
+    accU[0] += (sc * dx) * float(dotPacked4x8EXT(iqApplySign4x8(gLo, signs), xLo)
+                               + dotPacked4x8EXT(iqApplySign4x8(gHi, signs >> 4u), xHi));
+
+    iqDecode8Shfl(wG1, bOffG1, ib32, l, gLo, gHi, signs, sc);
+    accG[1] += (sc * dx) * float(dotPacked4x8EXT(iqApplySign4x8(gLo, signs), xLo)
+                               + dotPacked4x8EXT(iqApplySign4x8(gHi, signs >> 4u), xHi));
+
+    iqDecode8Shfl(wU1, bOffU1, ib32, l, gLo, gHi, signs, sc);
+    accU[1] += (sc * dx) * float(dotPacked4x8EXT(iqApplySign4x8(gLo, signs), xLo)
+                               + dotPacked4x8EXT(iqApplySign4x8(gHi, signs >> 4u), xHi));
   }
 #elif defined(FORMAT_Q2_K)
   uint rowWords = numBlocks * 21u;
@@ -569,9 +636,8 @@ void main() {
   uint isIdx = lWord >> 2u;
   uint qhShiftA = sub * 2u;
   uint qhShiftB = 4u + sub * 2u;
-  uint qlLocal = halfIdx * 64u + sub * 32u + (lWord << 2u);
-  uint qhLocal = 128u + halfIdx * 32u + (lWord << 2u);
-  uint scLocal = 192u + halfIdx * 8u + sub * 2u + isIdx;
+  uint qhWordIdx = halfIdx * 8u + lWord;
+  uint scByteOff = 192u + halfIdx * 8u + sub * 2u + isIdx;
 
   for (uint b = 0u; b < numBlocks; ++b) {
     uint xBlkA = xTokenBase + (b * 8u + halfIdx * 4u + sub) * 10u;
@@ -581,29 +647,32 @@ void main() {
     float dxB = uintBitsToFloat(xQ8[xBlkB]);
     int xB = int(xQ8[xBlkB + 2u + lWord]);
 
-    uint bOff = b * 210u;
+    uint bOffBytes = b * 210u;
     for (uint c = 0u; c < 2u; ++c) {
-      uint gb = gBaseByte + c * rowBytes + bOff;
-      float d = unpackHalf2x16(readU16LE(gb + 208u)).x;
-      float scA = readI8(gb + scLocal);
-      float scB = readI8(gb + scLocal + 4u);
-      uint qlWord = readU32LE(gb + qlLocal);
-      uint qhWord = readU32LE(gb + qhLocal);
-      int qA = sub32Packed6((qlWord & 0x0F0F0F0Fu) | (((qhWord >> qhShiftA) & 0x03030303u) << 4u));
-      int qB = sub32Packed6(((qlWord >> 4u) & 0x0F0F0F0Fu) | (((qhWord >> qhShiftB) & 0x03030303u) << 4u));
-      accG[c] += (d * scA * dxA) * float(dotPacked4x8EXT(qA, xA))
-               + (d * scB * dxB) * float(dotPacked4x8EXT(qB, xB));
+      uint gb = gBaseByte + c * rowBytes + bOffBytes;
+      uint ub = uBaseByte + c * rowBytes + bOffBytes;
+      uint gws = gb >> 2u;
+      uint uws = ub >> 2u;
+      uint gbOff = gb & 3u;
+      uint ubOff = ub & 3u;
+      uint gw1Lim = ((213u + gbOff) >> 2u) - 32u;
+      uint uw1Lim = ((213u + ubOff) >> 2u) - 32u;
+      uint gw0 = wU32[gws + laneId];
+      uint gw1 = (laneId < gw1Lim) ? wU32[gws + 32u + laneId] : 0u;
+      uint uw0 = wUpU32[uws + laneId];
+      uint uw1 = (laneId < uw1Lim) ? wUpU32[uws + 32u + laneId] : 0u;
 
-      uint ub = uBaseByte + c * rowBytes + bOff;
-      float dU = unpackHalf2x16(readUpU16LE(ub + 208u)).x;
-      float scAU = readUpI8(ub + scLocal);
-      float scBU = readUpI8(ub + scLocal + 4u);
-      uint qlWordU = readUpU32LE(ub + qlLocal);
-      uint qhWordU = readUpU32LE(ub + qhLocal);
-      int qAU = sub32Packed6((qlWordU & 0x0F0F0F0Fu) | (((qhWordU >> qhShiftA) & 0x03030303u) << 4u));
-      int qBU = sub32Packed6(((qlWordU >> 4u) & 0x0F0F0F0Fu) | (((qhWordU >> qhShiftB) & 0x03030303u) << 4u));
-      accU[c] += (dU * scAU * dxA) * float(dotPacked4x8EXT(qAU, xA))
-               + (dU * scBU * dxB) * float(dotPacked4x8EXT(qBU, xB));
+      float dScA, dScB;
+      int qA, qB;
+      unpackQ6Block(gw0, gw1, gbOff, laneId, qhWordIdx, scByteOff, qhShiftA, qhShiftB,
+                    dScA, dScB, qA, qB);
+      accG[c] += (dScA * dxA) * float(dotPacked4x8EXT(qA, xA))
+               + (dScB * dxB) * float(dotPacked4x8EXT(qB, xB));
+
+      unpackQ6Block(uw0, uw1, ubOff, laneId, qhWordIdx, scByteOff, qhShiftA, qhShiftB,
+                    dScA, dScB, qA, qB);
+      accU[c] += (dScA * dxA) * float(dotPacked4x8EXT(qA, xA))
+               + (dScB * dxB) * float(dotPacked4x8EXT(qB, xB));
     }
   }
 #elif defined(FORMAT_IQ4_XS)

@@ -141,3 +141,84 @@ void iqDecode8Up(uint blk, float d, uint ib32, uint l,
 #endif
 }
 #endif
+
+#ifdef IQ_USE_SHUFFLE_LOAD
+// Wave32 1-Load コアレス（32 レーン × 1 u32 = 最大 128B で 66〜110B の全 IQ2/IQ3 ブロックを一括読込）から
+// 全 32 レーン一様の subgroupShuffle で任意オフセットの U8 / U16 / U32 を復元する補助関数群。
+uint iqShflU8(uint w, uint bOff, uint localByte) {
+  uint absB = bOff + localByte;
+  uint val = subgroupShuffle(w, absB >> 2u);
+  return (val >> ((absB & 3u) << 3u)) & 0xFFu;
+}
+
+uint iqShflU16(uint w, uint bOff, uint localByte) {
+  uint absB = bOff + localByte;
+  uint wIdx = absB >> 2u;
+  uint rem = absB & 3u;
+  uint lo = subgroupShuffle(w, wIdx);
+  uint hi = subgroupShuffle(w, min(wIdx + 1u, 31u));
+  return (rem <= 2u) ? ((lo >> (rem << 3u)) & 0xFFFFu) : ((lo >> 24u) | ((hi & 0xFFu) << 8u));
+}
+
+uint iqShflU32(uint w, uint bOff, uint localByte) {
+  uint absB = bOff + localByte;
+  uint wIdx = absB >> 2u;
+  uint sh = (absB & 3u) << 3u;
+  uint lo = subgroupShuffle(w, wIdx);
+  uint hi = subgroupShuffle(w, min(wIdx + 1u, 31u));
+  return (sh == 0u) ? lo : ((lo >> sh) | (hi << (32u - sh)));
+}
+
+void iqDecode8Shfl(uint w, uint bOff, uint ib32, uint l,
+                   out uint gLo, out uint gHi, out uint signs, out float scale) {
+  float d = unpackHalf2x16(iqShflU16(w, bOff, 0u)).x;
+#if defined(FORMAT_IQ2_XXS)
+  uint aux0 = iqShflU32(w, bOff, 2u + ib32 * 8u);
+  uint aux1 = iqShflU32(w, bOff, 6u + ib32 * 8u);
+  scale = d * (0.5 + float(aux1 >> 28u)) * 0.25;
+  uint gIdx = (aux0 >> (l * 8u)) & 0xFFu;
+  gLo = iqGridU32[0u + (gIdx << 1u)];
+  gHi = iqGridU32[0u + (gIdx << 1u) + 1u];
+  signs = iqExpandKSign7(aux1 >> (7u * l));
+#elif defined(FORMAT_IQ2_XS)
+  uint scByte = iqShflU8(w, bOff, 66u + ib32);
+  uint scNib = (l < 2u) ? (scByte & 0x0Fu) : (scByte >> 4u);
+  scale = d * (0.5 + float(scNib)) * 0.25;
+  uint q16 = iqShflU16(w, bOff, 2u + (ib32 * 4u + l) * 2u);
+  uint gIdx = q16 & 511u;
+  gLo = iqGridU32[512u + (gIdx << 1u)];
+  gHi = iqGridU32[512u + (gIdx << 1u) + 1u];
+  signs = iqExpandKSign7(q16 >> 9u);
+#elif defined(FORMAT_IQ2_S)
+  uint scByte = iqShflU8(w, bOff, 74u + ib32);
+  uint scNib = (l < 2u) ? (scByte & 0x0Fu) : (scByte >> 4u);
+  scale = d * (0.5 + float(scNib)) * 0.25;
+  uint qh = iqShflU8(w, bOff, 66u + ib32);
+  uint qLo = iqShflU8(w, bOff, 2u + ib32 * 4u + l);
+  uint gIdx = qLo | ((qh << (8u - 2u * l)) & 0x300u);
+  gLo = iqGridU32[1536u + (gIdx << 1u)];
+  gHi = iqGridU32[1536u + (gIdx << 1u) + 1u];
+  signs = iqShflU8(w, bOff, 34u + ib32 * 4u + l);
+#elif defined(FORMAT_IQ3_XXS)
+  uint aux32 = iqShflU32(w, bOff, 66u + ib32 * 4u);
+  scale = d * (0.5 + float(aux32 >> 28u)) * 0.5;
+  uint q16 = iqShflU16(w, bOff, 2u + ib32 * 8u + (l << 1u));
+  uint q0 = q16 & 0xFFu;
+  uint q1 = q16 >> 8u;
+  gLo = iqGridU32[3584u + q0];
+  gHi = iqGridU32[3584u + q1];
+  signs = iqExpandKSign7(aux32 >> (7u * l));
+#elif defined(FORMAT_IQ3_S)
+  uint scByte = iqShflU8(w, bOff, 106u + (ib32 >> 1u));
+  uint scNib = ((ib32 & 1u) != 0u) ? (scByte >> 4u) : (scByte & 0x0Fu);
+  scale = d * float(1u + 2u * scNib);
+  uint qh = iqShflU8(w, bOff, 66u + ib32);
+  uint q16 = iqShflU16(w, bOff, 2u + ib32 * 8u + (l << 1u));
+  uint gIdx0 = (q16 & 0xFFu) | ((qh << (8u - 2u * l)) & 256u);
+  uint gIdx1 = (q16 >> 8u) | ((qh << (7u - 2u * l)) & 256u);
+  gLo = iqGridU32[3840u + gIdx0];
+  gHi = iqGridU32[3840u + gIdx1];
+  signs = iqShflU8(w, bOff, 74u + ib32 * 4u + l);
+#endif
+}
+#endif
