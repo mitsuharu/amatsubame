@@ -1163,19 +1163,36 @@ import AmatsubameCore
         throw VulkanError.invalidDispatch(reason: "Expert 合算のバッチ形状が不正です")
       }
       struct PC { let k, width, offset: UInt32 }
-      let pipe = try pipelines.pipeline(
-        named: "moe_reduce_weighted_id", bindingCount: 3, pushConstantSize: MemoryLayout<PC>.size)
       let (accVk, outVk, pkVk) = try device.lookupBuffers(
         accum.buffer, expertOutputs.buffer, topkPacked)
-      try pipe.dispatch3(
-        accVk,
-        outVk,
-        pkVk,
-        pushConstants: PC(
-          k: UInt32(topK), width: UInt32(width), offset: UInt32(accum.byteOffset / 4)),
-        groupCountX: UInt32((width + 255) / 256),
-        groupCountY: UInt32(seqLen),
-        writeBindingMask: 1)
+      if width.isMultiple(of: 4), accum.byteOffset.isMultiple(of: 16) {
+        let width4 = width / 4
+        let pipe = try pipelines.pipeline(
+          named: "moe_reduce_weighted_id_vec4", bindingCount: 3,
+          pushConstantSize: MemoryLayout<PC>.size)
+        try pipe.dispatch3(
+          accVk,
+          outVk,
+          pkVk,
+          pushConstants: PC(
+            k: UInt32(topK), width: UInt32(width4), offset: UInt32(accum.byteOffset / 16)),
+          groupCountX: UInt32((width4 + 255) / 256),
+          groupCountY: UInt32(seqLen),
+          writeBindingMask: 1)
+      } else {
+        let pipe = try pipelines.pipeline(
+          named: "moe_reduce_weighted_id", bindingCount: 3,
+          pushConstantSize: MemoryLayout<PC>.size)
+        try pipe.dispatch3(
+          accVk,
+          outVk,
+          pkVk,
+          pushConstants: PC(
+            k: UInt32(topK), width: UInt32(width), offset: UInt32(accum.byteOffset / 4)),
+          groupCountX: UInt32((width + 255) / 256),
+          groupCountY: UInt32(seqLen),
+          writeBindingMask: 1)
+      }
     }
 
     public func forwardIndirectMoERoutedPrefill(

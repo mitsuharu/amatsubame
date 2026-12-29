@@ -5,14 +5,14 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
 
-// Phase 23-4 / 24-2: Chunkwise Parallel GatedDeltaNet Prefill Stage 2（チャンク間状態更新＋出力算出）。
+// Phase 23-4 / 24-2 / 29-3: Chunkwise Parallel GatedDeltaNet Prefill Stage 2（チャンク間状態更新＋出力算出）。
 // - Grid: (numVHeads, headVDim / 32, 1) — Qwen4 では 32×4 = 128 WG。
-// - Phase 24-2 で packedHalf を f16vec4（LDG.E.64）、uIn / outData を vec4（LDG/STG.E.128）へ
-//   完全ベクトル化し、チャンク毎のグローバル読込・書出命令数を 1/4 へ削減する。
+// - Phase 29-3 で packedHalf を 128-bit uvec4（8 FP16 = LDG.E.128）へ昇格し、
+//   W / M / Q / K のグローバル読込を直前の Tensor Core MMA / sS 変換 / outData4 書出と重複先発行する。
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer PackedHalfBuf {
-  f16vec4 packedHalf4[];
+  uvec4 packedHalf8[];
 };
 layout(set = 0, binding = 1) readonly buffer UInBuf {
   vec4 uIn4[];
@@ -40,7 +40,7 @@ const uint D = 128u;
 const uint D4 = 32u;
 const uint D_STRIDE = 136u;
 const uint V32_STRIDE = 40u;
-const uint PACKED_CHUNK_STRIDE4 = 3328u; // (W:4096 + Q:4096 + K:4096 + M:1024) / 4
+const uint PACKED_CHUNK_STRIDE8 = 1664u; // (W:4096 + Q:4096 + K:4096 + M:1024) / 8
 
 shared float16_t sS[D * V32_STRIDE];    // 10,240 B（現チャンク入口の S_prev[128, 32]）
 shared float16_t sBuf[C * D_STRIDE];    // 8,704 B（W / Q_scaled / K_scaled を順次ロード）
@@ -50,6 +50,42 @@ shared float sC[4][256];                // 4,096 B（ワープ専用 16x16 FP32 
 
 f16vec4 toF16x4Clamped(vec4 v) {
   return f16vec4(clamp(v, vec4(-65504.0), vec4(65504.0)));
+}
+
+void storeHalf8ToSBuf(uint i, uvec4 v) {
+  uint r = i >> 4u;
+  uint col = (i & 15u) << 3u;
+  uint dst = r * D_STRIDE + col;
+  f16vec2 h0 = unpackFloat2x16(v.x);
+  f16vec2 h1 = unpackFloat2x16(v.y);
+  f16vec2 h2 = unpackFloat2x16(v.z);
+  f16vec2 h3 = unpackFloat2x16(v.w);
+  sBuf[dst + 0u] = h0.x;
+  sBuf[dst + 1u] = h0.y;
+  sBuf[dst + 2u] = h1.x;
+  sBuf[dst + 3u] = h1.y;
+  sBuf[dst + 4u] = h2.x;
+  sBuf[dst + 5u] = h2.y;
+  sBuf[dst + 6u] = h3.x;
+  sBuf[dst + 7u] = h3.y;
+}
+
+void storeHalf8ToSM(uint tid, uvec4 v) {
+  uint r = tid >> 2u;
+  uint col = (tid & 3u) << 3u;
+  uint dst = r * V32_STRIDE + col;
+  f16vec2 h0 = unpackFloat2x16(v.x);
+  f16vec2 h1 = unpackFloat2x16(v.y);
+  f16vec2 h2 = unpackFloat2x16(v.z);
+  f16vec2 h3 = unpackFloat2x16(v.w);
+  sM[dst + 0u] = h0.x;
+  sM[dst + 1u] = h0.y;
+  sM[dst + 2u] = h1.x;
+  sM[dst + 3u] = h1.y;
+  sM[dst + 4u] = h2.x;
+  sM[dst + 5u] = h2.y;
+  sM[dst + 6u] = h3.x;
+  sM[dst + 7u] = h3.y;
 }
 
 void storeAccToSS(
@@ -99,6 +135,18 @@ void main() {
   uint stateBase = hv * D * vStride;
   uint kBase = warpId * 32u;
 
+  // 0. 初回チャンクの W_0 / M_0 を 128-bit LDG.E.128 で事前発行（初期状態ロードと重複させる）。
+  uvec4 pReg0 = uvec4(0u), pReg1 = uvec4(0u), pReg2 = uvec4(0u), pReg3 = uvec4(0u);
+  uvec4 mReg = uvec4(0u);
+  if (pc.numChunks > 0u) {
+    uint p0 = (hv * pc.numChunks) * PACKED_CHUNK_STRIDE8;
+    pReg0 = packedHalf8[p0 + tid + 0u];
+    pReg1 = packedHalf8[p0 + tid + 128u];
+    pReg2 = packedHalf8[p0 + tid + 256u];
+    pReg3 = packedHalf8[p0 + tid + 384u];
+    mReg  = packedHalf8[p0 + 1536u + tid];
+  }
+
   // 1. 初期状態 S[hv, 0..127, dvBase..+32] を 4 Warp の FP32 CoopMat アキュムレータへ常駐ロード。
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s00;
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s01;
@@ -115,25 +163,20 @@ void main() {
 
   for (uint c = 0u; c < pc.numChunks; ++c) {
     uint chunkGlobal = hv * pc.numChunks + c;
-    uint packedBase4 = chunkGlobal * PACKED_CHUNK_STRIDE4;
+    uint packedBase8 = chunkGlobal * PACKED_CHUNK_STRIDE8;
     uint uChunkBase4 = chunkGlobal * 1024u;
     uint tBase = c * C;
 
-    // A. 現チャンク入口の S_prev (FP32) を sS[128, 32] (FP16) へ展開し、W_c を f16vec4 (LDG.E.64 × 8) でロード。
+    // A. 現チャンク入口の S_prev (FP32) を sS[128, 32] (FP16) へ展開し、事前ロード済み W_c / M_c を格納。
     storeAccToSS(s00, warpId, lane, kBase + 0u,  0u);
     storeAccToSS(s01, warpId, lane, kBase + 0u,  16u);
     storeAccToSS(s10, warpId, lane, kBase + 16u, 0u);
     storeAccToSS(s11, warpId, lane, kBase + 16u, 16u);
-    for (uint i = tid; i < 1024u; i += 128u) {
-      f16vec4 hv = packedHalf4[packedBase4 + i];
-      uint r = i >> 5u;
-      uint col = (i & 31u) << 2u;
-      uint dst = r * D_STRIDE + col;
-      sBuf[dst + 0u] = hv.x;
-      sBuf[dst + 1u] = hv.y;
-      sBuf[dst + 2u] = hv.z;
-      sBuf[dst + 3u] = hv.w;
-    }
+    storeHalf8ToSBuf(tid + 0u,   pReg0);
+    storeHalf8ToSBuf(tid + 128u, pReg1);
+    storeHalf8ToSBuf(tid + 256u, pReg2);
+    storeHalf8ToSBuf(tid + 384u, pReg3);
+    storeHalf8ToSM(tid, mReg);
     barrier();
 
     // B. u_c = U_c - W_c * S_prev（[32, 128] × [128, 32] = [32, 32]）を 4 Warp 象限並列で算出し sU へ格納。
@@ -146,6 +189,12 @@ void main() {
       coopMatLoad(matS, sS,   kOff * V32_STRIDE + qCol, V32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
       accWS = coopMatMulAdd(matW, matS, accWS);
     }
+    // 次段の Q_scaled を coopMatStore / uIn4 読込の裏で先発行。
+    pReg0 = packedHalf8[packedBase8 + 512u + tid + 0u];
+    pReg1 = packedHalf8[packedBase8 + 512u + tid + 128u];
+    pReg2 = packedHalf8[packedBase8 + 512u + tid + 256u];
+    pReg3 = packedHalf8[packedBase8 + 512u + tid + 384u];
+
     coopMatStore(accWS, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
     subgroupMemoryBarrierShared();
     subgroupBarrier();
@@ -168,27 +217,11 @@ void main() {
     }
     barrier();
 
-    // C. 出力 O_c = Q_scaled * S_prev + M_c * u_c を 4 Warp 象限並列で算出し outData4 (STG.E.128) へ書き出し。
-    for (uint i = tid; i < 1024u; i += 128u) {
-      f16vec4 hv = packedHalf4[packedBase4 + 1024u + i];
-      uint r = i >> 5u;
-      uint col = (i & 31u) << 2u;
-      uint dst = r * D_STRIDE + col;
-      sBuf[dst + 0u] = hv.x;
-      sBuf[dst + 1u] = hv.y;
-      sBuf[dst + 2u] = hv.z;
-      sBuf[dst + 3u] = hv.w;
-    }
-    for (uint i = tid; i < 256u; i += 128u) {
-      f16vec4 hv = packedHalf4[packedBase4 + 3072u + i];
-      uint r = i >> 3u;
-      uint col = (i & 7u) << 2u;
-      uint dst = r * V32_STRIDE + col;
-      sM[dst + 0u] = hv.x;
-      sM[dst + 1u] = hv.y;
-      sM[dst + 2u] = hv.z;
-      sM[dst + 3u] = hv.w;
-    }
+    // C. 事前ロード済み Q_scaled を sBuf へ格納し、出力 O_c = Q_scaled * S_prev + M_c * u_c を算出。
+    storeHalf8ToSBuf(tid + 0u,   pReg0);
+    storeHalf8ToSBuf(tid + 128u, pReg1);
+    storeHalf8ToSBuf(tid + 256u, pReg2);
+    storeHalf8ToSBuf(tid + 384u, pReg3);
     barrier();
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> accO =
@@ -200,6 +233,12 @@ void main() {
       coopMatLoad(matS, sS,   kOff * V32_STRIDE + qCol, V32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
       accO = coopMatMulAdd(matQ, matS, accO);
     }
+    // 次段の K_scaled を M_c * u_c 演算と outData4 書出の裏で先発行。
+    pReg0 = packedHalf8[packedBase8 + 1024u + tid + 0u];
+    pReg1 = packedHalf8[packedBase8 + 1024u + tid + 128u];
+    pReg2 = packedHalf8[packedBase8 + 1024u + tid + 256u];
+    pReg3 = packedHalf8[packedBase8 + 1024u + tid + 384u];
+
     // M_c は下三角行列のため、qRow == 0（rows 0..15）では kOff = 16（cols 16..31）が恒等的にゼロ。
     {
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matM0;
@@ -233,17 +272,21 @@ void main() {
     barrier();
 
     // D. チャンク間状態更新: S = exp(G_{L-1}) * S + K_scaled^T * u_c をレジスタ上で直接累積。
-    for (uint i = tid; i < 1024u; i += 128u) {
-      f16vec4 hv = packedHalf4[packedBase4 + 2048u + i];
-      uint r = i >> 5u;
-      uint col = (i & 31u) << 2u;
-      uint dst = r * D_STRIDE + col;
-      sBuf[dst + 0u] = hv.x;
-      sBuf[dst + 1u] = hv.y;
-      sBuf[dst + 2u] = hv.z;
-      sBuf[dst + 3u] = hv.w;
-    }
+    storeHalf8ToSBuf(tid + 0u,   pReg0);
+    storeHalf8ToSBuf(tid + 128u, pReg1);
+    storeHalf8ToSBuf(tid + 256u, pReg2);
+    storeHalf8ToSBuf(tid + 384u, pReg3);
     barrier();
+
+    // 次チャンク（c + 1）の W / M を 8 回の状態更新 MMA 直前に先発行。
+    if (c + 1u < pc.numChunks) {
+      uint np = packedBase8 + PACKED_CHUNK_STRIDE8;
+      pReg0 = packedHalf8[np + tid + 0u];
+      pReg1 = packedHalf8[np + tid + 128u];
+      pReg2 = packedHalf8[np + tid + 256u];
+      pReg3 = packedHalf8[np + tid + 384u];
+      mReg  = packedHalf8[np + 1536u + tid];
+    }
 
     float decay = decayIn[chunkGlobal];
     s00 *= decay;

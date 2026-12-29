@@ -1,7 +1,12 @@
 #version 450
 layout(local_size_x = 256) in;
+#ifdef VEC4_IO
+layout(set=0, binding=0) buffer Accum { vec4 accum4[]; };
+layout(set=0, binding=1) readonly buffer Experts { vec4 outputs4[]; };
+#else
 layout(set=0, binding=0) buffer Accum { float accum[]; };
 layout(set=0, binding=1) readonly buffer Experts { float outputs[]; };
+#endif
 layout(set=0, binding=2) readonly buffer Selection { uint routing[]; };
 layout(push_constant) uniform Constants { uint k; uint width; uint offset; } pc;
 
@@ -10,14 +15,60 @@ void main() {
   uint t = gl_WorkGroupID.y;
   if (d >= pc.width) return;
   uint outIdx = pc.offset + t * pc.width + d;
-  float sum = accum[outIdx];
   uint rBase = t * (2u * pc.k) + pc.k;
   uint slotBase = t * pc.k;
-  for (uint i = 0; i < pc.k; ++i) {
+#ifdef VEC4_IO
+  if (pc.k == 8u) {
+    float w0 = uintBitsToFloat(routing[rBase + 0u]);
+    float w1 = uintBitsToFloat(routing[rBase + 1u]);
+    float w2 = uintBitsToFloat(routing[rBase + 2u]);
+    float w3 = uintBitsToFloat(routing[rBase + 3u]);
+    float w4 = uintBitsToFloat(routing[rBase + 4u]);
+    float w5 = uintBitsToFloat(routing[rBase + 5u]);
+    float w6 = uintBitsToFloat(routing[rBase + 6u]);
+    float w7 = uintBitsToFloat(routing[rBase + 7u]);
+    if (
+      w0 != 0.0 && w1 != 0.0 && w2 != 0.0 && w3 != 0.0 &&
+      w4 != 0.0 && w5 != 0.0 && w6 != 0.0 && w7 != 0.0
+    ) {
+      uint base = slotBase * pc.width + d;
+      vec4 a = accum4[outIdx];
+      vec4 e0 = outputs4[base + 0u * pc.width];
+      vec4 e1 = outputs4[base + 1u * pc.width];
+      vec4 e2 = outputs4[base + 2u * pc.width];
+      vec4 e3 = outputs4[base + 3u * pc.width];
+      vec4 e4 = outputs4[base + 4u * pc.width];
+      vec4 e5 = outputs4[base + 5u * pc.width];
+      vec4 e6 = outputs4[base + 6u * pc.width];
+      vec4 e7 = outputs4[base + 7u * pc.width];
+      vec4 sum = a + e0 * w0;
+      sum += e1 * w1;
+      sum += e2 * w2;
+      sum += e3 * w3;
+      sum += e4 * w4;
+      sum += e5 * w5;
+      sum += e6 * w6;
+      sum += e7 * w7;
+      accum4[outIdx] = sum;
+      return;
+    }
+  }
+  vec4 sum = accum4[outIdx];
+  for (uint i = 0u; i < pc.k; ++i) {
+    float w = uintBitsToFloat(routing[rBase + i]);
+    if (w != 0.0) {
+      sum += outputs4[(slotBase + i) * pc.width + d] * w;
+    }
+  }
+  accum4[outIdx] = sum;
+#else
+  float sum = accum[outIdx];
+  for (uint i = 0u; i < pc.k; ++i) {
     float w = uintBitsToFloat(routing[rBase + i]);
     if (w != 0.0) {
       sum += outputs[(slotBase + i) * pc.width + d] * w;
     }
   }
   accum[outIdx] = sum;
+#endif
 }
