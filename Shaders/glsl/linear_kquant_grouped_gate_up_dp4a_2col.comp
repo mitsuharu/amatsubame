@@ -136,6 +136,8 @@ void main() {
   uint yRow1 = tiles[tileOff + 3u];
   uint yRow2 = tiles[tileOff + 4u];
   uint yRow3 = tiles[tileOff + 5u];
+  uint yRow4 = tiles[tileOff + 6u];
+  uint yRow5 = tiles[tileOff + 7u];
 
   uint xStride = pc.inputStride & 0x00FFFFFFu;
   uint topK = (pc.inputStride >> 24u) & 0x7Fu;
@@ -144,6 +146,8 @@ void main() {
   uint xBase1 = pc.xBlockOffset + (perSlot ? yRow1 : (yRow1 / topK)) * xStride;
   uint xBase2 = pc.xBlockOffset + (perSlot ? yRow2 : (yRow2 / topK)) * xStride;
   uint xBase3 = pc.xBlockOffset + (perSlot ? yRow3 : (yRow3 / topK)) * xStride;
+  uint xBase4 = pc.xBlockOffset + (perSlot ? yRow4 : (yRow4 / topK)) * xStride;
+  uint xBase5 = pc.xBlockOffset + (perSlot ? yRow5 : (yRow5 / topK)) * xStride;
 
   uint numBlocks = pc.inFeatures >> 8u;
 #if defined(FORMAT_Q4_K)
@@ -323,6 +327,8 @@ void main() {
   float g0_1 = 0.0, u0_1 = 0.0, g1_1 = 0.0, u1_1 = 0.0;
   float g0_2 = 0.0, u0_2 = 0.0, g1_2 = 0.0, u1_2 = 0.0;
   float g0_3 = 0.0, u0_3 = 0.0, g1_3 = 0.0, u1_3 = 0.0;
+  float g0_4 = 0.0, u0_4 = 0.0, g1_4 = 0.0, u1_4 = 0.0;
+  float g0_5 = 0.0, u0_5 = 0.0, g1_5 = 0.0, u1_5 = 0.0;
 
   for (uint b = 0u; b < numBlocks; ++b) {
 #if defined(FORMAT_Q4_K)
@@ -382,6 +388,8 @@ void main() {
       ACCUM_K4_COL(xBase1, g0_1, u0_1)
       if (rCount > 2u) { ACCUM_K4_COL(xBase2, g0_2, u0_2) }
       if (rCount > 3u) { ACCUM_K4_COL(xBase3, g0_3, u0_3) }
+      if (rCount > 4u) { ACCUM_K4_COL(xBase4, g0_4, u0_4) }
+      if (rCount > 5u) { ACCUM_K4_COL(xBase5, g0_5, u0_5) }
 
       dmg = unpackHalf2x16(hg1.x);
       decodeScaleMinK4(hg1.y, hg1.z, hg1.w, subPair, s1g, m1g, s2g, m2g);
@@ -401,6 +409,8 @@ void main() {
       ACCUM_K4_COL(xBase1, g1_1, u1_1)
       if (rCount > 2u) { ACCUM_K4_COL(xBase2, g1_2, u1_2) }
       if (rCount > 3u) { ACCUM_K4_COL(xBase3, g1_3, u1_3) }
+      if (rCount > 4u) { ACCUM_K4_COL(xBase4, g1_4, u1_4) }
+      if (rCount > 5u) { ACCUM_K4_COL(xBase5, g1_5, u1_5) }
 #undef ACCUM_K4_COL
     }
 
@@ -466,6 +476,8 @@ void main() {
       ACCUM_K5_COL(xBase1, g0_1, u0_1)
       if (rCount > 2u) { ACCUM_K5_COL(xBase2, g0_2, u0_2) }
       if (rCount > 3u) { ACCUM_K5_COL(xBase3, g0_3, u0_3) }
+      if (rCount > 4u) { ACCUM_K5_COL(xBase4, g0_4, u0_4) }
+      if (rCount > 5u) { ACCUM_K5_COL(xBase5, g0_5, u0_5) }
 
       dmg = unpackHalf2x16(hg1.x);
       decodeScaleMinK4(hg1.y, hg1.z, hg1.w, subPair, s1g, m1g, s2g, m2g);
@@ -487,6 +499,8 @@ void main() {
       ACCUM_K5_COL(xBase1, g1_1, u1_1)
       if (rCount > 2u) { ACCUM_K5_COL(xBase2, g1_2, u1_2) }
       if (rCount > 3u) { ACCUM_K5_COL(xBase3, g1_3, u1_3) }
+      if (rCount > 4u) { ACCUM_K5_COL(xBase4, g1_4, u1_4) }
+      if (rCount > 5u) { ACCUM_K5_COL(xBase5, g1_5, u1_5) }
 #undef ACCUM_K5_COL
     }
 
@@ -532,6 +546,8 @@ void main() {
     ACCUM_IQ4_ROW(xBase1, g0_1, u0_1, g1_1, u1_1)
     if (rCount > 2u) { ACCUM_IQ4_ROW(xBase2, g0_2, u0_2, g1_2, u1_2) }
     if (rCount > 3u) { ACCUM_IQ4_ROW(xBase3, g0_3, u0_3, g1_3, u1_3) }
+    if (rCount > 4u) { ACCUM_IQ4_ROW(xBase4, g0_4, u0_4, g1_4, u1_4) }
+    if (rCount > 5u) { ACCUM_IQ4_ROW(xBase5, g0_5, u0_5, g1_5, u1_5) }
 #undef ACCUM_IQ4_ROW
 #endif
   }
@@ -543,5 +559,11 @@ void main() {
   }
   if (rCount > 3u) {
     storeSiluMul(laneId, yRow3, col0, hasCol1, g0_3, u0_3, g1_3, u1_3);
+  }
+  if (rCount > 4u) {
+    storeSiluMul(laneId, yRow4, col0, hasCol1, g0_4, u0_4, g1_4, u1_4);
+  }
+  if (rCount > 5u) {
+    storeSiluMul(laneId, yRow5, col0, hasCol1, g0_5, u0_5, g1_5, u1_5);
   }
 }
