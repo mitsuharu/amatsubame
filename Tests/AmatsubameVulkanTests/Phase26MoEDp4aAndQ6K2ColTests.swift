@@ -234,10 +234,9 @@ import Testing
         let ran = try gpu.linearIndirectGateUpDownQ81Decode(
           input: gpuX, gate: gMat, up: uMat, down: dMat,
           topkPacked: packed, topK: topK, output: gpuOut)
-        if pad.isMultiple(of: 16) {
-          #expect(ran == true)
-        } else {
-          #expect(ran == false)
+        let expectRan = pad.isMultiple(of: 16) && gpu.device.supportsWave32
+        #expect(ran == expectRan)
+        if !ran {
           continue
         }
         let got = try gpu.downloadFloat32(gpuOut)
