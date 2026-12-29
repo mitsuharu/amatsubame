@@ -77,33 +77,39 @@ import Foundation
         && q.byteOffset.isMultiple(of: 16)
         && k.byteOffset.isMultiple(of: 16)
         && v.byteOffset.isMultiple(of: 16)
-      if seqLen == 1,
-        canUseGQA8SplitK ? validKeyCount >= 32 : validKeyCount >= 128,
+      // Decode（seqLen == 1）および MTP 検証バッチ（seqLen = 2..4, GQA-8 専用）で
+      // Split-K FlashDecoding を有効化し、seq = 2..3 の汎用スカラー gqa_attention 転落と
+      // 短〜長コンテキスト検証時の低 WG 占有率を解消する。
+      let allowSplitK =
+        (seqLen == 1 && (canUseGQA8SplitK ? validKeyCount >= 32 : validKeyCount >= 128))
+        || ((2...4).contains(seqLen) && canUseGQA8SplitK && validKeyCount >= 32)
+      if allowSplitK,
         device.supportsWave32,
         headDim <= 256, headDim.isMultiple(of: 2),
         k.byteOffset.isMultiple(of: 4), v.byteOffset.isMultiple(of: 4)
       {
         let useGQA8SplitK = canUseGQA8SplitK
+        let maxValidKeys = min(pastLen + seqLen, totalKVLen)
         let numSplits: Int
         if useGQA8SplitK {
-          if validKeyCount >= 512 {
-            numSplits = min(32, max(8, validKeyCount / 64))
-          } else if validKeyCount >= 128 {
-            numSplits = max(4, (validKeyCount + 31) / 32)
+          if maxValidKeys >= 512 {
+            numSplits = min(32, max(8, maxValidKeys / 64))
+          } else if maxValidKeys >= 128 {
+            numSplits = max(4, (maxValidKeys + 31) / 32)
           } else {
             // 短距離（d=32..127）は TILE_KV=16 に合わせて分割し、d=64 で 4 分割（8 WG × 8 warp）とする。
-            numSplits = min(8, max(2, (validKeyCount + 15) / 16))
+            numSplits = min(8, max(2, (maxValidKeys + 15) / 16))
           }
         } else {
-          numSplits = min(32, max(4, (validKeyCount + 63) / 64))
+          numSplits = min(32, max(4, (maxValidKeys + 63) / 64))
         }
         let partialOutBuf = try persistentScratchBuffer(
           .splitKPartialOut,
-          minBytes: numQHeads * numSplits * headDim * 4
+          minBytes: seqLen * numQHeads * numSplits * headDim * 4
         )
         let partialLSEBuf = try persistentScratchBuffer(
           .splitKPartialLSE,
-          minBytes: numQHeads * numSplits * 2 * 4
+          minBytes: seqLen * numQHeads * numSplits * 2 * 4
         )
         struct SplitKStage1PC {
           let totalKVLen: UInt32
@@ -166,6 +172,7 @@ import Foundation
           ),
           groupCountX: UInt32(useGQA8SplitK ? numKVHeads : numQHeads),
           groupCountY: UInt32(numSplits),
+          groupCountZ: UInt32(seqLen),
           writeBindingMask: (1 << 3) | (1 << 4)
         )
         try stage2Pipe.dispatch3(
@@ -177,6 +184,7 @@ import Foundation
             numSplits: UInt32(numSplits)
           ),
           groupCountX: UInt32(numQHeads),
+          groupCountY: UInt32(seqLen),
           writeBindingMask: (1 << 2)
         )
         return
@@ -205,7 +213,7 @@ import Foundation
       // TILE_KV=16 単位で K / V を uvec4 (128-bit) 共有メモリへ協調ロードしてグローバル読込を 1/8 へ削減する。
       let useGQA8 =
         (kvIsF16 || kvIsQ8)
-        && seqLen >= 4
+        && seqLen >= 2
         && device.supportsWave32
         && headDim == 256
         && numKVHeads > 0
@@ -452,38 +460,41 @@ import Foundation
         writeBindingMask: (1 << 1)
       )
 
-      // 2. Decode（seqLen == 1）かつ Wave32 環境では選択トークン群を Split-K 並列化（最大 32 分割）して
-      //    既存の gqa_attention_splitk_stage2 で厳密結合する。
+      // 2. Decode（seqLen == 1）および MTP 検証バッチ（seqLen = 2..4, GQA-8 専用）で
+      //    選択トークン群を Split-K 並列化（最大 32 分割）して stage2 で厳密結合する。
       let kvOffsetDivisor = kvIsF16 ? 2 : 4
       let validTokens = min(pastLen + 1, totalKVLen)
       let completeGroups = validTokens / compressRatio
       let totalSelected =
         min(groupBudget, completeGroups) * compressRatio
         + (validTokens - completeGroups * compressRatio)
-      if seqLen == 1, totalSelected >= 512,
+      let useGQA8SparseSplitK =
+        (kvIsF16 || kvIsQ8)
+        && headDim == 256
+        && numKVHeads > 0
+        && numQHeads == numKVHeads * 8
+        && q.byteOffset.isMultiple(of: 16)
+        && k.byteOffset.isMultiple(of: 16)
+        && v.byteOffset.isMultiple(of: 16)
+      let allowSparseSplitK =
+        (seqLen == 1 || ((2...4).contains(seqLen) && useGQA8SparseSplitK))
+        && totalSelected >= 512
+      if allowSparseSplitK,
         device.supportsWave32,
         headDim <= 256, headDim.isMultiple(of: 2),
         k.byteOffset.isMultiple(of: 4), v.byteOffset.isMultiple(of: 4)
       {
-        let useGQA8SparseSplitK =
-          (kvIsF16 || kvIsQ8)
-          && headDim == 256
-          && numKVHeads > 0
-          && numQHeads == numKVHeads * 8
-          && q.byteOffset.isMultiple(of: 16)
-          && k.byteOffset.isMultiple(of: 16)
-          && v.byteOffset.isMultiple(of: 16)
         let numSplits =
           useGQA8SparseSplitK
           ? min(32, max(8, totalSelected / 64))
           : min(32, max(4, totalSelected / 128))
         let partialOutBuf = try persistentScratchBuffer(
           .splitKPartialOut,
-          minBytes: numQHeads * numSplits * headDim * 4
+          minBytes: seqLen * numQHeads * numSplits * headDim * 4
         )
         let partialLSEBuf = try persistentScratchBuffer(
           .splitKPartialLSE,
-          minBytes: numQHeads * numSplits * 2 * 4
+          minBytes: seqLen * numQHeads * numSplits * 2 * 4
         )
         struct SparseSplitKStage1PC {
           let totalKVLen: UInt32
@@ -552,6 +563,7 @@ import Foundation
           ),
           groupCountX: UInt32(useGQA8SparseSplitK ? numKVHeads : numQHeads),
           groupCountY: UInt32(numSplits),
+          groupCountZ: UInt32(seqLen),
           writeBindingMask: (1 << 4) | (1 << 5)
         )
         try stage2Pipe.dispatch3(
@@ -563,6 +575,7 @@ import Foundation
             numSplits: UInt32(numSplits)
           ),
           groupCountX: UInt32(numQHeads),
+          groupCountY: UInt32(seqLen),
           writeBindingMask: (1 << 2)
         )
         return
@@ -589,7 +602,7 @@ import Foundation
       }
       let useSparseGQA8 =
         (kvIsF16 || kvIsQ8)
-        && seqLen >= 4
+        && seqLen >= 2
         && device.supportsWave32
         && headDim == 256
         && numKVHeads > 0

@@ -103,6 +103,7 @@ shared uvec4 sV[16][32];
 void main() {
   uint kvHead = gl_WorkGroupID.x;
   uint splitIdx = gl_WorkGroupID.y;
+  uint tok = gl_WorkGroupID.z;
   if (kvHead >= pc.numKVHeads || splitIdx >= pc.numSplits) {
     return;
   }
@@ -110,12 +111,14 @@ void main() {
   uint lane = gl_LocalInvocationID.x;
   uint warpId = gl_LocalInvocationID.y; // 0..7
   uint qHead = kvHead * 8u + warpId;
-  uint splitSlot = qHead * pc.numSplits + splitIdx;
+  uint flatHead = tok * pc.numQHeads + qHead;
+  uint splitSlot = flatHead * pc.numSplits + splitIdx;
   uint partialOutVecBase = splitSlot * 64u;
 
-  uint chunkSize = (pc.validKeyCount + pc.numSplits - 1u) / pc.numSplits;
+  uint tokValidKeys = min(pc.validKeyCount + tok, pc.totalKVLen);
+  uint chunkSize = (tokValidKeys + pc.numSplits - 1u) / pc.numSplits;
   uint kStart = splitIdx * chunkSize;
-  uint kEnd = min(kStart + chunkSize, pc.validKeyCount);
+  uint kEnd = min(kStart + chunkSize, tokValidKeys);
 
   if (kStart >= kEnd) {
     if (lane == 0u) {
@@ -127,7 +130,7 @@ void main() {
     return;
   }
 
-  uint qVecBase = (pc.qOffset >> 2u) + qHead * 64u;
+  uint qVecBase = (pc.qOffset >> 2u) + flatHead * 64u;
 #ifdef KV_Q8
   uint kVecOffset = pc.kOffset >> 2u;
   uint vVecOffset = pc.vOffset >> 2u;
