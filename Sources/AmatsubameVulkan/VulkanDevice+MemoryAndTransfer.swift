@@ -1302,6 +1302,164 @@ import Foundation
       return (a0.buffer, a1.buffer, a2.buffer, a3.buffer, a4.buffer, a5.buffer)
     }
 
+    internal func lookupBuffers(
+      _ b0: DeviceBuffer,
+      _ b1: DeviceBuffer,
+      _ b2: DeviceBuffer,
+      _ b3: DeviceBuffer,
+      _ b4: DeviceBuffer,
+      _ b5: DeviceBuffer,
+      _ b6: DeviceBuffer
+    ) throws -> (VkBuffer, VkBuffer, VkBuffer, VkBuffer, VkBuffer, VkBuffer, VkBuffer) {
+      let bufs = (b0, b1, b2, b3, b4, b5, b6)
+      guard
+        bufs.0.backendTag == Self.backendTag,
+        bufs.1.backendTag == Self.backendTag,
+        bufs.2.backendTag == Self.backendTag,
+        bufs.3.backendTag == Self.backendTag,
+        bufs.4.backendTag == Self.backendTag,
+        bufs.5.backendTag == Self.backendTag,
+        bufs.6.backendTag == Self.backendTag
+      else {
+        throw VulkanError.invalidBufferHandle(id: b0.id)
+      }
+      bufferLock.lock()
+      let a0 = allocations.lookup(b0.id)
+      let a1 = allocations.lookup(b1.id)
+      let a2 = allocations.lookup(b2.id)
+      let a3 = allocations.lookup(b3.id)
+      let a4 = allocations.lookup(b4.id)
+      let a5 = allocations.lookup(b5.id)
+      let a6 = allocations.lookup(b6.id)
+      bufferLock.unlock()
+      guard let a0 else { throw VulkanError.invalidBufferHandle(id: b0.id) }
+      guard let a1 else { throw VulkanError.invalidBufferHandle(id: b1.id) }
+      guard let a2 else { throw VulkanError.invalidBufferHandle(id: b2.id) }
+      guard let a3 else { throw VulkanError.invalidBufferHandle(id: b3.id) }
+      guard let a4 else { throw VulkanError.invalidBufferHandle(id: b4.id) }
+      guard let a5 else { throw VulkanError.invalidBufferHandle(id: b5.id) }
+      guard let a6 else { throw VulkanError.invalidBufferHandle(id: b6.id) }
+      return (a0.buffer, a1.buffer, a2.buffer, a3.buffer, a4.buffer, a5.buffer, a6.buffer)
+    }
+
+    internal func lookupBuffers(
+      _ b0: DeviceBuffer,
+      _ b1: DeviceBuffer,
+      _ b2: DeviceBuffer,
+      _ b3: DeviceBuffer,
+      _ b4: DeviceBuffer,
+      _ b5: DeviceBuffer,
+      _ b6: DeviceBuffer,
+      _ b7: DeviceBuffer,
+      _ b8: DeviceBuffer,
+      _ b9: DeviceBuffer
+    ) throws -> (
+      VkBuffer, VkBuffer, VkBuffer, VkBuffer, VkBuffer,
+      VkBuffer, VkBuffer, VkBuffer, VkBuffer, VkBuffer
+    ) {
+      guard
+        b0.backendTag == Self.backendTag,
+        b1.backendTag == Self.backendTag,
+        b2.backendTag == Self.backendTag,
+        b3.backendTag == Self.backendTag,
+        b4.backendTag == Self.backendTag,
+        b5.backendTag == Self.backendTag,
+        b6.backendTag == Self.backendTag,
+        b7.backendTag == Self.backendTag,
+        b8.backendTag == Self.backendTag,
+        b9.backendTag == Self.backendTag
+      else {
+        throw VulkanError.invalidBufferHandle(id: b0.id)
+      }
+      bufferLock.lock()
+      let a0 = allocations.lookup(b0.id)
+      let a1 = allocations.lookup(b1.id)
+      let a2 = allocations.lookup(b2.id)
+      let a3 = allocations.lookup(b3.id)
+      let a4 = allocations.lookup(b4.id)
+      let a5 = allocations.lookup(b5.id)
+      let a6 = allocations.lookup(b6.id)
+      let a7 = allocations.lookup(b7.id)
+      let a8 = allocations.lookup(b8.id)
+      let a9 = allocations.lookup(b9.id)
+      bufferLock.unlock()
+      guard let a0 else { throw VulkanError.invalidBufferHandle(id: b0.id) }
+      guard let a1 else { throw VulkanError.invalidBufferHandle(id: b1.id) }
+      guard let a2 else { throw VulkanError.invalidBufferHandle(id: b2.id) }
+      guard let a3 else { throw VulkanError.invalidBufferHandle(id: b3.id) }
+      guard let a4 else { throw VulkanError.invalidBufferHandle(id: b4.id) }
+      guard let a5 else { throw VulkanError.invalidBufferHandle(id: b5.id) }
+      guard let a6 else { throw VulkanError.invalidBufferHandle(id: b6.id) }
+      guard let a7 else { throw VulkanError.invalidBufferHandle(id: b7.id) }
+      guard let a8 else { throw VulkanError.invalidBufferHandle(id: b8.id) }
+      guard let a9 else { throw VulkanError.invalidBufferHandle(id: b9.id) }
+      return (
+        a0.buffer, a1.buffer, a2.buffer, a3.buffer, a4.buffer,
+        a5.buffer, a6.buffer, a7.buffer, a8.buffer, a9.buffer
+      )
+    }
+
+    internal func lookupBuffers16(
+      _ b0: DeviceBuffer, _ b1: DeviceBuffer, _ b2: DeviceBuffer, _ b3: DeviceBuffer,
+      _ b4: DeviceBuffer, _ b5: DeviceBuffer, _ b6: DeviceBuffer, _ b7: DeviceBuffer,
+      _ b8: DeviceBuffer, _ b9: DeviceBuffer, _ b10: DeviceBuffer, _ b11: DeviceBuffer,
+      _ b12: DeviceBuffer, _ b13: DeviceBuffer, _ b14: DeviceBuffer, _ b15: DeviceBuffer
+    ) throws -> (
+      VkBuffer, VkBuffer, VkBuffer, VkBuffer, VkBuffer, VkBuffer, VkBuffer, VkBuffer,
+      VkBuffer, VkBuffer, VkBuffer, VkBuffer, VkBuffer, VkBuffer, VkBuffer, VkBuffer
+    ) {
+      guard
+        b0.backendTag == Self.backendTag, b1.backendTag == Self.backendTag,
+        b2.backendTag == Self.backendTag, b3.backendTag == Self.backendTag,
+        b4.backendTag == Self.backendTag, b5.backendTag == Self.backendTag,
+        b6.backendTag == Self.backendTag, b7.backendTag == Self.backendTag,
+        b8.backendTag == Self.backendTag, b9.backendTag == Self.backendTag,
+        b10.backendTag == Self.backendTag, b11.backendTag == Self.backendTag,
+        b12.backendTag == Self.backendTag, b13.backendTag == Self.backendTag,
+        b14.backendTag == Self.backendTag, b15.backendTag == Self.backendTag
+      else {
+        throw VulkanError.invalidBufferHandle(id: b0.id)
+      }
+      bufferLock.lock()
+      let a0 = allocations.lookup(b0.id)
+      let a1 = allocations.lookup(b1.id)
+      let a2 = allocations.lookup(b2.id)
+      let a3 = allocations.lookup(b3.id)
+      let a4 = allocations.lookup(b4.id)
+      let a5 = allocations.lookup(b5.id)
+      let a6 = allocations.lookup(b6.id)
+      let a7 = allocations.lookup(b7.id)
+      let a8 = allocations.lookup(b8.id)
+      let a9 = allocations.lookup(b9.id)
+      let a10 = allocations.lookup(b10.id)
+      let a11 = allocations.lookup(b11.id)
+      let a12 = allocations.lookup(b12.id)
+      let a13 = allocations.lookup(b13.id)
+      let a14 = allocations.lookup(b14.id)
+      let a15 = allocations.lookup(b15.id)
+      bufferLock.unlock()
+      guard let a0 else { throw VulkanError.invalidBufferHandle(id: b0.id) }
+      guard let a1 else { throw VulkanError.invalidBufferHandle(id: b1.id) }
+      guard let a2 else { throw VulkanError.invalidBufferHandle(id: b2.id) }
+      guard let a3 else { throw VulkanError.invalidBufferHandle(id: b3.id) }
+      guard let a4 else { throw VulkanError.invalidBufferHandle(id: b4.id) }
+      guard let a5 else { throw VulkanError.invalidBufferHandle(id: b5.id) }
+      guard let a6 else { throw VulkanError.invalidBufferHandle(id: b6.id) }
+      guard let a7 else { throw VulkanError.invalidBufferHandle(id: b7.id) }
+      guard let a8 else { throw VulkanError.invalidBufferHandle(id: b8.id) }
+      guard let a9 else { throw VulkanError.invalidBufferHandle(id: b9.id) }
+      guard let a10 else { throw VulkanError.invalidBufferHandle(id: b10.id) }
+      guard let a11 else { throw VulkanError.invalidBufferHandle(id: b11.id) }
+      guard let a12 else { throw VulkanError.invalidBufferHandle(id: b12.id) }
+      guard let a13 else { throw VulkanError.invalidBufferHandle(id: b13.id) }
+      guard let a14 else { throw VulkanError.invalidBufferHandle(id: b14.id) }
+      guard let a15 else { throw VulkanError.invalidBufferHandle(id: b15.id) }
+      return (
+        a0.buffer, a1.buffer, a2.buffer, a3.buffer, a4.buffer, a5.buffer, a6.buffer, a7.buffer,
+        a8.buffer, a9.buffer, a10.buffer, a11.buffer, a12.buffer, a13.buffer, a14.buffer, a15.buffer
+      )
+    }
+
     // MARK: - プライベート低レベル操作
 
     internal func createRawBuffer(

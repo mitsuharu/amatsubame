@@ -238,3 +238,142 @@ internal struct AllocationSlotTable<Value> {
     freeIndices.removeAll()
   }
 }
+
+// パイプライン名（ASCII/UTF-8 識別子）向けのオープンアドレス高速ハッシュマップ。
+// 毎ディスパッチ 1,000 回以上発生する Dictionary<String, ...> の Unicode 正規化＋SipHash を
+// 連続 UTF-8 バイト列の 64-bit FNV-1a ハッシュ＋memcmp 比較へ置き換え、全パイプライン参照を高速化する。
+internal struct FastASCIIStringMap<Value> {
+  private struct Slot {
+    var hash: UInt64
+    var keyOffset: Int32
+    var keyLength: Int32
+    var value: Value?
+  }
+
+  private var slots: [Slot]
+  private var keyArena: ContiguousArray<UInt8> = []
+  private var mask: Int
+  private(set) var count: Int = 0
+
+  init(initialCapacity: Int = 256) {
+    var cap = 16
+    while cap < initialCapacity {
+      cap <<= 1
+    }
+    self.slots = [Slot](
+      repeating: Slot(hash: 0, keyOffset: 0, keyLength: -1, value: nil), count: cap)
+    self.mask = cap - 1
+    self.keyArena.reserveCapacity(cap * 28)
+  }
+
+  @inline(__always)
+  private static func fnv1aHash(_ buf: UnsafeBufferPointer<UInt8>) -> UInt64 {
+    var h: UInt64 = 0xCBF2_9CE4_8422_2325
+    for byte in buf {
+      h ^= UInt64(byte)
+      h &*= 0x0000_0100_0000_01B3
+    }
+    return h
+  }
+
+  @inline(__always)
+  private func keysEqual(offset: Int, length: Int, _ query: UnsafeBufferPointer<UInt8>) -> Bool {
+    keyArena.withUnsafeBufferPointer { arena in
+      guard let aBase = arena.baseAddress, let qBase = query.baseAddress else {
+        return length == 0
+      }
+      return memcmp(aBase + offset, qBase, length) == 0
+    }
+  }
+
+  @inline(__always)
+  func lookup(_ key: String) -> Value? {
+    guard count > 0 else { return nil }
+    if let result = key.utf8.withContiguousStorageIfAvailable({ buf -> Value? in
+      lookupBytes(buf)
+    }) {
+      return result
+    }
+    let bytes = Array(key.utf8)
+    return bytes.withUnsafeBufferPointer { lookupBytes($0) }
+  }
+
+  @inline(__always)
+  private func lookupBytes(_ buf: UnsafeBufferPointer<UInt8>) -> Value? {
+    let h = Self.fnv1aHash(buf)
+    let len = Int32(buf.count)
+    var idx = Int(truncatingIfNeeded: h) & mask
+    while true {
+      let slot = slots[idx]
+      if slot.keyLength < 0 {
+        return nil
+      }
+      if slot.hash == h && slot.keyLength == len
+        && keysEqual(offset: Int(slot.keyOffset), length: buf.count, buf)
+      {
+        return slot.value
+      }
+      idx = (idx + 1) & mask
+    }
+  }
+
+  mutating func insert(_ value: Value, forKey key: String) {
+    if (count + 1) * 2 > slots.count {
+      grow()
+    }
+    let inserted = key.utf8.withContiguousStorageIfAvailable { buf -> Bool in
+      insertBytes(value, buf)
+      return true
+    }
+    if inserted == nil {
+      let bytes = Array(key.utf8)
+      bytes.withUnsafeBufferPointer { insertBytes(value, $0) }
+    }
+  }
+
+  private mutating func insertBytes(_ value: Value, _ buf: UnsafeBufferPointer<UInt8>) {
+    let h = Self.fnv1aHash(buf)
+    let len = Int32(buf.count)
+    var idx = Int(truncatingIfNeeded: h) & mask
+    while true {
+      let existingLen = slots[idx].keyLength
+      if existingLen < 0 {
+        let offset = Int32(keyArena.count)
+        keyArena.append(contentsOf: buf)
+        slots[idx] = Slot(hash: h, keyOffset: offset, keyLength: len, value: value)
+        count += 1
+        return
+      }
+      if slots[idx].hash == h && existingLen == len
+        && keysEqual(offset: Int(slots[idx].keyOffset), length: buf.count, buf)
+      {
+        slots[idx].value = value
+        return
+      }
+      idx = (idx + 1) & mask
+    }
+  }
+
+  mutating func removeAll() {
+    for i in 0..<slots.count {
+      slots[i] = Slot(hash: 0, keyOffset: 0, keyLength: -1, value: nil)
+    }
+    keyArena.removeAll(keepingCapacity: true)
+    count = 0
+  }
+
+  private mutating func grow() {
+    let oldSlots = slots
+    let newCap = oldSlots.count << 1
+    slots = [Slot](
+      repeating: Slot(hash: 0, keyOffset: 0, keyLength: -1, value: nil), count: newCap)
+    mask = newCap - 1
+    for slot in oldSlots where slot.keyLength >= 0 {
+      var idx = Int(truncatingIfNeeded: slot.hash) & mask
+      while slots[idx].keyLength >= 0 {
+        idx = (idx + 1) & mask
+      }
+      slots[idx] = slot
+    }
+  }
+}
