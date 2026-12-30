@@ -73,6 +73,10 @@ import Testing
         Case(
           label: "64x64-fast-tail", rows: 140, outFeatures: 1044, inFeatures: 384,
           byteOffset: 64),
+        // 64x64 Split-K 高速経路（HC [260x4096] 相当の端数行＆端数列）
+        Case(
+          label: "64x64-fast-splitk-hc260", rows: 132, outFeatures: 260, inFeatures: 4096,
+          byteOffset: 0),
         // 64x32 Split-K 高速経路（HC [260x2048] 相当の端数列）
         Case(
           label: "64x32-fast-hc260", rows: 64, outFeatures: 260, inFeatures: 2048,

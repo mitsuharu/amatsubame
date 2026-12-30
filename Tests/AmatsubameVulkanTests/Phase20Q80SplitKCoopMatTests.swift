@@ -80,7 +80,8 @@ struct Phase20Q80SplitKCoopMatTests {
       cooperativeMatrixTile16Enabled: true
     )
 
-    // pp64 / pp256 の HC [260x8192]、Shared Expert [512x2048]、GDN inProjBA [64x2048]
+    // pp64 の HC [260x8192]、Shared Expert [512x2048]、GDN inProjBA [64x2048] は 64x32 Split-K、
+    // pp256 の HC [260x8192]（M>=128, K>=4096）は X 再読込を 9->5 回へ削減する 64x64 Split-K を選択する。
     #expect(
       try dispatcher.selectLinearKernel(
         rows: 64, outFeatures: 260, inFeatures: 8192, format: .ggmlQ80, byteOffset: 0
@@ -89,7 +90,7 @@ struct Phase20Q80SplitKCoopMatTests {
     #expect(
       try dispatcher.selectLinearKernel(
         rows: 256, outFeatures: 260, inFeatures: 8192, format: .ggmlQ80, byteOffset: 0
-      ) == .cooperativeMatrixQ80Tile64x32
+      ) == .cooperativeMatrixQ80
     )
     #expect(
       try dispatcher.selectLinearKernel(
