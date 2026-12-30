@@ -33,7 +33,7 @@ layout(push_constant) uniform PushConstants {
   uint splitK;
 } pc;
 
-const uint TILE_STRIDE = 72u;
+const uint TILE_STRIDE_U2 = 18u;
 #ifdef TILE_M64
 const uint TILE_M = 64u;
 const uint X_VEC4_ITERS = 8u;
@@ -42,16 +42,15 @@ const uint TILE_M = 32u;
 const uint X_VEC4_ITERS = 4u;
 #endif
 
-shared float16_t sA[TILE_M * TILE_STRIDE];
-shared float16_t sB[32u * TILE_STRIDE];
+shared uvec2 sA[TILE_M * TILE_STRIDE_U2];
+shared uvec2 sB[32u * TILE_STRIDE_U2];
 shared float sC[4][256];
 
-void storeI8x4Scaled(uint dstIdx, uint qWord, float d) {
+void storeI8x4Scaled(uint dstIdx4, uint qWord, float d) {
   int iw = int(qWord);
-  sB[dstIdx + 0u] = float16_t(d * float(bitfieldExtract(iw, 0, 8)));
-  sB[dstIdx + 1u] = float16_t(d * float(bitfieldExtract(iw, 8, 8)));
-  sB[dstIdx + 2u] = float16_t(d * float(bitfieldExtract(iw, 16, 8)));
-  sB[dstIdx + 3u] = float16_t(d * float(bitfieldExtract(iw, 24, 8)));
+  vec2 v01 = vec2(float(bitfieldExtract(iw, 0, 8)), float(bitfieldExtract(iw, 8, 8))) * d;
+  vec2 v23 = vec2(float(bitfieldExtract(iw, 16, 8)), float(bitfieldExtract(iw, 24, 8))) * d;
+  sB[dstIdx4] = uvec2(packHalf2x16(v01), packHalf2x16(v23));
 }
 
 void unpackQ80PairToSB(
@@ -66,8 +65,8 @@ void unpackQ80PairToSB(
 ) {
   uint uHead = subgroupShuffle(u0, sgBase);
   uint nu0 = subgroupShuffle(u0, sgNext);
-  uint dst0 = sBRowBase + (qIdx << 2u);
-  uint dst1 = dst0 + 32u;
+  uint dst0 = sBRowBase + qIdx;
+  uint dst1 = dst0 + 8u;
   if (validN) {
     float d0 = unpackHalf2x16(uHead).x;
     uint q0 = (u0 >> 16u) | (((qIdx == 7u) ? w8 : nu0) << 16u);
@@ -75,14 +74,8 @@ void unpackQ80PairToSB(
     storeI8x4Scaled(dst0, q0, d0);
     storeI8x4Scaled(dst1, u1, d1);
   } else {
-    sB[dst0 + 0u] = float16_t(0.0);
-    sB[dst0 + 1u] = float16_t(0.0);
-    sB[dst0 + 2u] = float16_t(0.0);
-    sB[dst0 + 3u] = float16_t(0.0);
-    sB[dst1 + 0u] = float16_t(0.0);
-    sB[dst1 + 1u] = float16_t(0.0);
-    sB[dst1 + 2u] = float16_t(0.0);
-    sB[dst1 + 3u] = float16_t(0.0);
+    sB[dst0] = uvec2(0u);
+    sB[dst1] = uvec2(0u);
   }
 }
 
@@ -187,8 +180,8 @@ void main() {
 
     uint wA0 = wBaseWord + (tileCol + n0) * rowWeightWords;
     uint wA1 = wBaseWord + (tileCol + n1) * rowWeightWords;
-    uint sB0 = n0 * TILE_STRIDE;
-    uint sB1 = n1 * TILE_STRIDE;
+    uint sB0 = n0 * TILE_STRIDE_U2;
+    uint sB1 = n1 * TILE_STRIDE_U2;
 
     uint p0a = v0 ? wU32[wA0 + qIdx] : 0u;
     uint p0b = v0 ? wU32[wA0 + 8u] : 0u;
@@ -206,11 +199,7 @@ void main() {
         vec4 xv = (globalR < pc.rows)
           ? xData4[xOffset4 + globalR * inFeatures4 + kTile4 + xVec4Col]
           : vec4(0.0);
-        uint sABase = r * TILE_STRIDE + (xVec4Col << 2u);
-        sA[sABase + 0u] = float16_t(xv.x);
-        sA[sABase + 1u] = float16_t(xv.y);
-        sA[sABase + 2u] = float16_t(xv.z);
-        sA[sABase + 3u] = float16_t(xv.w);
+        sA[r * TILE_STRIDE_U2 + xVec4Col] = uvec2(packHalf2x16(xv.xy), packHalf2x16(xv.zw));
       }
 
       unpackQ80PairToSB(v0, sB0, qIdx, sgBase, sgNext, p0a, p0b, p0c);
@@ -229,15 +218,15 @@ void main() {
         p1c = v1 ? wU32[wA1 + 9u + qIdx] : 0u;
       }
 
-      for (uint kOff = 0u; kOff < 64u; kOff += 16u) {
+      for (uint kOff4 = 0u; kOff4 < 16u; kOff4 += 4u) {
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
-        coopMatLoad(matA0, sA, warpRow * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(matB, sB, warpCol * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(matA0, sA, warpRow * TILE_STRIDE_U2 + kOff4, TILE_STRIDE_U2, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB, sB, warpCol * TILE_STRIDE_U2 + kOff4, TILE_STRIDE_U2, gl_CooperativeMatrixLayoutColumnMajor);
         acc0 = coopMatMulAdd(matA0, matB, acc0);
 #ifdef TILE_M64
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
-        coopMatLoad(matA1, sA, (warpRow + 16u) * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matA1, sA, (warpRow + 16u) * TILE_STRIDE_U2 + kOff4, TILE_STRIDE_U2, gl_CooperativeMatrixLayoutRowMajor);
         acc1 = coopMatMulAdd(matA1, matB, acc1);
 #endif
       }
@@ -264,17 +253,13 @@ void main() {
         if (globalR < pc.rows && validXCol) {
           xv = xData4[xOffset4 + globalR * inFeatures4 + kTile4 + xVec4Col];
         }
-        uint sABase = r * TILE_STRIDE + (xVec4Col << 2u);
-        sA[sABase + 0u] = float16_t(xv.x);
-        sA[sABase + 1u] = float16_t(xv.y);
-        sA[sABase + 2u] = float16_t(xv.z);
-        sA[sABase + 3u] = float16_t(xv.w);
+        sA[r * TILE_STRIDE_U2 + xVec4Col] = uvec2(packHalf2x16(xv.xy), packHalf2x16(xv.zw));
       }
 
       for (uint pass = 0u; pass < 2u; ++pass) {
         uint wN = wNBase + pass * 8u;
         uint globalN = tileCol + wN;
-        uint sBDstBase = wN * TILE_STRIDE + wBlk * 32u + wQuarter * 8u;
+        uint sBDstBase = wN * TILE_STRIDE_U2 + wBlk * 8u + wQuarter * 2u;
         if (globalN < pc.outFeatures && curBlk < blkEnd) {
           uint blkByte = pc.wByteOffset + globalN * rowWeightBytes + curBlk * 34u;
           uint wIdx = blkByte >> 2u;
@@ -297,25 +282,24 @@ void main() {
             q1 = wU32[baseW + 1u];
           }
           storeI8x4Scaled(sBDstBase + 0u, q0, d);
-          storeI8x4Scaled(sBDstBase + 4u, q1, d);
+          storeI8x4Scaled(sBDstBase + 1u, q1, d);
         } else {
-          for (uint j = 0u; j < 8u; ++j) {
-            sB[sBDstBase + j] = float16_t(0.0);
-          }
+          sB[sBDstBase + 0u] = uvec2(0u);
+          sB[sBDstBase + 1u] = uvec2(0u);
         }
       }
 
       barrier();
 
-      for (uint kOff = 0u; kOff < 64u; kOff += 16u) {
+      for (uint kOff4 = 0u; kOff4 < 16u; kOff4 += 4u) {
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
-        coopMatLoad(matA0, sA, warpRow * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(matB, sB, warpCol * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(matA0, sA, warpRow * TILE_STRIDE_U2 + kOff4, TILE_STRIDE_U2, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB, sB, warpCol * TILE_STRIDE_U2 + kOff4, TILE_STRIDE_U2, gl_CooperativeMatrixLayoutColumnMajor);
         acc0 = coopMatMulAdd(matA0, matB, acc0);
 #ifdef TILE_M64
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
-        coopMatLoad(matA1, sA, (warpRow + 16u) * TILE_STRIDE + kOff, TILE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matA1, sA, (warpRow + 16u) * TILE_STRIDE_U2 + kOff4, TILE_STRIDE_U2, gl_CooperativeMatrixLayoutRowMajor);
         acc1 = coopMatMulAdd(matA1, matB, acc1);
 #endif
       }

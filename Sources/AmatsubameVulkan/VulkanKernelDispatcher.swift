@@ -186,6 +186,11 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
         if tileCount64 >= 64 {
           return .cooperativeMatrixQ80
         }
+        // 高 K 細長射影（例: pp256 の HC [260x8192]）は入力 X（8.4 MiB）の再読込が支配的なため、
+        // TILE_N=64 + Split-K（64x64 タイル）で X 読込回数を 9->5 回（約 -44%）へ圧縮しつつ全 SM を飽和させる。
+        if rows >= 128, outFeatures >= 192, inFeatures >= 4096, rows * outFeatures <= 262_144 {
+          return .cooperativeMatrixQ80
+        }
         let tileCount64x32 = ((rows + 63) / 64) * ((outFeatures + 31) / 32)
         if tileCount64x32 >= 64 {
           return .cooperativeMatrixQ80Tile64x32

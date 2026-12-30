@@ -122,7 +122,7 @@ struct VulkanFastPathTests {
     // Q8_0 2 ウェーブ（64 WG）＋ Split-K 基準のタイル選択:
     // - rows=256, [512x2048] (shared_expert): 64x32 tileCount=64 -> 64x32 CoopMat 経路
     // - rows=64, [2048x4096] (o_proj): 64x32 tileCount=64 -> 64x32 CoopMat 経路
-    // - rows=256, [260x8192] (hc_down_inject): 64x32 tileCount=36 × splitK=4 = 144 WG -> 64x32 CoopMat 経路
+    // - rows=256, [260x8192] (hc_down_inject): 64x64 tileCount=20 × splitK=4 = 80 WG -> 64x64 Split-K 経路（X 読込 9->5 回）
     #expect(
       try rtxDispatcher.selectLinearKernel(
         rows: 256,
@@ -148,7 +148,7 @@ struct VulkanFastPathTests {
         inFeatures: 8192,
         format: .ggmlQ80,
         byteOffset: 0
-      ) == .cooperativeMatrixQ80Tile64x32
+      ) == .cooperativeMatrixQ80
     )
     // FP32 Prefill (routerGate [256x2048] 等) -> 32x32 CoopMat FP32 経路
     #expect(

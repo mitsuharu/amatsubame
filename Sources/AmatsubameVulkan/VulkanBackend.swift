@@ -676,7 +676,7 @@ import Foundation
           )
         }
 
-      case .cooperativeMatrixQ80Tile64x32, .cooperativeMatrixQ80Tile32:
+      case .cooperativeMatrixQ80, .cooperativeMatrixQ80Tile64x32, .cooperativeMatrixQ80Tile32:
         struct CoopMatQ80SplitKPC {
           let rows: UInt32
           let outFeatures: UInt32
@@ -686,8 +686,9 @@ import Foundation
           let yOffset: UInt32
           let splitK: UInt32
         }
+        let tileColDim = (selectedKernel == .cooperativeMatrixQ80) ? 64 : 32
         let tileRowDim = (selectedKernel == .cooperativeMatrixQ80Tile32) ? 32 : 64
-        let gx = (outFeatures + 31) / 32
+        let gx = (outFeatures + tileColDim - 1) / tileColDim
         let gy = (rows + tileRowDim - 1) / tileRowDim
         let baseWGs = gx * gy
         let totalElems = rows * outFeatures
@@ -868,8 +869,7 @@ import Foundation
           )
         }
 
-      case .cooperativeMatrixQ80,
-        .cooperativeMatrixMXFP4, .cooperativeMatrixMXFP4Tile64x32,
+      case .cooperativeMatrixMXFP4, .cooperativeMatrixMXFP4Tile64x32,
         .cooperativeMatrixNVFP4, .cooperativeMatrixNVFP4Tile64x32,
         .cooperativeMatrixBF16:
         struct CoopMatBytePC {
