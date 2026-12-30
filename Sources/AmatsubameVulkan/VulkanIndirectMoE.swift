@@ -1218,6 +1218,7 @@ import AmatsubameCore
       // 実効帯域が 55%（IQ4_XS は 41%）まで落ちる一方、非融合経路は 88〜90% の GDDR7 帯域を引き出し、
       // Gate/Up 間のデータ依存も無いためバリアなしでウェーブ末尾を重ねて実行できる。
       if seqLen >= 16, gate.count <= 256, totalSlots <= 8192,
+        (gw.outFeatures & 3) == 0, (dw.outFeatures & 3) == 0,
         let gateCoopBase = coopMatMoEKQuantBaseName(
           for: gw.quantFormat, inFeatures: gw.inFeatures,
           byteOffset: gw.byteOffset, expertStride: gate.stride,
