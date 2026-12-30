@@ -276,26 +276,25 @@ uint readU32LE(uint byteIdx) {
 void read4U32LE(uint byteIdx, out uint r0, out uint r1, out uint r2, out uint r3) {
   uint wordIdx = byteIdx >> 2u;
   uint rem = byteIdx & 3u;
+  // Q6_K (210B), IQ3_XXS (98B), IQ3_S (110B), IQ2_S (82B) はいずれも blockBytes % 4 == 2 のため、
+  // 同一ワープ内の偶数行 (rem==0) と奇数行 (rem==2) が分岐で直列化しないよう u0..u3 を先に収束ロードする。
+  uint u0 = wU32[wordIdx + 0u];
+  uint u1 = wU32[wordIdx + 1u];
+  uint u2 = wU32[wordIdx + 2u];
+  uint u3 = wU32[wordIdx + 3u];
   if (rem == 0u) {
-    r0 = wU32[wordIdx + 0u];
-    r1 = wU32[wordIdx + 1u];
-    r2 = wU32[wordIdx + 2u];
-    r3 = wU32[wordIdx + 3u];
-  } else if (rem == 2u) {
-    uint u0 = wU32[wordIdx + 0u];
-    uint u1 = wU32[wordIdx + 1u];
-    uint u2 = wU32[wordIdx + 2u];
-    uint u3 = wU32[wordIdx + 3u];
-    uint u4 = wU32[wordIdx + 4u];
-    r0 = (u0 >> 16u) | (u1 << 16u);
-    r1 = (u1 >> 16u) | (u2 << 16u);
-    r2 = (u2 >> 16u) | (u3 << 16u);
-    r3 = (u3 >> 16u) | (u4 << 16u);
+    r0 = u0;
+    r1 = u1;
+    r2 = u2;
+    r3 = u3;
   } else {
-    r0 = readU32LE(byteIdx + 0u);
-    r1 = readU32LE(byteIdx + 4u);
-    r2 = readU32LE(byteIdx + 8u);
-    r3 = readU32LE(byteIdx + 12u);
+    uint u4 = wU32[wordIdx + 4u];
+    uint sh = rem << 3u;
+    uint rsh = 32u - sh;
+    r0 = (u0 >> sh) | (u1 << rsh);
+    r1 = (u1 >> sh) | (u2 << rsh);
+    r2 = (u2 >> sh) | (u3 << rsh);
+    r3 = (u3 >> sh) | (u4 << rsh);
   }
 }
 #endif
@@ -325,26 +324,23 @@ uint readUpU32LE(uint byteIdx) {
 void readUp4U32LE(uint byteIdx, out uint r0, out uint r1, out uint r2, out uint r3) {
   uint wordIdx = byteIdx >> 2u;
   uint rem = byteIdx & 3u;
+  uint u0 = wUpU32[wordIdx + 0u];
+  uint u1 = wUpU32[wordIdx + 1u];
+  uint u2 = wUpU32[wordIdx + 2u];
+  uint u3 = wUpU32[wordIdx + 3u];
   if (rem == 0u) {
-    r0 = wUpU32[wordIdx + 0u];
-    r1 = wUpU32[wordIdx + 1u];
-    r2 = wUpU32[wordIdx + 2u];
-    r3 = wUpU32[wordIdx + 3u];
-  } else if (rem == 2u) {
-    uint u0 = wUpU32[wordIdx + 0u];
-    uint u1 = wUpU32[wordIdx + 1u];
-    uint u2 = wUpU32[wordIdx + 2u];
-    uint u3 = wUpU32[wordIdx + 3u];
-    uint u4 = wUpU32[wordIdx + 4u];
-    r0 = (u0 >> 16u) | (u1 << 16u);
-    r1 = (u1 >> 16u) | (u2 << 16u);
-    r2 = (u2 >> 16u) | (u3 << 16u);
-    r3 = (u3 >> 16u) | (u4 << 16u);
+    r0 = u0;
+    r1 = u1;
+    r2 = u2;
+    r3 = u3;
   } else {
-    r0 = readUpU32LE(byteIdx + 0u);
-    r1 = readUpU32LE(byteIdx + 4u);
-    r2 = readUpU32LE(byteIdx + 8u);
-    r3 = readUpU32LE(byteIdx + 12u);
+    uint u4 = wUpU32[wordIdx + 4u];
+    uint sh = rem << 3u;
+    uint rsh = 32u - sh;
+    r0 = (u0 >> sh) | (u1 << rsh);
+    r1 = (u1 >> sh) | (u2 << rsh);
+    r2 = (u2 >> sh) | (u3 << rsh);
+    r3 = (u3 >> sh) | (u4 << rsh);
   }
 }
 #endif
@@ -401,17 +397,36 @@ void store4FP4PairScaledUp(uint dstLo4, uint dstHi4, uint qWord, float d) {
 #endif
 #include "common/iq_unpack.glsl"
 
-void store4IQSignedScaled(uint dstIdx4, int q4, float sc) {
-  vec2 v01 = sc * vec2(float(bitfieldExtract(q4, 0, 8)), float(bitfieldExtract(q4, 8, 8)));
-  vec2 v23 = sc * vec2(float(bitfieldExtract(q4, 16, 8)), float(bitfieldExtract(q4, 24, 8)));
-  sB[dstIdx4] = uvec2(packHalf2x16(v01), packHalf2x16(v23));
+// 全 IQ2/IQ3 グリッド値は unsigned (1..62) のため、iqApplySign4x8 (32 整数命令/sub) と
+// 符号付き bitfieldExtract を完全撤廃し、packHalf2x16 後の IEEE-754 FP16 符号ビットへ
+// 直接 XOR 適用する（丸め対称性 rn(-x) == -rn(x) により 100% ビット一致）。
+void store8IQUnsignedSign(uint dstIdx4, uint gLo, uint gHi, uint signs8, float sc) {
+  vec2 v01 = sc * vec2(float(gLo & 0xFFu), float((gLo >> 8u) & 0xFFu));
+  vec2 v23 = sc * vec2(float((gLo >> 16u) & 0xFFu), float(gLo >> 24u));
+  uint m01 = ((signs8 << 15u) & 0x00008000u) | ((signs8 << 30u) & 0x80000000u);
+  uint m23 = ((signs8 << 13u) & 0x00008000u) | ((signs8 << 28u) & 0x80000000u);
+  sB[dstIdx4 + 0u] = uvec2(packHalf2x16(v01) ^ m01, packHalf2x16(v23) ^ m23);
+
+  vec2 v45 = sc * vec2(float(gHi & 0xFFu), float((gHi >> 8u) & 0xFFu));
+  vec2 v67 = sc * vec2(float((gHi >> 16u) & 0xFFu), float(gHi >> 24u));
+  uint m45 = ((signs8 << 11u) & 0x00008000u) | ((signs8 << 26u) & 0x80000000u);
+  uint m67 = ((signs8 <<  9u) & 0x00008000u) | ((signs8 << 24u) & 0x80000000u);
+  sB[dstIdx4 + 1u] = uvec2(packHalf2x16(v45) ^ m45, packHalf2x16(v67) ^ m67);
 }
 
 #ifdef FUSED_GATE_UP
-void store4IQSignedScaledUp(uint dstIdx4, int q4, float sc) {
-  vec2 v01 = sc * vec2(float(bitfieldExtract(q4, 0, 8)), float(bitfieldExtract(q4, 8, 8)));
-  vec2 v23 = sc * vec2(float(bitfieldExtract(q4, 16, 8)), float(bitfieldExtract(q4, 24, 8)));
-  sBUp[dstIdx4] = uvec2(packHalf2x16(v01), packHalf2x16(v23));
+void store8IQUnsignedSignUp(uint dstIdx4, uint gLo, uint gHi, uint signs8, float sc) {
+  vec2 v01 = sc * vec2(float(gLo & 0xFFu), float((gLo >> 8u) & 0xFFu));
+  vec2 v23 = sc * vec2(float((gLo >> 16u) & 0xFFu), float(gLo >> 24u));
+  uint m01 = ((signs8 << 15u) & 0x00008000u) | ((signs8 << 30u) & 0x80000000u);
+  uint m23 = ((signs8 << 13u) & 0x00008000u) | ((signs8 << 28u) & 0x80000000u);
+  sBUp[dstIdx4 + 0u] = uvec2(packHalf2x16(v01) ^ m01, packHalf2x16(v23) ^ m23);
+
+  vec2 v45 = sc * vec2(float(gHi & 0xFFu), float((gHi >> 8u) & 0xFFu));
+  vec2 v67 = sc * vec2(float((gHi >> 16u) & 0xFFu), float(gHi >> 24u));
+  uint m45 = ((signs8 << 11u) & 0x00008000u) | ((signs8 << 26u) & 0x80000000u);
+  uint m67 = ((signs8 <<  9u) & 0x00008000u) | ((signs8 << 24u) & 0x80000000u);
+  sBUp[dstIdx4 + 1u] = uvec2(packHalf2x16(v45) ^ m45, packHalf2x16(v67) ^ m67);
 }
 #endif
 #endif
@@ -986,7 +1001,7 @@ void main() {
 #endif
 #endif
 #if defined(FORMAT_IQ3_XXS)
-    // IQ3_XXS は外ループ跨ぎ先読みにするとレジスタ占有率崖（13.45 -> 14.9 ms）を踏むため、
+    // IQ3_XXS は外ループ跨ぎ・sub==3 MMA 裏先読みともにレジスタ占有率崖（12.70 -> 13.65 ms）を踏むため、
     // sb スコープ内で 4 サブブロック連読 + subgroupShuffleXor を行う。
     uint iq3Aux0 = 0u, iq3Aux1 = 0u, iq3Aux2 = 0u, iq3Aux3 = 0u;
     uint iq3Q0 = 0u, iq3Q1 = 0u, iq3Q2 = 0u, iq3Q3 = 0u;
@@ -995,10 +1010,12 @@ void main() {
     uint iq3Q0U = 0u, iq3Q1U = 0u, iq3Q2U = 0u, iq3Q3U = 0u;
 #endif
 #elif defined(FORMAT_IQ3_S)
-    // IQ3_S も同様に sb スコープ内レジスタで占有率を維持する（8.95 ms 維持）。
+    // IQ3_S も同様に sb スコープ内で 4 サブブロック連読（q + signs）を行い毎 sub の readU16LE を撤廃する。
     uint iq3Q0 = 0u, iq3Q1 = 0u, iq3Q2 = 0u, iq3Q3 = 0u;
+    uint iq3S0 = 0u, iq3S1 = 0u, iq3S2 = 0u, iq3S3 = 0u;
 #ifdef FUSED_GATE_UP
     uint iq3Q0U = 0u, iq3Q1U = 0u, iq3Q2U = 0u, iq3Q3U = 0u;
+    uint iq3S0U = 0u, iq3S1U = 0u, iq3S2U = 0u, iq3S3U = 0u;
 #endif
 #endif
 #elif defined(FORMAT_Q2_K)
@@ -1113,10 +1130,8 @@ void main() {
         uvec2 g1 = sIqGrid[(q16 >> 8u) | ((qh << sh1) & 0x300u)];
         uint signs0 = s16 & 0xFFu;
         uint signs1 = s16 >> 8u;
-        store4IQSignedScaled(sBDstBase + 0u, iqApplySign4x8(g0.x, signs0),       sc);
-        store4IQSignedScaled(sBDstBase + 1u, iqApplySign4x8(g0.y, signs0 >> 4u), sc);
-        store4IQSignedScaled(sBDstBase + 2u, iqApplySign4x8(g1.x, signs1),       sc);
-        store4IQSignedScaled(sBDstBase + 3u, iqApplySign4x8(g1.y, signs1 >> 4u), sc);
+        store8IQUnsignedSign(sBDstBase + 0u, g0.x, g0.y, signs0, sc);
+        store8IQUnsignedSign(sBDstBase + 2u, g1.x, g1.y, signs1, sc);
 #ifdef FUSED_GATE_UP
         if (sub == 0u) {
           dU = unpackHalf2x16(dRawU).x;
@@ -1148,10 +1163,8 @@ void main() {
         uvec2 g1U = sIqGrid[(q16U >> 8u) | ((qhU << sh1) & 0x300u)];
         uint signs0U = s16U & 0xFFu;
         uint signs1U = s16U >> 8u;
-        store4IQSignedScaledUp(sBDstBase + 0u, iqApplySign4x8(g0U.x, signs0U),       scU);
-        store4IQSignedScaledUp(sBDstBase + 1u, iqApplySign4x8(g0U.y, signs0U >> 4u), scU);
-        store4IQSignedScaledUp(sBDstBase + 2u, iqApplySign4x8(g1U.x, signs1U),       scU);
-        store4IQSignedScaledUp(sBDstBase + 3u, iqApplySign4x8(g1U.y, signs1U >> 4u), scU);
+        store8IQUnsignedSignUp(sBDstBase + 0u, g0U.x, g0U.y, signs0U, scU);
+        store8IQUnsignedSignUp(sBDstBase + 2u, g1U.x, g1U.y, signs1U, scU);
 #endif
 #elif defined(FORMAT_IQ3_XXS)
         uint auxLane = sub & 3u;
@@ -1178,10 +1191,8 @@ void main() {
         uint sShift = wHalf * 14u;
         uint signs0 = iqExpandKSign7(aux32 >> sShift);
         uint signs1 = iqExpandKSign7(aux32 >> (sShift + 7u));
-        store4IQSignedScaled(sBDstBase + 0u, iqApplySign4x8(gLo0, signs0),       sc);
-        store4IQSignedScaled(sBDstBase + 1u, iqApplySign4x8(gHi0, signs0 >> 4u), sc);
-        store4IQSignedScaled(sBDstBase + 2u, iqApplySign4x8(gLo1, signs1),       sc);
-        store4IQSignedScaled(sBDstBase + 3u, iqApplySign4x8(gHi1, signs1 >> 4u), sc);
+        store8IQUnsignedSign(sBDstBase + 0u, gLo0, gHi0, signs0, sc);
+        store8IQUnsignedSign(sBDstBase + 2u, gLo1, gHi1, signs1, sc);
 #ifdef FUSED_GATE_UP
         if (auxLane == 0u) {
           readUp4U32LE(sbUpByte + 66u + (sub << 2u), iq3Aux0U, iq3Aux1U, iq3Aux2U, iq3Aux3U);
@@ -1205,14 +1216,13 @@ void main() {
         uint gHi1U = sIqGrid[q32U >> 24u];
         uint signs0U = iqExpandKSign7(aux32U >> sShift);
         uint signs1U = iqExpandKSign7(aux32U >> (sShift + 7u));
-        store4IQSignedScaledUp(sBDstBase + 0u, iqApplySign4x8(gLo0U, signs0U),       scU);
-        store4IQSignedScaledUp(sBDstBase + 1u, iqApplySign4x8(gHi0U, signs0U >> 4u), scU);
-        store4IQSignedScaledUp(sBDstBase + 2u, iqApplySign4x8(gLo1U, signs1U),       scU);
-        store4IQSignedScaledUp(sBDstBase + 3u, iqApplySign4x8(gHi1U, signs1U >> 4u), scU);
+        store8IQUnsignedSignUp(sBDstBase + 0u, gLo0U, gHi0U, signs0U, scU);
+        store8IQUnsignedSignUp(sBDstBase + 2u, gLo1U, gHi1U, signs1U, scU);
 #endif
 #elif defined(FORMAT_IQ3_S)
         uint qLane = sub & 3u;
         if (qLane == 0u) {
+          read4U32LE(sbByte + 74u + (sub << 2u), iq3S0, iq3S1, iq3S2, iq3S3);
           uint qt0, qt1, qt2, qt3;
           read4U32LE(sbByte + 2u + (sub << 3u) + (wHalf << 4u), qt0, qt1, qt2, qt3);
           uint sendA = (wHalf == 0u) ? qt1 : qt0;
@@ -1229,19 +1239,19 @@ void main() {
         uint qh = (((sub < 4u) ? iqQh0 : iqQh1) >> ((sub & 3u) << 3u)) & 0xFFu;
         uint qh4 = (wHalf == 0u) ? qh : (qh >> 4u);
         uint q32 = (qLane == 0u) ? iq3Q0 : ((qLane == 1u) ? iq3Q1 : ((qLane == 2u) ? iq3Q2 : iq3Q3));
-        uint s16 = readU16LE(sbByte + 74u + (sub << 2u) + (wHalf << 1u));
+        uint s32 = (qLane == 0u) ? iq3S0 : ((qLane == 1u) ? iq3S1 : ((qLane == 2u) ? iq3S2 : iq3S3));
+        uint s16 = (wHalf == 0u) ? (s32 & 0xFFFFu) : (s32 >> 16u);
         uint gLo0 = sIqGrid[(q32 & 0xFFu) | ((qh4 & 1u) << 8u)];
         uint gHi0 = sIqGrid[((q32 >> 8u) & 0xFFu) | ((qh4 & 2u) << 7u)];
         uint gLo1 = sIqGrid[((q32 >> 16u) & 0xFFu) | ((qh4 & 4u) << 6u)];
         uint gHi1 = sIqGrid[(q32 >> 24u) | ((qh4 & 8u) << 5u)];
         uint signs0 = s16 & 0xFFu;
         uint signs1 = s16 >> 8u;
-        store4IQSignedScaled(sBDstBase + 0u, iqApplySign4x8(gLo0, signs0),       sc);
-        store4IQSignedScaled(sBDstBase + 1u, iqApplySign4x8(gHi0, signs0 >> 4u), sc);
-        store4IQSignedScaled(sBDstBase + 2u, iqApplySign4x8(gLo1, signs1),       sc);
-        store4IQSignedScaled(sBDstBase + 3u, iqApplySign4x8(gHi1, signs1 >> 4u), sc);
+        store8IQUnsignedSign(sBDstBase + 0u, gLo0, gHi0, signs0, sc);
+        store8IQUnsignedSign(sBDstBase + 2u, gLo1, gHi1, signs1, sc);
 #ifdef FUSED_GATE_UP
         if (qLane == 0u) {
+          readUp4U32LE(sbUpByte + 74u + (sub << 2u), iq3S0U, iq3S1U, iq3S2U, iq3S3U);
           uint qt0U, qt1U, qt2U, qt3U;
           readUp4U32LE(sbUpByte + 2u + (sub << 3u) + (wHalf << 4u), qt0U, qt1U, qt2U, qt3U);
           uint sendAU = (wHalf == 0u) ? qt1U : qt0U;
@@ -1258,17 +1268,16 @@ void main() {
         uint qhU = (((sub < 4u) ? iqQh0U : iqQh1U) >> ((sub & 3u) << 3u)) & 0xFFu;
         uint qh4U = (wHalf == 0u) ? qhU : (qhU >> 4u);
         uint q32U = (qLane == 0u) ? iq3Q0U : ((qLane == 1u) ? iq3Q1U : ((qLane == 2u) ? iq3Q2U : iq3Q3U));
-        uint s16U = readUpU16LE(sbUpByte + 74u + (sub << 2u) + (wHalf << 1u));
+        uint s32U = (qLane == 0u) ? iq3S0U : ((qLane == 1u) ? iq3S1U : ((qLane == 2u) ? iq3S2U : iq3S3U));
+        uint s16U = (wHalf == 0u) ? (s32U & 0xFFFFu) : (s32U >> 16u);
         uint gLo0U = sIqGrid[(q32U & 0xFFu) | ((qh4U & 1u) << 8u)];
         uint gHi0U = sIqGrid[((q32U >> 8u) & 0xFFu) | ((qh4U & 2u) << 7u)];
         uint gLo1U = sIqGrid[((q32U >> 16u) & 0xFFu) | ((qh4U & 4u) << 6u)];
         uint gHi1U = sIqGrid[(q32U >> 24u) | ((qh4U & 8u) << 5u)];
         uint signs0U = s16U & 0xFFu;
         uint signs1U = s16U >> 8u;
-        store4IQSignedScaledUp(sBDstBase + 0u, iqApplySign4x8(gLo0U, signs0U),       scU);
-        store4IQSignedScaledUp(sBDstBase + 1u, iqApplySign4x8(gHi0U, signs0U >> 4u), scU);
-        store4IQSignedScaledUp(sBDstBase + 2u, iqApplySign4x8(gLo1U, signs1U),       scU);
-        store4IQSignedScaledUp(sBDstBase + 3u, iqApplySign4x8(gHi1U, signs1U >> 4u), scU);
+        store8IQUnsignedSignUp(sBDstBase + 0u, gLo0U, gHi0U, signs0U, scU);
+        store8IQUnsignedSignUp(sBDstBase + 2u, gLo1U, gHi1U, signs1U, scU);
 #endif
 #elif defined(FORMAT_IQ2_XXS)
         uint aux0 = readU32LE(sbByte + 2u + (sub << 3u));
@@ -1280,10 +1289,8 @@ void main() {
         uint sShift = wHalf * 14u;
         uint signs0 = iqExpandKSign7(aux1 >> sShift);
         uint signs1 = iqExpandKSign7(aux1 >> (sShift + 7u));
-        store4IQSignedScaled(sBDstBase + 0u, iqApplySign4x8(g0.x, signs0),       sc);
-        store4IQSignedScaled(sBDstBase + 1u, iqApplySign4x8(g0.y, signs0 >> 4u), sc);
-        store4IQSignedScaled(sBDstBase + 2u, iqApplySign4x8(g1.x, signs1),       sc);
-        store4IQSignedScaled(sBDstBase + 3u, iqApplySign4x8(g1.y, signs1 >> 4u), sc);
+        store8IQUnsignedSign(sBDstBase + 0u, g0.x, g0.y, signs0, sc);
+        store8IQUnsignedSign(sBDstBase + 2u, g1.x, g1.y, signs1, sc);
 #ifdef FUSED_GATE_UP
         uint aux0U = readUpU32LE(sbUpByte + 2u + (sub << 3u));
         uint aux1U = readUpU32LE(sbUpByte + 6u + (sub << 3u));
@@ -1292,10 +1299,8 @@ void main() {
         uvec2 g1U = sIqGrid[(aux0U >> (bShift + 8u)) & 0xFFu];
         uint signs0U = iqExpandKSign7(aux1U >> sShift);
         uint signs1U = iqExpandKSign7(aux1U >> (sShift + 7u));
-        store4IQSignedScaledUp(sBDstBase + 0u, iqApplySign4x8(g0U.x, signs0U),       scU);
-        store4IQSignedScaledUp(sBDstBase + 1u, iqApplySign4x8(g0U.y, signs0U >> 4u), scU);
-        store4IQSignedScaledUp(sBDstBase + 2u, iqApplySign4x8(g1U.x, signs1U),       scU);
-        store4IQSignedScaledUp(sBDstBase + 3u, iqApplySign4x8(g1U.y, signs1U >> 4u), scU);
+        store8IQUnsignedSignUp(sBDstBase + 0u, g0U.x, g0U.y, signs0U, scU);
+        store8IQUnsignedSignUp(sBDstBase + 2u, g1U.x, g1U.y, signs1U, scU);
 #endif
 #elif defined(FORMAT_IQ2_XS)
         uint scByte = readU8(sbByte + 66u + sub);
@@ -1308,10 +1313,8 @@ void main() {
         uvec2 g1 = sIqGrid[q1 & 511u];
         uint signs0 = iqExpandKSign7(q0 >> 9u);
         uint signs1 = iqExpandKSign7(q1 >> 9u);
-        store4IQSignedScaled(sBDstBase + 0u, iqApplySign4x8(g0.x, signs0),       sc);
-        store4IQSignedScaled(sBDstBase + 1u, iqApplySign4x8(g0.y, signs0 >> 4u), sc);
-        store4IQSignedScaled(sBDstBase + 2u, iqApplySign4x8(g1.x, signs1),       sc);
-        store4IQSignedScaled(sBDstBase + 3u, iqApplySign4x8(g1.y, signs1 >> 4u), sc);
+        store8IQUnsignedSign(sBDstBase + 0u, g0.x, g0.y, signs0, sc);
+        store8IQUnsignedSign(sBDstBase + 2u, g1.x, g1.y, signs1, sc);
 #ifdef FUSED_GATE_UP
         uint scByteU = readUpU8(sbUpByte + 66u + sub);
         uint scNibU = (wHalf == 0u) ? (scByteU & 0x0Fu) : (scByteU >> 4u);
@@ -1323,10 +1326,8 @@ void main() {
         uvec2 g1U = sIqGrid[q1U & 511u];
         uint signs0U = iqExpandKSign7(q0U >> 9u);
         uint signs1U = iqExpandKSign7(q1U >> 9u);
-        store4IQSignedScaledUp(sBDstBase + 0u, iqApplySign4x8(g0U.x, signs0U),       scU);
-        store4IQSignedScaledUp(sBDstBase + 1u, iqApplySign4x8(g0U.y, signs0U >> 4u), scU);
-        store4IQSignedScaledUp(sBDstBase + 2u, iqApplySign4x8(g1U.x, signs1U),       scU);
-        store4IQSignedScaledUp(sBDstBase + 3u, iqApplySign4x8(g1U.y, signs1U >> 4u), scU);
+        store8IQUnsignedSignUp(sBDstBase + 0u, g0U.x, g0U.y, signs0U, scU);
+        store8IQUnsignedSignUp(sBDstBase + 2u, g1U.x, g1U.y, signs1U, scU);
 #endif
 #endif
 #elif defined(FORMAT_Q2_K)

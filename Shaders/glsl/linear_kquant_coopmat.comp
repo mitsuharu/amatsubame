@@ -149,26 +149,25 @@ uint readU32LE(uint byteIdx) {
 void read4U32LE(uint byteIdx, out uint r0, out uint r1, out uint r2, out uint r3) {
   uint wordIdx = byteIdx >> 2u;
   uint rem = byteIdx & 3u;
+  // Q6_K (210B) は blockBytes % 4 == 2 のため、同一ワープ内の偶数行 (rem==0) と奇数行 (rem==2) が
+  // 分岐で直列化しないよう u0..u3 を先に収束ロードする。
+  uint u0 = wU32[wordIdx + 0u];
+  uint u1 = wU32[wordIdx + 1u];
+  uint u2 = wU32[wordIdx + 2u];
+  uint u3 = wU32[wordIdx + 3u];
   if (rem == 0u) {
-    r0 = wU32[wordIdx + 0u];
-    r1 = wU32[wordIdx + 1u];
-    r2 = wU32[wordIdx + 2u];
-    r3 = wU32[wordIdx + 3u];
-  } else if (rem == 2u) {
-    uint u0 = wU32[wordIdx + 0u];
-    uint u1 = wU32[wordIdx + 1u];
-    uint u2 = wU32[wordIdx + 2u];
-    uint u3 = wU32[wordIdx + 3u];
-    uint u4 = wU32[wordIdx + 4u];
-    r0 = (u0 >> 16u) | (u1 << 16u);
-    r1 = (u1 >> 16u) | (u2 << 16u);
-    r2 = (u2 >> 16u) | (u3 << 16u);
-    r3 = (u3 >> 16u) | (u4 << 16u);
+    r0 = u0;
+    r1 = u1;
+    r2 = u2;
+    r3 = u3;
   } else {
-    r0 = readU32LE(byteIdx + 0u);
-    r1 = readU32LE(byteIdx + 4u);
-    r2 = readU32LE(byteIdx + 8u);
-    r3 = readU32LE(byteIdx + 12u);
+    uint u4 = wU32[wordIdx + 4u];
+    uint sh = rem << 3u;
+    uint rsh = 32u - sh;
+    r0 = (u0 >> sh) | (u1 << rsh);
+    r1 = (u1 >> sh) | (u2 << rsh);
+    r2 = (u2 >> sh) | (u3 << rsh);
+    r3 = (u3 >> sh) | (u4 << rsh);
   }
 }
 
