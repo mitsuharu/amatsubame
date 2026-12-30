@@ -35,6 +35,7 @@ layout(push_constant) uniform PushConstants {
   uint normedOffset;
   uint yOffset;
   float downScale;
+  uint xRowStride4;
 } pc;
 
 shared float sX[4][8][32];
@@ -124,7 +125,7 @@ void main() {
 
   if (rCount == 1u) {
     uint row = rowBase;
-    uint xVecBase = (pc.xOffset >> 2u) + row * 64u;
+    uint xVecBase = (pc.xOffset >> 2u) + row * pc.xRowStride4;
     vec4 xA = applyDownAct4(xData4[xVecBase + xOffA]);
     vec4 xB = applyDownAct4(xData4[xVecBase + xOffB]);
     uint normedRowBase = pc.normedOffset + row * 4u * pc.hiddenSize;
@@ -200,7 +201,7 @@ void main() {
 
   // rCount = 2..4（MTP 検証バッチ）: 先頭 rCount ワープが SoA sX へ入力 x を 1 回だけ展開。
   if (warpId < rCount) {
-    uint xVecBase = (pc.xOffset >> 2u) + (rowBase + warpId) * 64u;
+    uint xVecBase = (pc.xOffset >> 2u) + (rowBase + warpId) * pc.xRowStride4;
     vec4 vxA = applyDownAct4(xData4[xVecBase + xOffA]);
     vec4 vxB = applyDownAct4(xData4[xVecBase + xOffB]);
     sX[warpId][0][laneId] = vxA.x;

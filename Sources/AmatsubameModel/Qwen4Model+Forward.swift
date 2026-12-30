@@ -424,6 +424,7 @@ extension Qwen4Model {
         blockOutput: attnOut,
         injectionWeights: attnInject,
         isRawLogits: attnMix.injectionWeightsAreRawLogits,
+        injectionWeightRowStride: attnMix.injectionWeightRowStride,
         nextHyperConnection: layer.mlpHyperConnection,
         backend: backend
       )
@@ -483,6 +484,7 @@ extension Qwen4Model {
           blockOutput: mlpOut,
           injectionWeights: mlpInject,
           isRawLogits: mlpMix.injectionWeightsAreRawLogits,
+          injectionWeightRowStride: mlpMix.injectionWeightRowStride,
           nextHyperConnection: nextHC,
           backend: backend
         )
@@ -495,6 +497,7 @@ extension Qwen4Model {
           blockOutput: mlpOut,
           injectionWeights: mlpInject,
           isRawLogits: mlpMix.injectionWeightsAreRawLogits,
+          injectionWeightRowStride: mlpMix.injectionWeightRowStride,
           backend: backend
         )
         backend.release(hiddenStates.buffer)

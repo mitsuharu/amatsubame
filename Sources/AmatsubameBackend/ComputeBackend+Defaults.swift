@@ -615,6 +615,130 @@ extension ComputeBackend {
     )
   }
 
+  public func hyperConnectionUpSigmoidMulMeanWithQ81Strided(
+    combinedInput: TensorView,
+    inFeatures: Int,
+    downScale: Float,
+    upWeight: MatrixWeightView,
+    normed: TensorView,
+    hcCount: Int,
+    output: TensorView
+  ) throws -> DeviceBuffer? {
+    nil
+  }
+
+  public func tryHyperConnectionUpSigmoidMulMeanStrided(
+    combinedInput: TensorView,
+    inFeatures: Int,
+    downScale: Float,
+    upWeight: MatrixWeightView,
+    normed: TensorView,
+    hcCount: Int,
+    output: TensorView
+  ) throws -> Bool {
+    false
+  }
+
+  public func hyperConnectionStreamInject(
+    residual: TensorView,
+    blockOutput: TensorView,
+    injectionWeights: TensorView,
+    injectionWeightRowStride: Int,
+    preScale: Float,
+    postScale: Float,
+    output: TensorView
+  ) throws {
+    let seqLen = blockOutput.shape.dimensions[0]
+    let hcCount = injectionWeights.shape.dimensions[1]
+    if injectionWeightRowStride == hcCount || seqLen <= 1 {
+      try hyperConnectionStreamInject(
+        residual: residual,
+        blockOutput: blockOutput,
+        injectionWeights: injectionWeights,
+        preScale: preScale,
+        postScale: postScale,
+        output: output
+      )
+      return
+    }
+    let hiddenSize = blockOutput.shape.dimensions[1]
+    var outValues = try downloadFloat32(residual)
+    let blockValues = try downloadFloat32(blockOutput)
+    let totalWeightFloats = (seqLen - 1) * injectionWeightRowStride + hcCount
+    let rawView = try TensorView(
+      buffer: injectionWeights.buffer,
+      shape: try TensorShape([totalWeightFloats]),
+      dtype: .float32,
+      byteOffset: injectionWeights.byteOffset
+    )
+    let weights = try downloadFloat32(rawView)
+    for t in 0..<seqLen {
+      let blockBase = t * hiddenSize
+      let weightBase = t * injectionWeightRowStride
+      for stream in 0..<hcCount {
+        let raw = weights[weightBase + stream]
+        let scale = postScale > 0.0 ? (postScale / (1.0 + expf(-raw * preScale))) : raw
+        let outBase = (t * hcCount + stream) * hiddenSize
+        for d in 0..<hiddenSize {
+          outValues[outBase + d] += blockValues[blockBase + d] * scale
+        }
+      }
+    }
+    try outValues.withUnsafeBytes { raw in
+      try upload(raw, to: output.buffer, offset: output.byteOffset)
+    }
+  }
+
+  public func hyperConnectionStreamInjectAndRMSNorm(
+    residual: TensorView,
+    blockOutput: TensorView,
+    injectionWeights: TensorView,
+    injectionWeightRowStride: Int,
+    preScale: Float,
+    postScale: Float,
+    normWeight: TensorView,
+    eps: Float,
+    weightOffset: Float,
+    outResidual: TensorView,
+    outNormed: TensorView
+  ) throws {
+    let seqLen = blockOutput.shape.dimensions[0]
+    let hcCount = injectionWeights.shape.dimensions[1]
+    if injectionWeightRowStride == hcCount || seqLen <= 1 {
+      try hyperConnectionStreamInjectAndRMSNorm(
+        residual: residual,
+        blockOutput: blockOutput,
+        injectionWeights: injectionWeights,
+        preScale: preScale,
+        postScale: postScale,
+        normWeight: normWeight,
+        eps: eps,
+        weightOffset: weightOffset,
+        outResidual: outResidual,
+        outNormed: outNormed
+      )
+      return
+    }
+    try hyperConnectionStreamInject(
+      residual: residual,
+      blockOutput: blockOutput,
+      injectionWeights: injectionWeights,
+      injectionWeightRowStride: injectionWeightRowStride,
+      preScale: preScale,
+      postScale: postScale,
+      output: outResidual
+    )
+    let hiddenSize = blockOutput.shape.dimensions[1]
+    try rmsNorm(
+      input: outResidual,
+      weight: normWeight,
+      eps: eps,
+      weightOffset: weightOffset,
+      groupSize: hiddenSize,
+      output: outNormed
+    )
+  }
+
   public func hyperConnectionStreamInject(
     residual: TensorView,
     blockOutput: TensorView,

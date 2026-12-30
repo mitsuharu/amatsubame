@@ -36,6 +36,7 @@ layout(push_constant) uniform PushConstants {
   uint normedOffset;
   uint yOffset;
   float downScale;
+  uint xRowStride4;
 } pc;
 
 shared float sX[4][8][32];
@@ -75,7 +76,7 @@ void main() {
   uint pairBaseLane = laneId & ~7u;
   uint nextLane = min(laneId + 1u, pairBaseLane + 7u);
 
-  uint inVec4Stride = pc.inFeatures >> 2u;
+  uint inVec4Stride = pc.xRowStride4;
   uint xPairOff = (pairIdx << 4u) + qIdx;
   uint wBaseWord = pc.wByteOffset >> 2u;
   uint streamStrideWords = pc.hiddenSize * 68u;
