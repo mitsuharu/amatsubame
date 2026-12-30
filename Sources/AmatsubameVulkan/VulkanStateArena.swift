@@ -359,17 +359,16 @@ public struct StateArenaFreeList: Sendable, Equatable {
       if let reused = stateFreeBufferPool[allocBytes]?.popFirst() {
         statePooledByteCount -= reused.allocatedByteCount
         stateArenaPoolHitCount += 1
-        let id = nextBufferId
-        nextBufferId &+= 1
-        allocations[id] = BufferAllocation(
-          buffer: reused.buffer,
-          memory: reused.memory,
-          logicalByteCount: logicalBytes,
-          allocatedByteCount: reused.allocatedByteCount,
-          isHostVisible: false,
-          usage: usage,
-          stateArenaSuballoc: reused.suballoc
-        )
+        let id = allocations.insert(
+          BufferAllocation(
+            buffer: reused.buffer,
+            memory: reused.memory,
+            logicalByteCount: logicalBytes,
+            allocatedByteCount: reused.allocatedByteCount,
+            isHostVisible: false,
+            usage: usage,
+            stateArenaSuballoc: reused.suballoc
+          ))
         bufferLock.unlock()
         return DeviceBuffer(
           id: id,
@@ -521,17 +520,16 @@ public struct StateArenaFreeList: Sendable, Equatable {
       }
 
       bufferLock.lock()
-      let id = nextBufferId
-      nextBufferId &+= 1
-      allocations[id] = BufferAllocation(
-        buffer: vkBuffer,
-        memory: targetMemory,
-        logicalByteCount: logicalBytes,
-        allocatedByteCount: allocBytes,
-        isHostVisible: false,
-        usage: usage,
-        stateArenaSuballoc: targetSuballoc
-      )
+      let id = allocations.insert(
+        BufferAllocation(
+          buffer: vkBuffer,
+          memory: targetMemory,
+          logicalByteCount: logicalBytes,
+          allocatedByteCount: allocBytes,
+          isHostVisible: false,
+          usage: usage,
+          stateArenaSuballoc: targetSuballoc
+        ))
       bufferLock.unlock()
 
       return DeviceBuffer(

@@ -838,7 +838,7 @@ import Foundation
   internal final class VulkanPipelineCache: @unchecked Sendable {
     private static let diskWriteLock = NSLock()
     private let device: VulkanDevice
-    private let lock = NSLock()
+    private let lock = VulkanFastLock()
     private var cache: [String: VulkanComputePipeline] = [:]
     private let vkPipelineCache: VkPipelineCache?
     private let cacheFileURL: URL?

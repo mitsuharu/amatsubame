@@ -50,11 +50,11 @@ import Foundation
       let usePool = isPoolable(usage: usage, allocatedBytes: minAllocBytes)
       let allocBytes = usePool ? Self.nextPowerOfTwo(minAllocBytes) : minAllocBytes
 
-      if usePool {
+      if usePool, let bucketIdx = Self.freePoolBucketIndex(forPowerOfTwoBytes: allocBytes) {
         bufferLock.lock()
         // FIFO 順で最も古く解放されたバッファを O(1) で優先再利用することで、
         // 直前のディスパッチが参照中のバッファでの不要な WAR/WAW パイプラインバリアを回避する。
-        if let reused = freeBufferPool[allocBytes]?.popFirst() {
+        if let reused = freeBufferPoolBuckets[bucketIdx].popFirst() {
           if reused.allocatedByteCount <= tinyPoolThresholdBytes {
             tinyPooledByteCount -= reused.allocatedByteCount
           } else if reused.allocatedByteCount <= mediumPoolThresholdBytes {
@@ -62,17 +62,16 @@ import Foundation
           } else {
             largePooledByteCount -= reused.allocatedByteCount
           }
-          let id = nextBufferId
-          nextBufferId &+= 1
-          allocations[id] = BufferAllocation(
-            buffer: reused.buffer,
-            memory: reused.memory,
-            logicalByteCount: bytes,
-            allocatedByteCount: reused.allocatedByteCount,
-            isHostVisible: reused.isHostVisible,
-            usage: usage,
-            stateArenaSuballoc: nil
-          )
+          let id = allocations.insert(
+            BufferAllocation(
+              buffer: reused.buffer,
+              memory: reused.memory,
+              logicalByteCount: bytes,
+              allocatedByteCount: reused.allocatedByteCount,
+              isHostVisible: reused.isHostVisible,
+              usage: usage,
+              stateArenaSuballoc: nil
+            ))
           bufferLock.unlock()
           return DeviceBuffer(
             id: id,
@@ -123,9 +122,7 @@ import Foundation
       )
 
       bufferLock.lock()
-      let id = nextBufferId
-      nextBufferId &+= 1
-      allocations[id] = entry
+      let id = allocations.insert(entry)
       bufferLock.unlock()
 
       return DeviceBuffer(
@@ -141,6 +138,11 @@ import Foundation
     // O(1) で判定でき、Prefill バッファが Decode スクラッチを追い出して vkAllocateMemory へ陥る現象を防ぐ。
     internal func tryPoolBufferLocked(_ alloc: BufferAllocation) -> Bool {
       guard isPoolable(usage: alloc.usage, allocatedBytes: alloc.allocatedByteCount) else {
+        return false
+      }
+      guard
+        let bucketIdx = Self.freePoolBucketIndex(forPowerOfTwoBytes: alloc.allocatedByteCount)
+      else {
         return false
       }
       if alloc.allocatedByteCount <= tinyPoolThresholdBytes {
@@ -165,7 +167,7 @@ import Foundation
         allocatedByteCount: alloc.allocatedByteCount,
         isHostVisible: alloc.isHostVisible
       )
-      freeBufferPool[alloc.allocatedByteCount, default: PooledBufferBucket()].append(pooled)
+      freeBufferPoolBuckets[bucketIdx].append(pooled)
       return true
     }
 
@@ -187,7 +189,7 @@ import Foundation
       // ロック順序を常に queueLock -> bufferLock で統一し、releaseBuffer あたりのロック獲得を最小化する。
       queueLock.lock()
       bufferLock.lock()
-      guard let alloc = allocations.removeValue(forKey: buffer.id) else {
+      guard let alloc = allocations.remove(buffer.id) else {
         bufferLock.unlock()
         queueLock.unlock()
         return
@@ -1137,7 +1139,7 @@ import Foundation
         throw VulkanError.invalidBufferHandle(id: buffer.id)
       }
       bufferLock.lock()
-      let alloc = allocations[buffer.id]
+      let alloc = allocations.lookup(buffer.id)
       bufferLock.unlock()
       guard let alloc else {
         throw VulkanError.invalidBufferHandle(id: buffer.id)
@@ -1156,8 +1158,8 @@ import Foundation
         throw VulkanError.invalidBufferHandle(id: b1.id)
       }
       bufferLock.lock()
-      let a0 = allocations[b0.id]
-      let a1 = allocations[b1.id]
+      let a0 = allocations.lookup(b0.id)
+      let a1 = allocations.lookup(b1.id)
       bufferLock.unlock()
       guard let a0 else { throw VulkanError.invalidBufferHandle(id: b0.id) }
       guard let a1 else { throw VulkanError.invalidBufferHandle(id: b1.id) }
@@ -1179,9 +1181,9 @@ import Foundation
         throw VulkanError.invalidBufferHandle(id: b2.id)
       }
       bufferLock.lock()
-      let a0 = allocations[b0.id]
-      let a1 = allocations[b1.id]
-      let a2 = allocations[b2.id]
+      let a0 = allocations.lookup(b0.id)
+      let a1 = allocations.lookup(b1.id)
+      let a2 = allocations.lookup(b2.id)
       bufferLock.unlock()
       guard let a0 else { throw VulkanError.invalidBufferHandle(id: b0.id) }
       guard let a1 else { throw VulkanError.invalidBufferHandle(id: b1.id) }
@@ -1208,10 +1210,10 @@ import Foundation
         throw VulkanError.invalidBufferHandle(id: b3.id)
       }
       bufferLock.lock()
-      let a0 = allocations[b0.id]
-      let a1 = allocations[b1.id]
-      let a2 = allocations[b2.id]
-      let a3 = allocations[b3.id]
+      let a0 = allocations.lookup(b0.id)
+      let a1 = allocations.lookup(b1.id)
+      let a2 = allocations.lookup(b2.id)
+      let a3 = allocations.lookup(b3.id)
       bufferLock.unlock()
       guard let a0 else { throw VulkanError.invalidBufferHandle(id: b0.id) }
       guard let a1 else { throw VulkanError.invalidBufferHandle(id: b1.id) }
@@ -1243,11 +1245,11 @@ import Foundation
         throw VulkanError.invalidBufferHandle(id: b4.id)
       }
       bufferLock.lock()
-      let a0 = allocations[b0.id]
-      let a1 = allocations[b1.id]
-      let a2 = allocations[b2.id]
-      let a3 = allocations[b3.id]
-      let a4 = allocations[b4.id]
+      let a0 = allocations.lookup(b0.id)
+      let a1 = allocations.lookup(b1.id)
+      let a2 = allocations.lookup(b2.id)
+      let a3 = allocations.lookup(b3.id)
+      let a4 = allocations.lookup(b4.id)
       bufferLock.unlock()
       guard let a0 else { throw VulkanError.invalidBufferHandle(id: b0.id) }
       guard let a1 else { throw VulkanError.invalidBufferHandle(id: b1.id) }
@@ -1284,12 +1286,12 @@ import Foundation
         throw VulkanError.invalidBufferHandle(id: b5.id)
       }
       bufferLock.lock()
-      let a0 = allocations[b0.id]
-      let a1 = allocations[b1.id]
-      let a2 = allocations[b2.id]
-      let a3 = allocations[b3.id]
-      let a4 = allocations[b4.id]
-      let a5 = allocations[b5.id]
+      let a0 = allocations.lookup(b0.id)
+      let a1 = allocations.lookup(b1.id)
+      let a2 = allocations.lookup(b2.id)
+      let a3 = allocations.lookup(b3.id)
+      let a4 = allocations.lookup(b4.id)
+      let a5 = allocations.lookup(b5.id)
       bufferLock.unlock()
       guard let a0 else { throw VulkanError.invalidBufferHandle(id: b0.id) }
       guard let a1 else { throw VulkanError.invalidBufferHandle(id: b1.id) }

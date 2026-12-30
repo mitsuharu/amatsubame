@@ -175,6 +175,7 @@ import Foundation
       batchActive = true
       batchCommandCount = 0
       uploadStagingCursor = 0
+      lastBoundPipeline = nil
       dirtyReadBuffers.removeAll(keepingCapacity: true)
       dirtyWriteBuffers.removeAll(keepingCapacity: true)
       hasPendingTransferWrite = false
@@ -197,6 +198,7 @@ import Foundation
       batchActive = false
       batchCommandCount = 0
       uploadStagingCursor = 0
+      lastBoundPipeline = nil
       dirtyReadBuffers.removeAll(keepingCapacity: true)
       dirtyWriteBuffers.removeAll(keepingCapacity: true)
       hasPendingTransferWrite = false
@@ -355,33 +357,27 @@ import Foundation
         timingQueryEnd = qEnd
       }
 
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline)
-      withUnsafeTemporaryAllocation(of: VkDescriptorBufferInfo.self, capacity: count) { infoBuf in
-        withUnsafeTemporaryAllocation(of: VkWriteDescriptorSet.self, capacity: count) { writeBuf in
-          for idx in 0..<count {
-            infoBuf[idx] = VkDescriptorBufferInfo(
-              buffer: buffers[idx],
-              offset: 0,
-              range: UInt64.max
-            )
-            var w = VkWriteDescriptorSet()
-            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
-            w.dstBinding = UInt32(idx)
-            w.descriptorCount = 1
-            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-            w.pBufferInfo = UnsafePointer(infoBuf.baseAddress!.advanced(by: idx))
-            writeBuf[idx] = w
-          }
-          pushDescFn(
-            cmd,
-            VK_PIPELINE_BIND_POINT_COMPUTE,
-            pipelineLayout,
-            0,
-            UInt32(count),
-            writeBuf.baseAddress
-          )
-        }
+      guard count <= Self.maxPushDescriptorBindings else {
+        throw VulkanError.invalidDispatch(
+          reason:
+            "Push descriptor binding count \(count) exceeds \(Self.maxPushDescriptorBindings)."
+        )
       }
+      if lastBoundPipeline != pipeline {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline)
+        lastBoundPipeline = pipeline
+      }
+      for idx in 0..<count {
+        pushDescInfos[idx].buffer = buffers[idx]
+      }
+      pushDescFn(
+        cmd,
+        VK_PIPELINE_BIND_POINT_COMPUTE,
+        pipelineLayout,
+        0,
+        UInt32(count),
+        pushDescWrites
+      )
       if pushConstantSize > 0, let pcPtr = pushConstants {
         vkCmdPushConstants(
           cmd,
@@ -494,6 +490,7 @@ import Foundation
         timingQueryEnd = qEnd
       }
 
+      lastBoundPipeline = nil
       try record(batchCommandBuffer, activeBatchSlot, slotEpochs[activeBatchSlot], flushCallback)
 
       if let qp = timestampQueryPool, let qEnd = timingQueryEnd {
