@@ -216,6 +216,26 @@ public protocol ComputeBackend: CoreComputeBackend {
     output: TensorView
   ) throws -> DeviceBuffer?
 
+  func hyperConnectionUpSigmoidMulMeanWithQ81Strided(
+    combinedInput: TensorView,
+    inFeatures: Int,
+    downScale: Float,
+    upWeight: MatrixWeightView,
+    normed: TensorView,
+    hcCount: Int,
+    output: TensorView
+  ) throws -> DeviceBuffer?
+
+  func tryHyperConnectionUpSigmoidMulMeanStrided(
+    combinedInput: TensorView,
+    inFeatures: Int,
+    downScale: Float,
+    upWeight: MatrixWeightView,
+    normed: TensorView,
+    hcCount: Int,
+    output: TensorView
+  ) throws -> Bool
+
   func tryLinearPreQuantized(
     q81Input: DeviceBuffer,
     rows: Int,
@@ -232,10 +252,34 @@ public protocol ComputeBackend: CoreComputeBackend {
     output: TensorView
   ) throws
 
+  func hyperConnectionStreamInject(
+    residual: TensorView,
+    blockOutput: TensorView,
+    injectionWeights: TensorView,
+    injectionWeightRowStride: Int,
+    preScale: Float,
+    postScale: Float,
+    output: TensorView
+  ) throws
+
   func hyperConnectionStreamInjectAndRMSNorm(
     residual: TensorView,
     blockOutput: TensorView,
     injectionWeights: TensorView,
+    preScale: Float,
+    postScale: Float,
+    normWeight: TensorView,
+    eps: Float,
+    weightOffset: Float,
+    outResidual: TensorView,
+    outNormed: TensorView
+  ) throws
+
+  func hyperConnectionStreamInjectAndRMSNorm(
+    residual: TensorView,
+    blockOutput: TensorView,
+    injectionWeights: TensorView,
+    injectionWeightRowStride: Int,
     preScale: Float,
     postScale: Float,
     normWeight: TensorView,

@@ -461,6 +461,7 @@ public struct Qwen4MTPModule: Sendable {
         blockOutput: attnOut,
         injectionWeights: attnInject,
         isRawLogits: attnMix.injectionWeightsAreRawLogits,
+        injectionWeightRowStride: attnMix.injectionWeightRowStride,
         backend: backend
       )
       backend.release(hiddenStates.buffer)
@@ -487,6 +488,7 @@ public struct Qwen4MTPModule: Sendable {
         blockOutput: mlpOut,
         injectionWeights: mlpInject,
         isRawLogits: mlpMix.injectionWeightsAreRawLogits,
+        injectionWeightRowStride: mlpMix.injectionWeightRowStride,
         backend: backend
       )
       backend.release(hiddenStates.buffer)

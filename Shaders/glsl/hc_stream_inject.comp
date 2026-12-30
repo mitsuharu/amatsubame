@@ -26,6 +26,7 @@ layout(push_constant) uniform PushConstants {
   uint outOffset;
   float preScale;
   float postScale;
+  uint injectRowStride;
 } pc;
 
 void main() {
@@ -39,7 +40,7 @@ void main() {
   uint s = idx / pc.hiddenSize;
   uint d = idx % pc.hiddenSize;
   uint fullIdx = t * hcWidth + idx;
-  float raw = weightData[pc.weightOffset + t * pc.hcCount + s];
+  float raw = weightData[pc.weightOffset + t * pc.injectRowStride + s];
   float scale = (pc.postScale > 0.0) ? (pc.postScale / (1.0 + exp(-raw * pc.preScale))) : raw;
   float blk = blockData[pc.blockOffset + t * pc.hiddenSize + d];
   outData[pc.outOffset + fullIdx] = residualData[pc.resOffset + fullIdx] + blk * scale;

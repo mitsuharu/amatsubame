@@ -65,6 +65,7 @@ layout(push_constant) uniform PushConstants {
   float postScale;
   float eps;
   float normWeightOffset;
+  uint injectRowStride;
 } pc;
 
 shared float sWarp[8];
@@ -151,7 +152,7 @@ void main() {
   uint blkVecBase = (pc.blockOffset + t * pc.hiddenSize) >> 2u;
 
   float injectScales[4];
-  uint iwBase = pc.injectWeightOffset + t * 4u;
+  uint iwBase = pc.injectWeightOffset + t * pc.injectRowStride;
   for (uint s = 0u; s < 4u; ++s) {
     float rawW = injectWeightData[iwBase + s];
     injectScales[s] =
@@ -230,7 +231,7 @@ void main() {
   uint streamElemOff = s * pc.hiddenSize;
   uint rowBase = t * hcWidth + streamElemOff;
 
-  float rawW = injectWeightData[pc.injectWeightOffset + t * pc.hcCount + s];
+  float rawW = injectWeightData[pc.injectWeightOffset + t * pc.injectRowStride + s];
   float injectScale =
       (pc.postScale > 0.0) ? (pc.postScale / (1.0 + exp(-rawW * pc.preScale))) : rawW;
 

@@ -39,6 +39,7 @@ layout(push_constant) uniform PushConstants {
   uint normedOffset;
   uint yOffset;
   float downScale;
+  uint xRowStride4;
 } pc;
 
 #ifdef STREAM_PARALLEL
@@ -104,7 +105,7 @@ void main() {
     u2b = wU32[rowWord1 + 9u + qIdx];
   }
 
-  uint inVec4Stride = pc.inFeatures >> 2u;
+  uint inVec4Stride = pc.xRowStride4;
   uint xPairOff = (pairIdx << 4u) + qIdx;
   uint xVecBase0 = pc.xVec4Offset + rowBase * inVec4Stride;
 
@@ -194,7 +195,7 @@ void main() {
   if (t >= pc.seqLen) {
     return;
   }
-  uint xVecBase = pc.xVec4Offset + t * (pc.inFeatures >> 2u);
+  uint xVecBase = pc.xVec4Offset + t * pc.xRowStride4;
   uint d = gl_WorkGroupID.x * 4u + subRow;
   if (d >= pc.hiddenSize) {
     return;

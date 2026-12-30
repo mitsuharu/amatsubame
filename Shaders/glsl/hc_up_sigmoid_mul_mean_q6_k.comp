@@ -39,6 +39,7 @@ layout(push_constant) uniform PushConstants {
   uint normedOffset;
   uint yOffset;
   float downScale;
+  uint xRowStride4;
 } pc;
 
 shared float sStreamVal0[4][4];
@@ -143,7 +144,7 @@ void main() {
     w1b = wU32[wordBase1 + 32u + w1Lane];
   }
 
-  uint xVecBase = (pc.xOffset >> 2u) + rowBase * 64u;
+  uint xVecBase = (pc.xOffset >> 2u) + rowBase * pc.xRowStride4;
   uint xOffA = (halfIdx << 5u) + (sub << 3u) + lWord;
   uint xOffB = xOffA + 16u;
 
@@ -194,7 +195,7 @@ void main() {
 
   for (uint r = 0u; r < rCount; ++r) {
     uint t = rowBase + r;
-    uint xRowVec = xVecBase + r * 64u;
+    uint xRowVec = xVecBase + r * pc.xRowStride4;
     vec4 xA = applyDownAct4(xData4[xRowVec + xOffA]);
     vec4 xB = applyDownAct4(xData4[xRowVec + xOffB]);
     float valA = subgroupAdd(dot(xA, wAa) + dot(xB, wBa));
