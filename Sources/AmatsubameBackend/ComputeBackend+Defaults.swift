@@ -1740,6 +1740,54 @@ extension ComputeBackend {
     }
   }
 
+  public func tryGatedDeltaNetConvRecurrence(
+    rawQKV: TensorView,
+    qkvRowStride: Int,
+    convWeight: TensorView,
+    histIn: TensorView,
+    histOut: TensorView,
+    rawA: TensorView,
+    rawARowStride: Int,
+    rawB: TensorView,
+    rawBRowStride: Int,
+    aLog: TensorView,
+    dtBias: TensorView,
+    numKHeads: Int,
+    numVHeads: Int,
+    headKDim: Int,
+    headVDim: Int,
+    tiledKeyHeads: Bool,
+    state: TensorView,
+    output: TensorView
+  ) throws -> Bool {
+    false
+  }
+
+  public func tryGatedDeltaNetConvRecurrenceWithSnapshots(
+    rawQKV: TensorView,
+    qkvRowStride: Int,
+    convWeight: TensorView,
+    histIn: TensorView,
+    histOut: TensorView,
+    snapshotHistories: [TensorView],
+    rawA: TensorView,
+    rawARowStride: Int,
+    rawB: TensorView,
+    rawBRowStride: Int,
+    aLog: TensorView,
+    dtBias: TensorView,
+    numKHeads: Int,
+    numVHeads: Int,
+    headKDim: Int,
+    headVDim: Int,
+    tiledKeyHeads: Bool,
+    state: TensorView,
+    snapshotStates: [TensorView],
+    output: TensorView
+  ) throws -> Bool {
+    false
+  }
+
   public func gatedDeltaNetRecurrence(
     convOut: TensorView,
     rawA: TensorView,

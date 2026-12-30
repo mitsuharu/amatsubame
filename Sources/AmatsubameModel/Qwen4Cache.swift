@@ -33,6 +33,7 @@ public final class DeltaNetDeviceStateBox: @unchecked Sendable {
   private let backend: any ComputeBackend
   private let lock = NSLock()
   private var states: [Int: LayerDeviceState] = [:]
+  private var convHistoryAlts: [Int: TensorView] = [:]
   private var snapshots: [Int: [LayerDeviceState]] = [:]
   private var deferredPool: [Int: [LayerDeviceState]] = [:]
   private var activeDeferred: [Int: [Int: LayerDeviceState]] = [:]
@@ -94,6 +95,50 @@ public final class DeltaNetDeviceStateBox: @unchecked Sendable {
     states[layerIndex] = created
     lock.unlock()
     return created
+  }
+
+  // 融合 Conv1D + GatedDeltaNet カーネルでレースフリー更新するための裏 convHistory バッファを遅延確保する。
+  // 1 層あたり 96 KiB（30 層計 ~2.8 MiB）の追加 VRAM で 30 ディスパッチ・30 フルバリア・convOut 往復を撤廃する。
+  public func getOrCreateConvHistoryAlt(layerIndex: Int) throws -> TensorView? {
+    lock.lock()
+    guard let current = states[layerIndex] else {
+      lock.unlock()
+      return nil
+    }
+    if let existingAlt = convHistoryAlts[layerIndex],
+      existingAlt.shape == current.convHistory.shape
+    {
+      lock.unlock()
+      return existingAlt
+    }
+    let oldAlt = convHistoryAlts.removeValue(forKey: layerIndex)
+    lock.unlock()
+
+    if let oldAlt {
+      backend.release(oldAlt.buffer)
+    }
+    let created = try backend.allocateTensor(shape: current.convHistory.shape, usage: .state)
+    lock.lock()
+    if let raced = convHistoryAlts[layerIndex], raced.shape == current.convHistory.shape {
+      lock.unlock()
+      backend.release(created.buffer)
+      return raced
+    }
+    convHistoryAlts[layerIndex] = created
+    lock.unlock()
+    return created
+  }
+
+  // 融合カーネルが convHistoryAlt へ書き出した最新履歴を現在状態と O(1) ポインタ交換する。
+  public func swapConvHistoryWithAlt(layerIndex: Int) {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let current = states[layerIndex], let alt = convHistoryAlts[layerIndex] else {
+      return
+    }
+    states[layerIndex] = LayerDeviceState(
+      convHistory: alt, recurrentState: current.recurrentState)
+    convHistoryAlts[layerIndex] = current.convHistory
   }
 
   public func syncLayerToHost(layerIndex: Int, into state: inout GatedDeltaNetState) throws {
@@ -561,6 +606,7 @@ public final class DeltaNetDeviceStateBox: @unchecked Sendable {
   public func invalidateLayer(_ layerIndex: Int) {
     lock.lock()
     let removed = states.removeValue(forKey: layerIndex)
+    let removedAlt = convHistoryAlts.removeValue(forKey: layerIndex)
     let removedSnaps = snapshots.removeValue(forKey: layerIndex)
     let removedPool = deferredPool.removeValue(forKey: layerIndex) ?? []
     var removedActive: [LayerDeviceState] = []
@@ -573,6 +619,9 @@ public final class DeltaNetDeviceStateBox: @unchecked Sendable {
     if let removed {
       backend.release(removed.convHistory.buffer)
       backend.release(removed.recurrentState.buffer)
+    }
+    if let removedAlt {
+      backend.release(removedAlt.buffer)
     }
     if let removedSnaps {
       for snap in removedSnaps {
@@ -589,14 +638,19 @@ public final class DeltaNetDeviceStateBox: @unchecked Sendable {
   public func clear() {
     lock.lock()
     let all = Array(states.values)
+    let allAlts = Array(convHistoryAlts.values)
     let allSnaps = snapshots.values.flatMap { $0 }
     let allPooled = deferredPool.values.flatMap { $0 }
     let allActive = activeDeferred.values.flatMap { $0.values }
     states.removeAll()
+    convHistoryAlts.removeAll()
     snapshots.removeAll()
     deferredPool.removeAll()
     activeDeferred.removeAll()
     lock.unlock()
+    for alt in allAlts {
+      backend.release(alt.buffer)
+    }
     for entry in all + allSnaps + allPooled + allActive {
       backend.release(entry.convHistory.buffer)
       backend.release(entry.recurrentState.buffer)

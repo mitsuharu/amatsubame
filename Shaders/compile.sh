@@ -548,7 +548,7 @@ for src in "${GLSL_DIR}"/*.comp; do
     gdn_rmsnorm_silu_mul) variants+=("_q81" "_vec4" "_vec4_q81") ;;
     hc_stream_inject_rmsnorm) variants+=("_vec4" "_vec4_ms4") ;;
     hc_up_sigmoid_mul_mean_q8_0) variants+=("_4warp") ;;
-    gated_deltanet_step|gated_deltanet_step_vec4|causal_conv1d_silu) variants+=("_snap") ;;
+    gated_deltanet_step|gated_deltanet_step_vec4|gated_deltanet_conv_step_vec4|causal_conv1d_silu) variants+=("_snap") ;;
     kv_cache_append) variants+=("_vec4") ;;
     gqa_attention_gqa8|gqa_attention_splitk_gqa8_stage1|gqa_attention_sparse_gqa8|gqa_attention_sparse_splitk_gqa8_stage1) variants+=("_q8") ;;
     gqa_attention_gqa8_coopmat) variants+=("_q8" "_sparse" "_sparse_q8") ;;

@@ -1203,6 +1203,274 @@ import Foundation
       )
     }
 
+    public func tryGatedDeltaNetConvRecurrence(
+      rawQKV: TensorView,
+      qkvRowStride: Int,
+      convWeight: TensorView,
+      histIn: TensorView,
+      histOut: TensorView,
+      rawA: TensorView,
+      rawARowStride: Int,
+      rawB: TensorView,
+      rawBRowStride: Int,
+      aLog: TensorView,
+      dtBias: TensorView,
+      numKHeads: Int,
+      numVHeads: Int,
+      headKDim: Int,
+      headVDim: Int,
+      tiledKeyHeads: Bool,
+      state: TensorView,
+      output: TensorView
+    ) throws -> Bool {
+      try dispatchFusedGatedDeltaNetConvRecurrence(
+        rawQKV: rawQKV,
+        qkvRowStride: qkvRowStride,
+        convWeight: convWeight,
+        histIn: histIn,
+        histOut: histOut,
+        snapshotHistories: nil,
+        rawA: rawA,
+        rawARowStride: rawARowStride,
+        rawB: rawB,
+        rawBRowStride: rawBRowStride,
+        aLog: aLog,
+        dtBias: dtBias,
+        numKHeads: numKHeads,
+        numVHeads: numVHeads,
+        headKDim: headKDim,
+        headVDim: headVDim,
+        tiledKeyHeads: tiledKeyHeads,
+        state: state,
+        snapshotStates: nil,
+        output: output
+      )
+    }
+
+    public func tryGatedDeltaNetConvRecurrenceWithSnapshots(
+      rawQKV: TensorView,
+      qkvRowStride: Int,
+      convWeight: TensorView,
+      histIn: TensorView,
+      histOut: TensorView,
+      snapshotHistories: [TensorView],
+      rawA: TensorView,
+      rawARowStride: Int,
+      rawB: TensorView,
+      rawBRowStride: Int,
+      aLog: TensorView,
+      dtBias: TensorView,
+      numKHeads: Int,
+      numVHeads: Int,
+      headKDim: Int,
+      headVDim: Int,
+      tiledKeyHeads: Bool,
+      state: TensorView,
+      snapshotStates: [TensorView],
+      output: TensorView
+    ) throws -> Bool {
+      try dispatchFusedGatedDeltaNetConvRecurrence(
+        rawQKV: rawQKV,
+        qkvRowStride: qkvRowStride,
+        convWeight: convWeight,
+        histIn: histIn,
+        histOut: histOut,
+        snapshotHistories: snapshotHistories,
+        rawA: rawA,
+        rawARowStride: rawARowStride,
+        rawB: rawB,
+        rawBRowStride: rawBRowStride,
+        aLog: aLog,
+        dtBias: dtBias,
+        numKHeads: numKHeads,
+        numVHeads: numVHeads,
+        headKDim: headKDim,
+        headVDim: headVDim,
+        tiledKeyHeads: tiledKeyHeads,
+        state: state,
+        snapshotStates: snapshotStates,
+        output: output
+      )
+    }
+
+    private func dispatchFusedGatedDeltaNetConvRecurrence(
+      rawQKV: TensorView,
+      qkvRowStride: Int,
+      convWeight: TensorView,
+      histIn: TensorView,
+      histOut: TensorView,
+      snapshotHistories: [TensorView]?,
+      rawA: TensorView,
+      rawARowStride: Int,
+      rawB: TensorView,
+      rawBRowStride: Int,
+      aLog: TensorView,
+      dtBias: TensorView,
+      numKHeads: Int,
+      numVHeads: Int,
+      headKDim: Int,
+      headVDim: Int,
+      tiledKeyHeads: Bool,
+      state: TensorView,
+      snapshotStates: [TensorView]?,
+      output: TensorView
+    ) throws -> Bool {
+      guard device.supportsWave32 else { return false }
+      let seqLen = rawQKV.shape.dimensions[0]
+      if seqLen == 0 || numVHeads == 0 { return true }
+      let captureSnapshots = (snapshotHistories != nil || snapshotStates != nil)
+      let convDim = numKHeads * headKDim * 2 + numVHeads * headVDim
+      guard (1...4).contains(seqLen),
+        numKHeads > 0,
+        numVHeads > 0,
+        numVHeads.isMultiple(of: numKHeads),
+        headKDim == 128,
+        headVDim > 0,
+        headVDim.isMultiple(of: 32),
+        qkvRowStride >= convDim,
+        rawARowStride >= numVHeads,
+        rawBRowStride >= numVHeads,
+        rawQKV.dtype == .float32,
+        convWeight.dtype == .float32,
+        histIn.dtype == .float32,
+        histOut.dtype == .float32,
+        rawA.dtype == .float32,
+        rawB.dtype == .float32,
+        aLog.dtype == .float32,
+        dtBias.dtype == .float32,
+        state.dtype == .float32,
+        output.dtype == .float32,
+        convWeight.shape.dimensions == [convDim, 4],
+        histIn.shape.dimensions == [convDim, 3],
+        histOut.shape.dimensions == [convDim, 3],
+        histIn.buffer.id != histOut.buffer.id,
+        rawQKV.byteOffset.isMultiple(of: 4),
+        rawA.byteOffset.isMultiple(of: 4),
+        rawB.byteOffset.isMultiple(of: 4),
+        convWeight.byteOffset == 0,
+        histIn.byteOffset == 0,
+        histOut.byteOffset == 0,
+        aLog.byteOffset == 0,
+        dtBias.byteOffset == 0,
+        state.byteOffset == 0,
+        output.byteOffset.isMultiple(of: 16)
+      else {
+        return false
+      }
+
+      if captureSnapshots {
+        guard (2...4).contains(seqLen),
+          let snapHists = snapshotHistories,
+          let snapStates = snapshotStates,
+          snapHists.count == seqLen - 1,
+          snapStates.count == seqLen - 1,
+          snapHists.allSatisfy({
+            $0.dtype == .float32 && $0.byteOffset == 0 && $0.shape.dimensions == [convDim, 3]
+              && $0.buffer.id != histIn.buffer.id
+          }),
+          snapStates.allSatisfy({ $0.dtype == .float32 && $0.byteOffset == 0 })
+        else {
+          return false
+        }
+      }
+
+      let qkvBuf = try device.lookupAllocation(for: rawQKV.buffer).buffer
+      let aBuf = try device.lookupAllocation(for: rawA.buffer).buffer
+      let bBuf = try device.lookupAllocation(for: rawB.buffer).buffer
+      let aLogBuf = try device.lookupAllocation(for: aLog.buffer).buffer
+      let dtBuf = try device.lookupAllocation(for: dtBias.buffer).buffer
+      let stateBuf = try device.lookupAllocation(for: state.buffer).buffer
+      let outBuf = try device.lookupAllocation(for: output.buffer).buffer
+      let wBuf = try device.lookupAllocation(for: convWeight.buffer).buffer
+      let histInBuf = try device.lookupAllocation(for: histIn.buffer).buffer
+      let histOutBuf = try device.lookupAllocation(for: histOut.buffer).buffer
+
+      struct FusedDeltaNetConvPC {
+        let seqLen: UInt32
+        let numKHeads: UInt32
+        let numVHeads: UInt32
+        let headKDim: UInt32
+        let headVDim: UInt32
+        let qScale: Float
+        let tiledKeyHeads: UInt32
+        let rawAOffset: UInt32
+        let rawBOffset: UInt32
+        let qkvOffset: UInt32
+        let outOffset: UInt32
+        let qkvRowStride: UInt32
+        let rawARowStride: UInt32
+        let rawBRowStride: UInt32
+      }
+      let pc = FusedDeltaNetConvPC(
+        seqLen: UInt32(seqLen),
+        numKHeads: UInt32(numKHeads),
+        numVHeads: UInt32(numVHeads),
+        headKDim: UInt32(headKDim),
+        headVDim: UInt32(headVDim),
+        qScale: 1.0 / sqrtf(Float(headKDim)),
+        tiledKeyHeads: tiledKeyHeads ? 1 : 0,
+        rawAOffset: UInt32(rawA.byteOffset / 4),
+        rawBOffset: UInt32(rawB.byteOffset / 4),
+        qkvOffset: UInt32(rawQKV.byteOffset / 4),
+        outOffset: UInt32(output.byteOffset / 4),
+        qkvRowStride: UInt32(qkvRowStride),
+        rawARowStride: UInt32(rawARowStride),
+        rawBRowStride: UInt32(rawBRowStride)
+      )
+
+      if captureSnapshots, let snapHists = snapshotHistories, let snapStates = snapshotStates {
+        let s0State = try device.lookupAllocation(for: snapStates[0].buffer).buffer
+        let s1State =
+          snapStates.count > 1
+          ? try device.lookupAllocation(for: snapStates[1].buffer).buffer : s0State
+        let s2State =
+          snapStates.count > 2
+          ? try device.lookupAllocation(for: snapStates[2].buffer).buffer : s0State
+        let s0Hist = try device.lookupAllocation(for: snapHists[0].buffer).buffer
+        let s1Hist =
+          snapHists.count > 1
+          ? try device.lookupAllocation(for: snapHists[1].buffer).buffer : s0Hist
+        let s2Hist =
+          snapHists.count > 2
+          ? try device.lookupAllocation(for: snapHists[2].buffer).buffer : s0Hist
+
+        let pipe = try pipelines.pipeline(
+          named: "gated_deltanet_conv_step_vec4_snap",
+          bindingCount: 16,
+          pushConstantSize: MemoryLayout<FusedDeltaNetConvPC>.size
+        )
+        var writeMask: UInt32 = (1 << 5) | (1 << 6) | (1 << 9) | (1 << 10) | (1 << 13)
+        if snapStates.count > 1 { writeMask |= (1 << 11) | (1 << 14) }
+        if snapStates.count > 2 { writeMask |= (1 << 12) | (1 << 15) }
+        try pipe.dispatch(
+          buffers: [
+            qkvBuf, aBuf, bBuf, aLogBuf, dtBuf, stateBuf, outBuf, wBuf, histInBuf, histOutBuf,
+            s0State, s1State, s2State, s0Hist, s1Hist, s2Hist,
+          ],
+          pushConstants: pc,
+          groupCountX: UInt32(numVHeads),
+          groupCountY: UInt32((headVDim + 31) / 32),
+          writeBindingMask: writeMask
+        )
+      } else {
+        let pipe = try pipelines.pipeline(
+          named: "gated_deltanet_conv_step_vec4",
+          bindingCount: 10,
+          pushConstantSize: MemoryLayout<FusedDeltaNetConvPC>.size
+        )
+        try pipe.dispatch(
+          buffers: [
+            qkvBuf, aBuf, bBuf, aLogBuf, dtBuf, stateBuf, outBuf, wBuf, histInBuf, histOutBuf,
+          ],
+          pushConstants: pc,
+          groupCountX: UInt32(numVHeads),
+          groupCountY: UInt32((headVDim + 31) / 32),
+          writeBindingMask: (1 << 5) | (1 << 6) | (1 << 9)
+        )
+      }
+      return true
+    }
+
     public func elementwiseScale(input: TensorView, scale: Float, output: TensorView) throws {
       try dispatchUnary(
         input: input,
