@@ -844,6 +844,55 @@ extension ComputeBackend {
     try siluMul(gate: gate, up: normed, output: output)
   }
 
+  public func rmsNormSiLUMul(
+    input: TensorView,
+    weight: TensorView,
+    gate: TensorView,
+    gateHeadsPerToken: Int,
+    gateTokenStride: Int,
+    eps: Float,
+    weightOffset: Float,
+    output: TensorView
+  ) throws {
+    if gateHeadsPerToken == 0 {
+      try rmsNormSiLUMul(
+        input: input,
+        weight: weight,
+        gate: gate,
+        eps: eps,
+        weightOffset: weightOffset,
+        output: output
+      )
+      return
+    }
+    let rowWidth = input.shape.dimensions[input.shape.rank - 1]
+    let numRows = input.shape.elementCount / max(rowWidth, 1)
+    let tokenCount = numRows / gateHeadsPerToken
+    let valueDim = gateHeadsPerToken * rowWidth
+    let packedShape = try TensorShape([tokenCount, gateTokenStride])
+    let rawAll = try downloadFloat32(
+      TensorView(
+        buffer: gate.buffer, shape: packedShape, dtype: .float32, byteOffset: gate.byteOffset))
+    var denseGate = [Float](repeating: 0, count: numRows * rowWidth)
+    for t in 0..<tokenCount {
+      let srcBase = t * gateTokenStride
+      let dstBase = t * valueDim
+      for i in 0..<valueDim {
+        denseGate[dstBase + i] = rawAll[srcBase + i]
+      }
+    }
+    let denseView = try uploadFloat32(denseGate, shape: input.shape)
+    defer { release(denseView.buffer) }
+    try rmsNormSiLUMul(
+      input: input,
+      weight: weight,
+      gate: denseView,
+      eps: eps,
+      weightOffset: weightOffset,
+      output: output
+    )
+  }
+
   public func rmsNormSigmoidMul(
     input: TensorView,
     weight: TensorView,
@@ -865,6 +914,55 @@ extension ComputeBackend {
     try sigmoidMul(lhs: normed, gate: gate, output: output)
   }
 
+  public func rmsNormSigmoidMul(
+    input: TensorView,
+    weight: TensorView,
+    gate: TensorView,
+    gateHeadsPerToken: Int,
+    gateTokenStride: Int,
+    eps: Float,
+    weightOffset: Float,
+    output: TensorView
+  ) throws {
+    if gateHeadsPerToken == 0 {
+      try rmsNormSigmoidMul(
+        input: input,
+        weight: weight,
+        gate: gate,
+        eps: eps,
+        weightOffset: weightOffset,
+        output: output
+      )
+      return
+    }
+    let rowWidth = input.shape.dimensions[input.shape.rank - 1]
+    let numRows = input.shape.elementCount / max(rowWidth, 1)
+    let tokenCount = numRows / gateHeadsPerToken
+    let valueDim = gateHeadsPerToken * rowWidth
+    let packedShape = try TensorShape([tokenCount, gateTokenStride])
+    let rawAll = try downloadFloat32(
+      TensorView(
+        buffer: gate.buffer, shape: packedShape, dtype: .float32, byteOffset: gate.byteOffset))
+    var denseGate = [Float](repeating: 0, count: numRows * rowWidth)
+    for t in 0..<tokenCount {
+      let srcBase = t * gateTokenStride
+      let dstBase = t * valueDim
+      for i in 0..<valueDim {
+        denseGate[dstBase + i] = rawAll[srcBase + i]
+      }
+    }
+    let denseView = try uploadFloat32(denseGate, shape: input.shape)
+    defer { release(denseView.buffer) }
+    try rmsNormSigmoidMul(
+      input: input,
+      weight: weight,
+      gate: denseView,
+      eps: eps,
+      weightOffset: weightOffset,
+      output: output
+    )
+  }
+
   public func tryRMSNormSiLUMulLinear(
     input: TensorView,
     weight: TensorView,
@@ -875,6 +973,33 @@ extension ComputeBackend {
     outProj: MatrixWeightView,
     output: TensorView
   ) throws -> Bool {
+    return false
+  }
+
+  public func tryRMSNormSiLUMulLinear(
+    input: TensorView,
+    weight: TensorView,
+    gate: TensorView,
+    gateHeadsPerToken: Int,
+    gateTokenStride: Int,
+    eps: Float,
+    weightOffset: Float,
+    useSigmoid: Bool,
+    outProj: MatrixWeightView,
+    output: TensorView
+  ) throws -> Bool {
+    if gateHeadsPerToken == 0 {
+      return try tryRMSNormSiLUMulLinear(
+        input: input,
+        weight: weight,
+        gate: gate,
+        eps: eps,
+        weightOffset: weightOffset,
+        useSigmoid: useSigmoid,
+        outProj: outProj,
+        output: output
+      )
+    }
     return false
   }
 
@@ -1738,6 +1863,10 @@ extension ComputeBackend {
         )
       }
     }
+  }
+
+  public var supportsStridedGatedDeltaNetConvStep: Bool {
+    false
   }
 
   public func tryGatedDeltaNetConvRecurrence(
