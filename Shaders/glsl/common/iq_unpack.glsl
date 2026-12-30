@@ -28,11 +28,10 @@ uint iqExpandKSign7(uint s7) {
 }
 
 // 4 バイト unsigned グリッド値（全形式 1..62 で 0 なし）に 4-bit 符号マスクを適用し int8x4 へ変換する。
-// 各バイトの絶対値が 1..62 であるため ((gWord ^ mask8) + neg) でバイト間キャリーは一切発生しない。
+// 各バイトの絶対値が 1..62 であるため ((gWord ^ (neg * 0xFFu)) + neg) でバイト間キャリーは一切発生しない。
 int iqApplySign4x8(uint gWord, uint s4) {
   uint neg = ((s4 & 0x0Fu) * 0x00204081u) & 0x01010101u;
-  uint mask8 = ((neg << 7u) - neg) | (neg << 7u);
-  return int((gWord ^ mask8) + neg);
+  return int((gWord ^ (neg * 0xFFu)) + neg);
 }
 
 // 主バッファ（readU8 / readU16LE / readU32LE 定義済み前提）から 8 要素分のグリッド・符号・スケールを取り出す。
@@ -151,31 +150,42 @@ uint iqShflU8(uint w, uint bOff, uint localByte) {
   return (val >> ((absB & 3u) << 3u)) & 0xFFu;
 }
 
+// localByte が常に偶数かつ 2B 整列（bOff = 0 または 2）の 16-bit 読出専用:
+// 全 GGML IQ2/IQ3 ブロック（66/74/82/98/110B）は先頭 ggml_fp16_t d を持つ偶数サイズのため、
+// 2B 整列ガード下の 16-bit フィールドは 32-bit 境界を一切跨がない。
+// 分岐ゼロ・1 SHFL.IDX で 16-bit 値を取り出し、レジスタ圧の厳しい b4 / grouped_2col で
+// Blackwell の命令スケジューリング崩れを防ぐ。
 uint iqShflU16(uint w, uint bOff, uint localByte) {
   uint absB = bOff + localByte;
-  uint wIdx = absB >> 2u;
-  uint rem = absB & 3u;
-  uint lo = subgroupShuffle(w, wIdx);
-  uint hi = subgroupShuffle(w, min(wIdx + 1u, 31u));
-  return (rem <= 2u) ? ((lo >> (rem << 3u)) & 0xFFFFu) : ((lo >> 24u) | ((hi & 0xFFu) << 8u));
+  uint lo = subgroupShuffle(w, absB >> 2u);
+  return ((absB & 2u) != 0u) ? (lo >> 16u) : (lo & 0xFFFFu);
 }
 
-uint iqShflU32(uint w, uint bOff, uint localByte) {
+// localByte & 3u == 2u かつ 2B 整列（bOff = 0 または 2）の 32-bit 読出専用:
+// bOff == 0 なら固定 16-bit 連結（Blackwell SHF.R.W.B32 1 命令）、bOff == 2 なら lo 直接取得へ
+// 完全分岐レスに還元する（可変シフト sh / 32-sh と min() の ALU を削減）。
+uint iqShflU32Align2(uint w, uint bOff, uint localByte) {
   uint absB = bOff + localByte;
   uint wIdx = absB >> 2u;
-  uint sh = (absB & 3u) << 3u;
   uint lo = subgroupShuffle(w, wIdx);
-  uint hi = subgroupShuffle(w, min(wIdx + 1u, 31u));
-  return (sh == 0u) ? lo : ((lo >> sh) | (hi << (32u - sh)));
+  uint hi = subgroupShuffle(w, wIdx + 1u);
+  return (bOff == 0u) ? ((lo >> 16u) | (hi << 16u)) : lo;
 }
 
 void iqDecode8Shfl(uint w, uint bOff, uint ib32, uint l,
                    out uint gLo, out uint gHi, out uint signs, out float scale) {
-  float d = unpackHalf2x16(iqShflU16(w, bOff, 0u)).x;
+  uint wHead = subgroupShuffle(w, 0u);
+  float d = unpackHalf2x16((bOff == 0u) ? (wHead & 0xFFFFu) : (wHead >> 16u)).x;
 #if defined(FORMAT_IQ2_XXS)
-  uint aux0 = iqShflU32(w, bOff, 2u + ib32 * 8u);
-  uint aux1 = iqShflU32(w, bOff, 6u + ib32 * 8u);
-  scale = d * (0.5 + float(aux1 >> 28u)) * 0.25;
+  // aux0（localByte = 2 + ib32*8）と aux1（localByte = 6 + ib32*8）で中間ワード wB を共有し
+  // SHFL.IDX を 4 → 3 回へ削減（bOff = 0 なら wA/wB/wC 固定 16-bit 連結、bOff = 2 なら wA/wB 直読）。
+  uint wIdx0 = (bOff + 2u + ib32 * 8u) >> 2u;
+  uint wA = subgroupShuffle(w, wIdx0);
+  uint wB = subgroupShuffle(w, wIdx0 + 1u);
+  uint wC = subgroupShuffle(w, wIdx0 + 2u);
+  uint aux0 = (bOff == 0u) ? ((wA >> 16u) | (wB << 16u)) : wA;
+  uint aux1 = (bOff == 0u) ? ((wB >> 16u) | (wC << 16u)) : wB;
+  scale = d * (0.125 + 0.25 * float(aux1 >> 28u));
   uint gIdx = (aux0 >> (l * 8u)) & 0xFFu;
   gLo = iqGridU32[0u + (gIdx << 1u)];
   gHi = iqGridU32[0u + (gIdx << 1u) + 1u];
@@ -183,7 +193,7 @@ void iqDecode8Shfl(uint w, uint bOff, uint ib32, uint l,
 #elif defined(FORMAT_IQ2_XS)
   uint scByte = iqShflU8(w, bOff, 66u + ib32);
   uint scNib = (l < 2u) ? (scByte & 0x0Fu) : (scByte >> 4u);
-  scale = d * (0.5 + float(scNib)) * 0.25;
+  scale = d * (0.125 + 0.25 * float(scNib));
   uint q16 = iqShflU16(w, bOff, 2u + (ib32 * 4u + l) * 2u);
   uint gIdx = q16 & 511u;
   gLo = iqGridU32[512u + (gIdx << 1u)];
@@ -192,7 +202,7 @@ void iqDecode8Shfl(uint w, uint bOff, uint ib32, uint l,
 #elif defined(FORMAT_IQ2_S)
   uint scByte = iqShflU8(w, bOff, 74u + ib32);
   uint scNib = (l < 2u) ? (scByte & 0x0Fu) : (scByte >> 4u);
-  scale = d * (0.5 + float(scNib)) * 0.25;
+  scale = d * (0.125 + 0.25 * float(scNib));
   uint qh = iqShflU8(w, bOff, 66u + ib32);
   uint qLo = iqShflU8(w, bOff, 2u + ib32 * 4u + l);
   uint gIdx = qLo | ((qh << (8u - 2u * l)) & 0x300u);
@@ -200,8 +210,8 @@ void iqDecode8Shfl(uint w, uint bOff, uint ib32, uint l,
   gHi = iqGridU32[1536u + (gIdx << 1u) + 1u];
   signs = iqShflU8(w, bOff, 34u + ib32 * 4u + l);
 #elif defined(FORMAT_IQ3_XXS)
-  uint aux32 = iqShflU32(w, bOff, 66u + ib32 * 4u);
-  scale = d * (0.5 + float(aux32 >> 28u)) * 0.5;
+  uint aux32 = iqShflU32Align2(w, bOff, 66u + ib32 * 4u);
+  scale = d * (0.25 + 0.5 * float(aux32 >> 28u));
   uint q16 = iqShflU16(w, bOff, 2u + ib32 * 8u + (l << 1u));
   uint q0 = q16 & 0xFFu;
   uint q1 = q16 >> 8u;
@@ -211,7 +221,7 @@ void iqDecode8Shfl(uint w, uint bOff, uint ib32, uint l,
 #elif defined(FORMAT_IQ3_S)
   uint scByte = iqShflU8(w, bOff, 106u + (ib32 >> 1u));
   uint scNib = ((ib32 & 1u) != 0u) ? (scByte >> 4u) : (scByte & 0x0Fu);
-  scale = d * float(1u + 2u * scNib);
+  scale = d * float(1u + (scNib << 1u));
   uint qh = iqShflU8(w, bOff, 66u + ib32);
   uint q16 = iqShflU16(w, bOff, 2u + ib32 * 8u + (l << 1u));
   uint gIdx0 = (q16 & 0xFFu) | ((qh << (8u - 2u * l)) & 256u);
