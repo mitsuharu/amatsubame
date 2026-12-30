@@ -248,13 +248,13 @@ void main() {
   uint l = laneId & 3u;
   uint xWordOff = 2u + (l << 1u);
 
-  for (uint b = 0u; b < numBlocks; ++b) {
-    uint bOff = b * IQ_BLOCK_BYTES;
-    uint gb0 = gBaseByte + bOff;
+  // 1 ステップ先読みソフトウェアパイプライン（次ブロック b+1 の 4 ワード読込を現ブロックの
+  // 4x iqDecode8Shfl + LUT + dp4a 演算と重ね合わせ、さらに Gate/Up ペアで xQ8 読込を 4->2 回へ半減する）。
+  if (numBlocks > 0u) {
+    uint gb0 = gBaseByte;
     uint gb1 = gb0 + rowBytes;
-    uint ub0 = uBaseByte + bOff;
+    uint ub0 = uBaseByte;
     uint ub1 = ub0 + rowBytes;
-
     uint bOffG0 = gb0 & 3u;
     uint bOffU0 = ub0 & 3u;
     uint bOffG1 = gb1 & 3u;
@@ -264,45 +264,108 @@ void main() {
     uint wG1 = (laneId < ((bOffG1 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wU32[(gb1 >> 2u) + laneId] : 0u;
     uint wU1 = (laneId < ((bOffU1 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wUpU32[(ub1 >> 2u) + laneId] : 0u;
 
-    uint xOff = (b * 8u + ib32) * 10u;
-    uint gLo, gHi, signs;
-    float sc;
+    for (uint b = 0u; b < numBlocks; ++b) {
+      uint ngb0 = gb0 + IQ_BLOCK_BYTES;
+      uint ngb1 = gb1 + IQ_BLOCK_BYTES;
+      uint nub0 = ub0 + IQ_BLOCK_BYTES;
+      uint nub1 = ub1 + IQ_BLOCK_BYTES;
+      uint nbOffG0 = ngb0 & 3u;
+      uint nbOffU0 = nub0 & 3u;
+      uint nbOffG1 = ngb1 & 3u;
+      uint nbOffU1 = nub1 & 3u;
+      uint nwG0 = 0u, nwU0 = 0u, nwG1 = 0u, nwU1 = 0u;
+      if (b + 1u < numBlocks) {
+        nwG0 = (laneId < ((nbOffG0 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wU32[(ngb0 >> 2u) + laneId] : 0u;
+        nwU0 = (laneId < ((nbOffU0 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wUpU32[(nub0 >> 2u) + laneId] : 0u;
+        nwG1 = (laneId < ((nbOffG1 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wU32[(ngb1 >> 2u) + laneId] : 0u;
+        nwU1 = (laneId < ((nbOffU1 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wUpU32[(nub1 >> 2u) + laneId] : 0u;
+      }
 
-    iqDecode8Shfl(wG0, bOffG0, ib32, l, gLo, gHi, signs, sc);
-    {
-      int sLo = iqApplySign4x8(gLo, signs);
-      int sHi = iqApplySign4x8(gHi, signs >> 4u);
-      g0_0 += (sc * uintBitsToFloat(xQ8[xBase0 + xOff])) * float(dotPacked4x8EXT(sLo, int(xQ8[xBase0 + xOff + xWordOff])) + dotPacked4x8EXT(sHi, int(xQ8[xBase0 + xOff + xWordOff + 1u])));
-      if (rCount > 1u) g0_1 += (sc * uintBitsToFloat(xQ8[xBase1 + xOff])) * float(dotPacked4x8EXT(sLo, int(xQ8[xBase1 + xOff + xWordOff])) + dotPacked4x8EXT(sHi, int(xQ8[xBase1 + xOff + xWordOff + 1u])));
-      if (rCount > 2u) g0_2 += (sc * uintBitsToFloat(xQ8[xBase2 + xOff])) * float(dotPacked4x8EXT(sLo, int(xQ8[xBase2 + xOff + xWordOff])) + dotPacked4x8EXT(sHi, int(xQ8[xBase2 + xOff + xWordOff + 1u])));
-      if (rCount > 3u) g0_3 += (sc * uintBitsToFloat(xQ8[xBase3 + xOff])) * float(dotPacked4x8EXT(sLo, int(xQ8[xBase3 + xOff + xWordOff])) + dotPacked4x8EXT(sHi, int(xQ8[xBase3 + xOff + xWordOff + 1u])));
-    }
-    iqDecode8Shfl(wU0, bOffU0, ib32, l, gLo, gHi, signs, sc);
-    {
-      int sLo = iqApplySign4x8(gLo, signs);
-      int sHi = iqApplySign4x8(gHi, signs >> 4u);
-      u0_0 += (sc * uintBitsToFloat(xQ8[xBase0 + xOff])) * float(dotPacked4x8EXT(sLo, int(xQ8[xBase0 + xOff + xWordOff])) + dotPacked4x8EXT(sHi, int(xQ8[xBase0 + xOff + xWordOff + 1u])));
-      if (rCount > 1u) u0_1 += (sc * uintBitsToFloat(xQ8[xBase1 + xOff])) * float(dotPacked4x8EXT(sLo, int(xQ8[xBase1 + xOff + xWordOff])) + dotPacked4x8EXT(sHi, int(xQ8[xBase1 + xOff + xWordOff + 1u])));
-      if (rCount > 2u) u0_2 += (sc * uintBitsToFloat(xQ8[xBase2 + xOff])) * float(dotPacked4x8EXT(sLo, int(xQ8[xBase2 + xOff + xWordOff])) + dotPacked4x8EXT(sHi, int(xQ8[xBase2 + xOff + xWordOff + 1u])));
-      if (rCount > 3u) u0_3 += (sc * uintBitsToFloat(xQ8[xBase3 + xOff])) * float(dotPacked4x8EXT(sLo, int(xQ8[xBase3 + xOff + xWordOff])) + dotPacked4x8EXT(sHi, int(xQ8[xBase3 + xOff + xWordOff + 1u])));
-    }
-    iqDecode8Shfl(wG1, bOffG1, ib32, l, gLo, gHi, signs, sc);
-    {
-      int sLo = iqApplySign4x8(gLo, signs);
-      int sHi = iqApplySign4x8(gHi, signs >> 4u);
-      g1_0 += (sc * uintBitsToFloat(xQ8[xBase0 + xOff])) * float(dotPacked4x8EXT(sLo, int(xQ8[xBase0 + xOff + xWordOff])) + dotPacked4x8EXT(sHi, int(xQ8[xBase0 + xOff + xWordOff + 1u])));
-      if (rCount > 1u) g1_1 += (sc * uintBitsToFloat(xQ8[xBase1 + xOff])) * float(dotPacked4x8EXT(sLo, int(xQ8[xBase1 + xOff + xWordOff])) + dotPacked4x8EXT(sHi, int(xQ8[xBase1 + xOff + xWordOff + 1u])));
-      if (rCount > 2u) g1_2 += (sc * uintBitsToFloat(xQ8[xBase2 + xOff])) * float(dotPacked4x8EXT(sLo, int(xQ8[xBase2 + xOff + xWordOff])) + dotPacked4x8EXT(sHi, int(xQ8[xBase2 + xOff + xWordOff + 1u])));
-      if (rCount > 3u) g1_3 += (sc * uintBitsToFloat(xQ8[xBase3 + xOff])) * float(dotPacked4x8EXT(sLo, int(xQ8[xBase3 + xOff + xWordOff])) + dotPacked4x8EXT(sHi, int(xQ8[xBase3 + xOff + xWordOff + 1u])));
-    }
-    iqDecode8Shfl(wU1, bOffU1, ib32, l, gLo, gHi, signs, sc);
-    {
-      int sLo = iqApplySign4x8(gLo, signs);
-      int sHi = iqApplySign4x8(gHi, signs >> 4u);
-      u1_0 += (sc * uintBitsToFloat(xQ8[xBase0 + xOff])) * float(dotPacked4x8EXT(sLo, int(xQ8[xBase0 + xOff + xWordOff])) + dotPacked4x8EXT(sHi, int(xQ8[xBase0 + xOff + xWordOff + 1u])));
-      if (rCount > 1u) u1_1 += (sc * uintBitsToFloat(xQ8[xBase1 + xOff])) * float(dotPacked4x8EXT(sLo, int(xQ8[xBase1 + xOff + xWordOff])) + dotPacked4x8EXT(sHi, int(xQ8[xBase1 + xOff + xWordOff + 1u])));
-      if (rCount > 2u) u1_2 += (sc * uintBitsToFloat(xQ8[xBase2 + xOff])) * float(dotPacked4x8EXT(sLo, int(xQ8[xBase2 + xOff + xWordOff])) + dotPacked4x8EXT(sHi, int(xQ8[xBase2 + xOff + xWordOff + 1u])));
-      if (rCount > 3u) u1_3 += (sc * uintBitsToFloat(xQ8[xBase3 + xOff])) * float(dotPacked4x8EXT(sLo, int(xQ8[xBase3 + xOff + xWordOff])) + dotPacked4x8EXT(sHi, int(xQ8[xBase3 + xOff + xWordOff + 1u])));
+      uint xOff = (b * 8u + ib32) * 10u;
+      uint gLo, gHi, signs;
+      float scG, scU;
+
+      iqDecode8Shfl(wG0, bOffG0, ib32, l, gLo, gHi, signs, scG);
+      int sLoG0 = iqApplySign4x8(gLo, signs);
+      int sHiG0 = iqApplySign4x8(gHi, signs >> 4u);
+      iqDecode8Shfl(wU0, bOffU0, ib32, l, gLo, gHi, signs, scU);
+      int sLoU0 = iqApplySign4x8(gLo, signs);
+      int sHiU0 = iqApplySign4x8(gHi, signs >> 4u);
+      {
+        uint xb = xBase0 + xOff;
+        float dx = uintBitsToFloat(xQ8[xb]);
+        int xLo = int(xQ8[xb + xWordOff]);
+        int xHi = int(xQ8[xb + xWordOff + 1u]);
+        g0_0 += (scG * dx) * float(dotPacked4x8EXT(sLoG0, xLo) + dotPacked4x8EXT(sHiG0, xHi));
+        u0_0 += (scU * dx) * float(dotPacked4x8EXT(sLoU0, xLo) + dotPacked4x8EXT(sHiU0, xHi));
+      }
+      if (rCount > 1u) {
+        uint xb = xBase1 + xOff;
+        float dx = uintBitsToFloat(xQ8[xb]);
+        int xLo = int(xQ8[xb + xWordOff]);
+        int xHi = int(xQ8[xb + xWordOff + 1u]);
+        g0_1 += (scG * dx) * float(dotPacked4x8EXT(sLoG0, xLo) + dotPacked4x8EXT(sHiG0, xHi));
+        u0_1 += (scU * dx) * float(dotPacked4x8EXT(sLoU0, xLo) + dotPacked4x8EXT(sHiU0, xHi));
+      }
+      if (rCount > 2u) {
+        uint xb = xBase2 + xOff;
+        float dx = uintBitsToFloat(xQ8[xb]);
+        int xLo = int(xQ8[xb + xWordOff]);
+        int xHi = int(xQ8[xb + xWordOff + 1u]);
+        g0_2 += (scG * dx) * float(dotPacked4x8EXT(sLoG0, xLo) + dotPacked4x8EXT(sHiG0, xHi));
+        u0_2 += (scU * dx) * float(dotPacked4x8EXT(sLoU0, xLo) + dotPacked4x8EXT(sHiU0, xHi));
+      }
+      if (rCount > 3u) {
+        uint xb = xBase3 + xOff;
+        float dx = uintBitsToFloat(xQ8[xb]);
+        int xLo = int(xQ8[xb + xWordOff]);
+        int xHi = int(xQ8[xb + xWordOff + 1u]);
+        g0_3 += (scG * dx) * float(dotPacked4x8EXT(sLoG0, xLo) + dotPacked4x8EXT(sHiG0, xHi));
+        u0_3 += (scU * dx) * float(dotPacked4x8EXT(sLoU0, xLo) + dotPacked4x8EXT(sHiU0, xHi));
+      }
+
+      iqDecode8Shfl(wG1, bOffG1, ib32, l, gLo, gHi, signs, scG);
+      int sLoG1 = iqApplySign4x8(gLo, signs);
+      int sHiG1 = iqApplySign4x8(gHi, signs >> 4u);
+      iqDecode8Shfl(wU1, bOffU1, ib32, l, gLo, gHi, signs, scU);
+      int sLoU1 = iqApplySign4x8(gLo, signs);
+      int sHiU1 = iqApplySign4x8(gHi, signs >> 4u);
+      {
+        uint xb = xBase0 + xOff;
+        float dx = uintBitsToFloat(xQ8[xb]);
+        int xLo = int(xQ8[xb + xWordOff]);
+        int xHi = int(xQ8[xb + xWordOff + 1u]);
+        g1_0 += (scG * dx) * float(dotPacked4x8EXT(sLoG1, xLo) + dotPacked4x8EXT(sHiG1, xHi));
+        u1_0 += (scU * dx) * float(dotPacked4x8EXT(sLoU1, xLo) + dotPacked4x8EXT(sHiU1, xHi));
+      }
+      if (rCount > 1u) {
+        uint xb = xBase1 + xOff;
+        float dx = uintBitsToFloat(xQ8[xb]);
+        int xLo = int(xQ8[xb + xWordOff]);
+        int xHi = int(xQ8[xb + xWordOff + 1u]);
+        g1_1 += (scG * dx) * float(dotPacked4x8EXT(sLoG1, xLo) + dotPacked4x8EXT(sHiG1, xHi));
+        u1_1 += (scU * dx) * float(dotPacked4x8EXT(sLoU1, xLo) + dotPacked4x8EXT(sHiU1, xHi));
+      }
+      if (rCount > 2u) {
+        uint xb = xBase2 + xOff;
+        float dx = uintBitsToFloat(xQ8[xb]);
+        int xLo = int(xQ8[xb + xWordOff]);
+        int xHi = int(xQ8[xb + xWordOff + 1u]);
+        g1_2 += (scG * dx) * float(dotPacked4x8EXT(sLoG1, xLo) + dotPacked4x8EXT(sHiG1, xHi));
+        u1_2 += (scU * dx) * float(dotPacked4x8EXT(sLoU1, xLo) + dotPacked4x8EXT(sHiU1, xHi));
+      }
+      if (rCount > 3u) {
+        uint xb = xBase3 + xOff;
+        float dx = uintBitsToFloat(xQ8[xb]);
+        int xLo = int(xQ8[xb + xWordOff]);
+        int xHi = int(xQ8[xb + xWordOff + 1u]);
+        g1_3 += (scG * dx) * float(dotPacked4x8EXT(sLoG1, xLo) + dotPacked4x8EXT(sHiG1, xHi));
+        u1_3 += (scU * dx) * float(dotPacked4x8EXT(sLoU1, xLo) + dotPacked4x8EXT(sHiU1, xHi));
+      }
+
+      gb0 = ngb0; gb1 = ngb1; ub0 = nub0; ub1 = nub1;
+      bOffG0 = nbOffG0; bOffU0 = nbOffU0; bOffG1 = nbOffG1; bOffU1 = nbOffU1;
+      wG0 = nwG0; wU0 = nwU0; wG1 = nwG1; wU1 = nwU1;
     }
   }
 #elif defined(FORMAT_Q4_K)
