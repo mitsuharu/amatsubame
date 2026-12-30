@@ -1251,7 +1251,9 @@ import AmatsubameCore
         case .ggmlQ4K, .ggmlQ5K: smallGrouped2ColAlign = 16
         case .ggmlIQ4XS: smallGrouped2ColAlign = 8
         case .ggmlIQ2XXS, .ggmlIQ2XS, .ggmlIQ2S, .ggmlIQ3XXS, .ggmlIQ3S:
-          smallGrouped2ColAlign = 1
+          // iqDecode8Shfl の完全分岐レス 1-SHFL U16 / 固定 16-bit 連結 U32 は
+          // 2B 整列（bOff = 0 または 2、GGML IQ 構造体は全形式 2B 整列）を前提とする。
+          smallGrouped2ColAlign = 2
         default: smallGrouped2ColAlign = 0
         }
         let useSmallGrouped2Col =
@@ -1969,14 +1971,19 @@ import AmatsubameCore
         guard byteOffset.isMultiple(of: 4), expertStride.isMultiple(of: 4) else { return nil }
         return "iq4_xs"
       case .ggmlIQ2XXS:
+        guard byteOffset.isMultiple(of: 2), expertStride.isMultiple(of: 2) else { return nil }
         return "iq2_xxs"
       case .ggmlIQ2XS:
+        guard byteOffset.isMultiple(of: 2), expertStride.isMultiple(of: 2) else { return nil }
         return "iq2_xs"
       case .ggmlIQ2S:
+        guard byteOffset.isMultiple(of: 2), expertStride.isMultiple(of: 2) else { return nil }
         return "iq2_s"
       case .ggmlIQ3XXS:
+        guard byteOffset.isMultiple(of: 2), expertStride.isMultiple(of: 2) else { return nil }
         return "iq3_xxs"
       case .ggmlIQ3S:
+        guard byteOffset.isMultiple(of: 2), expertStride.isMultiple(of: 2) else { return nil }
         return "iq3_s"
       case .ggmlMXFP4:
         return "mxfp4"

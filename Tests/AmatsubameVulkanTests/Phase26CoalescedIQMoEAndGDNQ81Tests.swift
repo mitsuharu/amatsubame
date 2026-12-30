@@ -83,7 +83,7 @@ import Testing
       return bytes
     }
 
-    @Test("1-Load コアレス IQ2/IQ3 & 2-Load コアレス Q6_K MoE Decode が全 bOff=0..3 で CPU と一致")
+    @Test("1-Load コアレス IQ（2B 整列）& Q6_K MoE Decode の CPU 一致・奇数 IQ フォールバック")
     func coalescedIQAndQ6KMoEDecodeMatchesCPU() throws {
       guard ProcessInfo.processInfo.environment["AMATSUBAME_RUN_VULKAN_TESTS"] == "1" else {
         return
@@ -97,15 +97,21 @@ import Testing
       let inter = 256
       let sharedInter = 128
 
-      // (gateUpFormat, gateUpBlockBytes, downFormat, downBlockBytes, padBytes)
-      let cases: [(QuantFormat, Int, QuantFormat, Int, Int)] = [
-        (.ggmlIQ3XXS, 98, .ggmlIQ3S, 110, 0),
-        (.ggmlIQ3XXS, 98, .ggmlIQ3S, 110, 1),
-        (.ggmlIQ2S, 82, .ggmlQ6K, 210, 2),
-        (.ggmlQ6K, 210, .ggmlIQ2XXS, 66, 3),
+      // (gateUpFormat, gateUpBlockBytes, downFormat, downBlockBytes, padBytes, expectFastPath)
+      // IQ2/IQ3 の完全分岐レス SHFL アンパックは GGML 仕様通り 2B 整列（bOff = 0, 2）専用とし、
+      // 奇数オフセット（pad = 1, 3）では nil を返して汎用アンアライン経路へ安全にフォールバックする。
+      let cases: [(QuantFormat, Int, QuantFormat, Int, Int, Bool)] = [
+        (.ggmlIQ3XXS, 98, .ggmlIQ3S, 110, 0, true),
+        (.ggmlIQ3XXS, 98, .ggmlIQ3S, 110, 2, true),
+        (.ggmlIQ2S, 82, .ggmlQ6K, 210, 2, true),
+        (.ggmlQ6K, 210, .ggmlIQ2XXS, 66, 0, true),
+        (.ggmlQ6K, 210, .ggmlQ6K, 210, 1, true),
+        (.ggmlQ6K, 210, .ggmlQ6K, 210, 3, true),
+        (.ggmlIQ3XXS, 98, .ggmlIQ3S, 110, 1, false),
+        (.ggmlQ6K, 210, .ggmlIQ2XXS, 66, 3, false),
       ]
 
-      for (idx, (guFmt, guBlk, dFmt, dBlk, pad)) in cases.enumerated() {
+      for (idx, (guFmt, guBlk, dFmt, dBlk, pad, expectFastForAlignment)) in cases.enumerated() {
         let xVals = makeFloatData(hidden, seed: UInt64(8100 + idx))
         let routerW = makeFloatData(numExperts * hidden, seed: UInt64(8200 + idx))
         let sharedGateW = makeFloatData(hidden, seed: UInt64(8300 + idx))
@@ -211,7 +217,9 @@ import Testing
           topK: topK,
           normalizeWeights: true
         )
-        let expectFast = gpu.device.supportsWave32 && gpu.device.integerDotProduct4x8Enabled
+        let expectFast =
+          expectFastForAlignment && gpu.device.supportsWave32
+          && gpu.device.integerDotProduct4x8Enabled
         if !expectFast {
           #expect(maybeOut == nil)
           continue
