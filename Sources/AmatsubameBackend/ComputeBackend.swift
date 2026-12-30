@@ -361,6 +361,50 @@ public protocol ComputeBackend: CoreComputeBackend {
     output: TensorView
   ) throws
 
+  func tryGatedDeltaNetConvRecurrence(
+    rawQKV: TensorView,
+    qkvRowStride: Int,
+    convWeight: TensorView,
+    histIn: TensorView,
+    histOut: TensorView,
+    rawA: TensorView,
+    rawARowStride: Int,
+    rawB: TensorView,
+    rawBRowStride: Int,
+    aLog: TensorView,
+    dtBias: TensorView,
+    numKHeads: Int,
+    numVHeads: Int,
+    headKDim: Int,
+    headVDim: Int,
+    tiledKeyHeads: Bool,
+    state: TensorView,
+    output: TensorView
+  ) throws -> Bool
+
+  func tryGatedDeltaNetConvRecurrenceWithSnapshots(
+    rawQKV: TensorView,
+    qkvRowStride: Int,
+    convWeight: TensorView,
+    histIn: TensorView,
+    histOut: TensorView,
+    snapshotHistories: [TensorView],
+    rawA: TensorView,
+    rawARowStride: Int,
+    rawB: TensorView,
+    rawBRowStride: Int,
+    aLog: TensorView,
+    dtBias: TensorView,
+    numKHeads: Int,
+    numVHeads: Int,
+    headKDim: Int,
+    headVDim: Int,
+    tiledKeyHeads: Bool,
+    state: TensorView,
+    snapshotStates: [TensorView],
+    output: TensorView
+  ) throws -> Bool
+
   func argmaxRows(logits: TensorView) throws -> [Int]
 
   func topKRows(logits: TensorView, k: Int, temperature: Float) throws -> [TopKRowResult]

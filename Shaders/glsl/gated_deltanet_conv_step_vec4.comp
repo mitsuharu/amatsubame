@@ -1,0 +1,459 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Qwen4 GatedDeltaNet 融合カーネル（Depthwise Causal Conv1D K=4 + SiLU + FP32 再帰状態更新、Wave32・headKDim == 128・128-bit vec4）。
+// - 従来の 2 段階実行（causal_conv1d_silu -> フルバリア -> gated_deltanet_step_vec4）と中間 convOut [seq, 8192]
+//   の確保・VRAM 往復を完全撤廃し、層あたり 1 ディスパッチ・1 フルバリアを削減する（30 層で -30 発火・-30 バリア）。
+// - ダブルバッファ（histIn 読取専用 / histOut 書込専用）により、2 つの V ヘッドが同一 K ヘッドを共有する GVA 構成でも
+//   WG 間データ競合ゼロで convHistory を更新する（Q/K は各 hk の代表 WG 1 個のみ書込、V は各 WG の Warp 0 が担当）。
+// - 8 個の 128-bit vec4 再帰状態ロードを先頭で発行し、Q/K/V の Conv1D + SiLU・L2 ノルム・decay/beta 算出と完全重複させる。
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer RawQKVBuf {
+  float qkvData[];
+};
+layout(set = 0, binding = 1) readonly buffer RawABuf {
+  float rawAData[];
+};
+layout(set = 0, binding = 2) readonly buffer RawBBuf {
+  float rawBData[];
+};
+layout(set = 0, binding = 3) readonly buffer ALogBuf {
+  float aLogData[];
+};
+layout(set = 0, binding = 4) readonly buffer DtBiasBuf {
+  float dtBiasData[];
+};
+layout(set = 0, binding = 5) buffer StateBuf4 {
+  vec4 stateData4[];
+};
+layout(set = 0, binding = 6) writeonly buffer OutBuf4 {
+  vec4 outData4[];
+};
+layout(set = 0, binding = 7) readonly buffer ConvWeightBuf4 {
+  vec4 convWData4[];
+};
+layout(set = 0, binding = 8) readonly buffer HistInBuf {
+  float histInData[];
+};
+layout(set = 0, binding = 9) writeonly buffer HistOutBuf {
+  float histOutData[];
+};
+#ifdef CAPTURE_SNAPSHOTS
+layout(set = 0, binding = 10) writeonly buffer Snap0StateBuf4 {
+  vec4 snap0State4[];
+};
+layout(set = 0, binding = 11) writeonly buffer Snap1StateBuf4 {
+  vec4 snap1State4[];
+};
+layout(set = 0, binding = 12) writeonly buffer Snap2StateBuf4 {
+  vec4 snap2State4[];
+};
+layout(set = 0, binding = 13) writeonly buffer Snap0HistBuf {
+  float snap0Hist[];
+};
+layout(set = 0, binding = 14) writeonly buffer Snap1HistBuf {
+  float snap1Hist[];
+};
+layout(set = 0, binding = 15) writeonly buffer Snap2HistBuf {
+  float snap2Hist[];
+};
+#endif
+
+layout(push_constant) uniform PushConstants {
+  uint seqLen;
+  uint numKHeads;
+  uint numVHeads;
+  uint headKDim;
+  uint headVDim;
+  float qScale;
+  uint tiledKeyHeads;
+  uint rawAOffset;
+  uint rawBOffset;
+  uint qkvOffset;
+  uint outOffset;
+  uint qkvRowStride;
+  uint rawARowStride;
+  uint rawBRowStride;
+} pc;
+
+shared float sNormQ4[4][4];
+shared float sNormK4[4][4];
+shared float sDecay4[4];
+shared float sBeta4[4];
+shared float sV4[4][32];
+shared vec4 sWarpKv[4][8];
+shared vec4 sWarpOut[2][4][8];
+
+#ifdef CAPTURE_SNAPSHOTS
+#define STORE_SNAP_STATE4_ALL(BUF) \
+  BUF[colBase4 + (kStart + 0u) * vStride4] = s0; \
+  BUF[colBase4 + (kStart + 1u) * vStride4] = s1; \
+  BUF[colBase4 + (kStart + 2u) * vStride4] = s2; \
+  BUF[colBase4 + (kStart + 3u) * vStride4] = s3; \
+  BUF[colBase4 + (kStart + 4u) * vStride4] = s4; \
+  BUF[colBase4 + (kStart + 5u) * vStride4] = s5; \
+  BUF[colBase4 + (kStart + 6u) * vStride4] = s6; \
+  BUF[colBase4 + (kStart + 7u) * vStride4] = s7
+
+#define STORE_HIST3(BUF, BASE, H0, H1, H2) \
+  BUF[(BASE) + 0u] = (H0); \
+  BUF[(BASE) + 1u] = (H1); \
+  BUF[(BASE) + 2u] = (H2)
+#endif
+
+void main() {
+  uint hv = gl_WorkGroupID.x;
+  uint dvTile4 = gl_WorkGroupID.y * 8u;
+  uint vStride4 = pc.headVDim >> 2u;
+  if (hv >= pc.numVHeads || dvTile4 >= vStride4) {
+    return;
+  }
+
+  uint tid = gl_LocalInvocationID.x;
+  uint warpId = tid >> 5u;
+  uint lane = tid & 31u;
+  uint dv4Local = lane & 7u;
+  uint dv4 = dvTile4 + dv4Local;
+  uint kBaseLane = lane & ~7u;
+  uint kStart = tid & ~7u;
+
+  uint gvaRepeat = pc.numVHeads / pc.numKHeads;
+  uint hk = (pc.tiledKeyHeads != 0u) ? (hv % pc.numKHeads) : (hv / gvaRepeat);
+  uint keyDim = pc.numKHeads * 128u;
+  uint valueDim = pc.numVHeads * pc.headVDim;
+  uint colBase4 = hv * 128u * vStride4 + dv4;
+
+  // 8 個の 128-bit vec4 状態ロードを最初に先発行し、Conv1D + SiLU・Q/K 正規化と重ね合わせる。
+  vec4 s0 = stateData4[colBase4 + (kStart + 0u) * vStride4];
+  vec4 s1 = stateData4[colBase4 + (kStart + 1u) * vStride4];
+  vec4 s2 = stateData4[colBase4 + (kStart + 2u) * vStride4];
+  vec4 s3 = stateData4[colBase4 + (kStart + 3u) * vStride4];
+  vec4 s4 = stateData4[colBase4 + (kStart + 4u) * vStride4];
+  vec4 s5 = stateData4[colBase4 + (kStart + 5u) * vStride4];
+  vec4 s6 = stateData4[colBase4 + (kStart + 6u) * vStride4];
+  vec4 s7 = stateData4[colBase4 + (kStart + 7u) * vStride4];
+
+  bool isPrimaryKWriter = (dvTile4 == 0u)
+    && ((pc.tiledKeyHeads != 0u) ? (hv < pc.numKHeads) : ((hv % gvaRepeat) == 0u));
+
+  // Q チャネル（128 スレッドが hk の 128 次元を 1 対 1 担当）。
+  // Q を完結させてから K へ進むことで、重み・履歴レジスタ（7 本）を再利用しピークレジスタ圧を抑える。
+  float qRaw0 = 0.0, qRaw1 = 0.0, qRaw2 = 0.0, qRaw3 = 0.0;
+  {
+    uint cQ = hk * 128u + tid;
+    vec4 wQ = convWData4[cQ];
+    uint hQBase = cQ * 3u;
+    float h0 = histInData[hQBase + 0u];
+    float h1 = histInData[hQBase + 1u];
+    float h2 = histInData[hQBase + 2u];
+
+    {
+      float xCur = qkvData[pc.qkvOffset + cQ];
+      float acc = h0 * wQ.x + h1 * wQ.y + h2 * wQ.z + xCur * wQ.w;
+      qRaw0 = acc / (1.0 + exp(-acc));
+      h0 = h1; h1 = h2; h2 = xCur;
+#ifdef CAPTURE_SNAPSHOTS
+      if (pc.seqLen > 1u && isPrimaryKWriter) {
+        STORE_HIST3(snap0Hist, hQBase, h0, h1, h2);
+      }
+#endif
+      float wq = subgroupAdd(qRaw0 * qRaw0);
+      if (lane == 0u) {
+        sNormQ4[0][warpId] = wq;
+      }
+    }
+    if (pc.seqLen > 1u) {
+      float xCur = qkvData[pc.qkvOffset + pc.qkvRowStride + cQ];
+      float acc = h0 * wQ.x + h1 * wQ.y + h2 * wQ.z + xCur * wQ.w;
+      qRaw1 = acc / (1.0 + exp(-acc));
+      h0 = h1; h1 = h2; h2 = xCur;
+#ifdef CAPTURE_SNAPSHOTS
+      if (pc.seqLen > 2u && isPrimaryKWriter) {
+        STORE_HIST3(snap1Hist, hQBase, h0, h1, h2);
+      }
+#endif
+      float wq = subgroupAdd(qRaw1 * qRaw1);
+      if (lane == 0u) {
+        sNormQ4[1][warpId] = wq;
+      }
+    }
+    if (pc.seqLen > 2u) {
+      float xCur = qkvData[pc.qkvOffset + 2u * pc.qkvRowStride + cQ];
+      float acc = h0 * wQ.x + h1 * wQ.y + h2 * wQ.z + xCur * wQ.w;
+      qRaw2 = acc / (1.0 + exp(-acc));
+      h0 = h1; h1 = h2; h2 = xCur;
+#ifdef CAPTURE_SNAPSHOTS
+      if (pc.seqLen > 3u && isPrimaryKWriter) {
+        STORE_HIST3(snap2Hist, hQBase, h0, h1, h2);
+      }
+#endif
+      float wq = subgroupAdd(qRaw2 * qRaw2);
+      if (lane == 0u) {
+        sNormQ4[2][warpId] = wq;
+      }
+    }
+    if (pc.seqLen > 3u) {
+      float xCur = qkvData[pc.qkvOffset + 3u * pc.qkvRowStride + cQ];
+      float acc = h0 * wQ.x + h1 * wQ.y + h2 * wQ.z + xCur * wQ.w;
+      qRaw3 = acc / (1.0 + exp(-acc));
+      h0 = h1; h1 = h2; h2 = xCur;
+      float wq = subgroupAdd(qRaw3 * qRaw3);
+      if (lane == 0u) {
+        sNormQ4[3][warpId] = wq;
+      }
+    }
+    if (isPrimaryKWriter) {
+      histOutData[hQBase + 0u] = h0;
+      histOutData[hQBase + 1u] = h1;
+      histOutData[hQBase + 2u] = h2;
+    }
+  }
+
+  // K チャネル（128 スレッドが keyDim + hk の 128 次元を 1 対 1 担当）。
+  float kRaw0 = 0.0, kRaw1 = 0.0, kRaw2 = 0.0, kRaw3 = 0.0;
+  {
+    uint cK = keyDim + hk * 128u + tid;
+    vec4 wK = convWData4[cK];
+    uint hKBase = cK * 3u;
+    float h0 = histInData[hKBase + 0u];
+    float h1 = histInData[hKBase + 1u];
+    float h2 = histInData[hKBase + 2u];
+
+    {
+      float xCur = qkvData[pc.qkvOffset + cK];
+      float acc = h0 * wK.x + h1 * wK.y + h2 * wK.z + xCur * wK.w;
+      kRaw0 = acc / (1.0 + exp(-acc));
+      h0 = h1; h1 = h2; h2 = xCur;
+#ifdef CAPTURE_SNAPSHOTS
+      if (pc.seqLen > 1u && isPrimaryKWriter) {
+        STORE_HIST3(snap0Hist, hKBase, h0, h1, h2);
+      }
+#endif
+      float wk = subgroupAdd(kRaw0 * kRaw0);
+      if (lane == 0u) {
+        sNormK4[0][warpId] = wk;
+      }
+    }
+    if (pc.seqLen > 1u) {
+      float xCur = qkvData[pc.qkvOffset + pc.qkvRowStride + cK];
+      float acc = h0 * wK.x + h1 * wK.y + h2 * wK.z + xCur * wK.w;
+      kRaw1 = acc / (1.0 + exp(-acc));
+      h0 = h1; h1 = h2; h2 = xCur;
+#ifdef CAPTURE_SNAPSHOTS
+      if (pc.seqLen > 2u && isPrimaryKWriter) {
+        STORE_HIST3(snap1Hist, hKBase, h0, h1, h2);
+      }
+#endif
+      float wk = subgroupAdd(kRaw1 * kRaw1);
+      if (lane == 0u) {
+        sNormK4[1][warpId] = wk;
+      }
+    }
+    if (pc.seqLen > 2u) {
+      float xCur = qkvData[pc.qkvOffset + 2u * pc.qkvRowStride + cK];
+      float acc = h0 * wK.x + h1 * wK.y + h2 * wK.z + xCur * wK.w;
+      kRaw2 = acc / (1.0 + exp(-acc));
+      h0 = h1; h1 = h2; h2 = xCur;
+#ifdef CAPTURE_SNAPSHOTS
+      if (pc.seqLen > 3u && isPrimaryKWriter) {
+        STORE_HIST3(snap2Hist, hKBase, h0, h1, h2);
+      }
+#endif
+      float wk = subgroupAdd(kRaw2 * kRaw2);
+      if (lane == 0u) {
+        sNormK4[2][warpId] = wk;
+      }
+    }
+    if (pc.seqLen > 3u) {
+      float xCur = qkvData[pc.qkvOffset + 3u * pc.qkvRowStride + cK];
+      float acc = h0 * wK.x + h1 * wK.y + h2 * wK.z + xCur * wK.w;
+      kRaw3 = acc / (1.0 + exp(-acc));
+      h0 = h1; h1 = h2; h2 = xCur;
+      float wk = subgroupAdd(kRaw3 * kRaw3);
+      if (lane == 0u) {
+        sNormK4[3][warpId] = wk;
+      }
+    }
+    if (isPrimaryKWriter) {
+      histOutData[hKBase + 0u] = h0;
+      histOutData[hKBase + 1u] = h1;
+      histOutData[hKBase + 2u] = h2;
+    }
+  }
+
+  // V チャネル（Warp 0 の 32 スレッドが本 WG の 32 V チャネルを完全コアレスで 1 対 1 担当）と
+  // decay / beta（Warp 1）を並列実行し、既存の先頭 barrier() へ統合する（追加バリア 0）。
+  if (warpId == 0u) {
+    uint cV = keyDim * 2u + hv * pc.headVDim + (dvTile4 << 2u) + lane;
+    vec4 wV = convWData4[cV];
+    uint hVBase = cV * 3u;
+    float h0 = histInData[hVBase + 0u];
+    float h1 = histInData[hVBase + 1u];
+    float h2 = histInData[hVBase + 2u];
+
+    {
+      float xCur = qkvData[pc.qkvOffset + cV];
+      float acc = h0 * wV.x + h1 * wV.y + h2 * wV.z + xCur * wV.w;
+      sV4[0][lane] = acc / (1.0 + exp(-acc));
+      h0 = h1; h1 = h2; h2 = xCur;
+#ifdef CAPTURE_SNAPSHOTS
+      if (pc.seqLen > 1u) {
+        STORE_HIST3(snap0Hist, hVBase, h0, h1, h2);
+      }
+#endif
+    }
+    if (pc.seqLen > 1u) {
+      float xCur = qkvData[pc.qkvOffset + pc.qkvRowStride + cV];
+      float acc = h0 * wV.x + h1 * wV.y + h2 * wV.z + xCur * wV.w;
+      sV4[1][lane] = acc / (1.0 + exp(-acc));
+      h0 = h1; h1 = h2; h2 = xCur;
+#ifdef CAPTURE_SNAPSHOTS
+      if (pc.seqLen > 2u) {
+        STORE_HIST3(snap1Hist, hVBase, h0, h1, h2);
+      }
+#endif
+    }
+    if (pc.seqLen > 2u) {
+      float xCur = qkvData[pc.qkvOffset + 2u * pc.qkvRowStride + cV];
+      float acc = h0 * wV.x + h1 * wV.y + h2 * wV.z + xCur * wV.w;
+      sV4[2][lane] = acc / (1.0 + exp(-acc));
+      h0 = h1; h1 = h2; h2 = xCur;
+#ifdef CAPTURE_SNAPSHOTS
+      if (pc.seqLen > 3u) {
+        STORE_HIST3(snap2Hist, hVBase, h0, h1, h2);
+      }
+#endif
+    }
+    if (pc.seqLen > 3u) {
+      float xCur = qkvData[pc.qkvOffset + 3u * pc.qkvRowStride + cV];
+      float acc = h0 * wV.x + h1 * wV.y + h2 * wV.z + xCur * wV.w;
+      sV4[3][lane] = acc / (1.0 + exp(-acc));
+      h0 = h1; h1 = h2; h2 = xCur;
+    }
+    histOutData[hVBase + 0u] = h0;
+    histOutData[hVBase + 1u] = h1;
+    histOutData[hVBase + 2u] = h2;
+  } else if (warpId == 1u && lane < pc.seqLen) {
+    float negExpALog = -exp(aLogData[hv]);
+    float dtBiasVal = dtBiasData[hv];
+    float aPlusBias = rawAData[pc.rawAOffset + lane * pc.rawARowStride + hv] + dtBiasVal;
+    float softplus = (aPlusBias > 20.0) ? aPlusBias : log(1.0 + exp(aPlusBias));
+    sDecay4[lane] = exp(negExpALog * softplus);
+    sBeta4[lane] = 1.0 / (1.0 + exp(-rawBData[pc.rawBOffset + lane * pc.rawBRowStride + hv]));
+  }
+
+  barrier();
+
+  float qNorm0 = qRaw0 * inversesqrt((sNormQ4[0][0] + sNormQ4[0][1]) + (sNormQ4[0][2] + sNormQ4[0][3]) + 1e-6) * pc.qScale;
+  float kNorm0 = kRaw0 * inversesqrt((sNormK4[0][0] + sNormK4[0][1]) + (sNormK4[0][2] + sNormK4[0][3]) + 1e-6);
+  float qNorm1 = 0.0, kNorm1 = 0.0;
+  float qNorm2 = 0.0, kNorm2 = 0.0;
+  float qNorm3 = 0.0, kNorm3 = 0.0;
+  if (pc.seqLen > 1u) {
+    qNorm1 = qRaw1 * inversesqrt((sNormQ4[1][0] + sNormQ4[1][1]) + (sNormQ4[1][2] + sNormQ4[1][3]) + 1e-6) * pc.qScale;
+    kNorm1 = kRaw1 * inversesqrt((sNormK4[1][0] + sNormK4[1][1]) + (sNormK4[1][2] + sNormK4[1][3]) + 1e-6);
+  }
+  if (pc.seqLen > 2u) {
+    qNorm2 = qRaw2 * inversesqrt((sNormQ4[2][0] + sNormQ4[2][1]) + (sNormQ4[2][2] + sNormQ4[2][3]) + 1e-6) * pc.qScale;
+    kNorm2 = kRaw2 * inversesqrt((sNormK4[2][0] + sNormK4[2][1]) + (sNormK4[2][2] + sNormK4[2][3]) + 1e-6);
+  }
+  if (pc.seqLen > 3u) {
+    qNorm3 = qRaw3 * inversesqrt((sNormQ4[3][0] + sNormQ4[3][1]) + (sNormQ4[3][2] + sNormQ4[3][3]) + 1e-6) * pc.qScale;
+    kNorm3 = kRaw3 * inversesqrt((sNormK4[3][0] + sNormK4[3][1]) + (sNormK4[3][2] + sNormK4[3][3]) + 1e-6);
+  }
+
+  uint outBase4 = pc.outOffset >> 2u;
+  uint valueDim4 = valueDim >> 2u;
+  uint vLocalBase = dv4Local << 2u;
+
+  for (uint u = 0u; u < pc.seqLen; ++u) {
+    float decay = sDecay4[u];
+    float beta = sBeta4[u];
+
+    float kLane = (u == 0u) ? kNorm0 : ((u == 1u) ? kNorm1 : ((u == 2u) ? kNorm2 : kNorm3));
+    float qLane = (u == 0u) ? qNorm0 : ((u == 1u) ? qNorm1 : ((u == 2u) ? qNorm2 : qNorm3));
+
+    float k0 = subgroupShuffle(kLane, kBaseLane + 0u);
+    float k1 = subgroupShuffle(kLane, kBaseLane + 1u);
+    float k2 = subgroupShuffle(kLane, kBaseLane + 2u);
+    float k3 = subgroupShuffle(kLane, kBaseLane + 3u);
+    float k4 = subgroupShuffle(kLane, kBaseLane + 4u);
+    float k5 = subgroupShuffle(kLane, kBaseLane + 5u);
+    float k6 = subgroupShuffle(kLane, kBaseLane + 6u);
+    float k7 = subgroupShuffle(kLane, kBaseLane + 7u);
+
+    s0 *= decay; s1 *= decay; s2 *= decay; s3 *= decay;
+    s4 *= decay; s5 *= decay; s6 *= decay; s7 *= decay;
+
+    vec4 kvPart = s0 * k0 + s1 * k1 + s2 * k2 + s3 * k3
+                + s4 * k4 + s5 * k5 + s6 * k6 + s7 * k7;
+    kvPart += subgroupShuffleXor(kvPart, 16u);
+    kvPart += subgroupShuffleXor(kvPart, 8u);
+    if (lane < 8u) {
+      sWarpKv[warpId][lane] = kvPart;
+    }
+    barrier();
+
+    vec4 totalKvMem = (sWarpKv[0][dv4Local] + sWarpKv[1][dv4Local])
+                    + (sWarpKv[2][dv4Local] + sWarpKv[3][dv4Local]);
+
+    vec4 vVal = vec4(
+      sV4[u][vLocalBase + 0u],
+      sV4[u][vLocalBase + 1u],
+      sV4[u][vLocalBase + 2u],
+      sV4[u][vLocalBase + 3u]
+    );
+    vec4 delta = (vVal - totalKvMem) * beta;
+
+    float q0 = subgroupShuffle(qLane, kBaseLane + 0u);
+    float q1 = subgroupShuffle(qLane, kBaseLane + 1u);
+    float q2 = subgroupShuffle(qLane, kBaseLane + 2u);
+    float q3 = subgroupShuffle(qLane, kBaseLane + 3u);
+    float q4 = subgroupShuffle(qLane, kBaseLane + 4u);
+    float q5 = subgroupShuffle(qLane, kBaseLane + 5u);
+    float q6 = subgroupShuffle(qLane, kBaseLane + 6u);
+    float q7 = subgroupShuffle(qLane, kBaseLane + 7u);
+
+    s0 += k0 * delta; s1 += k1 * delta; s2 += k2 * delta; s3 += k3 * delta;
+    s4 += k4 * delta; s5 += k5 * delta; s6 += k6 * delta; s7 += k7 * delta;
+
+    vec4 oPart = s0 * q0 + s1 * q1 + s2 * q2 + s3 * q3
+               + s4 * q4 + s5 * q5 + s6 * q6 + s7 * q7;
+    oPart += subgroupShuffleXor(oPart, 16u);
+    oPart += subgroupShuffleXor(oPart, 8u);
+
+    uint pp = u & 1u;
+    if (lane < 8u) {
+      sWarpOut[pp][warpId][lane] = oPart;
+    }
+    barrier();
+    if (warpId == 0u && lane < 8u) {
+      uint outHeadBase4 = outBase4 + u * valueDim4 + hv * vStride4;
+      outData4[outHeadBase4 + dv4] =
+        (sWarpOut[pp][0][lane] + sWarpOut[pp][1][lane])
+        + (sWarpOut[pp][2][lane] + sWarpOut[pp][3][lane]);
+    }
+#ifdef CAPTURE_SNAPSHOTS
+    if (u + 1u < pc.seqLen) {
+      if (u == 0u) {
+        STORE_SNAP_STATE4_ALL(snap0State4);
+      } else if (u == 1u) {
+        STORE_SNAP_STATE4_ALL(snap1State4);
+      } else if (u == 2u) {
+        STORE_SNAP_STATE4_ALL(snap2State4);
+      }
+    }
+#endif
+  }
+
+  stateData4[colBase4 + (kStart + 0u) * vStride4] = s0;
+  stateData4[colBase4 + (kStart + 1u) * vStride4] = s1;
+  stateData4[colBase4 + (kStart + 2u) * vStride4] = s2;
+  stateData4[colBase4 + (kStart + 3u) * vStride4] = s3;
+  stateData4[colBase4 + (kStart + 4u) * vStride4] = s4;
+  stateData4[colBase4 + (kStart + 5u) * vStride4] = s5;
+  stateData4[colBase4 + (kStart + 6u) * vStride4] = s6;
+  stateData4[colBase4 + (kStart + 7u) * vStride4] = s7;
+}

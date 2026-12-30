@@ -602,71 +602,148 @@ public struct Qwen4GatedDeltaNet: Sendable {
     if let deviceStateBox, let hostInitial = state {
       let devState = try deviceStateBox.getOrCreate(layerIndex: layerIndex, initial: hostInitial)
       if stepCheckpoints == nil {
-        // GPU 常駐高速経路: Conv1D 履歴と 2 MB 再帰状態 S を VRAM 上で直接インプレース更新し、
-        // トークンごとの 120 MB PCIe 転送と CPU 往復を完全にゼロにする。
-        let convOutView = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
-        defer { backend.release(convOutView.buffer) }
-        try backend.causalConv1DSiLU(
-          input: qkvView,
-          weight: conv1dWeightView,
-          history: devState.convHistory,
-          kernelSize: convKernelDim,
-          updateHistory: true,
-          output: convOutView
-        )
-
+        // GPU 常駐高速経路: Decode（seq=1）および少トークン（seq=1..4）ではダブルバッファ convHistoryAlt
+        // を用いて Causal Conv1D + SiLU と再帰状態更新を単一ディスパッチへ融合し、30 層分の
+        // convOut 確保・VRAM 往復・ディスパッチ・フルバリアを撤廃する。
         let allocatedCore = try backend.allocateTensor(shape: normShape)
-        try backend.gatedDeltaNetRecurrence(
-          convOut: convOutView,
-          rawA: aView,
-          rawB: bView,
-          aLog: aLogView,
-          dtBias: dtBiasView,
-          numKHeads: numKHeads,
-          numVHeads: numVHeads,
-          headKDim: headKDim,
-          headVDim: headVDim,
-          tiledKeyHeads: usesTiledKeyHeads,
-          state: devState.recurrentState,
-          output: allocatedCore
-        )
+        do {
+          let usedFused: Bool
+          if (1...4).contains(seqLen), convKernelDim == 4,
+            let convHistAlt = try deviceStateBox.getOrCreateConvHistoryAlt(layerIndex: layerIndex)
+          {
+            if try backend.tryGatedDeltaNetConvRecurrence(
+              rawQKV: qkvView,
+              qkvRowStride: convDim,
+              convWeight: conv1dWeightView,
+              histIn: devState.convHistory,
+              histOut: convHistAlt,
+              rawA: aView,
+              rawARowStride: numVHeads,
+              rawB: bView,
+              rawBRowStride: numVHeads,
+              aLog: aLogView,
+              dtBias: dtBiasView,
+              numKHeads: numKHeads,
+              numVHeads: numVHeads,
+              headKDim: headKDim,
+              headVDim: headVDim,
+              tiledKeyHeads: usesTiledKeyHeads,
+              state: devState.recurrentState,
+              output: allocatedCore
+            ) {
+              deviceStateBox.swapConvHistoryWithAlt(layerIndex: layerIndex)
+              usedFused = true
+            } else {
+              usedFused = false
+            }
+          } else {
+            usedFused = false
+          }
+
+          if !usedFused {
+            let convOutView = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
+            defer { backend.release(convOutView.buffer) }
+            try backend.causalConv1DSiLU(
+              input: qkvView,
+              weight: conv1dWeightView,
+              history: devState.convHistory,
+              kernelSize: convKernelDim,
+              updateHistory: true,
+              output: convOutView
+            )
+
+            try backend.gatedDeltaNetRecurrence(
+              convOut: convOutView,
+              rawA: aView,
+              rawB: bView,
+              aLog: aLogView,
+              dtBias: dtBiasView,
+              numKHeads: numKHeads,
+              numVHeads: numVHeads,
+              headKDim: headKDim,
+              headVDim: headVDim,
+              tiledKeyHeads: usesTiledKeyHeads,
+              state: devState.recurrentState,
+              output: allocatedCore
+            )
+          }
+        } catch {
+          backend.release(allocatedCore.buffer)
+          throw error
+        }
         coreView = allocatedCore
       } else {
         // 投機的デコード検証バッチ GPU 常駐経路:
-        // Conv1D（causal_conv1d_silu_snap）および 2 MiB 再帰状態 S（gated_deltanet_step_snap）の双方を
-        // 各 1 ディスパッチでレジスタ常駐実行しながら中間スナップショットへ直接書き出す（層あたり最大 6 発火削減）。
+        // Conv1D + 再帰状態 S + 両中間スナップショット（snap0..2）を 1 ディスパッチへ完全融合し、
+        // 30 層分の convOut 確保・causal_conv1d_silu_snap・フルバリアを撤廃する。
         let allocatedCore = try backend.allocateTensor(shape: normShape)
-        let allConvOut = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
-        defer { backend.release(allConvOut.buffer) }
-
         do {
           let snapEntries = try deviceStateBox.ensureSnapshotBuffers(
             layerIndex: layerIndex, count: max(0, seqLen - 1)
           )
-          try backend.causalConv1DSiLUWithSnapshots(
-            input: qkvView,
-            weight: conv1dWeightView,
-            history: devState.convHistory,
-            snapshotHistories: snapEntries.map(\.convHistory),
-            kernelSize: convKernelDim,
-            updateHistory: true,
-            output: allConvOut
-          )
-          try backend.gatedDeltaNetRecurrenceWithSnapshots(
-            convOut: allConvOut,
-            rawA: aView,
-            rawB: bView,
-            aLog: aLogView,
-            dtBias: dtBiasView,
-            numKHeads: numKHeads,
-            numVHeads: numVHeads,
-            headKDim: headKDim,
-            headVDim: headVDim,
-            tiledKeyHeads: usesTiledKeyHeads,
-            state: devState.recurrentState,
-            snapshotStates: snapEntries.map(\.recurrentState),
-            output: allocatedCore
-          )
+          let usedFused: Bool
+          if (2...4).contains(seqLen), convKernelDim == 4,
+            let convHistAlt = try deviceStateBox.getOrCreateConvHistoryAlt(layerIndex: layerIndex)
+          {
+            if try backend.tryGatedDeltaNetConvRecurrenceWithSnapshots(
+              rawQKV: qkvView,
+              qkvRowStride: convDim,
+              convWeight: conv1dWeightView,
+              histIn: devState.convHistory,
+              histOut: convHistAlt,
+              snapshotHistories: snapEntries.map(\.convHistory),
+              rawA: aView,
+              rawARowStride: numVHeads,
+              rawB: bView,
+              rawBRowStride: numVHeads,
+              aLog: aLogView,
+              dtBias: dtBiasView,
+              numKHeads: numKHeads,
+              numVHeads: numVHeads,
+              headKDim: headKDim,
+              headVDim: headVDim,
+              tiledKeyHeads: usesTiledKeyHeads,
+              state: devState.recurrentState,
+              snapshotStates: snapEntries.map(\.recurrentState),
+              output: allocatedCore
+            ) {
+              deviceStateBox.swapConvHistoryWithAlt(layerIndex: layerIndex)
+              usedFused = true
+            } else {
+              usedFused = false
+            }
+          } else {
+            usedFused = false
+          }
+
+          if !usedFused {
+            let allConvOut = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
+            defer { backend.release(allConvOut.buffer) }
+            try backend.causalConv1DSiLUWithSnapshots(
+              input: qkvView,
+              weight: conv1dWeightView,
+              history: devState.convHistory,
+              snapshotHistories: snapEntries.map(\.convHistory),
+              kernelSize: convKernelDim,
+              updateHistory: true,
+              output: allConvOut
+            )
+            try backend.gatedDeltaNetRecurrenceWithSnapshots(
+              convOut: allConvOut,
+              rawA: aView,
+              rawB: bView,
+              aLog: aLogView,
+              dtBias: dtBiasView,
+              numKHeads: numKHeads,
+              numVHeads: numVHeads,
+              headKDim: headKDim,
+              headVDim: headVDim,
+              tiledKeyHeads: usesTiledKeyHeads,
+              state: devState.recurrentState,
+              snapshotStates: snapEntries.map(\.recurrentState),
+              output: allocatedCore
+            )
+          }
         } catch {
           backend.release(allocatedCore.buffer)
           throw error
