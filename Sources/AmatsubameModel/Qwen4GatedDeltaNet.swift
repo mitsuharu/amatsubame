@@ -390,17 +390,36 @@ public struct Qwen4GatedDeltaNet: Sendable {
     let zView: TensorView
     let aView: TensorView
     let bView: TensorView
+    let qkvRowStride: Int
+    let zRowStride: Int
+    let aRowStride: Int
+    let bRowStride: Int
     let fusedAllOut: TensorView?
     let fusedQKVZOut: TensorView?
     let fusedBAOut: TensorView?
 
+    // MTP 検証バッチ（seq = 2..4）かつ GPU 融合 Conv+GDN 経路が有効な場合、
+    // 結合射影出力（[seq, 12352] または [seq, 12288]+[seq, 64]）を splitLastDim せず
+    // ストライド付きゼロコピーで直接消費し、層あたり 1〜2 回の split 発火・フルバリア・4 バッファ確保を撤廃する。
+    let canUseStridedFused: Bool =
+      (2...4).contains(seqLen)
+      && deviceStateBox != nil
+      && state != nil
+      && convKernelDim == 4
+      && headKDim == 128
+      && headVDim.isMultiple(of: 32)
+      && numVHeads.isMultiple(of: numKHeads)
+      && conv1dWeightView.byteOffset == 0
+      && aLogView.byteOffset == 0
+      && dtBiasView.byteOffset == 0
+      && backend.supportsStridedGatedDeltaNetConvStep
+
     if (1...4).contains(seqLen), let fusedAll = inProjQKVZBAFused {
       // Decode（seqLen == 1）および MTP 検証バッチ（seqLen = 2..4）で全 4 射影が同一量子化形式の場合は
-      // 単一 linear [12352x2048] で一括計算し、極小 1-WG [64x2048] カーネル 30 回/step＋2 回目の
-      // splitLastDim（計 60 発火/verify）を完全に排除する。
-      let combined = try backend.allocateTensor(
-        shape: try TensorShape([seqLen, convDim + valueDim + numVHeads * 2])
-      )
+      // 単一 linear [12352x2048] で一括計算し、極小 1-WG [64x2048] カーネル 30 回/step と
+      // splitLastDim4（30 発火・30 フルバリア・120 バッファ確保）を完全に排除する。
+      let allStride = convDim + valueDim + numVHeads * 2
+      let combined = try backend.allocateTensor(shape: try TensorShape([seqLen, allStride]))
       let usedPreQ: Bool
       if let q81 = preQuantizedQ81 {
         usedPreQ = try backend.tryLinearPreQuantized(
@@ -411,32 +430,36 @@ public struct Qwen4GatedDeltaNet: Sendable {
       if !usedPreQ {
         try backend.linear(input: hiddenStates, weight: fusedAll, output: combined)
       }
-      if seqLen == 1 {
+      if seqLen == 1 || canUseStridedFused {
         fusedAllOut = combined
         fusedQKVZOut = nil
         fusedBAOut = nil
+        qkvRowStride = (seqLen == 1) ? convDim : allStride
+        zRowStride = (seqLen == 1) ? valueDim : allStride
+        bRowStride = (seqLen == 1) ? numVHeads : allStride
+        aRowStride = (seqLen == 1) ? numVHeads : allStride
         qkvView = try TensorView(
           buffer: combined.buffer,
-          shape: try TensorShape([1, convDim]),
+          shape: try TensorShape([seqLen, convDim]),
           dtype: .float32,
           byteOffset: combined.byteOffset
         )
         zView = try TensorView(
           buffer: combined.buffer,
-          shape: try TensorShape([1, valueDim]),
+          shape: try TensorShape([seqLen, valueDim]),
           dtype: .float32,
           byteOffset: combined.byteOffset + convDim * 4
         )
         let baOffset = combined.byteOffset + (convDim + valueDim) * 4
         bView = try TensorView(
           buffer: combined.buffer,
-          shape: try TensorShape([1, numVHeads]),
+          shape: try TensorShape([seqLen, numVHeads]),
           dtype: .float32,
           byteOffset: baOffset
         )
         aView = try TensorView(
           buffer: combined.buffer,
-          shape: try TensorShape([1, numVHeads]),
+          shape: try TensorShape([seqLen, numVHeads]),
           dtype: .float32,
           byteOffset: baOffset + numVHeads * 4
         )
@@ -445,6 +468,10 @@ public struct Qwen4GatedDeltaNet: Sendable {
         fusedAllOut = nil
         fusedQKVZOut = nil
         fusedBAOut = nil
+        qkvRowStride = convDim
+        zRowStride = valueDim
+        bRowStride = numVHeads
+        aRowStride = numVHeads
         let qv = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
         do {
           let zv = try backend.allocateTensor(shape: try TensorShape([seqLen, valueDim]))
@@ -479,8 +506,8 @@ public struct Qwen4GatedDeltaNet: Sendable {
     } else {
       fusedAllOut = nil
       if let fusedQKVZ = inProjQKVZFused, seqLen <= 16 {
-        let combined = try backend.allocateTensor(
-          shape: try TensorShape([seqLen, convDim + valueDim]))
+        let qkvzStride = convDim + valueDim
+        let combined = try backend.allocateTensor(shape: try TensorShape([seqLen, qkvzStride]))
         let usedPreQ: Bool
         if let q81 = preQuantizedQ81 {
           usedPreQ = try backend.tryLinearPreQuantized(
@@ -491,23 +518,27 @@ public struct Qwen4GatedDeltaNet: Sendable {
         if !usedPreQ {
           try backend.linear(input: hiddenStates, weight: fusedQKVZ, output: combined)
         }
-        if seqLen == 1 {
+        if seqLen == 1 || canUseStridedFused {
           fusedQKVZOut = combined
+          qkvRowStride = (seqLen == 1) ? convDim : qkvzStride
+          zRowStride = (seqLen == 1) ? valueDim : qkvzStride
           qkvView = try TensorView(
             buffer: combined.buffer,
-            shape: try TensorShape([1, convDim]),
+            shape: try TensorShape([seqLen, convDim]),
             dtype: .float32,
             byteOffset: combined.byteOffset
           )
           zView = try TensorView(
             buffer: combined.buffer,
-            shape: try TensorShape([1, valueDim]),
+            shape: try TensorShape([seqLen, valueDim]),
             dtype: .float32,
             byteOffset: combined.byteOffset + convDim * 4
           )
         } else {
           defer { backend.release(combined.buffer) }
           fusedQKVZOut = nil
+          qkvRowStride = convDim
+          zRowStride = valueDim
           let qv = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
           do {
             let zv = try backend.allocateTensor(shape: try TensorShape([seqLen, valueDim]))
@@ -526,6 +557,8 @@ public struct Qwen4GatedDeltaNet: Sendable {
         }
       } else {
         fusedQKVZOut = nil
+        qkvRowStride = convDim
+        zRowStride = valueDim
         qkvView = try backend.allocateTensor(shape: try TensorShape([seqLen, convDim]))
         try backend.linear(input: hiddenStates, weight: inProjQKV, output: qkvView)
         zView = try backend.allocateTensor(shape: try TensorShape([seqLen, valueDim]))
@@ -533,25 +566,30 @@ public struct Qwen4GatedDeltaNet: Sendable {
       }
 
       if let fusedBA = inProjBAFused {
-        let combined = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads * 2]))
+        let baStride = numVHeads * 2
+        let combined = try backend.allocateTensor(shape: try TensorShape([seqLen, baStride]))
         try backend.linear(input: hiddenStates, weight: fusedBA, output: combined)
-        if seqLen == 1 {
+        if seqLen == 1 || canUseStridedFused {
           fusedBAOut = combined
+          bRowStride = (seqLen == 1) ? numVHeads : baStride
+          aRowStride = (seqLen == 1) ? numVHeads : baStride
           bView = try TensorView(
             buffer: combined.buffer,
-            shape: try TensorShape([1, numVHeads]),
+            shape: try TensorShape([seqLen, numVHeads]),
             dtype: .float32,
             byteOffset: combined.byteOffset
           )
           aView = try TensorView(
             buffer: combined.buffer,
-            shape: try TensorShape([1, numVHeads]),
+            shape: try TensorShape([seqLen, numVHeads]),
             dtype: .float32,
             byteOffset: combined.byteOffset + numVHeads * 4
           )
         } else {
           defer { backend.release(combined.buffer) }
           fusedBAOut = nil
+          bRowStride = numVHeads
+          aRowStride = numVHeads
           let bv = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads]))
           do {
             let av = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads]))
@@ -571,6 +609,8 @@ public struct Qwen4GatedDeltaNet: Sendable {
         }
       } else {
         fusedBAOut = nil
+        bRowStride = numVHeads
+        aRowStride = numVHeads
         aView = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads]))
         try backend.linear(input: hiddenStates, weight: inProjA, output: aView)
         bView = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads]))
@@ -613,14 +653,14 @@ public struct Qwen4GatedDeltaNet: Sendable {
           {
             if try backend.tryGatedDeltaNetConvRecurrence(
               rawQKV: qkvView,
-              qkvRowStride: convDim,
+              qkvRowStride: qkvRowStride,
               convWeight: conv1dWeightView,
               histIn: devState.convHistory,
               histOut: convHistAlt,
               rawA: aView,
-              rawARowStride: numVHeads,
+              rawARowStride: aRowStride,
               rawB: bView,
-              rawBRowStride: numVHeads,
+              rawBRowStride: bRowStride,
               aLog: aLogView,
               dtBias: dtBiasView,
               numKHeads: numKHeads,
@@ -687,15 +727,15 @@ public struct Qwen4GatedDeltaNet: Sendable {
           {
             if try backend.tryGatedDeltaNetConvRecurrenceWithSnapshots(
               rawQKV: qkvView,
-              qkvRowStride: convDim,
+              qkvRowStride: qkvRowStride,
               convWeight: conv1dWeightView,
               histIn: devState.convHistory,
               histOut: convHistAlt,
               snapshotHistories: snapEntries.map(\.convHistory),
               rawA: aView,
-              rawARowStride: numVHeads,
+              rawARowStride: aRowStride,
               rawB: bView,
-              rawBRowStride: numVHeads,
+              rawBRowStride: bRowStride,
               aLog: aLogView,
               dtBias: dtBiasView,
               numKHeads: numKHeads,
@@ -895,6 +935,7 @@ public struct Qwen4GatedDeltaNet: Sendable {
       dtype: .float32,
       byteOffset: zView.byteOffset
     )
+    let zHeadsPerToken = (zRowStride != valueDim) ? numVHeads : 0
     let outputView = try backend.allocateTensor(shape: try TensorShape([seqLen, hiddenSize]))
     do {
       let useSigmoidGate = (outputGateType == "sigmoid")
@@ -902,6 +943,8 @@ public struct Qwen4GatedDeltaNet: Sendable {
         input: coreView,
         weight: normWeight,
         gate: zReshaped,
+        gateHeadsPerToken: zHeadsPerToken,
+        gateTokenStride: zRowStride,
         eps: rmsNormEps,
         weightOffset: 0.0,
         useSigmoid: useSigmoidGate,
@@ -919,6 +962,8 @@ public struct Qwen4GatedDeltaNet: Sendable {
           input: coreView,
           weight: normWeight,
           gate: zReshaped,
+          gateHeadsPerToken: zHeadsPerToken,
+          gateTokenStride: zRowStride,
           eps: rmsNormEps,
           weightOffset: 0.0,
           output: gatedView
@@ -929,6 +974,8 @@ public struct Qwen4GatedDeltaNet: Sendable {
           input: coreView,
           weight: normWeight,
           gate: zReshaped,
+          gateHeadsPerToken: zHeadsPerToken,
+          gateTokenStride: zRowStride,
           eps: rmsNormEps,
           weightOffset: 0.0,
           output: gatedView

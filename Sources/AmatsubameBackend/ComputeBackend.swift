@@ -123,6 +123,16 @@ public protocol ComputeBackend: CoreComputeBackend {
     weightOffset: Float,
     output: TensorView
   ) throws
+  func rmsNormSiLUMul(
+    input: TensorView,
+    weight: TensorView,
+    gate: TensorView,
+    gateHeadsPerToken: Int,
+    gateTokenStride: Int,
+    eps: Float,
+    weightOffset: Float,
+    output: TensorView
+  ) throws
   func rmsNormSigmoidMul(
     input: TensorView,
     weight: TensorView,
@@ -131,10 +141,32 @@ public protocol ComputeBackend: CoreComputeBackend {
     weightOffset: Float,
     output: TensorView
   ) throws
+  func rmsNormSigmoidMul(
+    input: TensorView,
+    weight: TensorView,
+    gate: TensorView,
+    gateHeadsPerToken: Int,
+    gateTokenStride: Int,
+    eps: Float,
+    weightOffset: Float,
+    output: TensorView
+  ) throws
   func tryRMSNormSiLUMulLinear(
     input: TensorView,
     weight: TensorView,
     gate: TensorView,
+    eps: Float,
+    weightOffset: Float,
+    useSigmoid: Bool,
+    outProj: MatrixWeightView,
+    output: TensorView
+  ) throws -> Bool
+  func tryRMSNormSiLUMulLinear(
+    input: TensorView,
+    weight: TensorView,
+    gate: TensorView,
+    gateHeadsPerToken: Int,
+    gateTokenStride: Int,
     eps: Float,
     weightOffset: Float,
     useSigmoid: Bool,
@@ -360,6 +392,8 @@ public protocol ComputeBackend: CoreComputeBackend {
     snapshotStates: [TensorView],
     output: TensorView
   ) throws
+
+  var supportsStridedGatedDeltaNetConvStep: Bool { get }
 
   func tryGatedDeltaNetConvRecurrence(
     rawQKV: TensorView,

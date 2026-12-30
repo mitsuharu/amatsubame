@@ -1203,6 +1203,10 @@ import Foundation
       )
     }
 
+    public var supportsStridedGatedDeltaNetConvStep: Bool {
+      device.supportsWave32
+    }
+
     public func tryGatedDeltaNetConvRecurrence(
       rawQKV: TensorView,
       qkvRowStride: Int,
@@ -2158,6 +2162,31 @@ import Foundation
         input: input,
         weight: weight,
         gate: gate,
+        gateHeadsPerToken: 0,
+        gateTokenStride: 0,
+        eps: eps,
+        weightOffset: weightOffset,
+        useSigmoid: false,
+        output: output
+      )
+    }
+
+    public func rmsNormSiLUMul(
+      input: TensorView,
+      weight: TensorView,
+      gate: TensorView,
+      gateHeadsPerToken: Int,
+      gateTokenStride: Int,
+      eps: Float,
+      weightOffset: Float,
+      output: TensorView
+    ) throws {
+      try dispatchGDNRMSNormGateMul(
+        input: input,
+        weight: weight,
+        gate: gate,
+        gateHeadsPerToken: gateHeadsPerToken,
+        gateTokenStride: gateTokenStride,
         eps: eps,
         weightOffset: weightOffset,
         useSigmoid: false,
@@ -2177,6 +2206,31 @@ import Foundation
         input: input,
         weight: weight,
         gate: gate,
+        gateHeadsPerToken: 0,
+        gateTokenStride: 0,
+        eps: eps,
+        weightOffset: weightOffset,
+        useSigmoid: true,
+        output: output
+      )
+    }
+
+    public func rmsNormSigmoidMul(
+      input: TensorView,
+      weight: TensorView,
+      gate: TensorView,
+      gateHeadsPerToken: Int,
+      gateTokenStride: Int,
+      eps: Float,
+      weightOffset: Float,
+      output: TensorView
+    ) throws {
+      try dispatchGDNRMSNormGateMul(
+        input: input,
+        weight: weight,
+        gate: gate,
+        gateHeadsPerToken: gateHeadsPerToken,
+        gateTokenStride: gateTokenStride,
         eps: eps,
         weightOffset: weightOffset,
         useSigmoid: true,
@@ -2188,6 +2242,8 @@ import Foundation
       input: TensorView,
       weight: TensorView,
       gate: TensorView,
+      gateHeadsPerToken: Int,
+      gateTokenStride: Int,
       eps: Float,
       weightOffset: Float,
       useSigmoid: Bool,
@@ -2225,6 +2281,8 @@ import Foundation
         let eps: Float
         let weightOffset: Float
         let gateMode: UInt32
+        let zHeadsPerToken: UInt32
+        let zTokenStride: UInt32
       }
       let useVec4Warp =
         device.supportsWave32
@@ -2232,6 +2290,7 @@ import Foundation
         && input.byteOffset.isMultiple(of: 16)
         && gate.byteOffset.isMultiple(of: 16)
         && output.byteOffset.isMultiple(of: 16)
+        && (gateHeadsPerToken == 0 || gateTokenStride.isMultiple(of: 4))
       let pipe = try pipelines.pipeline(
         named: useVec4Warp ? "gdn_rmsnorm_silu_mul_vec4" : "gdn_rmsnorm_silu_mul",
         bindingCount: 4,
@@ -2247,7 +2306,9 @@ import Foundation
         wDtypeMode: wDtypeMode,
         eps: eps,
         weightOffset: weightOffset,
-        gateMode: useSigmoid ? 1 : 0
+        gateMode: useSigmoid ? 1 : 0,
+        zHeadsPerToken: UInt32(gateHeadsPerToken),
+        zTokenStride: UInt32(gateTokenStride)
       )
       try pipe.dispatch(
         buffers: [xAlloc.buffer, wAlloc.buffer, zAlloc.buffer, yAlloc.buffer],
@@ -2263,6 +2324,32 @@ import Foundation
       input: TensorView,
       weight: TensorView,
       gate: TensorView,
+      eps: Float,
+      weightOffset: Float,
+      useSigmoid: Bool,
+      outProj: MatrixWeightView,
+      output: TensorView
+    ) throws -> Bool {
+      try tryRMSNormSiLUMulLinear(
+        input: input,
+        weight: weight,
+        gate: gate,
+        gateHeadsPerToken: 0,
+        gateTokenStride: 0,
+        eps: eps,
+        weightOffset: weightOffset,
+        useSigmoid: useSigmoid,
+        outProj: outProj,
+        output: output
+      )
+    }
+
+    public func tryRMSNormSiLUMulLinear(
+      input: TensorView,
+      weight: TensorView,
+      gate: TensorView,
+      gateHeadsPerToken: Int,
+      gateTokenStride: Int,
       eps: Float,
       weightOffset: Float,
       useSigmoid: Bool,
@@ -2340,11 +2427,14 @@ import Foundation
         let eps: Float
         let weightOffset: Float
         let gateMode: UInt32
+        let zHeadsPerToken: UInt32
+        let zTokenStride: UInt32
       }
       let useVec4Warp =
         rowWidth == 128
         && input.byteOffset.isMultiple(of: 16)
         && gate.byteOffset.isMultiple(of: 16)
+        && (gateHeadsPerToken == 0 || gateTokenStride.isMultiple(of: 4))
       let pipe = try pipelines.pipeline(
         named: useVec4Warp ? "gdn_rmsnorm_silu_mul_vec4_q81" : "gdn_rmsnorm_silu_mul_q81",
         bindingCount: 4,
@@ -2360,7 +2450,9 @@ import Foundation
         wDtypeMode: wDtypeMode,
         eps: eps,
         weightOffset: weightOffset,
-        gateMode: useSigmoid ? 1 : 0
+        gateMode: useSigmoid ? 1 : 0,
+        zHeadsPerToken: UInt32(gateHeadsPerToken),
+        zTokenStride: UInt32(gateTokenStride)
       )
       try pipe.dispatch4(
         xVk,

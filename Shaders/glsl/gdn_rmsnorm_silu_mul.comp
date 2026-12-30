@@ -67,6 +67,8 @@ layout(push_constant) uniform PushConstants {
   float eps;
   float weightOffset;
   uint gateMode; // 0 = SiLU(z), 1 = Sigmoid(z)
+  uint zHeadsPerToken; // 0 = 連続、>0 時はトークン毎ストライド zTokenStride を使用
+  uint zTokenStride;   // 要素単位（float 数）
 } pc;
 
 #ifndef VEC4_WARP
@@ -131,7 +133,13 @@ void main() {
   uint lane = gl_LocalInvocationID.x;
   uint rowVec = row * 32u + lane;
   vec4 v = xData4[(pc.xOffset >> 2u) + rowVec];
-  vec4 z = zData4[(pc.zOffset >> 2u) + rowVec];
+  uint zRowVec = rowVec;
+  if (pc.zHeadsPerToken != 0u) {
+    uint tok = row / pc.zHeadsPerToken;
+    uint head = row - tok * pc.zHeadsPerToken;
+    zRowVec = tok * (pc.zTokenStride >> 2u) + head * 32u + lane;
+  }
+  vec4 z = zData4[(pc.zOffset >> 2u) + zRowVec];
   float sumSq = subgroupAdd(dot(v, v));
   float invRms = inversesqrt(sumSq / 128.0 + pc.eps);
   vec4 w = vec4(pc.weightOffset) + loadWeight4(lane << 2u);
@@ -204,6 +212,12 @@ void main() {
   }
 
   float invRms = inversesqrt(sumSq / float(pc.rowWidth) + pc.eps);
+  uint zBase = base;
+  if (pc.zHeadsPerToken != 0u) {
+    uint tok = row / pc.zHeadsPerToken;
+    uint head = row - tok * pc.zHeadsPerToken;
+    zBase = tok * pc.zTokenStride + head * pc.rowWidth;
+  }
 #ifdef OUTPUT_Q8_1
   uint lane = tid & 31u;
   uint warp = tid >> 5u;
@@ -213,7 +227,7 @@ void main() {
     uint i = (blk << 5u) + lane;
     float scale = pc.weightOffset + loadWeight(i);
     float normed = xData[pc.xOffset + base + i] * invRms * scale;
-    float zv = zData[pc.zOffset + base + i];
+    float zv = zData[pc.zOffset + zBase + i];
     float denom = 1.0 + exp(-zv);
     float v = (pc.gateMode != 0u) ? (normed / denom) : ((zv / denom) * normed);
 
@@ -241,7 +255,7 @@ void main() {
   for (uint i = tid; i < pc.rowWidth; i += 64u) {
     float scale = pc.weightOffset + loadWeight(i);
     float normed = xData[pc.xOffset + base + i] * invRms * scale;
-    float zv = zData[pc.zOffset + base + i];
+    float zv = zData[pc.zOffset + zBase + i];
     float denom = 1.0 + exp(-zv);
     yData[pc.yOffset + base + i] = (pc.gateMode != 0u) ? (normed / denom) : ((zv / denom) * normed);
   }
