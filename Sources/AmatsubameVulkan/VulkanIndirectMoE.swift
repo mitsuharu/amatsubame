@@ -454,14 +454,20 @@ import AmatsubameCore
 
     private func coopMatMoEKQuantBaseName(
       for format: QuantFormat,
+      outFeatures: Int,
       inFeatures: Int,
       byteOffset: Int,
       expertStride: Int,
-      inputByteOffset: Int = 0
+      inputByteOffset: Int = 0,
+      outputByteOffset: Int = 0
     ) -> String? {
+      // エピローグで 128-bit vec4 スキャッタ書き出し（yData4[]）を行うため、
+      // outFeatures が 4 の倍数かつ outputByteOffset が 16B 整列であることを全呼び出し元で統一検証する。
       guard device.cooperativeMatrixF16F32Tile16Enabled,
         device.supportsWave32,
+        outFeatures.isMultiple(of: 4),
         inputByteOffset.isMultiple(of: 16),
+        outputByteOffset.isMultiple(of: 16),
         inFeatures >= 256, inFeatures.isMultiple(of: 256)
       else { return nil }
       switch format {
@@ -815,9 +821,9 @@ import AmatsubameCore
       // 32x64x32 タイルで K-Quant 展開・VRAM 読み出しをさらに最大 2 倍削減する。
       if seqLen >= 16, matrix.count <= 256, totalSlots <= 8192,
         let coopBase = coopMatMoEKQuantBaseName(
-          for: w.quantFormat, inFeatures: w.inFeatures,
+          for: w.quantFormat, outFeatures: w.outFeatures, inFeatures: w.inFeatures,
           byteOffset: w.byteOffset, expertStride: matrix.stride,
-          inputByteOffset: input.byteOffset)
+          inputByteOffset: input.byteOffset, outputByteOffset: output.byteOffset)
       {
         let useTile32 = seqLen >= 128 || totalSlots > 2048
         let groupsX = UInt32((w.outFeatures + 63) / 64)
@@ -1004,13 +1010,13 @@ import AmatsubameCore
       if seqLen >= 16, gate.count <= 256, totalSlots <= 8192,
         gw.quantFormat == uw.quantFormat,
         let coopBase = coopMatMoEKQuantBaseName(
-          for: gw.quantFormat, inFeatures: gw.inFeatures,
+          for: gw.quantFormat, outFeatures: gw.outFeatures, inFeatures: gw.inFeatures,
           byteOffset: gw.byteOffset, expertStride: gate.stride,
-          inputByteOffset: input.byteOffset),
+          inputByteOffset: input.byteOffset, outputByteOffset: output.byteOffset),
         coopMatMoEKQuantBaseName(
-          for: uw.quantFormat, inFeatures: uw.inFeatures,
+          for: uw.quantFormat, outFeatures: uw.outFeatures, inFeatures: uw.inFeatures,
           byteOffset: uw.byteOffset, expertStride: up.stride,
-          inputByteOffset: input.byteOffset) != nil
+          inputByteOffset: input.byteOffset, outputByteOffset: output.byteOffset) != nil
       {
         let useTile32 = seqLen >= 128 || totalSlots > 2048
         let gateGroupsX = UInt32((gw.outFeatures + 63) / 64)
@@ -1218,17 +1224,16 @@ import AmatsubameCore
       // 実効帯域が 55%（IQ4_XS は 41%）まで落ちる一方、非融合経路は 88〜90% の GDDR7 帯域を引き出し、
       // Gate/Up 間のデータ依存も無いためバリアなしでウェーブ末尾を重ねて実行できる。
       if seqLen >= 16, gate.count <= 256, totalSlots <= 8192,
-        (gw.outFeatures & 3) == 0, (dw.outFeatures & 3) == 0,
         let gateCoopBase = coopMatMoEKQuantBaseName(
-          for: gw.quantFormat, inFeatures: gw.inFeatures,
+          for: gw.quantFormat, outFeatures: gw.outFeatures, inFeatures: gw.inFeatures,
           byteOffset: gw.byteOffset, expertStride: gate.stride,
           inputByteOffset: input.byteOffset),
         let upCoopBase = coopMatMoEKQuantBaseName(
-          for: uw.quantFormat, inFeatures: uw.inFeatures,
+          for: uw.quantFormat, outFeatures: uw.outFeatures, inFeatures: uw.inFeatures,
           byteOffset: uw.byteOffset, expertStride: up.stride,
           inputByteOffset: input.byteOffset),
         let downCoopBase = coopMatMoEKQuantBaseName(
-          for: dw.quantFormat, inFeatures: dw.inFeatures,
+          for: dw.quantFormat, outFeatures: dw.outFeatures, inFeatures: dw.inFeatures,
           byteOffset: dw.byteOffset, expertStride: down.stride)
       {
         let useTile32 = seqLen >= 128 || totalSlots > 2048
@@ -1772,15 +1777,15 @@ import AmatsubameCore
         accum.shape.dimensions[1] == dw.outFeatures,
         gw.quantFormat == uw.quantFormat,
         let gateCoopBase = coopMatMoEKQuantBaseName(
-          for: gw.quantFormat, inFeatures: gw.inFeatures,
+          for: gw.quantFormat, outFeatures: gw.outFeatures, inFeatures: gw.inFeatures,
           byteOffset: gw.byteOffset, expertStride: gate.stride,
           inputByteOffset: input.byteOffset),
         coopMatMoEKQuantBaseName(
-          for: uw.quantFormat, inFeatures: uw.inFeatures,
+          for: uw.quantFormat, outFeatures: uw.outFeatures, inFeatures: uw.inFeatures,
           byteOffset: uw.byteOffset, expertStride: up.stride,
           inputByteOffset: input.byteOffset) != nil,
         let downCoopBase = coopMatMoEKQuantBaseName(
-          for: dw.quantFormat, inFeatures: dw.inFeatures,
+          for: dw.quantFormat, outFeatures: dw.outFeatures, inFeatures: dw.inFeatures,
           byteOffset: dw.byteOffset, expertStride: down.stride)
       else {
         return false
