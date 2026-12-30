@@ -279,7 +279,7 @@ import Foundation
     // VK_KHR_push_descriptor 利用時のゼロヒープ確保バッチディスパッチ高速経路。
     // [VkBuffer] 配列やクロージャのヒープ確保を完全に排除し、毎トークン約 800 回の CPU 記録時間を短縮する。
     internal func recordBatchedPushDispatch(
-      label: String,
+      label: String?,
       pipeline: VkPipeline,
       pipelineLayout: VkPipelineLayout,
       buffers: UnsafeBufferPointer<VkBuffer>,
@@ -345,7 +345,7 @@ import Foundation
 
       let cmd = batchCommandBuffer
       var timingQueryEnd: UInt32? = nil
-      if let qp = timestampQueryPool, !label.isEmpty,
+      if let qp = timestampQueryPool, let label, !label.isEmpty,
         slotTimingEntries[activeBatchSlot].count * 2 + 2 <= Self.queriesPerSlot
       {
         insertFullPipelineBarrier(cmd: cmd, includeTransfer: true)
@@ -419,7 +419,7 @@ import Foundation
 
     // パイプラインのディスクリプタリングとコマンド記録を単一の queueLock 下で原子的かつバッチ実行する。
     internal func recordBatchedCompute(
-      label: String = "",
+      label: String? = nil,
       buffers: [VkBuffer],
       writeMask: UInt32,
       indirectBuffer: VkBuffer? = nil,
@@ -478,7 +478,7 @@ import Foundation
       }
 
       var timingQueryEnd: UInt32? = nil
-      if let qp = timestampQueryPool, !label.isEmpty,
+      if let qp = timestampQueryPool, let label, !label.isEmpty,
         slotTimingEntries[activeBatchSlot].count * 2 + 2 <= Self.queriesPerSlot
       {
         insertFullPipelineBarrier(cmd: batchCommandBuffer, includeTransfer: true)

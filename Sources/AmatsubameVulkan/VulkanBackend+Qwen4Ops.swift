@@ -1378,17 +1378,6 @@ import Foundation
         }
       }
 
-      let qkvBuf = try device.lookupAllocation(for: rawQKV.buffer).buffer
-      let aBuf = try device.lookupAllocation(for: rawA.buffer).buffer
-      let bBuf = try device.lookupAllocation(for: rawB.buffer).buffer
-      let aLogBuf = try device.lookupAllocation(for: aLog.buffer).buffer
-      let dtBuf = try device.lookupAllocation(for: dtBias.buffer).buffer
-      let stateBuf = try device.lookupAllocation(for: state.buffer).buffer
-      let outBuf = try device.lookupAllocation(for: output.buffer).buffer
-      let wBuf = try device.lookupAllocation(for: convWeight.buffer).buffer
-      let histInBuf = try device.lookupAllocation(for: histIn.buffer).buffer
-      let histOutBuf = try device.lookupAllocation(for: histOut.buffer).buffer
-
       struct FusedDeltaNetConvPC {
         let seqLen: UInt32
         let numKHeads: UInt32
@@ -1423,20 +1412,19 @@ import Foundation
       )
 
       if captureSnapshots, let snapHists = snapshotHistories, let snapStates = snapshotStates {
-        let s0State = try device.lookupAllocation(for: snapStates[0].buffer).buffer
-        let s1State =
-          snapStates.count > 1
-          ? try device.lookupAllocation(for: snapStates[1].buffer).buffer : s0State
-        let s2State =
-          snapStates.count > 2
-          ? try device.lookupAllocation(for: snapStates[2].buffer).buffer : s0State
-        let s0Hist = try device.lookupAllocation(for: snapHists[0].buffer).buffer
-        let s1Hist =
-          snapHists.count > 1
-          ? try device.lookupAllocation(for: snapHists[1].buffer).buffer : s0Hist
-        let s2Hist =
-          snapHists.count > 2
-          ? try device.lookupAllocation(for: snapHists[2].buffer).buffer : s0Hist
+        let s1StateDev = snapStates.count > 1 ? snapStates[1].buffer : snapStates[0].buffer
+        let s2StateDev = snapStates.count > 2 ? snapStates[2].buffer : snapStates[0].buffer
+        let s1HistDev = snapHists.count > 1 ? snapHists[1].buffer : snapHists[0].buffer
+        let s2HistDev = snapHists.count > 2 ? snapHists[2].buffer : snapHists[0].buffer
+        let (
+          qkvBuf, aBuf, bBuf, aLogBuf, dtBuf, stateBuf, outBuf, wBuf,
+          histInBuf, histOutBuf, s0State, s1State, s2State, s0Hist, s1Hist, s2Hist
+        ) = try device.lookupBuffers16(
+          rawQKV.buffer, rawA.buffer, rawB.buffer, aLog.buffer, dtBias.buffer,
+          state.buffer, output.buffer, convWeight.buffer, histIn.buffer, histOut.buffer,
+          snapStates[0].buffer, s1StateDev, s2StateDev,
+          snapHists[0].buffer, s1HistDev, s2HistDev
+        )
 
         let pipe = try pipelines.pipeline(
           named: "gated_deltanet_conv_step_vec4_snap",
@@ -1446,26 +1434,28 @@ import Foundation
         var writeMask: UInt32 = (1 << 5) | (1 << 6) | (1 << 9) | (1 << 10) | (1 << 13)
         if snapStates.count > 1 { writeMask |= (1 << 11) | (1 << 14) }
         if snapStates.count > 2 { writeMask |= (1 << 12) | (1 << 15) }
-        try pipe.dispatch(
-          buffers: [
-            qkvBuf, aBuf, bBuf, aLogBuf, dtBuf, stateBuf, outBuf, wBuf, histInBuf, histOutBuf,
-            s0State, s1State, s2State, s0Hist, s1Hist, s2Hist,
-          ],
+        try pipe.dispatch16(
+          qkvBuf, aBuf, bBuf, aLogBuf, dtBuf, stateBuf, outBuf, wBuf, histInBuf, histOutBuf,
+          s0State, s1State, s2State, s0Hist, s1Hist, s2Hist,
           pushConstants: pc,
           groupCountX: UInt32(numVHeads),
           groupCountY: UInt32((headVDim + 31) / 32),
           writeBindingMask: writeMask
         )
       } else {
+        let (
+          qkvBuf, aBuf, bBuf, aLogBuf, dtBuf, stateBuf, outBuf, wBuf, histInBuf, histOutBuf
+        ) = try device.lookupBuffers(
+          rawQKV.buffer, rawA.buffer, rawB.buffer, aLog.buffer, dtBias.buffer,
+          state.buffer, output.buffer, convWeight.buffer, histIn.buffer, histOut.buffer
+        )
         let pipe = try pipelines.pipeline(
           named: "gated_deltanet_conv_step_vec4",
           bindingCount: 10,
           pushConstantSize: MemoryLayout<FusedDeltaNetConvPC>.size
         )
-        try pipe.dispatch(
-          buffers: [
-            qkvBuf, aBuf, bBuf, aLogBuf, dtBuf, stateBuf, outBuf, wBuf, histInBuf, histOutBuf,
-          ],
+        try pipe.dispatch10(
+          qkvBuf, aBuf, bBuf, aLogBuf, dtBuf, stateBuf, outBuf, wBuf, histInBuf, histOutBuf,
           pushConstants: pc,
           groupCountX: UInt32(numVHeads),
           groupCountY: UInt32((headVDim + 31) / 32),
@@ -1523,10 +1513,8 @@ import Foundation
         )
       }
 
-      let xAlloc = try device.lookupAllocation(for: input.buffer)
-      let wAlloc = try device.lookupAllocation(for: weight.buffer)
-      let hAlloc = try device.lookupAllocation(for: history.buffer)
-      let yAlloc = try device.lookupAllocation(for: output.buffer)
+      let (xBuf, wBuf, hBuf, yBuf) = try device.lookupBuffers(
+        input.buffer, weight.buffer, history.buffer, output.buffer)
 
       struct Conv1DPC {
         let seqLen: UInt32
@@ -1551,8 +1539,8 @@ import Foundation
         xOffset: UInt32(input.byteOffset / 4),
         yOffset: UInt32(output.byteOffset / 4)
       )
-      try pipe.dispatch(
-        buffers: [xAlloc.buffer, wAlloc.buffer, hAlloc.buffer, yAlloc.buffer],
+      try pipe.dispatch4(
+        xBuf, wBuf, hBuf, yBuf,
         pushConstants: pc,
         groupCountX: UInt32((convDim + 255) / 256),
         writeBindingMask: updateHistory ? ((1 << 2) | (1 << 3)) : (1 << 3)
@@ -2265,10 +2253,8 @@ import Foundation
         throw BackendError.unsupportedDType(operation: "rmsNormSiLUMul.weight", dtype: weight.dtype)
       }
 
-      let xAlloc = try device.lookupAllocation(for: input.buffer)
-      let wAlloc = try device.lookupAllocation(for: weight.buffer)
-      let zAlloc = try device.lookupAllocation(for: gate.buffer)
-      let yAlloc = try device.lookupAllocation(for: output.buffer)
+      let (xBuf, wBuf, zBuf, yBuf) = try device.lookupBuffers(
+        input.buffer, weight.buffer, gate.buffer, output.buffer)
 
       struct GDNNormSiLUPC {
         let numRows: UInt32
@@ -2310,8 +2296,8 @@ import Foundation
         zHeadsPerToken: UInt32(gateHeadsPerToken),
         zTokenStride: UInt32(gateTokenStride)
       )
-      try pipe.dispatch(
-        buffers: [xAlloc.buffer, wAlloc.buffer, zAlloc.buffer, yAlloc.buffer],
+      try pipe.dispatch4(
+        xBuf, wBuf, zBuf, yBuf,
         pushConstants: pc,
         groupCountX: UInt32(useVec4Warp ? ((numRows + 7) / 8) : numRows),
         writeBindingMask: (1 << 3)

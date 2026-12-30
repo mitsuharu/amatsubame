@@ -270,7 +270,7 @@ import Foundation
         try buffers.withUnsafeBufferPointer { bufPtr in
           try withUnsafeBytes(of: &pcCopy) { rawPC in
             try device.recordBatchedPushDispatch(
-              label: timingLabel ?? name,
+              label: device.isGPUTimingEnabled ? (timingLabel ?? name) : nil,
               pipeline: pipeline,
               pipelineLayout: pipelineLayout,
               buffers: bufPtr,
@@ -420,7 +420,7 @@ import Foundation
         try buffers.withUnsafeBufferPointer { rawBufs in
           try withUnsafeBytes(of: &pcCopy) { rawPC in
             try device.recordBatchedPushDispatch(
-              label: timingLabel ?? name,
+              label: device.isGPUTimingEnabled ? (timingLabel ?? name) : nil,
               pipeline: pipeline,
               pipelineLayout: pipelineLayout,
               buffers: rawBufs,
@@ -540,7 +540,7 @@ import Foundation
             start: UnsafeRawPointer(pairPtr).assumingMemoryBound(to: VkBuffer.self), count: 2)
           try withUnsafeBytes(of: &pcCopy) { rawPC in
             try device.recordBatchedPushDispatch(
-              label: timingLabel ?? name,
+              label: device.isGPUTimingEnabled ? (timingLabel ?? name) : nil,
               pipeline: pipeline,
               pipelineLayout: pipelineLayout,
               buffers: rawBufs,
@@ -591,7 +591,7 @@ import Foundation
             start: UnsafeRawPointer(triplePtr).assumingMemoryBound(to: VkBuffer.self), count: 3)
           try withUnsafeBytes(of: &pcCopy) { rawPC in
             try device.recordBatchedPushDispatch(
-              label: timingLabel ?? name,
+              label: device.isGPUTimingEnabled ? (timingLabel ?? name) : nil,
               pipeline: pipeline,
               pipelineLayout: pipelineLayout,
               buffers: rawBufs,
@@ -643,7 +643,7 @@ import Foundation
             start: UnsafeRawPointer(quadPtr).assumingMemoryBound(to: VkBuffer.self), count: 4)
           try withUnsafeBytes(of: &pcCopy) { rawPC in
             try device.recordBatchedPushDispatch(
-              label: timingLabel ?? name,
+              label: device.isGPUTimingEnabled ? (timingLabel ?? name) : nil,
               pipeline: pipeline,
               pipelineLayout: pipelineLayout,
               buffers: rawBufs,
@@ -696,7 +696,7 @@ import Foundation
             start: UnsafeRawPointer(quintPtr).assumingMemoryBound(to: VkBuffer.self), count: 5)
           try withUnsafeBytes(of: &pcCopy) { rawPC in
             try device.recordBatchedPushDispatch(
-              label: timingLabel ?? name,
+              label: device.isGPUTimingEnabled ? (timingLabel ?? name) : nil,
               pipeline: pipeline,
               pipelineLayout: pipelineLayout,
               buffers: rawBufs,
@@ -750,7 +750,7 @@ import Foundation
             start: UnsafeRawPointer(sextPtr).assumingMemoryBound(to: VkBuffer.self), count: 6)
           try withUnsafeBytes(of: &pcCopy) { rawPC in
             try device.recordBatchedPushDispatch(
-              label: timingLabel ?? name,
+              label: device.isGPUTimingEnabled ? (timingLabel ?? name) : nil,
               pipeline: pipeline,
               pipelineLayout: pipelineLayout,
               buffers: rawBufs,
@@ -805,7 +805,7 @@ import Foundation
             start: UnsafeRawPointer(septPtr).assumingMemoryBound(to: VkBuffer.self), count: 7)
           try withUnsafeBytes(of: &pcCopy) { rawPC in
             try device.recordBatchedPushDispatch(
-              label: timingLabel ?? name,
+              label: device.isGPUTimingEnabled ? (timingLabel ?? name) : nil,
               pipeline: pipeline,
               pipelineLayout: pipelineLayout,
               buffers: rawBufs,
@@ -830,6 +830,110 @@ import Foundation
         timingLabel: timingLabel
       )
     }
+
+    func dispatch10<PC>(
+      _ b0: VkBuffer, _ b1: VkBuffer, _ b2: VkBuffer, _ b3: VkBuffer, _ b4: VkBuffer,
+      _ b5: VkBuffer, _ b6: VkBuffer, _ b7: VkBuffer, _ b8: VkBuffer, _ b9: VkBuffer,
+      pushConstants: PC,
+      groupCountX: UInt32,
+      groupCountY: UInt32 = 1,
+      groupCountZ: UInt32 = 1,
+      writeBindingMask: UInt32? = nil,
+      timingLabel: String? = nil
+    ) throws {
+      if usesPushDescriptors {
+        guard bindingCount == 10 else {
+          throw VulkanError.invalidDispatch(
+            reason: "Pipeline '\(name)' expects \(bindingCount) buffers, got 10.")
+        }
+        guard groupCountX > 0, groupCountY > 0, groupCountZ > 0 else { return }
+        let effectiveWriteMask = writeBindingMask ?? (1 << 9)
+        var dec = (b0, b1, b2, b3, b4, b5, b6, b7, b8, b9)
+        var pcCopy = pushConstants
+        try withUnsafePointer(to: &dec) { decPtr in
+          let rawBufs = UnsafeBufferPointer(
+            start: UnsafeRawPointer(decPtr).assumingMemoryBound(to: VkBuffer.self), count: 10)
+          try withUnsafeBytes(of: &pcCopy) { rawPC in
+            try device.recordBatchedPushDispatch(
+              label: device.isGPUTimingEnabled ? (timingLabel ?? name) : nil,
+              pipeline: pipeline,
+              pipelineLayout: pipelineLayout,
+              buffers: rawBufs,
+              writeMask: effectiveWriteMask,
+              pushConstants: rawPC.baseAddress,
+              pushConstantSize: pushConstantSize,
+              groupCountX: groupCountX,
+              groupCountY: groupCountY,
+              groupCountZ: groupCountZ
+            )
+          }
+        }
+        return
+      }
+      try dispatch(
+        buffers: [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9],
+        pushConstants: pushConstants,
+        groupCountX: groupCountX,
+        groupCountY: groupCountY,
+        groupCountZ: groupCountZ,
+        writeBindingMask: writeBindingMask,
+        timingLabel: timingLabel
+      )
+    }
+
+    func dispatch16<PC>(
+      _ b0: VkBuffer, _ b1: VkBuffer, _ b2: VkBuffer, _ b3: VkBuffer,
+      _ b4: VkBuffer, _ b5: VkBuffer, _ b6: VkBuffer, _ b7: VkBuffer,
+      _ b8: VkBuffer, _ b9: VkBuffer, _ b10: VkBuffer, _ b11: VkBuffer,
+      _ b12: VkBuffer, _ b13: VkBuffer, _ b14: VkBuffer, _ b15: VkBuffer,
+      pushConstants: PC,
+      groupCountX: UInt32,
+      groupCountY: UInt32 = 1,
+      groupCountZ: UInt32 = 1,
+      writeBindingMask: UInt32? = nil,
+      timingLabel: String? = nil
+    ) throws {
+      if usesPushDescriptors {
+        guard bindingCount == 16 else {
+          throw VulkanError.invalidDispatch(
+            reason: "Pipeline '\(name)' expects \(bindingCount) buffers, got 16.")
+        }
+        guard groupCountX > 0, groupCountY > 0, groupCountZ > 0 else { return }
+        let effectiveWriteMask = writeBindingMask ?? (1 << 15)
+        var hex = (
+          b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15
+        )
+        var pcCopy = pushConstants
+        try withUnsafePointer(to: &hex) { hexPtr in
+          let rawBufs = UnsafeBufferPointer(
+            start: UnsafeRawPointer(hexPtr).assumingMemoryBound(to: VkBuffer.self), count: 16)
+          try withUnsafeBytes(of: &pcCopy) { rawPC in
+            try device.recordBatchedPushDispatch(
+              label: device.isGPUTimingEnabled ? (timingLabel ?? name) : nil,
+              pipeline: pipeline,
+              pipelineLayout: pipelineLayout,
+              buffers: rawBufs,
+              writeMask: effectiveWriteMask,
+              pushConstants: rawPC.baseAddress,
+              pushConstantSize: pushConstantSize,
+              groupCountX: groupCountX,
+              groupCountY: groupCountY,
+              groupCountZ: groupCountZ
+            )
+          }
+        }
+        return
+      }
+      try dispatch(
+        buffers: [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15],
+        pushConstants: pushConstants,
+        groupCountX: groupCountX,
+        groupCountY: groupCountY,
+        groupCountZ: groupCountZ,
+        writeBindingMask: writeBindingMask,
+        timingLabel: timingLabel
+      )
+    }
   }
 
   // SPIR-V バイナリ（Bundle.module/Shaders/*.spv）からパイプラインを遅延生成・キャッシュする。
@@ -839,7 +943,7 @@ import Foundation
     private static let diskWriteLock = NSLock()
     private let device: VulkanDevice
     private let lock = VulkanFastLock()
-    private var cache: [String: VulkanComputePipeline] = [:]
+    private var cache = FastASCIIStringMap<VulkanComputePipeline>(initialCapacity: 256)
     private let vkPipelineCache: VkPipelineCache?
     private let cacheFileURL: URL?
     private var dirty: Bool = false
@@ -859,6 +963,7 @@ import Foundation
       return name.hasPrefix("gqa_attention")
         || name.hasPrefix("attn_qkv_split_norm_rope")
         || name.hasPrefix("gated_deltanet_step")
+        || name.hasPrefix("gated_deltanet_conv_step")
         || name.hasPrefix("gdn_rmsnorm_silu_mul")
         || name.hasPrefix("hc_stream_inject_rmsnorm")
         || name.hasPrefix("hc_up_sigmoid_mul_mean_")
@@ -1070,7 +1175,7 @@ import Foundation
       pushConstantSize: Int
     ) throws -> VulkanComputePipeline {
       lock.lock()
-      if let existing = cache[name] {
+      if let existing = cache.lookup(name) {
         lock.unlock()
         return existing
       }
@@ -1111,11 +1216,11 @@ import Foundation
       )
 
       lock.lock()
-      if let existing = cache[name] {
+      if let existing = cache.lookup(name) {
         lock.unlock()
         return existing
       }
-      cache[name] = created
+      cache.insert(created, forKey: name)
       dirty = true
       dirtyGeneration &+= 1
       lock.unlock()
