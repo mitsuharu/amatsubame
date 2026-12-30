@@ -64,7 +64,7 @@ public final class VulkanKernelDispatcher: @unchecked Sendable {
   public let capabilities: DeviceCapabilities
   public let cooperativeMatrixTile16Enabled: Bool
 
-  private let lock = NSLock()
+  private let lock = VulkanFastLock()
   private var counts: [UInt64] = Array(repeating: 0, count: SelectedLinearKernel.allCases.count)
 
   private static func kernelIndex(_ kernel: SelectedLinearKernel) -> Int {

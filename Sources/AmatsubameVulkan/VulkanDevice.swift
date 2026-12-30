@@ -105,13 +105,15 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     internal var slotEpochs: [UInt64] = [1, 1]
     internal var slotPendingReleases: [[BufferAllocation]] = [[], []]
     // 各バッチスロットが参照した VkBuffer を追跡し、非飛行中スロット限定の安全なバッチ内再利用を許可する。
-    internal var slotTouchedBuffers: [Set<UInt>] = [[], []]
+    internal var slotTouchedBuffers: [FastUIntSet] = [
+      FastUIntSet(initialCapacity: 256), FastUIntSet(initialCapacity: 256),
+    ]
     internal var batchCommandBuffer: VkCommandBuffer { batchCommandBuffers[activeBatchSlot] }
     internal var hasAnyInFlight: Bool { slotInFlight[0] || slotInFlight[1] }
 
-    internal let transferQueueLock: NSLock
-    internal let queueLock = NSLock()
-    private let iqGridLock = NSLock()
+    internal let transferQueueLock: VulkanFastLock
+    internal let queueLock = VulkanFastLock()
+    private let iqGridLock = VulkanFastLock()
     private var iqGridBufferCache: (buffer: DeviceBuffer, vkBuffer: VkBuffer)? = nil
     internal let profiling: Bool
     internal let gpuTimingEnabled =
@@ -120,7 +122,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     internal static let queriesPerSlot: Int = 2048
     internal var slotTimingEntries: [[(name: String, qStart: UInt32, qEnd: UInt32)]] = [[], []]
     internal var gpuTimingTotals: [String: (calls: UInt64, ms: Double)] = [:]
-    internal let profileLock = NSLock()
+    internal let profileLock = VulkanFastLock()
     internal var counters = BackendProfileCounters()
     func readProfileCounters() -> BackendProfileCounters {
       profileLock.withLock { counters }
@@ -141,9 +143,15 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         counters.hostDownloadBytes += UInt64(download)
       }
     }
-    internal let bufferLock = NSLock()
-    internal var nextBufferId: UInt64 = 1
-    internal var allocations: [UInt64: BufferAllocation] = [:]
+    internal let bufferLock = VulkanFastLock()
+    internal var allocations = AllocationSlotTable<BufferAllocation>(initialCapacity: 512)
+
+    // VK_KHR_push_descriptor 向けの事前初期化済みディスクリプタテンプレート（queueLock 保護下）。
+    // 毎ディスパッチの一時領域確保と VkWriteDescriptorSet 64B ゼロ初期化を省き、buffer フィールドのみ上書きする。
+    internal static let maxPushDescriptorBindings: Int = 32
+    internal let pushDescInfos: UnsafeMutablePointer<VkDescriptorBufferInfo>
+    internal let pushDescWrites: UnsafeMutablePointer<VkWriteDescriptorSet>
+    internal var lastBoundPipeline: VkPipeline? = nil
 
     // 一時計算バッファ（DEVICE_LOCAL .storage）の電源2サイズ別再利用プール。
     // 推論中の vkAllocateMemory / vkFreeMemory（カーネル ioctl）をゼロにする。
@@ -177,7 +185,16 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
         return item
       }
     }
-    internal var freeBufferPool: [Int: PooledBufferBucket] = [:]
+    // 4 KiB (2^12) 〜 64 MiB (2^26) の 15 電源 2 サイズを固定配列で O(1) 管理し辞書ハッシュを排除する。
+    internal static let freePoolBucketCount: Int = 16
+    internal var freeBufferPoolBuckets: [PooledBufferBucket] = Array(
+      repeating: PooledBufferBucket(), count: VulkanDevice.freePoolBucketCount)
+    @inline(__always)
+    internal static func freePoolBucketIndex(forPowerOfTwoBytes bytes: Int) -> Int? {
+      guard bytes >= 4096, (bytes & (bytes - 1)) == 0 else { return nil }
+      let idx = bytes.trailingZeroBitCount - 12
+      return (0..<freePoolBucketCount).contains(idx) ? idx : nil
+    }
     internal var tinyPooledByteCount: Int = 0
     internal var mediumPooledByteCount: Int = 0
     internal var largePooledByteCount: Int = 0
@@ -473,7 +490,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       self.computeQueue = queue
       self.transferQueue = resolvedTransferQueue
       self.hasDedicatedTransferQueue = hasDedicatedTransfer
-      self.transferQueueLock = hasDedicatedTransfer ? NSLock() : queueLock
+      self.transferQueueLock = hasDedicatedTransfer ? VulkanFastLock() : queueLock
       self.computeQueueFamilyIndex = computeFamily
       self.transferQueueFamilyIndex = effectiveTransferFamily
       self.commandPool = pool
@@ -504,10 +521,25 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       self.cmdPushDescriptorSetKHR = resolvedPushDescFn
       self.timestampPeriodNs = Double(physProps.limits.timestampPeriod)
       self.timestampQueryPool = rawQueryPool
+      let infosPtr = UnsafeMutablePointer<VkDescriptorBufferInfo>.allocate(
+        capacity: Self.maxPushDescriptorBindings)
+      let writesPtr = UnsafeMutablePointer<VkWriteDescriptorSet>.allocate(
+        capacity: Self.maxPushDescriptorBindings)
+      for idx in 0..<Self.maxPushDescriptorBindings {
+        infosPtr.advanced(by: idx).initialize(
+          to: VkDescriptorBufferInfo(buffer: nil, offset: 0, range: UInt64.max))
+        var w = VkWriteDescriptorSet()
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+        w.dstBinding = UInt32(idx)
+        w.descriptorCount = 1
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        w.pBufferInfo = UnsafePointer(infosPtr.advanced(by: idx))
+        writesPtr.advanced(by: idx).initialize(to: w)
+      }
+      self.pushDescInfos = infosPtr
+      self.pushDescWrites = writesPtr
       self.dirtyReadBuffers.reserveCapacity(32)
       self.dirtyWriteBuffers.reserveCapacity(32)
-      self.slotTouchedBuffers[0].reserveCapacity(64)
-      self.slotTouchedBuffers[1].reserveCapacity(64)
     }
 
     // IQ2_* / IQ3_* 全 5 形式の公式グリッド LUT（17,408 B）を遅延アップロードし VkBuffer を返す。
@@ -545,7 +577,7 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       bufferLock.lock()
       defer { bufferLock.unlock() }
       var total: UInt64 = 0
-      for alloc in allocations.values {
+      for alloc in allocations.allValues {
         total &+= UInt64(max(0, alloc.allocatedByteCount))
       }
       return total
@@ -584,12 +616,16 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       queueLock.unlock()
 
       bufferLock.lock()
-      let remaining = Array(allocations.values)
+      let remaining = allocations.allValues
       allocations.removeAll()
-      let pooledAll = freeBufferPool.values.flatMap { bucket in
-        bucket.head < bucket.items.count ? Array(bucket.items[bucket.head...]) : []
+      var pooledAll: [PooledRawBuffer] = []
+      for i in 0..<freeBufferPoolBuckets.count {
+        let bucket = freeBufferPoolBuckets[i]
+        if bucket.head < bucket.items.count {
+          pooledAll.append(contentsOf: bucket.items[bucket.head...])
+        }
+        freeBufferPoolBuckets[i] = PooledBufferBucket()
       }
-      freeBufferPool.removeAll()
       tinyPooledByteCount = 0
       mediumPooledByteCount = 0
       largePooledByteCount = 0
@@ -618,6 +654,11 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       for slab in arenaSlabs {
         vkFreeMemory(device, slab.memory, nil)
       }
+
+      pushDescWrites.deinitialize(count: Self.maxPushDescriptorBindings)
+      pushDescWrites.deallocate()
+      pushDescInfos.deinitialize(count: Self.maxPushDescriptorBindings)
+      pushDescInfos.deallocate()
 
       var mutableBatchCmds: [VkCommandBuffer?] = batchCommandBuffers.map { Optional($0) }
       mutableBatchCmds.withUnsafeMutableBufferPointer { buf in
