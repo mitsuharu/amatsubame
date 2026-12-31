@@ -1,9 +1,7 @@
 // Qwen4Model の順伝播（Prefill・Decode・マルチ GPU パイプライン・Suffix Prefill）。
 
 import AmatsubameBackend
-
 import AmatsubameCore
-
 import Foundation
 
 extension Qwen4Model {
@@ -129,6 +127,433 @@ extension Qwen4Model {
     )
   }
 
+  private func collectProfileDeviceSamples() -> [(any ComputeBackend, BackendProfileCounters)] {
+    var samples: [(any ComputeBackend, BackendProfileCounters)] = []
+    var all: [any ComputeBackend] = [backend]
+    for layer in layers {
+      all.append(layer.backend)
+      if let sec = layer.secondary {
+        all.append(sec)
+      }
+    }
+    for gpu in all {
+      let id = ObjectIdentifier(gpu as AnyObject)
+      var exists = false
+      for existing in samples where ObjectIdentifier(existing.0 as AnyObject) == id {
+        exists = true
+        break
+      }
+      if !exists {
+        samples.append((gpu, gpu.readProfileCounters()))
+      }
+    }
+    return samples
+  }
+
+  private func applyVisionEmbeddingInjections(
+    _ embeddingInjections: [VisionEmbeddingInjection],
+    seqLen: Int,
+    into embeds: TensorView,
+    backend: any ComputeBackend
+  ) throws {
+    for injection in embeddingInjections {
+      let injStart = injection.startIndex
+      let injEnd = injStart + injection.tokenCount
+      let overlapStart = max(0, injStart)
+      let overlapEnd = min(seqLen, injEnd)
+      guard overlapStart < overlapEnd else { continue }
+      let count = overlapEnd - overlapStart
+      let srcTokenOffset = overlapStart - injStart
+      let srcFloatStart = srcTokenOffset * config.hiddenSize
+      let srcFloatEnd = srcFloatStart + count * config.hiddenSize
+      guard srcFloatEnd <= injection.embeddings.count else {
+        throw ModelError.invalidInputShape(
+          component: "Qwen4Model.visionEmbeddingInjection",
+          expected: "\(srcFloatEnd) floats",
+          actual: "\(injection.embeddings.count) floats"
+        )
+      }
+      let dstByteOffset =
+        embeds.byteOffset + overlapStart * config.hiddenSize * MemoryLayout<Float>.size
+      try injection.embeddings[srcFloatStart..<srcFloatEnd].withUnsafeBytes { raw in
+        try backend.upload(raw, to: embeds.buffer, offset: dstByteOffset)
+      }
+    }
+  }
+
+  private func transferHiddenAcrossBackends(
+    hiddenStates: inout TensorView,
+    owner: inout any ComputeBackend,
+    to backend: any ComputeBackend,
+    allowAsyncHandoff: Bool,
+    activeAsyncHandoff:
+      inout (
+        src: any AsyncStageHandoffBackend,
+        dst: any AsyncStageHandoffBackend,
+        token: any Sendable
+      )?
+  ) throws {
+    var handedOffAsync = false
+    // マルチ GPU 連続層境界では Decode・Prefill 双方で非同期ダウンロード＋遅延ステージングアップロードを使い、
+    // 前段 GPU の実行中に次段 GPU のコマンド記録を先行実行しつつ、8 MiB 中間ヒープコピーを排除する。
+    // （skipOutputHead && captureFinalHyperHidden && !keepHiddenOnDevice のみ末尾提出を行わないため除外する。）
+    if allowAsyncHandoff,
+      activeAsyncHandoff == nil,
+      let srcAsync = owner as? any AsyncStageHandoffBackend,
+      let dstAsync = backend as? any AsyncStageHandoffBackend,
+      let token = try srcAsync.beginAsyncStageDownload(from: hiddenStates)
+    {
+      let next = try backend.allocateTensor(shape: hiddenStates.shape)
+      let recorded: Bool
+      do {
+        recorded = try dstAsync.recordDeferredStageUpload(to: next) { dstPtr in
+          try srcAsync.finishAsyncStageDownload(token, into: dstPtr)
+        }
+      } catch {
+        backend.release(next.buffer)
+        srcAsync.cancelAsyncStageDownload(token)
+        throw error
+      }
+      if recorded {
+        owner.release(hiddenStates.buffer)
+        hiddenStates = next
+        owner = backend
+        activeAsyncHandoff = (srcAsync, dstAsync, token)
+        handedOffAsync = true
+      } else {
+        backend.release(next.buffer)
+        var tmp = [Float](repeating: 0, count: hiddenStates.shape.elementCount)
+        try tmp.withUnsafeMutableBytes { raw in
+          try srcAsync.finishAsyncStageDownload(token, into: raw)
+        }
+        let syncNext = try backend.uploadFloat32(tmp, shape: hiddenStates.shape)
+        owner.release(hiddenStates.buffer)
+        hiddenStates = syncNext
+        owner = backend
+        handedOffAsync = true
+      }
+    }
+    if !handedOffAsync {
+      let next = try backend.uploadFloat32(
+        owner.downloadFloat32(hiddenStates), shape: hiddenStates.shape)
+      owner.release(hiddenStates.buffer)
+      hiddenStates = next
+      owner = backend
+    }
+  }
+
+  private func emitForwardProfileReport(
+    phase: String,
+    seqLen: Int,
+    total: Double,
+    tPLE: Double,
+    tHC: Double,
+    tGDN: Double,
+    tAttn: Double,
+    tMoE: Double,
+    tXfer: Double,
+    tLM: Double,
+    deviceSamples: [(any ComputeBackend, BackendProfileCounters)]
+  ) {
+    let msg = String(
+      format:
+        "[profile seq=%d] total=%.1fms ple=%.1f hc=%.1f gdn=%.1f attn=%.1f moe=%.1f xfer=%.1f lm=%.1f\n",
+      seqLen, total, tPLE, tHC, tGDN, tAttn, tMoE, tXfer, tLM
+    )
+    FileHandle.standardError.write(Data(msg.utf8))
+    for (index, snapshot) in deviceSamples.enumerated() {
+      let (gpu, old) = snapshot
+      let now = gpu.readProfileCounters()
+      let line = String(
+        format:
+          "[profile phase=%@ gpu=%d seq=%d] submits=%llu waits=%llu waitMs=%.3f xferMs=%.3f uploadKB=%.3f downloadKB=%.3f\n",
+        phase,
+        index,
+        seqLen,
+        now.queueSubmits - old.queueSubmits,
+        now.fenceWaits - old.fenceWaits,
+        now.fenceWaitMs - old.fenceWaitMs,
+        now.transferMs - old.transferMs,
+        Double(now.hostUploadBytes - old.hostUploadBytes) / 1024,
+        Double(now.hostDownloadBytes - old.hostDownloadBytes) / 1024
+      )
+      FileHandle.standardError.write(Data(line.utf8))
+      let timing = gpu.consumeGPUTimingSummary()
+      if !timing.isEmpty {
+        var sumMs = 0.0
+        for item in timing { sumMs += item.ms }
+        var topParts: [String] = []
+        for item in timing.prefix(12) {
+          topParts.append(String(format: "%@=%.2fms(%llu)", item.name, item.ms, item.calls))
+        }
+        let tLine = String(
+          format: "[gpu-timing gpu=%d seq=%d sum=%.2fms] %@\n",
+          index, seqLen, sumMs, topParts.joined(separator: " ")
+        )
+        FileHandle.standardError.write(Data(tLine.utf8))
+      }
+    }
+  }
+
+  private struct LayerStepProfile {
+    var tPLE = 0.0
+    var tHC = 0.0
+    var tGDN = 0.0
+    var tAttn = 0.0
+    var tMoE = 0.0
+  }
+
+  // Swift 6.3+ の SIL フロー解析で 1 関数内に多数の defer/try が集中するとビルドが極端に重くなるため、
+  // デコーダ 1 層分の PLE・Attention・MoE 実行を専用ヘルパーへ分離する。
+  private func forwardSingleLayerStep(
+    layer: Qwen4DecoderLayer,
+    layerPosition idx: Int,
+    inputIds: [Int],
+    seqLen: Int,
+    skipOutputHead: Bool,
+    hasInFlightPreviousChunk: Bool,
+    captureStepSnapshots: Bool,
+    nextHCForFuse: HyperConnection?,
+    profile: Bool,
+    hiddenStates: inout TensorView,
+    precomputedNormed: inout TensorView?,
+    cache: inout Qwen4Cache?,
+    snapshots: inout [Qwen4StepStateSnapshot],
+    layerProfile: inout LayerStepProfile
+  ) throws {
+    let backend = layer.backend
+    if let ple = layer.ple {
+      if let n = precomputedNormed {
+        backend.release(n.buffer)
+        precomputedNormed = nil
+      }
+      if !hasInFlightPreviousChunk && !skipOutputHead && idx > 0 && seqLen > 4 {
+        // 前チャンクが飛行中でない単一チャンク Prefill では Layer 0 の GPU コマンドを先行投入し、
+        // Layer 1 のホスト PLE gather および後続層の CPU コマンド記録と重複させる。
+        try backend.kickPendingWork()
+      }
+      let s = profile ? BackendProfileCounters.seconds : 0.0
+      var pleState = cache?.pleStates[layer.layerIndex]
+      var pleCheckpoints: [PLEState]? = captureStepSnapshots ? [] : nil
+      let pleOut = try ple.forward(
+        hiddenStates: hiddenStates,
+        inputIds: inputIds,
+        state: &pleState,
+        stepCheckpoints: &pleCheckpoints,
+        deviceStateBox: cache?.pleDeviceStatesByLayer[layer.layerIndex],
+        backend: backend
+      )
+      defer { backend.release(pleOut.buffer) }
+      if let updated = pleState {
+        cache?.pleStates[layer.layerIndex] = updated
+      }
+      if let pleCheckpoints, pleCheckpoints.count == seqLen {
+        for t in 0..<seqLen {
+          snapshots[t].pleStates[layer.layerIndex] = pleCheckpoints[t]
+        }
+      }
+      // 要素加算は同一インデックスの独立読込→書込のため、hiddenStates へ直接インプレース加算して
+      // 8 MiB 一時バッファ確保と L2 ライトアロケートを省く。
+      try backend.elementwiseAdd(lhs: hiddenStates, rhs: pleOut, output: hiddenStates)
+      if profile { layerProfile.tPLE += (BackendProfileCounters.seconds - s) * 1000.0 }
+    }
+
+    let mlpNormed = try forwardLayerAttentionSubblock(
+      layer: layer,
+      seqLen: seqLen,
+      captureStepSnapshots: captureStepSnapshots,
+      profile: profile,
+      hiddenStates: &hiddenStates,
+      precomputedNormed: &precomputedNormed,
+      cache: &cache,
+      snapshots: &snapshots,
+      layerProfile: &layerProfile
+    )
+
+    try forwardLayerMoESubblock(
+      layer: layer,
+      seqLen: seqLen,
+      mlpNormed: mlpNormed,
+      nextHCForFuse: nextHCForFuse,
+      profile: profile,
+      hiddenStates: &hiddenStates,
+      precomputedNormed: &precomputedNormed,
+      layerProfile: &layerProfile
+    )
+  }
+
+  private func forwardLayerAttentionSubblock(
+    layer: Qwen4DecoderLayer,
+    seqLen: Int,
+    captureStepSnapshots: Bool,
+    profile: Bool,
+    hiddenStates: inout TensorView,
+    precomputedNormed: inout TensorView?,
+    cache: inout Qwen4Cache?,
+    snapshots: inout [Qwen4StepStateSnapshot],
+    layerProfile: inout LayerStepProfile
+  ) throws -> TensorView {
+    let backend = layer.backend
+    let sHC1 = profile ? BackendProfileCounters.seconds : 0.0
+    let attnNormed = precomputedNormed
+    precomputedNormed = nil
+    let attnNeedsQ81: Bool
+    if (1...4).contains(seqLen), case .linear(let deltaNet) = layer.attention {
+      attnNeedsQ81 = deltaNet.acceptsPreQuantizedQ81Input
+    } else {
+      attnNeedsQ81 = false
+    }
+    let attnMix: HyperConnectionMixResult
+    do {
+      attnMix = try layer.attnHyperConnection.mix(
+        hyperInput: hiddenStates,
+        precomputedNormed: attnNormed,
+        deferInjectActivation: true,
+        emitQ81: attnNeedsQ81,
+        backend: backend
+      )
+      if let n = attnNormed { backend.release(n.buffer) }
+    } catch {
+      if let n = attnNormed { backend.release(n.buffer) }
+      throw error
+    }
+    if profile { layerProfile.tHC += (BackendProfileCounters.seconds - sHC1) * 1000.0 }
+    defer {
+      backend.release(attnMix.mixedInput.buffer)
+      if let q = attnMix.mixedInputQ81 { backend.release(q) }
+      if let w = attnMix.injectionWeights { backend.release(w.buffer) }
+    }
+
+    let attnOut: TensorView
+    let sAttn = profile ? BackendProfileCounters.seconds : 0.0
+    switch layer.attention {
+    case .linear(let deltaNet):
+      var deltaState = cache?.deltaNetStates[layer.layerIndex]
+      var deltaCheckpoints: [GatedDeltaNetState]? = captureStepSnapshots ? [] : nil
+      attnOut = try deltaNet.forward(
+        hiddenStates: attnMix.mixedInput,
+        state: &deltaState,
+        stepCheckpoints: &deltaCheckpoints,
+        deviceStateBox: cache?.deltaNetDeviceStatesByLayer[layer.layerIndex],
+        preQuantizedQ81: attnMix.mixedInputQ81,
+        backend: backend
+      )
+      if let updated = deltaState {
+        cache?.deltaNetStates[layer.layerIndex] = updated
+      }
+      if let deltaCheckpoints, deltaCheckpoints.count == seqLen {
+        for t in 0..<seqLen {
+          snapshots[t].deltaNetStates[layer.layerIndex] = deltaCheckpoints[t]
+        }
+      }
+      if profile { layerProfile.tGDN += (BackendProfileCounters.seconds - sAttn) * 1000.0 }
+    case .full(let sparseAttn):
+      var kvCache = cache?.kvCaches[layer.layerIndex]
+      attnOut = try sparseAttn.forward(
+        hiddenStates: attnMix.mixedInput,
+        cache: &kvCache,
+        deviceKVBox: cache?.attentionDeviceKVByLayer[layer.layerIndex],
+        backend: backend
+      )
+      if let updated = kvCache {
+        cache?.kvCaches[layer.layerIndex] = updated
+      }
+      if profile { layerProfile.tAttn += (BackendProfileCounters.seconds - sAttn) * 1000.0 }
+    }
+    defer { backend.release(attnOut.buffer) }
+
+    guard let attnInject = attnMix.injectionWeights else {
+      throw ModelError.invalidCacheState("Missing attn injection weights.")
+    }
+    let sHC2 = profile ? BackendProfileCounters.seconds : 0.0
+    let (afterAttn, mlpNormed) = try layer.attnHyperConnection.combineAndNorm(
+      hyperInput: hiddenStates,
+      blockOutput: attnOut,
+      injectionWeights: attnInject,
+      isRawLogits: attnMix.injectionWeightsAreRawLogits,
+      injectionWeightRowStride: attnMix.injectionWeightRowStride,
+      inPlace: true,
+      nextHyperConnection: layer.mlpHyperConnection,
+      backend: backend
+    )
+    hiddenStates = afterAttn
+    if profile { layerProfile.tHC += (BackendProfileCounters.seconds - sHC2) * 1000.0 }
+    return mlpNormed
+  }
+
+  private func forwardLayerMoESubblock(
+    layer: Qwen4DecoderLayer,
+    seqLen: Int,
+    mlpNormed: TensorView,
+    nextHCForFuse: HyperConnection?,
+    profile: Bool,
+    hiddenStates: inout TensorView,
+    precomputedNormed: inout TensorView?,
+    layerProfile: inout LayerStepProfile
+  ) throws {
+    let backend = layer.backend
+    let sHC2 = profile ? BackendProfileCounters.seconds : 0.0
+    let mlpNeedsQ81 =
+      (1...4).contains(seqLen) && !layer.mlp.isOffloaded && layer.secondary == nil
+    let mlpMix: HyperConnectionMixResult
+    do {
+      mlpMix = try layer.mlpHyperConnection.mix(
+        hyperInput: hiddenStates,
+        precomputedNormed: mlpNormed,
+        deferInjectActivation: true,
+        emitQ81: mlpNeedsQ81,
+        backend: backend
+      )
+      backend.release(mlpNormed.buffer)
+    } catch {
+      backend.release(mlpNormed.buffer)
+      throw error
+    }
+    if profile { layerProfile.tHC += (BackendProfileCounters.seconds - sHC2) * 1000.0 }
+    defer {
+      backend.release(mlpMix.mixedInput.buffer)
+      if let q = mlpMix.mixedInputQ81 { backend.release(q) }
+      if let w = mlpMix.injectionWeights { backend.release(w.buffer) }
+    }
+
+    let sMoE = profile ? BackendProfileCounters.seconds : 0.0
+    let mlpOut = try layer.forwardMoE(
+      mlpMix.mixedInput, preQuantizedQ81: mlpMix.mixedInputQ81, primary: backend)
+    if profile { layerProfile.tMoE += (BackendProfileCounters.seconds - sMoE) * 1000.0 }
+    defer { backend.release(mlpOut.buffer) }
+
+    guard let mlpInject = mlpMix.injectionWeights else {
+      throw ModelError.invalidCacheState("Missing mlp injection weights.")
+    }
+    let sHC3 = profile ? BackendProfileCounters.seconds : 0.0
+    if let nextHC = nextHCForFuse {
+      let (afterMLP, nextNormed) = try layer.mlpHyperConnection.combineAndNorm(
+        hyperInput: hiddenStates,
+        blockOutput: mlpOut,
+        injectionWeights: mlpInject,
+        isRawLogits: mlpMix.injectionWeightsAreRawLogits,
+        injectionWeightRowStride: mlpMix.injectionWeightRowStride,
+        inPlace: true,
+        nextHyperConnection: nextHC,
+        backend: backend
+      )
+      hiddenStates = afterMLP
+      precomputedNormed = nextNormed
+    } else {
+      let afterMLP = try layer.mlpHyperConnection.combine(
+        hyperInput: hiddenStates,
+        blockOutput: mlpOut,
+        injectionWeights: mlpInject,
+        isRawLogits: mlpMix.injectionWeightsAreRawLogits,
+        injectionWeightRowStride: mlpMix.injectionWeightRowStride,
+        inPlace: true,
+        backend: backend
+      )
+      hiddenStates = afterMLP
+    }
+    if profile { layerProfile.tHC += (BackendProfileCounters.seconds - sHC3) * 1000.0 }
+  }
+
   internal func forwardDetailedInternal(
     inputIds: [Int],
     cache: inout Qwen4Cache?,
@@ -167,11 +592,7 @@ extension Qwen4Model {
     let phase = (cache?.processedTokens ?? 0) == 0 ? "prefill" : "decode"
     var deviceSamples: [(any ComputeBackend, BackendProfileCounters)] = []
     if profile {
-      for gpu in [backend] + layers.map(\.backend) + layers.compactMap(\.secondary) {
-        if !deviceSamples.contains(where: { ($0.0 as AnyObject) === (gpu as AnyObject) }) {
-          deviceSamples.append((gpu, gpu.readProfileCounters()))
-        }
-      }
+      deviceSamples = collectProfileDeviceSamples()
     }
     var tPLE = 0.0
     var tHC = 0.0
@@ -188,30 +609,9 @@ extension Qwen4Model {
     defer { backend.release(embeds.buffer) }
     try embedTokens.lookup(tokenIds: inputIds, into: embeds, backend: backend)
 
-    // マルチモーダル視覚トークン（<|image_pad|> 位置）の埋め込みを Vision Encoder 出力で上書きする。
-    for injection in embeddingInjections {
-      let injStart = injection.startIndex
-      let injEnd = injStart + injection.tokenCount
-      let overlapStart = max(0, injStart)
-      let overlapEnd = min(seqLen, injEnd)
-      guard overlapStart < overlapEnd else { continue }
-      let count = overlapEnd - overlapStart
-      let srcTokenOffset = overlapStart - injStart
-      let srcFloatStart = srcTokenOffset * config.hiddenSize
-      let srcFloatEnd = srcFloatStart + count * config.hiddenSize
-      guard srcFloatEnd <= injection.embeddings.count else {
-        throw ModelError.invalidInputShape(
-          component: "Qwen4Model.visionEmbeddingInjection",
-          expected: "\(srcFloatEnd) floats",
-          actual: "\(injection.embeddings.count) floats"
-        )
-      }
-      let dstByteOffset =
-        embeds.byteOffset + overlapStart * config.hiddenSize * MemoryLayout<Float>.size
-      try injection.embeddings[srcFloatStart..<srcFloatEnd].withUnsafeBytes { raw in
-        try backend.upload(raw, to: embeds.buffer, offset: dstByteOffset)
-      }
-    }
+    try applyVisionEmbeddingInjections(
+      embeddingInjections, seqLen: seqLen, into: embeds, backend: backend
+    )
 
     var hiddenStates = try HyperConnection.expandStreams(
       embeddings: embeds,
@@ -250,6 +650,8 @@ extension Qwen4Model {
       }
     }
 
+    var layerProfile = LayerStepProfile()
+
     for (idx, layer) in layers.enumerated() {
       try cancellationToken?.throwIfCancelled()
       let backend = layer.backend
@@ -259,211 +661,15 @@ extension Qwen4Model {
           precomputedNormed = nil
         }
         let sXfer = profile ? BackendProfileCounters.seconds : 0.0
-        var handedOffAsync = false
-        // マルチ GPU 連続層境界では Decode・Prefill 双方で非同期ダウンロード＋遅延ステージングアップロードを使い、
-        // 前段 GPU の実行中に次段 GPU のコマンド記録を先行実行しつつ、8 MiB 中間ヒープコピーを排除する。
-        // （skipOutputHead && captureFinalHyperHidden && !keepHiddenOnDevice のみ末尾提出を行わないため除外する。）
-        if !skipOutputHead || !captureFinalHyperHidden || keepHiddenOnDevice,
-          activeAsyncHandoff == nil,
-          let srcAsync = owner as? any AsyncStageHandoffBackend,
-          let dstAsync = backend as? any AsyncStageHandoffBackend,
-          let token = try srcAsync.beginAsyncStageDownload(from: hiddenStates)
-        {
-          let next = try backend.allocateTensor(shape: hiddenStates.shape)
-          let recorded: Bool
-          do {
-            recorded = try dstAsync.recordDeferredStageUpload(to: next) { dstPtr in
-              try srcAsync.finishAsyncStageDownload(token, into: dstPtr)
-            }
-          } catch {
-            backend.release(next.buffer)
-            srcAsync.cancelAsyncStageDownload(token)
-            throw error
-          }
-          if recorded {
-            owner.release(hiddenStates.buffer)
-            hiddenStates = next
-            owner = backend
-            activeAsyncHandoff = (srcAsync, dstAsync, token)
-            handedOffAsync = true
-          } else {
-            backend.release(next.buffer)
-            var tmp = [Float](repeating: 0, count: hiddenStates.shape.elementCount)
-            try tmp.withUnsafeMutableBytes { raw in
-              try srcAsync.finishAsyncStageDownload(token, into: raw)
-            }
-            let syncNext = try backend.uploadFloat32(tmp, shape: hiddenStates.shape)
-            owner.release(hiddenStates.buffer)
-            hiddenStates = syncNext
-            owner = backend
-            handedOffAsync = true
-          }
-        }
-        if !handedOffAsync {
-          let next = try backend.uploadFloat32(
-            owner.downloadFloat32(hiddenStates), shape: hiddenStates.shape)
-          owner.release(hiddenStates.buffer)
-          hiddenStates = next
-          owner = backend
-        }
+        try transferHiddenAcrossBackends(
+          hiddenStates: &hiddenStates,
+          owner: &owner,
+          to: backend,
+          allowAsyncHandoff: !skipOutputHead || !captureFinalHyperHidden || keepHiddenOnDevice,
+          activeAsyncHandoff: &activeAsyncHandoff
+        )
         if profile { tXfer += (BackendProfileCounters.seconds - sXfer) * 1000.0 }
       }
-      if let ple = layer.ple {
-        if let n = precomputedNormed {
-          backend.release(n.buffer)
-          precomputedNormed = nil
-        }
-        if !hasInFlightPreviousChunk && !skipOutputHead && idx > 0 && seqLen > 4 {
-          // 前チャンクが飛行中でない単一チャンク Prefill では Layer 0 の GPU コマンドを先行投入し、
-          // Layer 1 のホスト PLE gather および後続層の CPU コマンド記録と重複させる。
-          try backend.kickPendingWork()
-        }
-        let s = profile ? BackendProfileCounters.seconds : 0.0
-        var pleState = cache?.pleStates[layer.layerIndex]
-        var pleCheckpoints: [PLEState]? = captureStepSnapshots ? [] : nil
-        let pleOut = try ple.forward(
-          hiddenStates: hiddenStates,
-          inputIds: inputIds,
-          state: &pleState,
-          stepCheckpoints: &pleCheckpoints,
-          deviceStateBox: cache?.pleDeviceStatesByLayer[layer.layerIndex],
-          backend: backend
-        )
-        defer { backend.release(pleOut.buffer) }
-        if let updated = pleState {
-          cache?.pleStates[layer.layerIndex] = updated
-        }
-        if let pleCheckpoints, pleCheckpoints.count == seqLen {
-          for t in 0..<seqLen {
-            snapshots[t].pleStates[layer.layerIndex] = pleCheckpoints[t]
-          }
-        }
-
-        // 要素加算は同一インデックスの独立読込→書込のため、hiddenStates へ直接インプレース加算して
-        // 8 MiB 一時バッファ確保と L2 ライトアロケートを省く。
-        try backend.elementwiseAdd(lhs: hiddenStates, rhs: pleOut, output: hiddenStates)
-        if profile { tPLE += (BackendProfileCounters.seconds - s) * 1000.0 }
-      }
-
-      // Attention サブブロック
-      let sHC1 = profile ? BackendProfileCounters.seconds : 0.0
-      let attnNormed = precomputedNormed
-      precomputedNormed = nil
-      let attnNeedsQ81: Bool
-      if (1...4).contains(seqLen), case .linear(let deltaNet) = layer.attention {
-        attnNeedsQ81 = deltaNet.acceptsPreQuantizedQ81Input
-      } else {
-        attnNeedsQ81 = false
-      }
-      let attnMix: HyperConnectionMixResult
-      do {
-        attnMix = try layer.attnHyperConnection.mix(
-          hyperInput: hiddenStates,
-          precomputedNormed: attnNormed,
-          deferInjectActivation: true,
-          emitQ81: attnNeedsQ81,
-          backend: backend
-        )
-        if let n = attnNormed { backend.release(n.buffer) }
-      } catch {
-        if let n = attnNormed { backend.release(n.buffer) }
-        throw error
-      }
-      if profile { tHC += (BackendProfileCounters.seconds - sHC1) * 1000.0 }
-      defer {
-        backend.release(attnMix.mixedInput.buffer)
-        if let q = attnMix.mixedInputQ81 { backend.release(q) }
-        if let w = attnMix.injectionWeights { backend.release(w.buffer) }
-      }
-
-      let attnOut: TensorView
-      let sAttn = profile ? BackendProfileCounters.seconds : 0.0
-      switch layer.attention {
-      case .linear(let deltaNet):
-        var deltaState = cache?.deltaNetStates[layer.layerIndex]
-        var deltaCheckpoints: [GatedDeltaNetState]? = captureStepSnapshots ? [] : nil
-        attnOut = try deltaNet.forward(
-          hiddenStates: attnMix.mixedInput,
-          state: &deltaState,
-          stepCheckpoints: &deltaCheckpoints,
-          deviceStateBox: cache?.deltaNetDeviceStatesByLayer[layer.layerIndex],
-          preQuantizedQ81: attnMix.mixedInputQ81,
-          backend: backend
-        )
-        if let updated = deltaState {
-          cache?.deltaNetStates[layer.layerIndex] = updated
-        }
-        if let deltaCheckpoints, deltaCheckpoints.count == seqLen {
-          for t in 0..<seqLen {
-            snapshots[t].deltaNetStates[layer.layerIndex] = deltaCheckpoints[t]
-          }
-        }
-        if profile { tGDN += (BackendProfileCounters.seconds - sAttn) * 1000.0 }
-      case .full(let sparseAttn):
-        var kvCache = cache?.kvCaches[layer.layerIndex]
-        attnOut = try sparseAttn.forward(
-          hiddenStates: attnMix.mixedInput,
-          cache: &kvCache,
-          deviceKVBox: cache?.attentionDeviceKVByLayer[layer.layerIndex],
-          backend: backend
-        )
-        if let updated = kvCache {
-          cache?.kvCaches[layer.layerIndex] = updated
-        }
-        if profile { tAttn += (BackendProfileCounters.seconds - sAttn) * 1000.0 }
-      }
-      defer { backend.release(attnOut.buffer) }
-
-      guard let attnInject = attnMix.injectionWeights else {
-        throw ModelError.invalidCacheState("Missing attn injection weights.")
-      }
-      let sHC2 = profile ? BackendProfileCounters.seconds : 0.0
-      let (afterAttn, mlpNormed) = try layer.attnHyperConnection.combineAndNorm(
-        hyperInput: hiddenStates,
-        blockOutput: attnOut,
-        injectionWeights: attnInject,
-        isRawLogits: attnMix.injectionWeightsAreRawLogits,
-        injectionWeightRowStride: attnMix.injectionWeightRowStride,
-        inPlace: true,
-        nextHyperConnection: layer.mlpHyperConnection,
-        backend: backend
-      )
-      hiddenStates = afterAttn
-
-      // MoE サブブロック
-      let mlpNeedsQ81 =
-        (1...4).contains(seqLen) && !layer.mlp.isOffloaded && layer.secondary == nil
-      let mlpMix: HyperConnectionMixResult
-      do {
-        mlpMix = try layer.mlpHyperConnection.mix(
-          hyperInput: hiddenStates,
-          precomputedNormed: mlpNormed,
-          deferInjectActivation: true,
-          emitQ81: mlpNeedsQ81,
-          backend: backend
-        )
-        backend.release(mlpNormed.buffer)
-      } catch {
-        backend.release(mlpNormed.buffer)
-        throw error
-      }
-      if profile { tHC += (BackendProfileCounters.seconds - sHC2) * 1000.0 }
-      defer {
-        backend.release(mlpMix.mixedInput.buffer)
-        if let q = mlpMix.mixedInputQ81 { backend.release(q) }
-        if let w = mlpMix.injectionWeights { backend.release(w.buffer) }
-      }
-
-      let sMoE = profile ? BackendProfileCounters.seconds : 0.0
-      let mlpOut = try layer.forwardMoE(
-        mlpMix.mixedInput, preQuantizedQ81: mlpMix.mixedInputQ81, primary: backend)
-      if profile { tMoE += (BackendProfileCounters.seconds - sMoE) * 1000.0 }
-      defer { backend.release(mlpOut.buffer) }
-
-      guard let mlpInject = mlpMix.injectionWeights else {
-        throw ModelError.invalidCacheState("Missing mlp injection weights.")
-      }
-      let sHC3 = profile ? BackendProfileCounters.seconds : 0.0
       let nextHCForFuse: HyperConnection?
       if idx + 1 < layers.count {
         let nextLayer = layers[idx + 1]
@@ -477,37 +683,32 @@ extension Qwen4Model {
       } else {
         nextHCForFuse = nil
       }
-      if let nextHC = nextHCForFuse {
-        let (afterMLP, nextNormed) = try layer.mlpHyperConnection.combineAndNorm(
-          hyperInput: hiddenStates,
-          blockOutput: mlpOut,
-          injectionWeights: mlpInject,
-          isRawLogits: mlpMix.injectionWeightsAreRawLogits,
-          injectionWeightRowStride: mlpMix.injectionWeightRowStride,
-          inPlace: true,
-          nextHyperConnection: nextHC,
-          backend: backend
-        )
-        hiddenStates = afterMLP
-        precomputedNormed = nextNormed
-      } else {
-        let afterMLP = try layer.mlpHyperConnection.combine(
-          hyperInput: hiddenStates,
-          blockOutput: mlpOut,
-          injectionWeights: mlpInject,
-          isRawLogits: mlpMix.injectionWeightsAreRawLogits,
-          injectionWeightRowStride: mlpMix.injectionWeightRowStride,
-          inPlace: true,
-          backend: backend
-        )
-        hiddenStates = afterMLP
-      }
-      if profile { tHC += (BackendProfileCounters.seconds - sHC3) * 1000.0 }
+      try forwardSingleLayerStep(
+        layer: layer,
+        layerPosition: idx,
+        inputIds: inputIds,
+        seqLen: seqLen,
+        skipOutputHead: skipOutputHead,
+        hasInFlightPreviousChunk: hasInFlightPreviousChunk,
+        captureStepSnapshots: captureStepSnapshots,
+        nextHCForFuse: nextHCForFuse,
+        profile: profile,
+        hiddenStates: &hiddenStates,
+        precomputedNormed: &precomputedNormed,
+        cache: &cache,
+        snapshots: &snapshots,
+        layerProfile: &layerProfile
+      )
 
       if seqLen <= 4, kickAfterLayer[idx] {
         try backend.kickPendingWork()
       }
     }
+    tPLE = layerProfile.tPLE
+    tHC = layerProfile.tHC
+    tGDN = layerProfile.tGDN
+    tAttn = layerProfile.tAttn
+    tMoE = layerProfile.tMoE
 
     cache?.recordProcessed(tokens: seqLen)
 
@@ -541,14 +742,11 @@ extension Qwen4Model {
       }
       if profile {
         let total = (BackendProfileCounters.seconds - t0) * 1000.0
-        let msg =
-          "[profile chunk seq=\(seqLen)] total=\(String(format: "%.1f", total))ms "
-          + "ple=\(String(format: "%.1f", tPLE)) "
-          + "hc=\(String(format: "%.1f", tHC)) "
-          + "gdn=\(String(format: "%.1f", tGDN)) "
-          + "attn=\(String(format: "%.1f", tAttn)) "
-          + "moe=\(String(format: "%.1f", tMoE)) "
-          + "xfer=\(String(format: "%.1f", tXfer))\n"
+        let msg = String(
+          format:
+            "[profile chunk seq=%d] total=%.1fms ple=%.1f hc=%.1f gdn=%.1f attn=%.1f moe=%.1f xfer=%.1f\n",
+          seqLen, total, tPLE, tHC, tGDN, tAttn, tMoE, tXfer
+        )
         FileHandle.standardError.write(Data(msg.utf8))
       }
       return ForwardDetailedDeviceOutput(
@@ -637,9 +835,15 @@ extension Qwen4Model {
     {
       let rows = try backend.topKRows(
         logits: logitsView, k: gpuK, temperature: req.temperature)
-      let needsFullFallback =
-        req.topK == 0
-        && rows.contains(where: { !TokenSampler.coversFilterBounds($0, parameters: req) })
+      var needsFullFallback = false
+      if req.topK == 0 {
+        for row in rows {
+          if !TokenSampler.coversFilterBounds(row, parameters: req) {
+            needsFullFallback = true
+            break
+          }
+        }
+      }
       if needsFullFallback {
         logits = try backend.downloadFloat32(logitsView)
         topKResults = []
@@ -669,38 +873,19 @@ extension Qwen4Model {
     if profile {
       let tLM = (BackendProfileCounters.seconds - sLM) * 1000.0
       let total = (BackendProfileCounters.seconds - t0) * 1000.0
-      let msg =
-        "[profile seq=\(seqLen)] total=\(String(format: "%.1f", total))ms "
-        + "ple=\(String(format: "%.1f", tPLE)) "
-        + "hc=\(String(format: "%.1f", tHC)) "
-        + "gdn=\(String(format: "%.1f", tGDN)) "
-        + "attn=\(String(format: "%.1f", tAttn)) "
-        + "moe=\(String(format: "%.1f", tMoE)) "
-        + "xfer=\(String(format: "%.1f", tXfer)) "
-        + "lm=\(String(format: "%.1f", tLM))\n"
-      FileHandle.standardError.write(Data(msg.utf8))
-      for (index, snapshot) in deviceSamples.enumerated() {
-        let (gpu, old) = snapshot
-        let now = gpu.readProfileCounters()
-        let line =
-          "[profile phase=\(phase) gpu=\(index) seq=\(seqLen)] submits=\(now.queueSubmits - old.queueSubmits) waits=\(now.fenceWaits - old.fenceWaits) "
-          + String(
-            format: "waitMs=%.3f xferMs=%.3f uploadKB=%.3f downloadKB=%.3f\n",
-            now.fenceWaitMs - old.fenceWaitMs, now.transferMs - old.transferMs,
-            Double(now.hostUploadBytes - old.hostUploadBytes) / 1024,
-            Double(now.hostDownloadBytes - old.hostDownloadBytes) / 1024)
-        FileHandle.standardError.write(Data(line.utf8))
-        let timing = gpu.consumeGPUTimingSummary()
-        if !timing.isEmpty {
-          let sumMs = timing.reduce(0.0) { $0 + $1.ms }
-          let top = timing.prefix(12).map {
-            String(format: "%@=%.2fms(%llu)", $0.name, $0.ms, $0.calls)
-          }.joined(separator: " ")
-          let tLine = String(
-            format: "[gpu-timing gpu=%d seq=%d sum=%.2fms] %@\n", index, seqLen, sumMs, top)
-          FileHandle.standardError.write(Data(tLine.utf8))
-        }
-      }
+      emitForwardProfileReport(
+        phase: phase,
+        seqLen: seqLen,
+        total: total,
+        tPLE: tPLE,
+        tHC: tHC,
+        tGDN: tGDN,
+        tAttn: tAttn,
+        tMoE: tMoE,
+        tXfer: tXfer,
+        tLM: tLM,
+        deviceSamples: deviceSamples
+      )
     }
     return ForwardDetailedDeviceOutput(
       logits: logits,

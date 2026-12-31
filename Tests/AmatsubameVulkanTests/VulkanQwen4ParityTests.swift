@@ -1239,10 +1239,12 @@ struct VulkanQwen4ParityTests {
       (4, 1024, 256),
     ]
     for cfg in shapes {
-      let xData = (0..<(cfg.rows * cfg.inF)).map { idx in
-        Float(sin(Double(idx) * 0.037)) * 0.6 + Float(cos(Double(idx) * 0.013)) * 0.25
+      let xData: [Float] = (0..<(cfg.rows * cfg.inF)).map { idx in
+        let a = Float(sin(Double(idx) * 0.037)) * 0.6
+        let b = Float(cos(Double(idx) * 0.013)) * 0.25
+        return a + b
       }
-      let wFloats = (0..<(cfg.outF * cfg.inF)).map { idx in
+      let wFloats: [Float] = (0..<(cfg.outF * cfg.inF)).map { idx in
         Float(cos(Double(idx) * 0.029)) * 0.5
       }
       let q8Bytes = quantizeQ80BlockBytes(wFloats)

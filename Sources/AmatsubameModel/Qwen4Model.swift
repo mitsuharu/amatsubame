@@ -748,16 +748,29 @@ public struct Qwen4Model: Sendable {
     var pleStates: [Int: PLEState] = [:]
 
     for layer in layers {
-      switch layer.attention {
+      let attention = layer.attention
+      switch attention {
       case .full(let sparseAttn):
+        let idxKVHeads: Int?
+        let idxHeadDim: Int?
+        let idxCompress: Int?
+        if let indexer = sparseAttn.indexer {
+          idxKVHeads = indexer.numKVHeads
+          idxHeadDim = indexer.headDim
+          idxCompress = indexer.compressRatio
+        } else {
+          idxKVHeads = nil
+          idxHeadDim = nil
+          idxCompress = nil
+        }
         kvCaches[layer.layerIndex] = LayerKVCache(
           numKVHeads: config.numKeyValueHeads,
           headDim: config.headDim,
           pageSize: kvPageSize,
           precision: kvPrecision,
-          indexerKVHeads: sparseAttn.indexer?.numKVHeads,
-          indexerHeadDim: sparseAttn.indexer?.headDim,
-          indexerCompressRatio: sparseAttn.indexer?.compressRatio
+          indexerKVHeads: idxKVHeads,
+          indexerHeadDim: idxHeadDim,
+          indexerCompressRatio: idxCompress
         )
       case .linear(let deltaNet):
         deltaStates[layer.layerIndex] = deltaNet.makeInitialState()
@@ -774,22 +787,40 @@ public struct Qwen4Model: Sendable {
     var kv: [Int: AttentionDeviceKVBox] = [:]
     var pleDevice: [Int: PLEDeviceStateBox] = [:]
     for layer in layers where layer.backend.capabilities.vramBytes > 0 {
-      let key = ObjectIdentifier(layer.backend as AnyObject)
+      let layerBackend = layer.backend
+      let key = ObjectIdentifier(layerBackend as AnyObject)
       switch layer.attention {
       case .linear:
-        let box = stateBoxes[key] ?? DeltaNetDeviceStateBox(backend: layer.backend)
-        stateBoxes[key] = box
+        let box: DeltaNetDeviceStateBox
+        if let existing = stateBoxes[key] {
+          box = existing
+        } else {
+          let created = DeltaNetDeviceStateBox(backend: layerBackend)
+          stateBoxes[key] = created
+          box = created
+        }
         states[layer.layerIndex] = box
       case .full:
-        let kvDType = kvPrecision.deviceStorageDType(headDim: config.headDim)
-        let box =
-          kvBoxes[key] ?? AttentionDeviceKVBox(backend: layer.backend, storageDType: kvDType)
-        kvBoxes[key] = box
+        let box: AttentionDeviceKVBox
+        if let existing = kvBoxes[key] {
+          box = existing
+        } else {
+          let kvDType = kvPrecision.deviceStorageDType(headDim: config.headDim)
+          let created = AttentionDeviceKVBox(backend: layerBackend, storageDType: kvDType)
+          kvBoxes[key] = created
+          box = created
+        }
         kv[layer.layerIndex] = box
       }
       if layer.ple != nil {
-        let box = pleBoxes[key] ?? PLEDeviceStateBox(backend: layer.backend)
-        pleBoxes[key] = box
+        let box: PLEDeviceStateBox
+        if let existing = pleBoxes[key] {
+          box = existing
+        } else {
+          let created = PLEDeviceStateBox(backend: layerBackend)
+          pleBoxes[key] = created
+          box = created
+        }
         pleDevice[layer.layerIndex] = box
       }
     }
