@@ -3,6 +3,7 @@
 // CoopMat タイル（coopTiles）に含まれる行のみを対象に silu(gate) * up を計算し act へ書き出すカーネル。
 // 小トークン Expert（smallTiles）が直接 act へ書き出した行を上書きせず、
 // かつ不要な行のメモリ帯域を完全にスキップする。
+// - -DVEC4_IO: 16B 整列済み vec4 SSBO（LDG.E.128 / STG.E.128）＋ 2 行アンロールで帯域を最大化する。
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 #ifdef COOP_M32
@@ -11,6 +12,17 @@ const uint COOP_STRIDE = 36u;
 const uint COOP_STRIDE = 20u;
 #endif
 
+#ifdef VEC4_IO
+layout(set = 0, binding = 0) readonly buffer GateBuf {
+  vec4 gateData4[];
+};
+layout(set = 0, binding = 1) readonly buffer UpBuf {
+  vec4 upData4[];
+};
+layout(set = 0, binding = 2) writeonly buffer ActBuf {
+  vec4 actData4[];
+};
+#else
 layout(set = 0, binding = 0) readonly buffer GateBuf {
   float gateData[];
 };
@@ -20,6 +32,7 @@ layout(set = 0, binding = 1) readonly buffer UpBuf {
 layout(set = 0, binding = 2) writeonly buffer ActBuf {
   float actData[];
 };
+#endif
 layout(set = 0, binding = 3) readonly buffer CoopTilesBuf {
   uint coopTiles[];
 };
@@ -36,6 +49,39 @@ void main() {
   if (tileIdx >= coopTiles[0]) {
     return;
   }
+#ifdef VEC4_IO
+  uint col4 = gl_WorkGroupID.x * 128u + gl_LocalInvocationID.x;
+  uint interDim4 = pc.interDim >> 2u;
+  if (col4 >= interDim4) {
+    return;
+  }
+  uint tileOff = (tileIdx + 1u) * COOP_STRIDE;
+  uint rCount = coopTiles[tileOff + 1u];
+  uint gBase4 = pc.gateOffset >> 2u;
+  uint uBase4 = pc.upOffset >> 2u;
+  uint aBase4 = pc.actOffset >> 2u;
+
+  uint r = 0u;
+  for (; r + 1u < rCount; r += 2u) {
+    uint row0 = coopTiles[tileOff + 2u + r];
+    uint row1 = coopTiles[tileOff + 3u + r];
+    uint off0 = row0 * interDim4 + col4;
+    uint off1 = row1 * interDim4 + col4;
+    vec4 g0 = gateData4[gBase4 + off0];
+    vec4 u0 = upData4[uBase4 + off0];
+    vec4 g1 = gateData4[gBase4 + off1];
+    vec4 u1 = upData4[uBase4 + off1];
+    actData4[aBase4 + off0] = (g0 / (vec4(1.0) + exp(-g0))) * u0;
+    actData4[aBase4 + off1] = (g1 / (vec4(1.0) + exp(-g1))) * u1;
+  }
+  if (r < rCount) {
+    uint row = coopTiles[tileOff + 2u + r];
+    uint off = row * interDim4 + col4;
+    vec4 g = gateData4[gBase4 + off];
+    vec4 u = upData4[uBase4 + off];
+    actData4[aBase4 + off] = (g / (vec4(1.0) + exp(-g))) * u;
+  }
+#else
   uint colBase = (gl_WorkGroupID.x * 128u + gl_LocalInvocationID.x) * 4u;
   if (colBase >= pc.interDim) {
     return;
@@ -70,4 +116,5 @@ void main() {
       }
     }
   }
+#endif
 }

@@ -775,8 +775,19 @@ import AmatsubameCore
       }
       let (gVk, uVk, oVk, tVk) = try device.lookupBuffers(
         gate.buffer, up.buffer, output.buffer, coopTiles)
+      let useVec4 =
+        interDim.isMultiple(of: 4)
+        && gate.byteOffset.isMultiple(of: 16)
+        && up.byteOffset.isMultiple(of: 16)
+        && output.byteOffset.isMultiple(of: 16)
+      let pipeName: String
+      if useTile32 {
+        pipeName = useVec4 ? "silu_mul_tiles_32_vec4" : "silu_mul_tiles_32"
+      } else {
+        pipeName = useVec4 ? "silu_mul_tiles_16_vec4" : "silu_mul_tiles_16"
+      }
       let pipe = try pipelines.pipeline(
-        named: useTile32 ? "silu_mul_tiles_32" : "silu_mul_tiles_16",
+        named: pipeName,
         bindingCount: 4,
         pushConstantSize: MemoryLayout<SiluTilesPC>.size
       )

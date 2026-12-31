@@ -3305,6 +3305,130 @@ struct VulkanFastPathTests {
       }
       #expect(!VulkanPipelineCache.requiresSubgroupSize32(named: "elementwise_binary_vec4"))
       #expect(!VulkanPipelineCache.requiresSubgroupSize32(named: "split_columns_vec4"))
+      #expect(!VulkanPipelineCache.requiresSubgroupSize32(named: "hc_sigmoid_mul_reduce_vec4"))
+      #expect(!VulkanPipelineCache.requiresSubgroupSize32(named: "silu_mul_tiles_32_vec4"))
+      #expect(!VulkanPipelineCache.requiresSubgroupSize32(named: "split_q_gate_vec4"))
+    }
+
+    @Test("Phase 35-1: hc_sigmoid_mul_reduce_vec4・split_q_gate_vec4 の整列/非整列経路が CPU と一致")
+    func testPhase35PrefillHelperVec4Parity() throws {
+      guard ProcessInfo.processInfo.environment["AMATSUBAME_RUN_VULKAN_TESTS"] == "1" else {
+        return
+      }
+      let gpu = try VulkanBackend()
+      let cpu = CPUBackend()
+
+      // (1) hc_sigmoid_mul_reduce:
+      //     - (4, 516): hcCount == 4 アンロール vec4 経路（2 WG/行）
+      //     - (3, 128): hcCount != 4 汎用 vec4 経路
+      //     - (4, 14):  非 4 倍数スカラーフォールバック経路
+      for (hcCount, hiddenSize, seqLen) in [(4, 516, 5), (3, 128, 4), (4, 14, 3)] {
+        let inShape = try TensorShape([seqLen, hcCount * hiddenSize])
+        let outShape = try TensorShape([seqLen, hiddenSize])
+        let logitsVals: [Float] = (0..<inShape.elementCount).map {
+          sin(Float($0) * 0.13) * 2.5
+        }
+        let normedVals: [Float] = (0..<inShape.elementCount).map {
+          cos(Float($0) * 0.17) * 1.5
+        }
+        let cLog = try cpu.uploadFloat32(logitsVals, shape: inShape)
+        let cNorm = try cpu.uploadFloat32(normedVals, shape: inShape)
+        let cOut = try cpu.allocateTensor(shape: outShape)
+        let gLog = try gpu.uploadFloat32(logitsVals, shape: inShape)
+        let gNorm = try gpu.uploadFloat32(normedVals, shape: inShape)
+        let gOut = try gpu.allocateTensor(shape: outShape)
+        defer {
+          cpu.release(cLog.buffer)
+          cpu.release(cNorm.buffer)
+          cpu.release(cOut.buffer)
+          gpu.release(gLog.buffer)
+          gpu.release(gNorm.buffer)
+          gpu.release(gOut.buffer)
+        }
+        try cpu.hyperConnectionSigmoidMulMean(
+          logits: cLog, normed: cNorm, hcCount: hcCount, output: cOut)
+        try gpu.hyperConnectionSigmoidMulMean(
+          logits: gLog, normed: gNorm, hcCount: hcCount, output: gOut)
+        let err = maxAbsDiff(try cpu.downloadFloat32(cOut), try gpu.downloadFloat32(gOut))
+        #expect(
+          err < 1e-5,
+          "hc_sigmoid_mul_reduce mismatch (hc=\(hcCount), hidden=\(hiddenSize)): err=\(err)"
+        )
+      }
+
+      // (2) hc_sigmoid_mul_reduce_vec4: 非ゼロ 16B 整列 byteOffset 検証
+      do {
+        let hcCount = 4
+        let hiddenSize = 256
+        let totalSeq = 3
+        let sliceSeq = 2
+        let fullIn = try TensorShape([totalSeq, hcCount * hiddenSize])
+        let sliceIn = try TensorShape([sliceSeq, hcCount * hiddenSize])
+        let fullOut = try TensorShape([totalSeq, hiddenSize])
+        let sliceOut = try TensorShape([sliceSeq, hiddenSize])
+        let logitsVals: [Float] = (0..<fullIn.elementCount).map { sin(Float($0) * 0.11) }
+        let normedVals: [Float] = (0..<fullIn.elementCount).map { cos(Float($0) * 0.07) }
+        let cLogFull = try cpu.uploadFloat32(logitsVals, shape: fullIn)
+        let cNormFull = try cpu.uploadFloat32(normedVals, shape: fullIn)
+        let cOutFull = try cpu.allocateTensor(shape: fullOut)
+        let gLogFull = try gpu.uploadFloat32(logitsVals, shape: fullIn)
+        let gNormFull = try gpu.uploadFloat32(normedVals, shape: fullIn)
+        let gOutFull = try gpu.allocateTensor(shape: fullOut)
+        defer {
+          cpu.release(cLogFull.buffer)
+          cpu.release(cNormFull.buffer)
+          cpu.release(cOutFull.buffer)
+          gpu.release(gLogFull.buffer)
+          gpu.release(gNormFull.buffer)
+          gpu.release(gOutFull.buffer)
+        }
+        let inByteOff = hcCount * hiddenSize * 4
+        let outByteOff = hiddenSize * 4
+        let cLogSlice = try TensorView(
+          buffer: cLogFull.buffer, shape: sliceIn, dtype: .float32, byteOffset: inByteOff)
+        let cNormSlice = try TensorView(
+          buffer: cNormFull.buffer, shape: sliceIn, dtype: .float32, byteOffset: inByteOff)
+        let cOutSlice = try TensorView(
+          buffer: cOutFull.buffer, shape: sliceOut, dtype: .float32, byteOffset: outByteOff)
+        let gLogSlice = try TensorView(
+          buffer: gLogFull.buffer, shape: sliceIn, dtype: .float32, byteOffset: inByteOff)
+        let gNormSlice = try TensorView(
+          buffer: gNormFull.buffer, shape: sliceIn, dtype: .float32, byteOffset: inByteOff)
+        let gOutSlice = try TensorView(
+          buffer: gOutFull.buffer, shape: sliceOut, dtype: .float32, byteOffset: outByteOff)
+        try cpu.hyperConnectionSigmoidMulMean(
+          logits: cLogSlice, normed: cNormSlice, hcCount: hcCount, output: cOutSlice)
+        try gpu.hyperConnectionSigmoidMulMean(
+          logits: gLogSlice, normed: gNormSlice, hcCount: hcCount, output: gOutSlice)
+        let err = maxAbsDiff(
+          try cpu.downloadFloat32(cOutSlice), try gpu.downloadFloat32(gOutSlice))
+        #expect(err < 1e-5, "hc_sigmoid_mul_reduce_vec4 offset mismatch: err=\(err)")
+      }
+
+      // (3) split_q_gate: vec4（headDim=128）およびスカラーフォールバック（headDim=6）
+      for (seqLen, heads, headDim) in [(3, 4, 128), (2, 3, 6)] {
+        let qgShape = try TensorShape([seqLen, heads, headDim * 2])
+        let halfShape = try TensorShape([seqLen, heads, headDim])
+        let vals: [Float] = (0..<qgShape.elementCount).map { sin(Float($0) * 0.23) }
+        let cQG = try cpu.uploadFloat32(vals, shape: qgShape)
+        let cQ = try cpu.allocateTensor(shape: halfShape)
+        let cG = try cpu.allocateTensor(shape: halfShape)
+        let gQG = try gpu.uploadFloat32(vals, shape: qgShape)
+        let gQ = try gpu.allocateTensor(shape: halfShape)
+        let gG = try gpu.allocateTensor(shape: halfShape)
+        defer {
+          cpu.release(cQG.buffer)
+          cpu.release(cQ.buffer)
+          cpu.release(cG.buffer)
+          gpu.release(gQG.buffer)
+          gpu.release(gQ.buffer)
+          gpu.release(gG.buffer)
+        }
+        try cpu.splitQGate(qGate: cQG, headDim: headDim, qOut: cQ, gateOut: cG)
+        try gpu.splitQGate(qGate: gQG, headDim: headDim, qOut: gQ, gateOut: gG)
+        #expect(maxAbsDiff(try cpu.downloadFloat32(cQ), try gpu.downloadFloat32(gQ)) < 1e-6)
+        #expect(maxAbsDiff(try cpu.downloadFloat32(cG), try gpu.downloadFloat32(gG)) < 1e-6)
+      }
     }
   #endif
 }

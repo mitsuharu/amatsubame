@@ -2,8 +2,21 @@
 
 // Hyper-Connections 融合カーネル: sigmoid(upRaw) * normed のストリーム平均を 1 パスで計算する。
 // [seqLen, hcCount * hiddenSize] x 2 -> [seqLen, hiddenSize]
+// - -DVEC4_IO: 16B 整列済み vec4 SSBO（LDG.E.128 / STG.E.128）＋ hcCount == 4 専用アンロール経路。
+// - 既定: 任意長・任意アラインメント対応のストライド 1 コアレス読込・書込。
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef VEC4_IO
+layout(set = 0, binding = 0) readonly buffer LogitsBuf {
+  vec4 logitsData4[];
+};
+layout(set = 0, binding = 1) readonly buffer NormedBuf {
+  vec4 normedData4[];
+};
+layout(set = 0, binding = 2) writeonly buffer OutputBuf {
+  vec4 yData4[];
+};
+#else
 layout(set = 0, binding = 0) readonly buffer LogitsBuf {
   float logitsData[];
 };
@@ -13,6 +26,7 @@ layout(set = 0, binding = 1) readonly buffer NormedBuf {
 layout(set = 0, binding = 2) writeonly buffer OutputBuf {
   float yData[];
 };
+#endif
 
 layout(push_constant) uniform PushConstants {
   uint seqLen;
@@ -24,6 +38,49 @@ layout(push_constant) uniform PushConstants {
 } pc;
 
 void main() {
+#ifdef VEC4_IO
+  uint d4 = gl_GlobalInvocationID.x;
+  uint t = gl_WorkGroupID.y;
+  uint hiddenSize4 = pc.hiddenSize >> 2u;
+  if (d4 >= hiddenSize4 || t >= pc.seqLen) {
+    return;
+  }
+
+  uint stride4 = pc.hcCount * hiddenSize4;
+  uint lBase4 = (pc.logitsOffset >> 2u) + t * stride4 + d4;
+  uint nBase4 = (pc.normedOffset >> 2u) + t * stride4 + d4;
+
+  // Qwen4 の標準構成（hcCount == 4）は 4 ストリームを完全アンロールして
+  // 8 本の 128-bit LDG を連続発行し、ループ分岐と除算を排除する。
+  if (pc.hcCount == 4u) {
+    uint o1 = hiddenSize4;
+    uint o2 = hiddenSize4 * 2u;
+    uint o3 = hiddenSize4 * 3u;
+    vec4 u0 = logitsData4[lBase4];
+    vec4 n0 = normedData4[nBase4];
+    vec4 u1 = logitsData4[lBase4 + o1];
+    vec4 n1 = normedData4[nBase4 + o1];
+    vec4 u2 = logitsData4[lBase4 + o2];
+    vec4 n2 = normedData4[nBase4 + o2];
+    vec4 u3 = logitsData4[lBase4 + o3];
+    vec4 n3 = normedData4[nBase4 + o3];
+    vec4 sum = (n0 / (vec4(1.0) + exp(-u0)))
+             + (n1 / (vec4(1.0) + exp(-u1)))
+             + (n2 / (vec4(1.0) + exp(-u2)))
+             + (n3 / (vec4(1.0) + exp(-u3)));
+    yData4[(pc.yOffset >> 2u) + t * hiddenSize4 + d4] = sum * 0.25;
+    return;
+  }
+
+  vec4 sum = vec4(0.0);
+  for (uint s = 0u; s < pc.hcCount; ++s) {
+    uint off4 = s * hiddenSize4;
+    vec4 u = logitsData4[lBase4 + off4];
+    vec4 n = normedData4[nBase4 + off4];
+    sum += n / (vec4(1.0) + exp(-u));
+  }
+  yData4[(pc.yOffset >> 2u) + t * hiddenSize4 + d4] = sum / float(pc.hcCount);
+#else
   uint d = gl_GlobalInvocationID.x;
   uint t = gl_WorkGroupID.y;
   if (d >= pc.hiddenSize || t >= pc.seqLen) {
@@ -41,4 +98,5 @@ void main() {
     sum += sig * normedData[nBase + off];
   }
   yData[pc.yOffset + t * pc.hiddenSize + d] = sum / float(pc.hcCount);
+#endif
 }

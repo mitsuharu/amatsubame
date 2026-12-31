@@ -282,12 +282,13 @@ import Testing
         assignments: coopOnly, seedBase: 7200
       )
 
-      // (3) mixed: Expert 0/1 は 12 行（CoopMat）、Expert 2..13 は 1..4 行（dp4a small）
+      // (3) mixed: Expert 0/1 は 11 行（奇数行数の CoopMat タイルで silu_mul_tiles_vec4 端数分岐を検証）、
+      //            Expert 2..13 は 1..4 行（dp4a small）
       let mixed = (0..<seqLen).map { t in
-        if t < 12 {
+        if t < 11 {
           return (0, 1)
         }
-        return (2 + ((t - 12) % 8), 10 + ((t - 12) % 4))
+        return (2 + ((t - 11) % 8), 10 + ((t - 11) % 4))
       }
       try runAndComparePrefillMoE(
         gpu: gpu, cpu: cpu, seqLen: seqLen, topK: 2, numExperts: numExperts,
