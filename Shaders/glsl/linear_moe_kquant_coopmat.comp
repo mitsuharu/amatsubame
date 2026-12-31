@@ -113,7 +113,8 @@ shared uvec2 sB[64u * TILE_STRIDE_U2];
 #ifdef FUSED_GATE_UP
 shared uvec2 sBUp[64u * TILE_STRIDE_U2];
 #endif
-shared float sC[4][256];
+// 出力エピローグはメインループ完了後に sB（最小 5.0 KiB >= 4.0 KiB、FUSED_GATE_UP 時は sB + sBUp 同時）を
+// 時分割再利用し、専用 sC[4][256] (4.0 KiB) を完全撤廃して SM 占有率を +25〜50% 引き上げる。
 shared uint sYRow[TILE_M];
 shared uint sXBase4[TILE_M];
 #if defined(FORMAT_IQ2_XXS)
@@ -1726,9 +1727,8 @@ void main() {
   }
 #endif
 
-  // 4. ワープ専用バッファ sC[warpId] 経由で各フラットスロットの出力行へ 128-bit vec4 スキャッタ書き出し。
-  //    4 レーン/行 × 8 行 = 32 レーン並列で 8 スカラー STG.E.32 を 2 発の STG.E.128 へ圧縮し、
-  //    rCount <= 8 時は後半 8 行の書き出し自体をスキップする。
+  // 4. メインループ終了後の死んだ sB（FUSED_GATE_UP 時は sB + sBUp 同時）をワープ専用出力バッファ（128 uvec2/warp）
+  //    として時分割再利用し、128-bit vec4 スキャッタ書き出しを行う（専用 sC 4 KiB 撤廃＋FUSED バリア半減）。
   uint outColBase = tileCol + warpCol;
   if (outColBase >= pc.outFeatures) {
     return;
@@ -1738,77 +1738,84 @@ void main() {
   uint outCol4 = (outColBase >> 2u) + (laneId & 3u);
   bool validCol4 = outCol4 < outFeatures4;
   uint lr0 = laneId >> 2u;
-  uint lc4 = (laneId & 3u) << 2u;
-
-  coopMatStore(accGate, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
-  subgroupMemoryBarrierShared();
-  subgroupBarrier();
+  uint lc2 = (laneId & 3u) << 1u;
+  uint sCBase = warpId * 128u;
 
 #ifdef FUSED_GATE_UP
-  vec4 gReg0 = vec4(
-    sC[warpId][(lr0 << 4u) + lc4 + 0u], sC[warpId][(lr0 << 4u) + lc4 + 1u],
-    sC[warpId][(lr0 << 4u) + lc4 + 2u], sC[warpId][(lr0 << 4u) + lc4 + 3u]);
-  vec4 gReg1 = vec4(
-    sC[warpId][((lr0 + 8u) << 4u) + lc4 + 0u], sC[warpId][((lr0 + 8u) << 4u) + lc4 + 1u],
-    sC[warpId][((lr0 + 8u) << 4u) + lc4 + 2u], sC[warpId][((lr0 + 8u) << 4u) + lc4 + 3u]);
-  subgroupMemoryBarrierShared();
-  subgroupBarrier();
-
-  coopMatStore(accUp, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(accGate, sB, sCBase, 8u, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(accUp, sBUp, sCBase, 8u, gl_CooperativeMatrixLayoutRowMajor);
   subgroupMemoryBarrierShared();
   subgroupBarrier();
 
   if (validCol4 && lr0 < rCount) {
-    uint sOff = (lr0 << 4u) + lc4;
-    vec4 u0 = vec4(sC[warpId][sOff], sC[warpId][sOff + 1u], sC[warpId][sOff + 2u], sC[warpId][sOff + 3u]);
-    yData4[yOffset4 + sYRow[lr0] * outFeatures4 + outCol4] = (gReg0 / (vec4(1.0) + exp(-gReg0))) * u0;
+    uint sOff = sCBase + (lr0 << 3u) + lc2;
+    uvec2 gp0 = sB[sOff];
+    uvec2 gp1 = sB[sOff + 1u];
+    uvec2 up0 = sBUp[sOff];
+    uvec2 up1 = sBUp[sOff + 1u];
+    vec4 g0 = vec4(uintBitsToFloat(gp0.x), uintBitsToFloat(gp0.y), uintBitsToFloat(gp1.x), uintBitsToFloat(gp1.y));
+    vec4 u0 = vec4(uintBitsToFloat(up0.x), uintBitsToFloat(up0.y), uintBitsToFloat(up1.x), uintBitsToFloat(up1.y));
+    yData4[yOffset4 + sYRow[lr0] * outFeatures4 + outCol4] = (g0 / (vec4(1.0) + exp(-g0))) * u0;
   }
   if (validCol4 && (lr0 + 8u) < rCount) {
-    uint sOff = ((lr0 + 8u) << 4u) + lc4;
-    vec4 u1 = vec4(sC[warpId][sOff], sC[warpId][sOff + 1u], sC[warpId][sOff + 2u], sC[warpId][sOff + 3u]);
-    yData4[yOffset4 + sYRow[lr0 + 8u] * outFeatures4 + outCol4] = (gReg1 / (vec4(1.0) + exp(-gReg1))) * u1;
+    uint sOff = sCBase + ((lr0 + 8u) << 3u) + lc2;
+    uvec2 gp0 = sB[sOff];
+    uvec2 gp1 = sB[sOff + 1u];
+    uvec2 up0 = sBUp[sOff];
+    uvec2 up1 = sBUp[sOff + 1u];
+    vec4 g1 = vec4(uintBitsToFloat(gp0.x), uintBitsToFloat(gp0.y), uintBitsToFloat(gp1.x), uintBitsToFloat(gp1.y));
+    vec4 u1 = vec4(uintBitsToFloat(up0.x), uintBitsToFloat(up0.y), uintBitsToFloat(up1.x), uintBitsToFloat(up1.y));
+    yData4[yOffset4 + sYRow[lr0 + 8u] * outFeatures4 + outCol4] = (g1 / (vec4(1.0) + exp(-g1))) * u1;
   }
 #ifdef TILE_M32
   if (hasSecondHalf) {
     subgroupMemoryBarrierShared();
     subgroupBarrier();
-    coopMatStore(accGate1, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
-    subgroupMemoryBarrierShared();
-    subgroupBarrier();
-    gReg0 = vec4(
-      sC[warpId][(lr0 << 4u) + lc4 + 0u], sC[warpId][(lr0 << 4u) + lc4 + 1u],
-      sC[warpId][(lr0 << 4u) + lc4 + 2u], sC[warpId][(lr0 << 4u) + lc4 + 3u]);
-    gReg1 = vec4(
-      sC[warpId][((lr0 + 8u) << 4u) + lc4 + 0u], sC[warpId][((lr0 + 8u) << 4u) + lc4 + 1u],
-      sC[warpId][((lr0 + 8u) << 4u) + lc4 + 2u], sC[warpId][((lr0 + 8u) << 4u) + lc4 + 3u]);
-    subgroupMemoryBarrierShared();
-    subgroupBarrier();
-    coopMatStore(accUp1, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(accGate1, sB, sCBase, 8u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(accUp1, sBUp, sCBase, 8u, gl_CooperativeMatrixLayoutRowMajor);
     subgroupMemoryBarrierShared();
     subgroupBarrier();
     if (validCol4 && (16u + lr0) < rCount) {
-      uint sOff = (lr0 << 4u) + lc4;
-      vec4 u0 = vec4(sC[warpId][sOff], sC[warpId][sOff + 1u], sC[warpId][sOff + 2u], sC[warpId][sOff + 3u]);
-      yData4[yOffset4 + sYRow[16u + lr0] * outFeatures4 + outCol4] = (gReg0 / (vec4(1.0) + exp(-gReg0))) * u0;
+      uint sOff = sCBase + (lr0 << 3u) + lc2;
+      uvec2 gp0 = sB[sOff];
+      uvec2 gp1 = sB[sOff + 1u];
+      uvec2 up0 = sBUp[sOff];
+      uvec2 up1 = sBUp[sOff + 1u];
+      vec4 g0 = vec4(uintBitsToFloat(gp0.x), uintBitsToFloat(gp0.y), uintBitsToFloat(gp1.x), uintBitsToFloat(gp1.y));
+      vec4 u0 = vec4(uintBitsToFloat(up0.x), uintBitsToFloat(up0.y), uintBitsToFloat(up1.x), uintBitsToFloat(up1.y));
+      yData4[yOffset4 + sYRow[16u + lr0] * outFeatures4 + outCol4] = (g0 / (vec4(1.0) + exp(-g0))) * u0;
     }
     if (validCol4 && (24u + lr0) < rCount) {
-      uint sOff = ((lr0 + 8u) << 4u) + lc4;
-      vec4 u1 = vec4(sC[warpId][sOff], sC[warpId][sOff + 1u], sC[warpId][sOff + 2u], sC[warpId][sOff + 3u]);
-      yData4[yOffset4 + sYRow[24u + lr0] * outFeatures4 + outCol4] = (gReg1 / (vec4(1.0) + exp(-gReg1))) * u1;
+      uint sOff = sCBase + ((lr0 + 8u) << 3u) + lc2;
+      uvec2 gp0 = sB[sOff];
+      uvec2 gp1 = sB[sOff + 1u];
+      uvec2 up0 = sBUp[sOff];
+      uvec2 up1 = sBUp[sOff + 1u];
+      vec4 g1 = vec4(uintBitsToFloat(gp0.x), uintBitsToFloat(gp0.y), uintBitsToFloat(gp1.x), uintBitsToFloat(gp1.y));
+      vec4 u1 = vec4(uintBitsToFloat(up0.x), uintBitsToFloat(up0.y), uintBitsToFloat(up1.x), uintBitsToFloat(up1.y));
+      yData4[yOffset4 + sYRow[24u + lr0] * outFeatures4 + outCol4] = (g1 / (vec4(1.0) + exp(-g1))) * u1;
     }
   }
 #endif
 #else
+  coopMatStore(accGate, sB, sCBase, 8u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+
 #define STORE_SUBTILE_VEC4(ROW_BASE) \
   if (validCol4 && ((ROW_BASE) + lr0) < rCount) { \
-    uint sOff = (lr0 << 4u) + lc4; \
+    uint sOff = sCBase + (lr0 << 3u) + lc2; \
+    uvec2 p0 = sB[sOff]; \
+    uvec2 p1 = sB[sOff + 1u]; \
     yData4[yOffset4 + sYRow[(ROW_BASE) + lr0] * outFeatures4 + outCol4] = vec4( \
-      sC[warpId][sOff + 0u], sC[warpId][sOff + 1u], sC[warpId][sOff + 2u], sC[warpId][sOff + 3u]); \
+      uintBitsToFloat(p0.x), uintBitsToFloat(p0.y), uintBitsToFloat(p1.x), uintBitsToFloat(p1.y)); \
   } \
   if (validCol4 && ((ROW_BASE) + 8u + lr0) < rCount) { \
-    uint sOff = ((lr0 + 8u) << 4u) + lc4; \
+    uint sOff = sCBase + ((lr0 + 8u) << 3u) + lc2; \
+    uvec2 p0 = sB[sOff]; \
+    uvec2 p1 = sB[sOff + 1u]; \
     yData4[yOffset4 + sYRow[(ROW_BASE) + 8u + lr0] * outFeatures4 + outCol4] = vec4( \
-      sC[warpId][sOff + 0u], sC[warpId][sOff + 1u], sC[warpId][sOff + 2u], sC[warpId][sOff + 3u]); \
+      uintBitsToFloat(p0.x), uintBitsToFloat(p0.y), uintBitsToFloat(p1.x), uintBitsToFloat(p1.y)); \
   }
 
   STORE_SUBTILE_VEC4(0u)
@@ -1816,7 +1823,7 @@ void main() {
   if (hasSecondHalf) {
     subgroupMemoryBarrierShared();
     subgroupBarrier();
-    coopMatStore(accGate1, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(accGate1, sB, sCBase, 8u, gl_CooperativeMatrixLayoutRowMajor);
     subgroupMemoryBarrierShared();
     subgroupBarrier();
     STORE_SUBTILE_VEC4(16u)
@@ -1826,7 +1833,7 @@ void main() {
   if (hasThirdHalf) {
     subgroupMemoryBarrierShared();
     subgroupBarrier();
-    coopMatStore(accGate2, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(accGate2, sB, sCBase, 8u, gl_CooperativeMatrixLayoutRowMajor);
     subgroupMemoryBarrierShared();
     subgroupBarrier();
     STORE_SUBTILE_VEC4(32u)
@@ -1834,7 +1841,7 @@ void main() {
   if (hasFourthHalf) {
     subgroupMemoryBarrierShared();
     subgroupBarrier();
-    coopMatStore(accGate3, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(accGate3, sB, sCBase, 8u, gl_CooperativeMatrixLayoutRowMajor);
     subgroupMemoryBarrierShared();
     subgroupBarrier();
     STORE_SUBTILE_VEC4(48u)

@@ -44,7 +44,8 @@ const uint X_VEC4_ITERS = 4u;
 
 shared uvec2 sA[TILE_M * TILE_STRIDE_U2];
 shared uvec2 sB[32u * TILE_STRIDE_U2];
-shared float sC[4][256];
+// 境界・非 16B アライン出力はメインループ終了後に sB（4.5 KiB >= 4.0 KiB）を時分割再利用し、
+// 専用 sC[4][256] (4.0 KiB) を撤廃して SM 占有率を引き上げる。
 
 void storeI8x4Scaled(uint dstIdx4, uint qWord, float d) {
   int iw = int(qWord);
@@ -104,16 +105,22 @@ void storeSubtile16(
       gl_CooperativeMatrixLayoutRowMajor
     );
   } else {
-    coopMatStore(acc, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    uint sCBase = warpId * 128u;
+    coopMatStore(acc, sB, sCBase, 8u, gl_CooperativeMatrixLayoutRowMajor);
     subgroupMemoryBarrierShared();
     subgroupBarrier();
-    for (uint e = laneId; e < 256u; e += 32u) {
-      uint lr = e >> 4u;
-      uint lc = e & 15u;
+    for (uint e = laneId; e < 128u; e += 32u) {
+      uint lr = e >> 3u;
+      uint lc = (e & 7u) << 1u;
       uint r = outRow + lr;
-      uint c = outCol + lc;
-      if (r < pc.rows && c < pc.outFeatures) {
-        yData[baseOutOffset + r * pc.outFeatures + c] = sC[warpId][e];
+      if (r < pc.rows) {
+        uvec2 pair = sB[sCBase + e];
+        if (outCol + lc < pc.outFeatures) {
+          yData[baseOutOffset + r * pc.outFeatures + outCol + lc] = uintBitsToFloat(pair.x);
+        }
+        if (outCol + lc + 1u < pc.outFeatures) {
+          yData[baseOutOffset + r * pc.outFeatures + outCol + lc + 1u] = uintBitsToFloat(pair.y);
+        }
       }
     }
     subgroupMemoryBarrierShared();

@@ -51,7 +51,8 @@ const uint TILE_N = 64u;
 
 shared uvec2 sA[64u * TILE_STRIDE_U2];
 shared uvec2 sB[TILE_N * TILE_STRIDE_U2];
-shared float sC[4][256];
+// 境界・非 16B アライン出力はメインループ終了後に sA（9.0 KiB >= 4.0 KiB）を時分割再利用し、
+// 専用 sC[4][256] (4.0 KiB) を撤廃して SMEM 22.0 -> 18.0 KiB（4 -> 5 WG/SM, +25% 占有率）へ引き上げる。
 
 void storeSubtile(
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc,
@@ -78,16 +79,22 @@ void storeSubtile(
       gl_CooperativeMatrixLayoutRowMajor
     );
   } else {
-    coopMatStore(acc, sC[warpId], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    uint sCBase = warpId * 128u;
+    coopMatStore(acc, sA, sCBase, 8u, gl_CooperativeMatrixLayoutRowMajor);
     subgroupMemoryBarrierShared();
     subgroupBarrier();
-    for (uint e = laneId; e < 256u; e += 32u) {
-      uint lr = e >> 4u;
-      uint lc = e & 15u;
+    for (uint e = laneId; e < 128u; e += 32u) {
+      uint lr = e >> 3u;
+      uint lc = (e & 7u) << 1u;
       uint r = outRow + lr;
-      uint c = outCol + lc;
-      if (r < pc.rows && c < pc.outFeatures) {
-        yData[yBase + r * pc.outFeatures + c] = sC[warpId][e];
+      if (r < pc.rows) {
+        uvec2 pair = sA[sCBase + e];
+        if (outCol + lc < pc.outFeatures) {
+          yData[yBase + r * pc.outFeatures + outCol + lc] = uintBitsToFloat(pair.x);
+        }
+        if (outCol + lc + 1u < pc.outFeatures) {
+          yData[yBase + r * pc.outFeatures + outCol + lc + 1u] = uintBitsToFloat(pair.y);
+        }
       }
     }
     subgroupMemoryBarrierShared();
