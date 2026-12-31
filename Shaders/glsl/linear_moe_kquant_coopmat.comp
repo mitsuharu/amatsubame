@@ -500,10 +500,17 @@ float decodeQ3Scale(uint base, uint isIdx) {
 
 void store4Q3Scaled(uint dstIdx4, uint qWord, uint hmWord, uint jShift, uint mBit, float ds) {
   uint q2 = (qWord >> jShift) & 0x03030303u;
-  uint neg = (~(hmWord >> mBit)) & 0x01010101u;
-  int q4 = int(q2 | (((neg << 6u) - neg) << 2u));
-  vec2 v01 = ds * vec2(float(bitfieldExtract(q4, 0, 8)), float(bitfieldExtract(q4, 8, 8)));
-  vec2 v23 = ds * vec2(float(bitfieldExtract(q4, 16, 8)), float(bitfieldExtract(q4, 24, 8)));
+  uint q3 = q2 | (((hmWord >> mBit) & 0x01010101u) << 2u);
+  // 0x4B000000u (2^23) + 4 = 8388612.0 で int(q3) - 4 を 0 ULP 厳密展開し、符号拡張と I2F.S32.F32 を同時削減する。
+  const vec2 bias = vec2(8388612.0);
+  vec2 v01 = ds * (vec2(
+    uintBitsToFloat(0x4B000000u | (q3 & 0xFFu)),
+    uintBitsToFloat(0x4B000000u | ((q3 >> 8u) & 0xFFu))
+  ) - bias);
+  vec2 v23 = ds * (vec2(
+    uintBitsToFloat(0x4B000000u | ((q3 >> 16u) & 0xFFu)),
+    uintBitsToFloat(0x4B000000u | (q3 >> 24u))
+  ) - bias);
   sB[dstIdx4] = uvec2(packHalf2x16(v01), packHalf2x16(v23));
 }
 
@@ -524,10 +531,16 @@ float decodeQ3ScaleUp(uint base, uint isIdx) {
 
 void store4Q3ScaledUp(uint dstIdx4, uint qWord, uint hmWord, uint jShift, uint mBit, float ds) {
   uint q2 = (qWord >> jShift) & 0x03030303u;
-  uint neg = (~(hmWord >> mBit)) & 0x01010101u;
-  int q4 = int(q2 | (((neg << 6u) - neg) << 2u));
-  vec2 v01 = ds * vec2(float(bitfieldExtract(q4, 0, 8)), float(bitfieldExtract(q4, 8, 8)));
-  vec2 v23 = ds * vec2(float(bitfieldExtract(q4, 16, 8)), float(bitfieldExtract(q4, 24, 8)));
+  uint q3 = q2 | (((hmWord >> mBit) & 0x01010101u) << 2u);
+  const vec2 bias = vec2(8388612.0);
+  vec2 v01 = ds * (vec2(
+    uintBitsToFloat(0x4B000000u | (q3 & 0xFFu)),
+    uintBitsToFloat(0x4B000000u | ((q3 >> 8u) & 0xFFu))
+  ) - bias);
+  vec2 v23 = ds * (vec2(
+    uintBitsToFloat(0x4B000000u | ((q3 >> 16u) & 0xFFu)),
+    uintBitsToFloat(0x4B000000u | (q3 >> 24u))
+  ) - bias);
   sBUp[dstIdx4] = uvec2(packHalf2x16(v01), packHalf2x16(v23));
 }
 #endif
@@ -543,8 +556,16 @@ void store4Q6Scaled(uint dstIdx4, uint qlWord, uint qhWord, bool isHi, uint qhSh
   uint low4 = isHi ? ((qlWord >> 4u) & 0x0F0F0F0Fu) : (qlWord & 0x0F0F0F0Fu);
   uint hi2 = ((qhWord >> qhShift) & 0x03030303u) << 4u;
   uint q = low4 | hi2;
-  vec2 v01 = ds * vec2(float(int(q & 0xFFu) - 32), float(int((q >> 8u) & 0xFFu) - 32));
-  vec2 v23 = ds * vec2(float(int((q >> 16u) & 0xFFu) - 32), float(int(q >> 24u) - 32));
+  // 0x4B000000u (2^23) + 32 = 8388640.0 で int(q) - 32 を 0 ULP 厳密展開し、ISUB と I2F.S32.F32 を同時削減する。
+  const vec2 bias = vec2(8388640.0);
+  vec2 v01 = ds * (vec2(
+    uintBitsToFloat(0x4B000000u | (q & 0xFFu)),
+    uintBitsToFloat(0x4B000000u | ((q >> 8u) & 0xFFu))
+  ) - bias);
+  vec2 v23 = ds * (vec2(
+    uintBitsToFloat(0x4B000000u | ((q >> 16u) & 0xFFu)),
+    uintBitsToFloat(0x4B000000u | (q >> 24u))
+  ) - bias);
   sB[dstIdx4] = uvec2(packHalf2x16(v01), packHalf2x16(v23));
 }
 
@@ -558,8 +579,15 @@ void store4Q6ScaledUp(uint dstIdx4, uint qlWord, uint qhWord, bool isHi, uint qh
   uint low4 = isHi ? ((qlWord >> 4u) & 0x0F0F0F0Fu) : (qlWord & 0x0F0F0F0Fu);
   uint hi2 = ((qhWord >> qhShift) & 0x03030303u) << 4u;
   uint q = low4 | hi2;
-  vec2 v01 = ds * vec2(float(int(q & 0xFFu) - 32), float(int((q >> 8u) & 0xFFu) - 32));
-  vec2 v23 = ds * vec2(float(int((q >> 16u) & 0xFFu) - 32), float(int(q >> 24u) - 32));
+  const vec2 bias = vec2(8388640.0);
+  vec2 v01 = ds * (vec2(
+    uintBitsToFloat(0x4B000000u | (q & 0xFFu)),
+    uintBitsToFloat(0x4B000000u | ((q >> 8u) & 0xFFu))
+  ) - bias);
+  vec2 v23 = ds * (vec2(
+    uintBitsToFloat(0x4B000000u | ((q >> 16u) & 0xFFu)),
+    uintBitsToFloat(0x4B000000u | (q >> 24u))
+  ) - bias);
   sBUp[dstIdx4] = uvec2(packHalf2x16(v01), packHalf2x16(v23));
 }
 #endif

@@ -197,8 +197,16 @@ void store4Q6Scaled(uint dstIdx4, uint qlWord, uint qhWord, bool isHi, uint qhSh
   uint low4 = isHi ? ((qlWord >> 4u) & 0x0F0F0F0Fu) : (qlWord & 0x0F0F0F0Fu);
   uint hi2 = ((qhWord >> qhShift) & 0x03030303u) << 4u;
   uint q = low4 | hi2;
-  vec2 v01 = ds * vec2(float(int(q & 0xFFu) - 32), float(int((q >> 8u) & 0xFFu) - 32));
-  vec2 v23 = ds * vec2(float(int((q >> 16u) & 0xFFu) - 32), float(int(q >> 24u) - 32));
+  // 0x4B000000u (2^23) + 32 = 8388640.0 で int(q) - 32 を 0 ULP 厳密展開し、ISUB と I2F.S32.F32 を同時削減する。
+  const vec2 bias = vec2(8388640.0);
+  vec2 v01 = ds * (vec2(
+    uintBitsToFloat(0x4B000000u | (q & 0xFFu)),
+    uintBitsToFloat(0x4B000000u | ((q >> 8u) & 0xFFu))
+  ) - bias);
+  vec2 v23 = ds * (vec2(
+    uintBitsToFloat(0x4B000000u | ((q >> 16u) & 0xFFu)),
+    uintBitsToFloat(0x4B000000u | (q >> 24u))
+  ) - bias);
   sB[dstIdx4] = uvec2(packHalf2x16(v01), packHalf2x16(v23));
 }
 #endif
