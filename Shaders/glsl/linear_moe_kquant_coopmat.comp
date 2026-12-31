@@ -299,6 +299,25 @@ void read4U32LE(uint byteIdx, out uint r0, out uint r1, out uint r2, out uint r3
 }
 #endif
 
+#if defined(FORMAT_IQ3_S)
+void read2U32LE(uint byteIdx, out uint r0, out uint r1) {
+  uint wordIdx = byteIdx >> 2u;
+  uint rem = byteIdx & 3u;
+  uint u0 = wU32[wordIdx + 0u];
+  uint u1 = wU32[wordIdx + 1u];
+  if (rem == 0u) {
+    r0 = u0;
+    r1 = u1;
+  } else {
+    uint u2 = wU32[wordIdx + 2u];
+    uint sh = rem << 3u;
+    uint rsh = 32u - sh;
+    r0 = (u0 >> sh) | (u1 << rsh);
+    r1 = (u1 >> sh) | (u2 << rsh);
+  }
+}
+#endif
+
 uint readU16LE(uint byteIdx) {
   uint wordIdx = byteIdx >> 2u;
   uint rem = byteIdx & 3u;
@@ -341,6 +360,25 @@ void readUp4U32LE(uint byteIdx, out uint r0, out uint r1, out uint r2, out uint 
     r1 = (u1 >> sh) | (u2 << rsh);
     r2 = (u2 >> sh) | (u3 << rsh);
     r3 = (u3 >> sh) | (u4 << rsh);
+  }
+}
+#endif
+
+#if defined(FORMAT_IQ3_S)
+void readUp2U32LE(uint byteIdx, out uint r0, out uint r1) {
+  uint wordIdx = byteIdx >> 2u;
+  uint rem = byteIdx & 3u;
+  uint u0 = wUpU32[wordIdx + 0u];
+  uint u1 = wUpU32[wordIdx + 1u];
+  if (rem == 0u) {
+    r0 = u0;
+    r1 = u1;
+  } else {
+    uint u2 = wUpU32[wordIdx + 2u];
+    uint sh = rem << 3u;
+    uint rsh = 32u - sh;
+    r0 = (u0 >> sh) | (u1 << rsh);
+    r1 = (u1 >> sh) | (u2 << rsh);
   }
 }
 #endif
@@ -397,35 +435,48 @@ void store4FP4PairScaledUp(uint dstLo4, uint dstHi4, uint qWord, float d) {
 #endif
 #include "common/iq_unpack.glsl"
 
-// 全 IQ2/IQ3 グリッド値は unsigned (1..62) のため、iqApplySign4x8 (32 整数命令/sub) と
-// 符号付き bitfieldExtract を完全撤廃し、packHalf2x16 後の IEEE-754 FP16 符号ビットへ
-// 直接 XOR 適用する（丸め対称性 rn(-x) == -rn(x) により 100% ビット一致）。
+// 全 IQ2/IQ3 グリッド値は unsigned (1..62) のため:
+// 1. IEEE-754 マジック定数 0x4B000000u (2^23 = 8388608.0) + fma(2^23 + u8, sc, -2^23 * sc) により、
+//    低スループットな I2F.U32.F32 (XU/SFU パイプ 8 発/回) を完全撤廃しつつ 0 ULP 誤差の厳密 FP32 乗算を
+//    フルレート FP32 FFMA パイプで実行する。
+// 2. 8-bit signs8 (0..255) の 4 ペア符号ビット展開をマジック乗算（0x40008000u 等、キャリー非発生証明済み）
+//    ＋ FP16 符号ビット直接 XOR へ圧縮し、20 整数命令を 4 IMUL + 4 LOP3 へ削減する。
 void store8IQUnsignedSign(uint dstIdx4, uint gLo, uint gHi, uint signs8, float sc) {
-  vec2 v01 = sc * vec2(float(gLo & 0xFFu), float((gLo >> 8u) & 0xFFu));
-  vec2 v23 = sc * vec2(float((gLo >> 16u) & 0xFFu), float(gLo >> 24u));
-  uint m01 = ((signs8 << 15u) & 0x00008000u) | ((signs8 << 30u) & 0x80000000u);
-  uint m23 = ((signs8 << 13u) & 0x00008000u) | ((signs8 << 28u) & 0x80000000u);
+  float nb = -8388608.0 * sc;
+  vec2 v01 = fma(vec2(uintBitsToFloat(0x4B000000u | (gLo & 0xFFu)),
+                      uintBitsToFloat(0x4B000000u | ((gLo >> 8u) & 0xFFu))), vec2(sc), vec2(nb));
+  vec2 v23 = fma(vec2(uintBitsToFloat(0x4B000000u | ((gLo >> 16u) & 0xFFu)),
+                      uintBitsToFloat(0x4B000000u | (gLo >> 24u))), vec2(sc), vec2(nb));
+  uint m01 = (signs8 * 0x40008000u) & 0x80008000u;
+  uint m23 = (signs8 * 0x10002000u) & 0x80008000u;
   sB[dstIdx4 + 0u] = uvec2(packHalf2x16(v01) ^ m01, packHalf2x16(v23) ^ m23);
 
-  vec2 v45 = sc * vec2(float(gHi & 0xFFu), float((gHi >> 8u) & 0xFFu));
-  vec2 v67 = sc * vec2(float((gHi >> 16u) & 0xFFu), float(gHi >> 24u));
-  uint m45 = ((signs8 << 11u) & 0x00008000u) | ((signs8 << 26u) & 0x80000000u);
-  uint m67 = ((signs8 <<  9u) & 0x00008000u) | ((signs8 << 24u) & 0x80000000u);
+  vec2 v45 = fma(vec2(uintBitsToFloat(0x4B000000u | (gHi & 0xFFu)),
+                      uintBitsToFloat(0x4B000000u | ((gHi >> 8u) & 0xFFu))), vec2(sc), vec2(nb));
+  vec2 v67 = fma(vec2(uintBitsToFloat(0x4B000000u | ((gHi >> 16u) & 0xFFu)),
+                      uintBitsToFloat(0x4B000000u | (gHi >> 24u))), vec2(sc), vec2(nb));
+  uint m45 = (signs8 * 0x04000800u) & 0x80008000u;
+  uint m67 = (signs8 * 0x01000200u) & 0x80008000u;
   sB[dstIdx4 + 1u] = uvec2(packHalf2x16(v45) ^ m45, packHalf2x16(v67) ^ m67);
 }
 
 #ifdef FUSED_GATE_UP
 void store8IQUnsignedSignUp(uint dstIdx4, uint gLo, uint gHi, uint signs8, float sc) {
-  vec2 v01 = sc * vec2(float(gLo & 0xFFu), float((gLo >> 8u) & 0xFFu));
-  vec2 v23 = sc * vec2(float((gLo >> 16u) & 0xFFu), float(gLo >> 24u));
-  uint m01 = ((signs8 << 15u) & 0x00008000u) | ((signs8 << 30u) & 0x80000000u);
-  uint m23 = ((signs8 << 13u) & 0x00008000u) | ((signs8 << 28u) & 0x80000000u);
+  float nb = -8388608.0 * sc;
+  vec2 v01 = fma(vec2(uintBitsToFloat(0x4B000000u | (gLo & 0xFFu)),
+                      uintBitsToFloat(0x4B000000u | ((gLo >> 8u) & 0xFFu))), vec2(sc), vec2(nb));
+  vec2 v23 = fma(vec2(uintBitsToFloat(0x4B000000u | ((gLo >> 16u) & 0xFFu)),
+                      uintBitsToFloat(0x4B000000u | (gLo >> 24u))), vec2(sc), vec2(nb));
+  uint m01 = (signs8 * 0x40008000u) & 0x80008000u;
+  uint m23 = (signs8 * 0x10002000u) & 0x80008000u;
   sBUp[dstIdx4 + 0u] = uvec2(packHalf2x16(v01) ^ m01, packHalf2x16(v23) ^ m23);
 
-  vec2 v45 = sc * vec2(float(gHi & 0xFFu), float((gHi >> 8u) & 0xFFu));
-  vec2 v67 = sc * vec2(float((gHi >> 16u) & 0xFFu), float(gHi >> 24u));
-  uint m45 = ((signs8 << 11u) & 0x00008000u) | ((signs8 << 26u) & 0x80000000u);
-  uint m67 = ((signs8 <<  9u) & 0x00008000u) | ((signs8 << 24u) & 0x80000000u);
+  vec2 v45 = fma(vec2(uintBitsToFloat(0x4B000000u | (gHi & 0xFFu)),
+                      uintBitsToFloat(0x4B000000u | ((gHi >> 8u) & 0xFFu))), vec2(sc), vec2(nb));
+  vec2 v67 = fma(vec2(uintBitsToFloat(0x4B000000u | ((gHi >> 16u) & 0xFFu)),
+                      uintBitsToFloat(0x4B000000u | (gHi >> 24u))), vec2(sc), vec2(nb));
+  uint m45 = (signs8 * 0x04000800u) & 0x80008000u;
+  uint m67 = (signs8 * 0x01000200u) & 0x80008000u;
   sBUp[dstIdx4 + 1u] = uvec2(packHalf2x16(v45) ^ m45, packHalf2x16(v67) ^ m67);
 }
 #endif
@@ -958,18 +1009,12 @@ void main() {
 #endif
   if (numSuperBlocks > 0u && validN) {
     dRaw = readU16LE(wRowByte);
-    iqQh0 = readU32LE(wRowByte + 66u);
-    iqQh1 = readU32LE(wRowByte + 70u);
-    iqSc0 = readU32LE(wRowByte + 74u);
-    iqSc1 = readU32LE(wRowByte + 78u);
+    read4U32LE(wRowByte + 66u, iqQh0, iqQh1, iqSc0, iqSc1);
     uint baseOff = (wHalf == 0u) ? (wRowByte + 2u) : (wRowByte + 34u);
     read4U32LE(baseOff, iq2Q0, iq2Q1, iq2Q2, iq2Q3);
 #ifdef FUSED_GATE_UP
     dRawU = readUpU16LE(wUpRowByte);
-    iqQh0U = readUpU32LE(wUpRowByte + 66u);
-    iqQh1U = readUpU32LE(wUpRowByte + 70u);
-    iqSc0U = readUpU32LE(wUpRowByte + 74u);
-    iqSc1U = readUpU32LE(wUpRowByte + 78u);
+    readUp4U32LE(wUpRowByte + 66u, iqQh0U, iqQh1U, iqSc0U, iqSc1U);
     uint baseOffU = (wHalf == 0u) ? (wUpRowByte + 2u) : (wUpRowByte + 34u);
     readUp4U32LE(baseOffU, iq2Q0U, iq2Q1U, iq2Q2U, iq2Q3U);
 #endif
@@ -979,23 +1024,33 @@ void main() {
   for (uint sb = 0u; sb < numSuperBlocks; ++sb) {
 #if defined(FORMAT_IQ2_XXS) || defined(FORMAT_IQ2_XS) || defined(FORMAT_IQ3_XXS) || defined(FORMAT_IQ3_S)
     uint sbByte = wRowByte + sb * IQ_BLOCK_BYTES;
+#if defined(FORMAT_IQ3_XXS)
+    float d = validN ? (unpackHalf2x16(readU16LE(sbByte)).x * 0.5) : 0.0;
+#elif defined(FORMAT_IQ2_XXS) || defined(FORMAT_IQ2_XS)
+    float d = validN ? (unpackHalf2x16(readU16LE(sbByte)).x * 0.25) : 0.0;
+#else
     float d = validN ? unpackHalf2x16(readU16LE(sbByte)).x : 0.0;
+#endif
 #if defined(FORMAT_IQ3_S)
     uint iqQh0 = 0u, iqQh1 = 0u, iqSc32 = 0u;
     if (validN) {
-      iqQh0 = readU32LE(sbByte + 66u);
-      iqQh1 = readU32LE(sbByte + 70u);
+      read2U32LE(sbByte + 66u, iqQh0, iqQh1);
       iqSc32 = readU32LE(sbByte + 106u);
     }
 #endif
 #ifdef FUSED_GATE_UP
     uint sbUpByte = wUpRowByte + sb * IQ_BLOCK_BYTES;
+#if defined(FORMAT_IQ3_XXS)
+    float dU = validN ? (unpackHalf2x16(readUpU16LE(sbUpByte)).x * 0.5) : 0.0;
+#elif defined(FORMAT_IQ2_XXS) || defined(FORMAT_IQ2_XS)
+    float dU = validN ? (unpackHalf2x16(readUpU16LE(sbUpByte)).x * 0.25) : 0.0;
+#else
     float dU = validN ? unpackHalf2x16(readUpU16LE(sbUpByte)).x : 0.0;
+#endif
 #if defined(FORMAT_IQ3_S)
     uint iqQh0U = 0u, iqQh1U = 0u, iqSc32U = 0u;
     if (validN) {
-      iqQh0U = readUpU32LE(sbUpByte + 66u);
-      iqQh1U = readUpU32LE(sbUpByte + 70u);
+      readUp2U32LE(sbUpByte + 66u, iqQh0U, iqQh1U);
       iqSc32U = readUpU32LE(sbUpByte + 106u);
     }
 #endif
@@ -1099,7 +1154,7 @@ void main() {
 #if defined(FORMAT_IQ2_S)
         uint iq2Lane = sub & 3u;
         if (sub == 0u) {
-          d = unpackHalf2x16(dRaw).x;
+          d = unpackHalf2x16(dRaw).x * 0.25;
         }
         if (iq2Lane == 0u) {
           uint t0 = iq2Q0, t1 = iq2Q1, t2 = iq2Q2, t3 = iq2Q3;
@@ -1119,7 +1174,7 @@ void main() {
         uint qh = (((sub < 4u) ? iqQh0 : iqQh1) >> ((sub & 3u) << 3u)) & 0xFFu;
         uint scByte = (((sub < 4u) ? iqSc0 : iqSc1) >> ((sub & 3u) << 3u)) & 0xFFu;
         uint scNib = (wHalf == 0u) ? (scByte & 0x0Fu) : (scByte >> 4u);
-        float sc = d * (0.5 + float(scNib)) * 0.25;
+        float sc = d * (0.5 + float(scNib));
         uint q32w = (iq2Lane == 0u) ? iq2Q0 : ((iq2Lane == 1u) ? iq2Q1 : ((iq2Lane == 2u) ? iq2Q2 : iq2Q3));
         uint s32w = (iq2Lane == 0u) ? iq2S0 : ((iq2Lane == 1u) ? iq2S1 : ((iq2Lane == 2u) ? iq2S2 : iq2S3));
         uint q16 = (wHalf == 0u) ? (q32w & 0xFFFFu) : (q32w >> 16u);
@@ -1134,7 +1189,7 @@ void main() {
         store8IQUnsignedSign(sBDstBase + 2u, g1.x, g1.y, signs1, sc);
 #ifdef FUSED_GATE_UP
         if (sub == 0u) {
-          dU = unpackHalf2x16(dRawU).x;
+          dU = unpackHalf2x16(dRawU).x * 0.25;
         }
         if (iq2Lane == 0u) {
           uint t0U = iq2Q0U, t1U = iq2Q1U, t2U = iq2Q2U, t3U = iq2Q3U;
@@ -1154,7 +1209,7 @@ void main() {
         uint qhU = (((sub < 4u) ? iqQh0U : iqQh1U) >> ((sub & 3u) << 3u)) & 0xFFu;
         uint scByteU = (((sub < 4u) ? iqSc0U : iqSc1U) >> ((sub & 3u) << 3u)) & 0xFFu;
         uint scNibU = (wHalf == 0u) ? (scByteU & 0x0Fu) : (scByteU >> 4u);
-        float scU = dU * (0.5 + float(scNibU)) * 0.25;
+        float scU = dU * (0.5 + float(scNibU));
         uint q32wU = (iq2Lane == 0u) ? iq2Q0U : ((iq2Lane == 1u) ? iq2Q1U : ((iq2Lane == 2u) ? iq2Q2U : iq2Q3U));
         uint s32wU = (iq2Lane == 0u) ? iq2S0U : ((iq2Lane == 1u) ? iq2S1U : ((iq2Lane == 2u) ? iq2S2U : iq2S3U));
         uint q16U = (wHalf == 0u) ? (q32wU & 0xFFFFu) : (q32wU >> 16u);
@@ -1182,7 +1237,7 @@ void main() {
           iq3Q3 = (wHalf == 0u) ? recvB : qt3;
         }
         uint aux32 = (auxLane == 0u) ? iq3Aux0 : ((auxLane == 1u) ? iq3Aux1 : ((auxLane == 2u) ? iq3Aux2 : iq3Aux3));
-        float sc = d * (0.5 + float(aux32 >> 28u)) * 0.5;
+        float sc = d * (0.5 + float(aux32 >> 28u));
         uint q32 = (auxLane == 0u) ? iq3Q0 : ((auxLane == 1u) ? iq3Q1 : ((auxLane == 2u) ? iq3Q2 : iq3Q3));
         uint gLo0 = sIqGrid[q32 & 0xFFu];
         uint gHi0 = sIqGrid[(q32 >> 8u) & 0xFFu];
@@ -1208,7 +1263,7 @@ void main() {
           iq3Q3U = (wHalf == 0u) ? recvBU : qt3U;
         }
         uint aux32U = (auxLane == 0u) ? iq3Aux0U : ((auxLane == 1u) ? iq3Aux1U : ((auxLane == 2u) ? iq3Aux2U : iq3Aux3U));
-        float scU = dU * (0.5 + float(aux32U >> 28u)) * 0.5;
+        float scU = dU * (0.5 + float(aux32U >> 28u));
         uint q32U = (auxLane == 0u) ? iq3Q0U : ((auxLane == 1u) ? iq3Q1U : ((auxLane == 2u) ? iq3Q2U : iq3Q3U));
         uint gLo0U = sIqGrid[q32U & 0xFFu];
         uint gHi0U = sIqGrid[(q32U >> 8u) & 0xFFu];
@@ -1282,7 +1337,7 @@ void main() {
 #elif defined(FORMAT_IQ2_XXS)
         uint aux0 = readU32LE(sbByte + 2u + (sub << 3u));
         uint aux1 = readU32LE(sbByte + 6u + (sub << 3u));
-        float sc = d * (0.5 + float(aux1 >> 28u)) * 0.25;
+        float sc = d * (0.5 + float(aux1 >> 28u));
         uint bShift = wHalf << 4u;
         uvec2 g0 = sIqGrid[(aux0 >> bShift) & 0xFFu];
         uvec2 g1 = sIqGrid[(aux0 >> (bShift + 8u)) & 0xFFu];
@@ -1294,7 +1349,7 @@ void main() {
 #ifdef FUSED_GATE_UP
         uint aux0U = readUpU32LE(sbUpByte + 2u + (sub << 3u));
         uint aux1U = readUpU32LE(sbUpByte + 6u + (sub << 3u));
-        float scU = dU * (0.5 + float(aux1U >> 28u)) * 0.25;
+        float scU = dU * (0.5 + float(aux1U >> 28u));
         uvec2 g0U = sIqGrid[(aux0U >> bShift) & 0xFFu];
         uvec2 g1U = sIqGrid[(aux0U >> (bShift + 8u)) & 0xFFu];
         uint signs0U = iqExpandKSign7(aux1U >> sShift);
@@ -1305,7 +1360,7 @@ void main() {
 #elif defined(FORMAT_IQ2_XS)
         uint scByte = readU8(sbByte + 66u + sub);
         uint scNib = (wHalf == 0u) ? (scByte & 0x0Fu) : (scByte >> 4u);
-        float sc = d * (0.5 + float(scNib)) * 0.25;
+        float sc = d * (0.5 + float(scNib));
         uint q32 = readU32LE(sbByte + 2u + (sub << 3u) + (wHalf << 2u));
         uint q0 = q32 & 0xFFFFu;
         uint q1 = q32 >> 16u;
@@ -1318,7 +1373,7 @@ void main() {
 #ifdef FUSED_GATE_UP
         uint scByteU = readUpU8(sbUpByte + 66u + sub);
         uint scNibU = (wHalf == 0u) ? (scByteU & 0x0Fu) : (scByteU >> 4u);
-        float scU = dU * (0.5 + float(scNibU)) * 0.25;
+        float scU = dU * (0.5 + float(scNibU));
         uint q32U = readUpU32LE(sbUpByte + 2u + (sub << 3u) + (wHalf << 2u));
         uint q0U = q32U & 0xFFFFu;
         uint q1U = q32U >> 16u;
@@ -1604,10 +1659,7 @@ void main() {
             uint nSub = nextSbFlag ? 0u : 4u;
             if (nextSbFlag) {
               dRaw = readU16LE(nsbByte);
-              iqQh0 = readU32LE(nsbByte + 66u);
-              iqQh1 = readU32LE(nsbByte + 70u);
-              iqSc0 = readU32LE(nsbByte + 74u);
-              iqSc1 = readU32LE(nsbByte + 78u);
+              read4U32LE(nsbByte + 66u, iqQh0, iqQh1, iqSc0, iqSc1);
             }
             uint baseOff = (wHalf == 0u)
               ? (nsbByte + 2u + (nSub << 2u))
@@ -1617,10 +1669,7 @@ void main() {
             uint nsbUpByte = nextSbFlag ? (sbUpByte + IQ_BLOCK_BYTES) : sbUpByte;
             if (nextSbFlag) {
               dRawU = readUpU16LE(nsbUpByte);
-              iqQh0U = readUpU32LE(nsbUpByte + 66u);
-              iqQh1U = readUpU32LE(nsbUpByte + 70u);
-              iqSc0U = readUpU32LE(nsbUpByte + 74u);
-              iqSc1U = readUpU32LE(nsbUpByte + 78u);
+              readUp4U32LE(nsbUpByte + 66u, iqQh0U, iqQh1U, iqSc0U, iqSc1U);
             }
             uint baseOffU = (wHalf == 0u)
               ? (nsbUpByte + 2u + (nSub << 2u))
