@@ -62,23 +62,34 @@ for src in "${GLSL_DIR}"/*.comp; do
     do
       fmt="${fmt_pair%%:*}"
       macro="${fmt_pair##*:}"
-      base="linear_${fmt}_dp4a_2col"
-      if [[ "${CHECK_MODE}" -eq 1 ]]; then
-        target="${TMP_DIR}/${base}.spv"
-      else
-        target="${OUT_DIR}/${base}.spv"
-      fi
-      glslc "-D${macro}" --target-env=vulkan1.3 -O "${src}" -o "${target}"
-      spirv-val --target-env vulkan1.3 "${target}"
-      if [[ "${CHECK_MODE}" -eq 1 ]]; then
-        committed="${OUT_DIR}/${base}.spv"
-        if [[ ! -f "${committed}" ]]; then
-          echo "Error: Missing committed SPIR-V for ${base}. Run Shaders/compile.sh." >&2
-          exit 1
+      for batch_pair in \
+        ":" \
+        "_r4:-DBATCH4"
+      do
+        suffix="${batch_pair%%:*}"
+        bflag="${batch_pair##*:}"
+        base="linear_${fmt}_dp4a_2col${suffix}"
+        if [[ "${CHECK_MODE}" -eq 1 ]]; then
+          target="${TMP_DIR}/${base}.spv"
+        else
+          target="${OUT_DIR}/${base}.spv"
         fi
-        spirv-val --target-env vulkan1.3 "${committed}"
-      fi
-      count=$((count + 1))
+        if [[ -n "${bflag}" ]]; then
+          glslc "-D${macro}" "${bflag}" --target-env=vulkan1.3 -O "${src}" -o "${target}"
+        else
+          glslc "-D${macro}" --target-env=vulkan1.3 -O "${src}" -o "${target}"
+        fi
+        spirv-val --target-env vulkan1.3 "${target}"
+        if [[ "${CHECK_MODE}" -eq 1 ]]; then
+          committed="${OUT_DIR}/${base}.spv"
+          if [[ ! -f "${committed}" ]]; then
+            echo "Error: Missing committed SPIR-V for ${base}. Run Shaders/compile.sh." >&2
+            exit 1
+          fi
+          spirv-val --target-env vulkan1.3 "${committed}"
+        fi
+        count=$((count + 1))
+      done
     done
     continue
   fi
@@ -553,6 +564,7 @@ for src in "${GLSL_DIR}"/*.comp; do
     gqa_attention_gqa8|gqa_attention_splitk_gqa8_stage1|gqa_attention_sparse_gqa8|gqa_attention_sparse_splitk_gqa8_stage1) variants+=("_q8") ;;
     gqa_attention_gqa8_coopmat) variants+=("_q8" "_sparse" "_sparse_q8") ;;
     linear_q2_k_dp4a|linear_q3_k_dp4a|linear_q6_k_dp4a|linear_q8_0_dp4a|linear_iq4_xs_dp4a) variants+=("_id" "_gate_up_id" "_grouped_id" "_gate_up_grouped_id") ;;
+    linear_q6_k_dp4a_2col) variants+=("_r4") ;;
     linear_q4_k_dp4a|linear_q5_k_dp4a) variants+=("_id" "_gate_up" "_gate_up_id" "_grouped_id" "_gate_up_grouped_id") ;;
   esac
   for suffix in "${variants[@]}"; do

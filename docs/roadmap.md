@@ -596,16 +596,16 @@ Phase 31 完了後の `AMATSUBAME_PROFILE=1` / `AMATSUBAME_GPU_TIMING=1` 全体�
 
 ---
 
-## Phase 33: ホットパイプライン高速化・FP32 Router ゼロバリア刷新・Dense K-Quant `dp4a` ＆ 最上位カーネル最適化（進行中・Milestone 28）
+## Phase 33: ホットパイプライン高速化・Dense K-Quant `dp4a_2col` R1/R4 分離・HC `dp4a` 融合 ＆ 最上位カーネル最適化（進行中・Milestone 28）
 
-Phase 32 完了後の `AMATSUBAME_PROFILE=1` / `AMATSUBAME_GPU_TIMING=1` 全体再プロファイルで特定した「毎ディスパッチのパイプライン辞書 SipHash・ヒープ配列確保」「`linear_f32_vec4_dual`（GDDR7 帯域 46% 止まり・テールウェーブ）」「Dense `Q4_K`/`Q5_K`/`Q6_K` `dp4a_2col`（`1× IQ2` Decode 27%・MTP 31%・`2× Q4` GPU 1 MTP 1 位）」「残余最上位カーネル」の 4 項目を 1 PR = 1 概念で解消するフェーズです。
+Phase 32 完了後の `AMATSUBAME_PROFILE=1` / `AMATSUBAME_GPU_TIMING=1` 全体再プロファイルおよび GDDR7 ルーフライン帯域監査で特定した「毎ディスパッチのパイプライン辞書 SipHash・ヒープ配列確保」「Dense `Q4_K`/`Q5_K`/`Q6_K` `dp4a_2col` の R1/R4 レジスタ圧・`uvec4` 浪費（`1× IQ2` Decode 27%・MTP 31%）」「Hyper-Connections `H_down` `[260×8192]`（GDDR7 帯域 39–52% 止まり）」「残余最上位カーネル（`hc_up_sigmoid_mul_mean_*` / `hc_stream_inject_rmsnorm` / MoE CoopMat 等）」の 4 項目を 1 PR = 1 概念で解消するフェーズです（当初候補の `linear_f32_vec4_dual` 1 ワープ/列化は実機 A/B にて 36 SM 占有率低下 `0.38→0.44 ms` を実証したため不採用）。
 
 | 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
 | --- | --- | --- | --- | --- | --- |
-| **33-1** | 完了（本 PR） | **`FastASCIIStringMap` パイプライン探索・スタック `dispatch10/16`・`gated_deltanet_conv_step` Wave32 固定** | `VulkanPipelineCache` の `[String: VulkanComputePipeline]` を連続 UTF-8 アリーナ＋64-bit FNV-1a の `FastASCIIStringMap` へ置換し、単一ロック `lookupBuffers`（7/10/16）・ゼロ確保 `dispatch10`/`dispatch16`・非計測時 `label: nil` 省略・`requiresSubgroupSize32` の `gated_deltanet_conv_step` 修正を実装（シェーダー変更 0・100% ビット一致）。`1× IQ2 seq=1` 定常 CPU 記録 **`3.0→1.7–1.9 ms` (-37%!!)**、**`1× IQ2 MTP d=3 tg64` `114.48 tok/s`（`550.33 ms`, `-3.46 ms`）・`2× Q4 pp4096` `4,019.68 tok/s`（`1,018.99 ms`, 初の 1,020 ms 切り・194.1%!!）** を達成 | `145-vulkan-fast-pipeline-map-and-stack-dispatch.md` | **Neon** |
-| **33-2** | 予定 | **`linear_f32_vec4`（Router + SharedGate）1 ワープ/列・ゼロバリア刷新 ＆ テールウェーブ解消** | `linear_f32_vec4.comp`（通常 / `_dual`）の 4 ワープ/列＋`barrier()`＋257 WG テールウェーブ構造を 1 ワープ/列（ゼロバリア・ゼロ SMEM・インライン SharedGate）へ刷新し、40 層 Router の GDDR7 帯域効率を引き上げる | `146-*.md` | **Neon** |
-| **33-3** | 予定 | **Dense K-Quant `dp4a_2col`（`Q4_K`/`Q5_K`/`Q6_K`）コアレス `u32` 読込・レジスタ軽量化 ＆ 先読み A/B** | `linear_kquant_dp4a_2col.comp` 等の `uvec4`＋`pickComp` によるレジスタ浪費を 1 レジスタ完全コアレス `wU32` 読込へ置換し、`1× IQ2` Decode/MTP および `2× Q4` MTP ドラフト `lm_head` を高速化する | `147-*.md` | **Neon** |
-| **33-4** | 予定 | **残余最上位カーネル最適化 ＆ Milestone 28 総合検証** | Phase 33-3 完了後の再プロファイルに基づき最上位残余カーネル（`hc_stream_inject_rmsnorm` / MoE CoopMat / `Q8_0` 等）を最適化し、クリーン Release 総合計測で Milestone 28 を完了する | `148-*.md` | **Neon** |
+| **33-1** | 完了（PR #218） | **`FastASCIIStringMap` パイプライン探索・スタック `dispatch10/16`・`gated_deltanet_conv_step` Wave32 固定** | `VulkanPipelineCache` の `[String: VulkanComputePipeline]` を連続 UTF-8 アリーナ＋64-bit FNV-1a の `FastASCIIStringMap` へ置換し、単一ロック `lookupBuffers`（7/10/16）・ゼロ確保 `dispatch10`/`dispatch16`・非計測時 `label: nil` 省略・`requiresSubgroupSize32` の `gated_deltanet_conv_step` 修正を実装（シェーダー変更 0・100% ビット一致）。`1× IQ2 seq=1` 定常 CPU 記録 **`3.0→1.7–1.9 ms` (-37%!!)**、**`1× IQ2 MTP d=3 tg64` `114.48 tok/s`（`550.33 ms`, `-3.46 ms`）・`2× Q4 pp4096` `4,019.68 tok/s`（`1,018.99 ms`, 初の 1,020 ms 切り・194.1%!!）** を達成 | `145-vulkan-fast-pipeline-map-and-stack-dispatch.md` | **Neon** |
+| **33-2** | 完了（本 PR） | **Dense K-Quant `dp4a_2col`（`Q4_K`/`Q5_K`/`Q6_K`）R1/R4 コンパイル時分離・コアレス `wU32`・1-LDG ヘッダシャッフル** | `linear_kquant_dp4a_2col.comp`（`Q4_K`/`Q5_K`）＆ `linear_q6_k_dp4a_2col.comp`（`Q6_K`）を `R1` 専用（最小レジスタ `uvec4`）と `-DBATCH4`（`_2col_r4`: 1 レジスタコアレス `wU32`＋1-LDG `subgroupShuffle` ヘッダ＋無分岐 `rCount==4`＋単一 `lWord==0` 集約）へ分離（`linear_f32_vec4` 1-warp ＆動的 `b+1` 先読みは A/B 排除実証）。**`seq=4` `Q4_K[12288×2048]` `1.71→1.59 ms` (-7.0%)・`Q5_K[248320×2048]` `1.15→1.02 ms` (-11.3%)・`Q6_K[2048×4096]` `0.83→0.80 ms` (-3.6%)・`1× IQ2 MTP d=3 tg64` `115.96 tok/s`（`543.30 ms`, `-7.03 ms`, 単機 MTP 歴代最高更新!!）** を達成 | `146-kquant-dp4a-2col-r1-r4-split-and-u32-coalescing.md` | **Neon** |
+| **33-3** | 予定 | **Hyper-Connections `H_down`（`[260×8192]` `Q8_0`）コアレス `Q8_1`＋ハードウェア `dp4a` 融合** | 現在 GDDR7 帯域 39–52% 止まり（`1× IQ2` `0.78 ms` / `2× Q4` `1.04 ms`）の `linear_q8_0_vec1_1col_vec4[260×8192]` を、`hc_stream_inject_rmsnorm` からの `Q8_1` 直接出力＋コアレス `dp4a` GEMV へ刷新し、Decode / MTP 双方の HC 時間を大幅削減する | `147-*.md` | **Neon** |
+| **33-4** | 予定 | **残余最上位カーネル最適化（`hc_up_sigmoid_mul_mean` / MoE CoopMat 等）＆ Milestone 28 総合検証** | Phase 33-3 完了後の再プロファイルに基づき最上位残余カーネルを最適化し、クリーン Release 総合計測で Milestone 28 を完了する | `148-*.md` | **Neon** |
 
 ---
 
