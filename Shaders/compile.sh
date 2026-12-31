@@ -559,7 +559,8 @@ for src in "${GLSL_DIR}"/*.comp; do
     gdn_rmsnorm_silu_mul) variants+=("_q81" "_vec4" "_vec4_q81") ;;
     hc_stream_inject_rmsnorm) variants+=("_vec4" "_vec4_ms4") ;;
     hc_up_sigmoid_mul_mean_q8_0) variants+=("_4warp") ;;
-    gated_deltanet_step|gated_deltanet_step_vec4|gated_deltanet_conv_step_vec4|causal_conv1d_silu) variants+=("_snap") ;;
+    gated_deltanet_step|gated_deltanet_step_vec4|gated_deltanet_conv_step_vec4) variants+=("_snap") ;;
+    causal_conv1d_silu) variants+=("_snap" "_tiled_vec4") ;;
     kv_cache_append) variants+=("_vec4") ;;
     gqa_attention_gqa8|gqa_attention_splitk_gqa8_stage1|gqa_attention_sparse_gqa8|gqa_attention_sparse_splitk_gqa8_stage1) variants+=("_q8") ;;
     gqa_attention_gqa8_coopmat) variants+=("_q8" "_sparse" "_sparse_q8") ;;
@@ -595,6 +596,7 @@ for src in "${GLSL_DIR}"/*.comp; do
     if [[ "$suffix" == "_32_vec4" ]]; then flags+=(-DCOOP_M32 -DVEC4_IO); fi
     if [[ "$suffix" == "_32_d64" ]]; then flags+=(-DCOOP_M32 -DDOWN_M64); fi
     if [[ "$suffix" == "_snap" ]]; then flags+=(-DCAPTURE_SNAPSHOTS); fi
+    if [[ "$suffix" == "_tiled_vec4" ]]; then flags+=(-DTILED_VEC4); fi
     if [[ "$suffix" == "_q8" ]]; then flags+=(-DKV_Q8); fi
     if [[ "$suffix" == "_sparse" ]]; then flags+=(-DSPARSE_ATTN); fi
     if [[ "$suffix" == "_sparse_q8" ]]; then flags+=(-DSPARSE_ATTN -DKV_Q8); fi

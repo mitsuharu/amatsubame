@@ -3430,5 +3430,114 @@ struct VulkanFastPathTests {
         #expect(maxAbsDiff(try cpu.downloadFloat32(cG), try gpu.downloadFloat32(gG)) < 1e-6)
       }
     }
+
+    @Test("Phase 35-3: causal_conv1d_silu_tiled_vec4（複数チャンク連続履歴更新・奇数長・非整列）が CPU と一致")
+    func testPhase35CausalConv1DTiledVec4Parity() throws {
+      #expect(!VulkanPipelineCache.requiresSubgroupSize32(named: "causal_conv1d_silu_tiled_vec4"))
+      guard ProcessInfo.processInfo.environment["AMATSUBAME_RUN_VULKAN_TESTS"] == "1" else {
+        return
+      }
+      let gpu = try VulkanBackend()
+      let cpu = CPUBackend()
+
+      // (1) 単一タイル(16), 奇数長マルチタイル(17), 非 256 倍数チャネル(516), 履歴非更新(35), 非 4 倍数フォールバック(14)
+      let cases: [(Int, Int, Bool)] = [
+        (16, 512, true),
+        (17, 512, true),
+        (64, 516, true),
+        (35, 256, false),
+        (20, 14, true),
+      ]
+      for (seqLen, convDim, updateHistory) in cases {
+        let xShape = try TensorShape([seqLen, convDim])
+        let wShape = try TensorShape([convDim, 4])
+        let hShape = try TensorShape([convDim, 3])
+        let xVals: [Float] = (0..<xShape.elementCount).map { sin(Float($0) * 0.07) * 1.2 }
+        let wVals: [Float] = (0..<wShape.elementCount).map { cos(Float($0) * 0.19) * 0.5 }
+        let hVals: [Float] = (0..<hShape.elementCount).map { sin(Float($0) * 0.29) * 0.8 }
+
+        let cX = try cpu.uploadFloat32(xVals, shape: xShape)
+        let cW = try cpu.uploadFloat32(wVals, shape: wShape)
+        let cH = try cpu.uploadFloat32(hVals, shape: hShape)
+        let cY = try cpu.allocateTensor(shape: xShape)
+        let gX = try gpu.uploadFloat32(xVals, shape: xShape)
+        let gW = try gpu.uploadFloat32(wVals, shape: wShape)
+        let gH = try gpu.uploadFloat32(hVals, shape: hShape)
+        let gY = try gpu.allocateTensor(shape: xShape)
+        defer {
+          cpu.release(cX.buffer)
+          cpu.release(cW.buffer)
+          cpu.release(cH.buffer)
+          cpu.release(cY.buffer)
+          gpu.release(gX.buffer)
+          gpu.release(gW.buffer)
+          gpu.release(gH.buffer)
+          gpu.release(gY.buffer)
+        }
+        try cpu.causalConv1DSiLU(
+          input: cX, weight: cW, history: cH, kernelSize: 4, updateHistory: updateHistory,
+          output: cY)
+        try gpu.causalConv1DSiLU(
+          input: gX, weight: gW, history: gH, kernelSize: 4, updateHistory: updateHistory,
+          output: gY)
+
+        let yErr = maxAbsDiff(try cpu.downloadFloat32(cY), try gpu.downloadFloat32(gY))
+        let hErr = maxAbsDiff(try cpu.downloadFloat32(cH), try gpu.downloadFloat32(gH))
+        #expect(
+          yErr < 1e-5 && hErr < 1e-6,
+          "conv1d tiled mismatch seq=\(seqLen) dim=\(convDim) upd=\(updateHistory): y=\(yErr) h=\(hErr)"
+        )
+      }
+
+      // (2) 2 チャンク連続呼び出し（履歴引き継ぎ）＋非ゼロ 16B 整列 byteOffset 検証
+      do {
+        let convDim = 512
+        let chunkSeq = 32
+        let fullShape = try TensorShape([chunkSeq * 2, convDim])
+        let chunkShape = try TensorShape([chunkSeq, convDim])
+        let wShape = try TensorShape([convDim, 4])
+        let hShape = try TensorShape([convDim, 3])
+        let xVals: [Float] = (0..<fullShape.elementCount).map { cos(Float($0) * 0.05) }
+        let wVals: [Float] = (0..<wShape.elementCount).map { sin(Float($0) * 0.13) * 0.4 }
+        let hVals: [Float] = (0..<hShape.elementCount).map { cos(Float($0) * 0.21) * 0.6 }
+
+        let cXFull = try cpu.uploadFloat32(xVals, shape: fullShape)
+        let cW = try cpu.uploadFloat32(wVals, shape: wShape)
+        let cH = try cpu.uploadFloat32(hVals, shape: hShape)
+        let cYFull = try cpu.allocateTensor(shape: fullShape)
+        let gXFull = try gpu.uploadFloat32(xVals, shape: fullShape)
+        let gW = try gpu.uploadFloat32(wVals, shape: wShape)
+        let gH = try gpu.uploadFloat32(hVals, shape: hShape)
+        let gYFull = try gpu.allocateTensor(shape: fullShape)
+        defer {
+          cpu.release(cXFull.buffer)
+          cpu.release(cW.buffer)
+          cpu.release(cH.buffer)
+          cpu.release(cYFull.buffer)
+          gpu.release(gXFull.buffer)
+          gpu.release(gW.buffer)
+          gpu.release(gH.buffer)
+          gpu.release(gYFull.buffer)
+        }
+        let chunkBytes = chunkSeq * convDim * 4
+        for c in 0..<2 {
+          let off = c * chunkBytes
+          let cX = try TensorView(
+            buffer: cXFull.buffer, shape: chunkShape, dtype: .float32, byteOffset: off)
+          let cY = try TensorView(
+            buffer: cYFull.buffer, shape: chunkShape, dtype: .float32, byteOffset: off)
+          let gX = try TensorView(
+            buffer: gXFull.buffer, shape: chunkShape, dtype: .float32, byteOffset: off)
+          let gY = try TensorView(
+            buffer: gYFull.buffer, shape: chunkShape, dtype: .float32, byteOffset: off)
+          try cpu.causalConv1DSiLU(
+            input: cX, weight: cW, history: cH, kernelSize: 4, updateHistory: true, output: cY)
+          try gpu.causalConv1DSiLU(
+            input: gX, weight: gW, history: gH, kernelSize: 4, updateHistory: true, output: gY)
+        }
+        #expect(maxAbsDiff(try cpu.downloadFloat32(cYFull), try gpu.downloadFloat32(gYFull)) < 1e-5)
+        #expect(maxAbsDiff(try cpu.downloadFloat32(cH), try gpu.downloadFloat32(gH)) < 1e-6)
+      }
+    }
   #endif
 }

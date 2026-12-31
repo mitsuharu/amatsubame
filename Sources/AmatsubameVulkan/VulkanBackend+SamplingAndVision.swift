@@ -1003,10 +1003,8 @@ import Foundation
       }
       if seqLen == 0 { return }
 
-      let (qkvBuf, qnBuf, knBuf) = try device.lookupBuffers(
-        qkvCombined.buffer, qNormWeight.buffer, kNormWeight.buffer
-      )
-      let (qBuf, kBuf, vBuf, gBuf) = try device.lookupBuffers(
+      let (qkvBuf, qnBuf, knBuf, qBuf, kBuf, vBuf, gBuf) = try device.lookupBuffers(
+        qkvCombined.buffer, qNormWeight.buffer, kNormWeight.buffer,
         qOut.buffer, kOut.buffer, vOut.buffer, gateOut.buffer
       )
 
@@ -1033,8 +1031,8 @@ import Foundation
         bindingCount: 7,
         pushConstantSize: MemoryLayout<FusedAttnPC>.size
       )
-      try pipe.dispatch(
-        buffers: [qkvBuf, qnBuf, knBuf, qBuf, kBuf, vBuf, gBuf],
+      try pipe.dispatch7(
+        qkvBuf, qnBuf, knBuf, qBuf, kBuf, vBuf, gBuf,
         pushConstants: FusedAttnPC(
           seqLen: UInt32(seqLen),
           numHeads: UInt32(numHeads),
