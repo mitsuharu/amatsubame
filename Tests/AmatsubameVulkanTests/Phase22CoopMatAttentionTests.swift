@@ -156,7 +156,7 @@ struct Phase22CoopMatAttentionTests {
     }
 
     @Test(
-      "Sparse CoopMat Prefill Attention（FP16 / Q8_0・compressRatio=16 高速経路＋端数テール）が FP32 Sparse 経路と一致する",
+      "Sparse CoopMat Prefill Attention（FP16 / Q8_0・compressRatio=4 fastGroup4 / compressRatio=16 2冪シフト＋端数テール）が FP32 Sparse 経路と一致する",
       .enabled(if: isPhase22AttnVulkanEnabled())
     )
     func sparseCoopMatPrefillParity() throws {
@@ -170,105 +170,122 @@ struct Phase22CoopMatAttentionTests {
       let idxHeadDim = 32
       let rowDim = idxNumKVHeads * idxHeadDim
       let scale = 1.0 / sqrtf(Float(headDim))
-      let compressRatio = 16
 
-      // budget=80 (5 groups -> 奇数グループ数: fastGroup16 2 ペア + 1 グループ＋端数テールを両方網羅)
-      // seqLen=18 (pastLen=140 -> totalKVLen=158 > budget=80 なので全トークンが Sparse 経路へ入る)
-      let seqLen = 18
-      let pastLen = 140
-      let totalKVLen = pastLen + seqLen
-      let budget = 80
-      let completeGroups = totalKVLen / compressRatio
+      // compressRatio=4（Qwen4-35B-A3B 実モデル: fastGroup4 2 タイル + 端数 5 グループ + テール）および
+      // compressRatio=16（2 冪シフト経路 + 端数グループ + テール）の双方を網羅する。
+      let cases: [(compressRatio: Int, budget: Int, pastLen: Int, seqLen: Int)] = [
+        (4, 84, 141, 18),
+        (16, 80, 140, 18),
+      ]
+      for c in cases {
+        let compressRatio = c.compressRatio
+        let seqLen = c.seqLen
+        let pastLen = c.pastLen
+        let totalKVLen = pastLen + seqLen
+        let budget = c.budget
+        let completeGroups = totalKVLen / compressRatio
 
-      let qVals = makeAttnTestFloats(count: seqLen * numQHeads * headDim, seed: 901)
-      let kVals = makeAttnTestFloats(count: totalKVLen * numKVHeads * headDim, seed: 902)
-      let vVals = makeAttnTestFloats(count: totalKVLen * numKVHeads * headDim, seed: 903)
-      let idxQVals = makeAttnTestFloats(count: seqLen * idxNumHeads * idxHeadDim, seed: 904)
-      let idxKVals = makeAttnTestFloats(count: totalKVLen * rowDim, seed: 905)
+        let qVals = makeAttnTestFloats(
+          count: seqLen * numQHeads * headDim, seed: UInt64(901 + compressRatio))
+        let kVals = makeAttnTestFloats(
+          count: totalKVLen * numKVHeads * headDim, seed: UInt64(902 + compressRatio))
+        let vVals = makeAttnTestFloats(
+          count: totalKVLen * numKVHeads * headDim, seed: UInt64(903 + compressRatio))
+        let idxQVals = makeAttnTestFloats(
+          count: seqLen * idxNumHeads * idxHeadDim, seed: UInt64(904 + compressRatio))
+        let idxKVals = makeAttnTestFloats(
+          count: totalKVLen * rowDim, seed: UInt64(905 + compressRatio))
 
-      let gIdxRaw = try gpu.uploadFloat32(idxKVals, shape: try TensorShape([totalKVLen, rowDim]))
-      let gIdxGrp = try gpu.allocateTensor(
-        shape: try TensorShape([completeGroups, idxNumKVHeads, idxHeadDim]))
-      let gIdxQ = try gpu.uploadFloat32(
-        idxQVals, shape: try TensorShape([seqLen, idxNumHeads, idxHeadDim]))
-      let gQ = try gpu.uploadFloat32(qVals, shape: try TensorShape([seqLen, numQHeads, headDim]))
-      let gKF32 = try gpu.uploadFloat32(
-        kVals, shape: try TensorShape([totalKVLen, numKVHeads, headDim]))
-      let gVF32 = try gpu.uploadFloat32(
-        vVals, shape: try TensorShape([totalKVLen, numKVHeads, headDim]))
-      let kF16Buf = try gpu.allocate(
-        bytes: totalKVLen * numKVHeads * headDim * 2, usage: .storage)
-      let vF16Buf = try gpu.allocate(
-        bytes: totalKVLen * numKVHeads * headDim * 2, usage: .storage)
-      let q8RowBytes = (headDim / 32) * 34
-      let kQ8Buf = try gpu.allocate(
-        bytes: totalKVLen * numKVHeads * q8RowBytes, usage: .storage)
-      let vQ8Buf = try gpu.allocate(
-        bytes: totalKVLen * numKVHeads * q8RowBytes, usage: .storage)
-      let gOutRef = try gpu.allocateTensor(shape: gQ.shape)
-      let gOut = try gpu.allocateTensor(shape: gQ.shape)
-      defer {
-        for b in [
-          gIdxRaw.buffer, gIdxGrp.buffer, gIdxQ.buffer, gQ.buffer, gKF32.buffer, gVF32.buffer,
-          kF16Buf, vF16Buf, kQ8Buf, vQ8Buf, gOutRef.buffer, gOut.buffer,
-        ] {
-          gpu.release(b)
+        let gIdxRaw = try gpu.uploadFloat32(idxKVals, shape: try TensorShape([totalKVLen, rowDim]))
+        let gIdxGrp = try gpu.allocateTensor(
+          shape: try TensorShape([completeGroups, idxNumKVHeads, idxHeadDim]))
+        let gIdxQ = try gpu.uploadFloat32(
+          idxQVals, shape: try TensorShape([seqLen, idxNumHeads, idxHeadDim]))
+        let gQ = try gpu.uploadFloat32(qVals, shape: try TensorShape([seqLen, numQHeads, headDim]))
+        let gKF32 = try gpu.uploadFloat32(
+          kVals, shape: try TensorShape([totalKVLen, numKVHeads, headDim]))
+        let gVF32 = try gpu.uploadFloat32(
+          vVals, shape: try TensorShape([totalKVLen, numKVHeads, headDim]))
+        let kF16Buf = try gpu.allocate(
+          bytes: totalKVLen * numKVHeads * headDim * 2, usage: .storage)
+        let vF16Buf = try gpu.allocate(
+          bytes: totalKVLen * numKVHeads * headDim * 2, usage: .storage)
+        let q8RowBytes = (headDim / 32) * 34
+        let kQ8Buf = try gpu.allocate(
+          bytes: totalKVLen * numKVHeads * q8RowBytes, usage: .storage)
+        let vQ8Buf = try gpu.allocate(
+          bytes: totalKVLen * numKVHeads * q8RowBytes, usage: .storage)
+        let gOutRef = try gpu.allocateTensor(shape: gQ.shape)
+        let gOut = try gpu.allocateTensor(shape: gQ.shape)
+        defer {
+          for b in [
+            gIdxRaw.buffer, gIdxGrp.buffer, gIdxQ.buffer, gQ.buffer, gKF32.buffer, gVF32.buffer,
+            kF16Buf, vF16Buf, kQ8Buf, vQ8Buf, gOutRef.buffer, gOut.buffer,
+          ] {
+            gpu.release(b)
+          }
         }
+
+        try gpu.poolIndexerKeyGroups(
+          rawKeys: gIdxRaw.buffer, groupKeys: gIdxGrp.buffer,
+          startGroup: 0, groupCount: completeGroups,
+          compressRatio: compressRatio, rowDim: rowDim)
+
+        // 参照: FP32 KV は汎用 gqa_attention_sparse を通る
+        try gpu.sparseCausalGQAAttention(
+          q: gQ, k: gKF32, v: gVF32, indexerQ: gIdxQ, indexerGroupK: gIdxGrp,
+          pastLen: pastLen, scale: scale, budget: budget, compressRatio: compressRatio,
+          output: gOutRef)
+        let ref = try gpu.downloadFloat32(gOutRef)
+
+        // 1. Sparse CoopMat FP16 KV (gqa_attention_gqa8_coopmat_sparse)
+        try gpu.copyTensorSlice(
+          srcK: gKF32, srcV: gVF32, dstK: kF16Buf, dstV: vF16Buf, dstElementOffset: 0,
+          dstDType: .float16)
+        let kF16 = try TensorView(
+          buffer: kF16Buf, shape: try TensorShape([totalKVLen, numKVHeads, headDim]),
+          dtype: .float16)
+        let vF16 = try TensorView(
+          buffer: vF16Buf, shape: try TensorShape([totalKVLen, numKVHeads, headDim]),
+          dtype: .float16)
+        try gpu.sparseCausalGQAAttention(
+          q: gQ, k: kF16, v: vF16, indexerQ: gIdxQ, indexerGroupK: gIdxGrp,
+          pastLen: pastLen, scale: scale, budget: budget, compressRatio: compressRatio,
+          output: gOut)
+        let gotF16 = try gpu.downloadFloat32(gOut)
+        var maxErrF16: Float = 0
+        for i in 0..<ref.count {
+          maxErrF16 = max(maxErrF16, abs(gotF16[i] - ref[i]))
+        }
+        #expect(
+          maxErrF16 < 3e-3,
+          "Sparse CoopMat FP16 mismatch ratio=\(compressRatio): maxErr=\(maxErrF16)"
+        )
+
+        // 2. Sparse CoopMat Q8_0 KV (gqa_attention_gqa8_coopmat_sparse_q8)
+        try gpu.copyTensorSlice(
+          srcK: gKF32, srcV: gVF32, dstK: kQ8Buf, dstV: vQ8Buf, dstElementOffset: 0,
+          dstDType: .int8)
+        let kQ8 = try TensorView(
+          buffer: kQ8Buf, shape: try TensorShape([totalKVLen, numKVHeads, headDim]),
+          dtype: .int8)
+        let vQ8 = try TensorView(
+          buffer: vQ8Buf, shape: try TensorShape([totalKVLen, numKVHeads, headDim]),
+          dtype: .int8)
+        try gpu.sparseCausalGQAAttention(
+          q: gQ, k: kQ8, v: vQ8, indexerQ: gIdxQ, indexerGroupK: gIdxGrp,
+          pastLen: pastLen, scale: scale, budget: budget, compressRatio: compressRatio,
+          output: gOut)
+        let gotQ8 = try gpu.downloadFloat32(gOut)
+        var maxErrQ8: Float = 0
+        for i in 0..<ref.count {
+          maxErrQ8 = max(maxErrQ8, abs(gotQ8[i] - ref[i]))
+        }
+        #expect(
+          maxErrQ8 < 2e-2,
+          "Sparse CoopMat Q8_0 mismatch ratio=\(compressRatio): maxErr=\(maxErrQ8)"
+        )
       }
-
-      try gpu.poolIndexerKeyGroups(
-        rawKeys: gIdxRaw.buffer, groupKeys: gIdxGrp.buffer,
-        startGroup: 0, groupCount: completeGroups,
-        compressRatio: compressRatio, rowDim: rowDim)
-
-      // 参照: FP32 KV は汎用 gqa_attention_sparse を通る
-      try gpu.sparseCausalGQAAttention(
-        q: gQ, k: gKF32, v: gVF32, indexerQ: gIdxQ, indexerGroupK: gIdxGrp,
-        pastLen: pastLen, scale: scale, budget: budget, compressRatio: compressRatio,
-        output: gOutRef)
-      let ref = try gpu.downloadFloat32(gOutRef)
-
-      // 1. Sparse CoopMat FP16 KV (gqa_attention_gqa8_coopmat_sparse)
-      try gpu.copyTensorSlice(
-        srcK: gKF32, srcV: gVF32, dstK: kF16Buf, dstV: vF16Buf, dstElementOffset: 0,
-        dstDType: .float16)
-      let kF16 = try TensorView(
-        buffer: kF16Buf, shape: try TensorShape([totalKVLen, numKVHeads, headDim]),
-        dtype: .float16)
-      let vF16 = try TensorView(
-        buffer: vF16Buf, shape: try TensorShape([totalKVLen, numKVHeads, headDim]),
-        dtype: .float16)
-      try gpu.sparseCausalGQAAttention(
-        q: gQ, k: kF16, v: vF16, indexerQ: gIdxQ, indexerGroupK: gIdxGrp,
-        pastLen: pastLen, scale: scale, budget: budget, compressRatio: compressRatio,
-        output: gOut)
-      let gotF16 = try gpu.downloadFloat32(gOut)
-      var maxErrF16: Float = 0
-      for i in 0..<ref.count {
-        maxErrF16 = max(maxErrF16, abs(gotF16[i] - ref[i]))
-      }
-      #expect(maxErrF16 < 3e-3, "Sparse CoopMat FP16 mismatch: maxErr=\(maxErrF16)")
-
-      // 2. Sparse CoopMat Q8_0 KV (gqa_attention_gqa8_coopmat_sparse_q8)
-      try gpu.copyTensorSlice(
-        srcK: gKF32, srcV: gVF32, dstK: kQ8Buf, dstV: vQ8Buf, dstElementOffset: 0,
-        dstDType: .int8)
-      let kQ8 = try TensorView(
-        buffer: kQ8Buf, shape: try TensorShape([totalKVLen, numKVHeads, headDim]),
-        dtype: .int8)
-      let vQ8 = try TensorView(
-        buffer: vQ8Buf, shape: try TensorShape([totalKVLen, numKVHeads, headDim]),
-        dtype: .int8)
-      try gpu.sparseCausalGQAAttention(
-        q: gQ, k: kQ8, v: vQ8, indexerQ: gIdxQ, indexerGroupK: gIdxGrp,
-        pastLen: pastLen, scale: scale, budget: budget, compressRatio: compressRatio,
-        output: gOut)
-      let gotQ8 = try gpu.downloadFloat32(gOut)
-      var maxErrQ8: Float = 0
-      for i in 0..<ref.count {
-        maxErrQ8 = max(maxErrQ8, abs(gotQ8[i] - ref[i]))
-      }
-      #expect(maxErrQ8 < 2e-2, "Sparse CoopMat Q8_0 mismatch: maxErr=\(maxErrQ8)")
     }
   #endif
 }

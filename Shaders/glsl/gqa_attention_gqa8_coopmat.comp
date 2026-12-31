@@ -13,7 +13,9 @@
 // - 4 Warp (128 threads) が headDim=256 を 64 次元ずつ分担（warpId = 0..3 -> d = warpId*64 .. +64）。
 // - Dense 経路: 1 WG = 2 連続クエリトークン × 8 GQA ヘッド = 16 行（KV 読込量を gqa8 比さらに 1/2、計 1/16 へ圧縮）。
 // - Sparse 経路 (-DSPARSE_ATTN): 1 WG = 1 クエリトークン × 8 GQA ヘッド（0..7 行使用、8..15 行は 0 パディング）。
-//   compressRatio == 16 の高速経路では Bc=32 (= 2 グループ) につき selectedGroups を 2 回だけ読み除算を撤廃。
+//   compressRatio == 4（Qwen4-35B-A3B 実モデル）の専用高速経路では Bc=32 (= 8 グループ) の
+//   selectedGroups[0..7] をタイル先頭でワープ一様先読みして K/V 双方で再利用し、除算・再読込を完全撤廃する。
+//   その他 2 冪 compressRatio (2/8/16 等) もビットシフトで無除算化する。
 // - Bc = 32 キーを 1 タイルとし、16.5 KiB の共有バッファ sKV を K と V で時分割再利用する。
 // - Phase 30-1 刷新:
 //   1) 出力 O[16, 64]/warp を coopmat<float> レジスタ（accO0..accO3）に直接常駐保持し、
@@ -80,11 +82,20 @@ shared float sAlpha[16];
 shared float sLFinal[16];
 
 #ifdef SPARSE_ATTN
-uint resolveSparseKeyIdx(uint sIdx, uint groupTokens, uint tailStart, uint selBase) {
+uint resolveSparseKeyIdx(
+  uint sIdx,
+  uint groupTokens,
+  uint tailStart,
+  uint selBase,
+  bool ratioIsPow2,
+  uint ratioShift,
+  uint ratioMask
+) {
   if (sIdx < groupTokens) {
-    uint gSlot = sIdx / pc.compressRatio;
-    uint gRem = sIdx - gSlot * pc.compressRatio;
-    return selectedGroups[selBase + gSlot] * pc.compressRatio + gRem;
+    uint gSlot = ratioIsPow2 ? (sIdx >> ratioShift) : (sIdx / pc.compressRatio);
+    uint gRem = ratioIsPow2 ? (sIdx & ratioMask) : (sIdx - gSlot * pc.compressRatio);
+    uint gId = selectedGroups[selBase + gSlot];
+    return ratioIsPow2 ? ((gId << ratioShift) | gRem) : (gId * pc.compressRatio + gRem);
   }
   return tailStart + (sIdx - groupTokens);
 }
@@ -112,16 +123,18 @@ void unpackAndStoreKV8Q8(uint dstBase, uvec4 qv, uvec4 scV, uint laneId) {
   uint blk = laneId >> 2u;
   vec2 sp = unpackHalf2x16(scV[blk >> 1u]);
   float sc = ((blk & 1u) == 0u) ? sp.x : sp.y;
-  int iw0 = int(w0);
-  int iw1 = int(w1);
-  sKV[dstBase + 0u] = float16_t(sc * float(bitfieldExtract(iw0, 0, 8)));
-  sKV[dstBase + 1u] = float16_t(sc * float(bitfieldExtract(iw0, 8, 8)));
-  sKV[dstBase + 2u] = float16_t(sc * float(bitfieldExtract(iw0, 16, 8)));
-  sKV[dstBase + 3u] = float16_t(sc * float(bitfieldExtract(iw0, 24, 8)));
-  sKV[dstBase + 4u] = float16_t(sc * float(bitfieldExtract(iw1, 0, 8)));
-  sKV[dstBase + 5u] = float16_t(sc * float(bitfieldExtract(iw1, 8, 8)));
-  sKV[dstBase + 6u] = float16_t(sc * float(bitfieldExtract(iw1, 16, 8)));
-  sKV[dstBase + 7u] = float16_t(sc * float(bitfieldExtract(iw1, 24, 8)));
+  // int8 -> uint8(+128) + IEEE-754 マジック定数 0x4B000000u (8388608 + 128 = 8388736) により
+  // 8 発の BFE.S32 + I2F.S32.F32 (XU/SFU パイプ) を 0 ULP 誤差のままフルレート FP32 へ置換する。
+  uint q0 = w0 ^ 0x80808080u;
+  uint q1 = w1 ^ 0x80808080u;
+  sKV[dstBase + 0u] = float16_t(sc * (uintBitsToFloat(0x4B000000u | (q0 & 0xFFu)) - 8388736.0));
+  sKV[dstBase + 1u] = float16_t(sc * (uintBitsToFloat(0x4B000000u | ((q0 >> 8u) & 0xFFu)) - 8388736.0));
+  sKV[dstBase + 2u] = float16_t(sc * (uintBitsToFloat(0x4B000000u | ((q0 >> 16u) & 0xFFu)) - 8388736.0));
+  sKV[dstBase + 3u] = float16_t(sc * (uintBitsToFloat(0x4B000000u | (q0 >> 24u)) - 8388736.0));
+  sKV[dstBase + 4u] = float16_t(sc * (uintBitsToFloat(0x4B000000u | (q1 & 0xFFu)) - 8388736.0));
+  sKV[dstBase + 5u] = float16_t(sc * (uintBitsToFloat(0x4B000000u | ((q1 >> 8u) & 0xFFu)) - 8388736.0));
+  sKV[dstBase + 6u] = float16_t(sc * (uintBitsToFloat(0x4B000000u | ((q1 >> 16u) & 0xFFu)) - 8388736.0));
+  sKV[dstBase + 7u] = float16_t(sc * (uintBitsToFloat(0x4B000000u | (q1 >> 24u)) - 8388736.0));
 }
 #endif
 
@@ -136,26 +149,60 @@ void loadKVTileK(
   uint groupTokens,
   uint tailStart,
   uint selBase,
-  bool fastGroup16,
-  uint g0,
-  uint g1,
+  bool ratioIsPow2,
+  uint ratioShift,
+  uint ratioMask,
+  bool fastGroup4,
+  uvec4 gLo,
+  uvec4 gHi,
 #endif
   uint warpId,
   uint laneId
 ) {
   if (tileLen == 32u) {
+#ifdef SPARSE_ATTN
+    if (fastGroup4) {
+      // compressRatio == 4 専用無分岐高速経路:
+      // pair=0..3 の各ペアで全 4 ワープが同一 2 グループ (gLo/gHi) を参照するため、
+      // 整数除算も selectedGroups 再読込も 0 回で 2-way MLP コアレスロードを発行する。
+      for (uint pair = 0u; pair < 4u; ++pair) {
+        uint tkA = (pair * 2u) * 4u + warpId;
+        uint tkB = tkA + 4u;
+        uint dstA = tkA * D_STRIDE + (laneId << 3u);
+        uint dstB = tkB * D_STRIDE + (laneId << 3u);
+        uint gA = (pair == 0u) ? gLo.x : ((pair == 1u) ? gLo.z : ((pair == 2u) ? gHi.x : gHi.z));
+        uint gB = (pair == 0u) ? gLo.y : ((pair == 1u) ? gLo.w : ((pair == 2u) ? gHi.y : gHi.w));
+        uint kIdxA = (gA << 2u) | warpId;
+        uint kIdxB = (gB << 2u) | warpId;
+#ifdef KV_Q8
+        uint kvRowA = (kIdxA * pc.numKVHeads + kvHead) * 17u;
+        uint kvRowB = (kIdxB * pc.numKVHeads + kvHead) * 17u;
+        uvec4 qvA = kU4[kVecOffset + kvRowA + (laneId >> 1u)];
+        uvec4 scA = kU4[kVecOffset + kvRowA + 16u];
+        uvec4 qvB = kU4[kVecOffset + kvRowB + (laneId >> 1u)];
+        uvec4 scB = kU4[kVecOffset + kvRowB + 16u];
+        unpackAndStoreKV8Q8(dstA, qvA, scA, laneId);
+        unpackAndStoreKV8Q8(dstB, qvB, scB, laneId);
+#else
+        uint kvRowA = (kIdxA * pc.numKVHeads + kvHead) * 32u;
+        uint kvRowB = (kIdxB * pc.numKVHeads + kvHead) * 32u;
+        uvec4 kvA = kU4[kVecOffset + kvRowA + laneId];
+        uvec4 kvB = kU4[kVecOffset + kvRowB + laneId];
+        unpackAndStoreKV8(dstA, kvA);
+        unpackAndStoreKV8(dstB, kvB);
+#endif
+      }
+      return;
+    }
+#endif
     for (uint pair = 0u; pair < 4u; ++pair) {
       uint tkA = (pair * 2u) * 4u + warpId;
       uint tkB = tkA + 4u;
       uint dstA = tkA * D_STRIDE + (laneId << 3u);
       uint dstB = tkB * D_STRIDE + (laneId << 3u);
 #ifdef SPARSE_ATTN
-      uint kIdxA = fastGroup16
-        ? (((tkA < 16u) ? g0 : g1) * 16u + (tkA & 15u))
-        : resolveSparseKeyIdx(tileStart + tkA, groupTokens, tailStart, selBase);
-      uint kIdxB = fastGroup16
-        ? (((tkB < 16u) ? g0 : g1) * 16u + (tkB & 15u))
-        : resolveSparseKeyIdx(tileStart + tkB, groupTokens, tailStart, selBase);
+      uint kIdxA = resolveSparseKeyIdx(tileStart + tkA, groupTokens, tailStart, selBase, ratioIsPow2, ratioShift, ratioMask);
+      uint kIdxB = resolveSparseKeyIdx(tileStart + tkB, groupTokens, tailStart, selBase, ratioIsPow2, ratioShift, ratioMask);
 #else
       uint kIdxA = tileStart + tkA;
       uint kIdxB = tileStart + tkB;
@@ -186,9 +233,7 @@ void loadKVTileK(
     uint dstBase = tk * D_STRIDE + (laneId << 3u);
     if (tk < tileLen) {
 #ifdef SPARSE_ATTN
-      uint kIdx = fastGroup16
-        ? (((tk < 16u) ? g0 : g1) * 16u + (tk & 15u))
-        : resolveSparseKeyIdx(tileStart + tk, groupTokens, tailStart, selBase);
+      uint kIdx = resolveSparseKeyIdx(tileStart + tk, groupTokens, tailStart, selBase, ratioIsPow2, ratioShift, ratioMask);
 #else
       uint kIdx = tileStart + tk;
 #endif
@@ -224,26 +269,57 @@ void loadKVTileV(
   uint groupTokens,
   uint tailStart,
   uint selBase,
-  bool fastGroup16,
-  uint g0,
-  uint g1,
+  bool ratioIsPow2,
+  uint ratioShift,
+  uint ratioMask,
+  bool fastGroup4,
+  uvec4 gLo,
+  uvec4 gHi,
 #endif
   uint warpId,
   uint laneId
 ) {
   if (tileLen == 32u) {
+#ifdef SPARSE_ATTN
+    if (fastGroup4) {
+      for (uint pair = 0u; pair < 4u; ++pair) {
+        uint tkA = (pair * 2u) * 4u + warpId;
+        uint tkB = tkA + 4u;
+        uint dstA = tkA * D_STRIDE + (laneId << 3u);
+        uint dstB = tkB * D_STRIDE + (laneId << 3u);
+        uint gA = (pair == 0u) ? gLo.x : ((pair == 1u) ? gLo.z : ((pair == 2u) ? gHi.x : gHi.z));
+        uint gB = (pair == 0u) ? gLo.y : ((pair == 1u) ? gLo.w : ((pair == 2u) ? gHi.y : gHi.w));
+        uint kIdxA = (gA << 2u) | warpId;
+        uint kIdxB = (gB << 2u) | warpId;
+#ifdef KV_Q8
+        uint kvRowA = (kIdxA * pc.numKVHeads + kvHead) * 17u;
+        uint kvRowB = (kIdxB * pc.numKVHeads + kvHead) * 17u;
+        uvec4 qvA = vU4[vVecOffset + kvRowA + (laneId >> 1u)];
+        uvec4 scA = vU4[vVecOffset + kvRowA + 16u];
+        uvec4 qvB = vU4[vVecOffset + kvRowB + (laneId >> 1u)];
+        uvec4 scB = vU4[vVecOffset + kvRowB + 16u];
+        unpackAndStoreKV8Q8(dstA, qvA, scA, laneId);
+        unpackAndStoreKV8Q8(dstB, qvB, scB, laneId);
+#else
+        uint kvRowA = (kIdxA * pc.numKVHeads + kvHead) * 32u;
+        uint kvRowB = (kIdxB * pc.numKVHeads + kvHead) * 32u;
+        uvec4 vvA = vU4[vVecOffset + kvRowA + laneId];
+        uvec4 vvB = vU4[vVecOffset + kvRowB + laneId];
+        unpackAndStoreKV8(dstA, vvA);
+        unpackAndStoreKV8(dstB, vvB);
+#endif
+      }
+      return;
+    }
+#endif
     for (uint pair = 0u; pair < 4u; ++pair) {
       uint tkA = (pair * 2u) * 4u + warpId;
       uint tkB = tkA + 4u;
       uint dstA = tkA * D_STRIDE + (laneId << 3u);
       uint dstB = tkB * D_STRIDE + (laneId << 3u);
 #ifdef SPARSE_ATTN
-      uint kIdxA = fastGroup16
-        ? (((tkA < 16u) ? g0 : g1) * 16u + (tkA & 15u))
-        : resolveSparseKeyIdx(tileStart + tkA, groupTokens, tailStart, selBase);
-      uint kIdxB = fastGroup16
-        ? (((tkB < 16u) ? g0 : g1) * 16u + (tkB & 15u))
-        : resolveSparseKeyIdx(tileStart + tkB, groupTokens, tailStart, selBase);
+      uint kIdxA = resolveSparseKeyIdx(tileStart + tkA, groupTokens, tailStart, selBase, ratioIsPow2, ratioShift, ratioMask);
+      uint kIdxB = resolveSparseKeyIdx(tileStart + tkB, groupTokens, tailStart, selBase, ratioIsPow2, ratioShift, ratioMask);
 #else
       uint kIdxA = tileStart + tkA;
       uint kIdxB = tileStart + tkB;
@@ -274,9 +350,7 @@ void loadKVTileV(
     uint dstBase = tk * D_STRIDE + (laneId << 3u);
     if (tk < tileLen) {
 #ifdef SPARSE_ATTN
-      uint kIdx = fastGroup16
-        ? (((tk < 16u) ? g0 : g1) * 16u + (tk & 15u))
-        : resolveSparseKeyIdx(tileStart + tk, groupTokens, tailStart, selBase);
+      uint kIdx = resolveSparseKeyIdx(tileStart + tk, groupTokens, tailStart, selBase, ratioIsPow2, ratioShift, ratioMask);
 #else
       uint kIdx = tileStart + tk;
 #endif
@@ -409,10 +483,13 @@ void main() {
   float mRow0 = -1e30, mRow1 = -1e30;
   float lRow0 = 0.0, lRow1 = 0.0;
   uint validTokens = min(pc.pastLen + qBase + 1u, pc.totalKVLen);
-  uint completeGroups = validTokens / pc.compressRatio;
+  bool ratioIsPow2 = (pc.compressRatio > 0u) && ((pc.compressRatio & (pc.compressRatio - 1u)) == 0u);
+  uint ratioShift = ratioIsPow2 ? uint(findLSB(pc.compressRatio)) : 0u;
+  uint ratioMask = pc.compressRatio - 1u;
+  uint completeGroups = ratioIsPow2 ? (validTokens >> ratioShift) : (validTokens / pc.compressRatio);
   uint numSelectedGroups = min(pc.groupBudget, completeGroups);
-  uint groupTokens = numSelectedGroups * pc.compressRatio;
-  uint tailStart = completeGroups * pc.compressRatio;
+  uint groupTokens = ratioIsPow2 ? (numSelectedGroups << ratioShift) : (numSelectedGroups * pc.compressRatio);
+  uint tailStart = ratioIsPow2 ? (completeGroups << ratioShift) : (completeGroups * pc.compressRatio);
   uint loopLimit = groupTokens + (validTokens - tailStart);
   uint selBase = qBase * pc.groupBudget;
 #else
@@ -438,13 +515,17 @@ void main() {
   for (uint tileStart = 0u; tileStart < loopLimit; tileStart += 32u) {
     uint tileLen = min(32u, loopLimit - tileStart);
 #ifdef SPARSE_ATTN
-    bool fastGroup16 = (pc.compressRatio == 16u) && (tileStart + 32u <= groupTokens);
-    uint g0 = 0u;
-    uint g1 = 0u;
-    if (fastGroup16) {
-      uint gSlot0 = tileStart >> 4u;
-      g0 = selectedGroups[selBase + gSlot0];
-      g1 = selectedGroups[selBase + gSlot0 + 1u];
+    bool fastGroup4 = (pc.compressRatio == 4u) && (tileStart + 32u <= groupTokens);
+    uvec4 gLo = uvec4(0u);
+    uvec4 gHi = uvec4(0u);
+    if (fastGroup4) {
+      uint gBase = selBase + (tileStart >> 2u);
+      gLo = uvec4(
+        selectedGroups[gBase + 0u], selectedGroups[gBase + 1u],
+        selectedGroups[gBase + 2u], selectedGroups[gBase + 3u]);
+      gHi = uvec4(
+        selectedGroups[gBase + 4u], selectedGroups[gBase + 5u],
+        selectedGroups[gBase + 6u], selectedGroups[gBase + 7u]);
     }
 #endif
 
@@ -452,7 +533,7 @@ void main() {
     loadKVTileK(
       tileLen, kvHead, kVecOffset, tileStart,
 #ifdef SPARSE_ATTN
-      groupTokens, tailStart, selBase, fastGroup16, g0, g1,
+      groupTokens, tailStart, selBase, ratioIsPow2, ratioShift, ratioMask, fastGroup4, gLo, gHi,
 #endif
       warpId, laneId
     );
@@ -604,7 +685,7 @@ void main() {
     loadKVTileV(
       tileLen, kvHead, vVecOffset, tileStart,
 #ifdef SPARSE_ATTN
-      groupTokens, tailStart, selBase, fastGroup16, g0, g1,
+      groupTokens, tailStart, selBase, ratioIsPow2, ratioShift, ratioMask, fastGroup4, gLo, gHi,
 #endif
       warpId, laneId
     );
