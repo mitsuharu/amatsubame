@@ -25,6 +25,29 @@ public struct TensorMetadata: Sendable, Hashable {
   }
 }
 
+/// 読み取り専用メモリマップファイル内の連続テンソル区間（ゼロコピー GPU マッピング用）。
+public struct HostMappedSlice: @unchecked Sendable {
+  public let fileBase: UnsafeRawPointer
+  public let fileByteCount: Int
+  public let tensorOffset: Int
+  public let tensorByteLength: Int
+  public let owner: AnyObject
+
+  public init(
+    fileBase: UnsafeRawPointer,
+    fileByteCount: Int,
+    tensorOffset: Int,
+    tensorByteLength: Int,
+    owner: AnyObject
+  ) {
+    self.fileBase = fileBase
+    self.fileByteCount = fileByteCount
+    self.tensorOffset = tensorOffset
+    self.tensorByteLength = tensorByteLength
+    self.owner = owner
+  }
+}
+
 // Safetensors と将来の Qwen4 限定 GGUF ローダーを共通インターフェースで扱うプロトコル。
 public protocol WeightStore: Sendable {
   var tensorNames: [String] { get }
@@ -56,6 +79,9 @@ public protocol WeightStore: Sendable {
     into destination: UnsafeMutableRawPointer,
     count: Int
   ) -> Bool
+
+  /// 単一の mmap ファイル内連続区間を指す場合、ゼロコピーマッピング情報を返す（非対応時は nil）。
+  func hostMappedSlice(for name: String) -> HostMappedSlice?
 }
 
 extension WeightStore {
@@ -69,6 +95,10 @@ extension WeightStore {
     count: Int
   ) -> Bool {
     false
+  }
+
+  public func hostMappedSlice(for name: String) -> HostMappedSlice? {
+    nil
   }
 
   @discardableResult

@@ -569,6 +569,16 @@ public final class GGUFWeightStore: WeightStore {
     }
   }
 
+  public func hostMappedSlice(for name: String) -> HostMappedSlice? {
+    guard let entry = lookupTable[name] else { return nil }
+    switch entry.source {
+    case .fileSlice(let fileIndex, let rawName, let subrange):
+      return files[fileIndex].hostMappedSlice(for: rawName, byteSubrange: subrange)
+    case .concatenated, .syntheticData:
+      return nil
+    }
+  }
+
   @discardableResult
   public func prefetchTensors(
     _ names: [String],

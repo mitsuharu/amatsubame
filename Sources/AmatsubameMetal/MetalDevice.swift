@@ -1,0 +1,552 @@
+import AmatsubameBackend
+import AmatsubameCore
+import Foundation
+
+#if os(macOS) && canImport(Metal)
+  import Darwin
+  import Metal
+
+  public final class MetalDevice: @unchecked Sendable {
+    public static let backendTag = "metal"
+    public static let isSupportedPlatform = true
+
+    public let mtlDevice: MTLDevice
+    public let commandQueue: MTLCommandQueue
+    public let capabilities: DeviceCapabilities
+    public let iqGridBuffer: MTLBuffer
+    public let gpuTimingEnabled: Bool
+
+    internal final class Allocation {
+      let id: UInt64
+      let mtlBuffer: MTLBuffer
+      let byteCount: Int
+      let usage: BufferUsage
+      let isZeroCopy: Bool
+      let owner: AnyObject?
+
+      init(
+        id: UInt64,
+        mtlBuffer: MTLBuffer,
+        byteCount: Int,
+        usage: BufferUsage,
+        isZeroCopy: Bool = false,
+        owner: AnyObject? = nil
+      ) {
+        self.id = id
+        self.mtlBuffer = mtlBuffer
+        self.byteCount = byteCount
+        self.usage = usage
+        self.isZeroCopy = isZeroCopy
+        self.owner = owner
+      }
+    }
+
+    private let lock = NSLock()
+    private var nextBufferId: UInt64 = 1
+    private var allocations: [UInt64: Allocation] = [:]
+
+    // スクラッチ（.storage）バッファの 2 冪サイズバケット別再利用プール（最大 64 MiB）。
+    private static let maxPoolBucketShift = 26  // 64 MiB
+    private static let maxBuffersPerBucket = 24
+    private var freeStoragePools: [[MTLBuffer]] = Array(
+      repeating: [], count: maxPoolBucketShift + 1
+    )
+
+    // バッチコマンドバッファ・単一コンピュートエンコーダ管理。
+    private var activeCommandBuffer: MTLCommandBuffer?
+    private var activeEncoder: MTLComputeCommandEncoder?
+    private var touchedBufferIDs: Set<UInt64> = []
+    private var deferredReleases: [Allocation] = []
+    private var inFlightCommandBuffers: [MTLCommandBuffer] = []
+
+    // プロファイル・GPU タイミング計測。
+    private var counters = BackendProfileCounters()
+    private var gpuTimingByName: [String: (calls: UInt64, ms: Double)] = [:]
+
+    public static var isAvailable: Bool {
+      MTLCreateSystemDefaultDevice() != nil
+    }
+
+    public init(device: MTLDevice? = nil, enableGPUTiming: Bool? = nil) throws {
+      guard let mtl = device ?? MTLCreateSystemDefaultDevice() else {
+        throw MetalError.noMetalDevice
+      }
+      guard let queue = mtl.makeCommandQueue() else {
+        throw MetalError.commandQueueCreationFailed
+      }
+      self.mtlDevice = mtl
+      self.commandQueue = queue
+      self.gpuTimingEnabled =
+        enableGPUTiming ?? (ProcessInfo.processInfo.environment["AMATSUBAME_GPU_TIMING"] == "1")
+
+      // 17 KiB IQ2/IQ3 共通グリッド LUT を 1 回だけ定数共有バッファへ配置する。
+      let iqGridSlice = GGMLDequantizer.iqGridPackedU32
+      let iqBytes = iqGridSlice.count * MemoryLayout<UInt32>.stride
+      guard let gridBuf = mtl.makeBuffer(length: max(iqBytes, 256), options: .storageModeShared)
+      else {
+        throw MetalError.bufferAllocationFailed(bytes: iqBytes)
+      }
+      if let src = iqGridSlice.baseAddress, iqBytes > 0 {
+        memcpy(gridBuf.contents(), src, iqBytes)
+      }
+      self.iqGridBuffer = gridBuf
+
+      let supportsSimdgroupMatrix = mtl.supportsFamily(.apple7) || mtl.supportsFamily(.metal3)
+      let supportsBF16 = mtl.supportsFamily(.apple9) || mtl.supportsFamily(.metal3)
+      let workingSet = UInt64(mtl.recommendedMaxWorkingSetSize)
+      self.capabilities = DeviceCapabilities(
+        deviceName: mtl.name,
+        vramBytes: workingSet,
+        maxKernelTier: supportsSimdgroupMatrix ? .cooperativeMatrix : .baselineCompute,
+        subgroupSize: 32,
+        supportsFloat16: true,
+        supportsBFloat16: supportsBF16,
+        supportsCooperativeMatrix: supportsSimdgroupMatrix,
+        cooperativeMatrixTile16Enabled: supportsSimdgroupMatrix,
+        cooperativeMatrixTiles: supportsSimdgroupMatrix ? ["8x8x8_simdgroup"] : [],
+        supportsIntDotProduct: true,
+        supportsFloat8: false,
+        supportsFloat4: false
+      )
+    }
+
+    deinit {
+      flushAndWaitLockedNoThrow()
+    }
+
+    public func readProfileCounters() -> BackendProfileCounters {
+      lock.lock()
+      defer { lock.unlock() }
+      return counters
+    }
+
+    public func consumeGPUTimingSummary() -> [(name: String, calls: UInt64, ms: Double)] {
+      lock.lock()
+      let snapshot = gpuTimingByName
+      gpuTimingByName.removeAll(keepingCapacity: true)
+      lock.unlock()
+      return snapshot.map { (name: $0.key, calls: $0.value.calls, ms: $0.value.ms) }
+        .sorted { $0.ms > $1.ms }
+    }
+
+    // MARK: - バッファ確保・ゼロコピー mmap マッピング・解放
+
+    private static func poolBucketIndex(for bytes: Int) -> Int? {
+      guard bytes > 0 else { return nil }
+      let maxPoolBytes = 1 << maxPoolBucketShift
+      guard bytes <= maxPoolBytes else { return nil }
+      let minBytes = max(256, bytes)
+      let shift = Int.bitWidth - (minBytes - 1).leadingZeroBitCount
+      return min(shift, maxPoolBucketShift)
+    }
+
+    public func allocateBuffer(bytes: Int, usage: BufferUsage) throws -> DeviceBuffer {
+      guard bytes >= 0 else {
+        throw BackendError.outOfBoundsAccess(offset: 0, length: bytes, capacity: 0)
+      }
+      let allocBytes = max(256, bytes)
+      lock.lock()
+      var reused: MTLBuffer?
+      if usage == .storage, let bucket = Self.poolBucketIndex(for: allocBytes) {
+        if let buf = freeStoragePools[bucket].popLast() {
+          reused = buf
+        }
+      }
+      let mtlBuf: MTLBuffer
+      if let reused {
+        mtlBuf = reused
+      } else {
+        let reqSize: Int
+        if usage == .storage, let bucket = Self.poolBucketIndex(for: allocBytes) {
+          reqSize = 1 << bucket
+        } else {
+          reqSize = allocBytes
+        }
+        lock.unlock()
+        guard let created = mtlDevice.makeBuffer(length: reqSize, options: .storageModeShared)
+        else {
+          throw MetalError.bufferAllocationFailed(bytes: reqSize)
+        }
+        lock.lock()
+        mtlBuf = created
+      }
+
+      let id = nextBufferId
+      nextBufferId &+= 1
+      allocations[id] = Allocation(
+        id: id,
+        mtlBuffer: mtlBuf,
+        byteCount: bytes,
+        usage: usage,
+        isZeroCopy: false,
+        owner: nil
+      )
+      lock.unlock()
+      return DeviceBuffer(id: id, byteCount: bytes, usage: usage, backendTag: Self.backendTag)
+    }
+
+    /// Apple Silicon Unified Memory 向けゼロコピーマッピング:
+    /// 読み取り専用 mmap テンソル区間をページ境界整列の `makeBuffer(bytesNoCopy:)` へ直接包み、
+    /// 21+ GiB モデルでも追加 RAM 複製ゼロ・ロード時間 1 秒未満で GPU 常駐させる。
+    public func tryMapReadOnlyHostSlice(
+      fileBase: UnsafeRawPointer,
+      fileByteCount: Int,
+      tensorOffset: Int,
+      tensorByteLength: Int,
+      owner: AnyObject
+    ) throws -> (buffer: DeviceBuffer, byteOffset: Int)? {
+      // 小規模テンソル（64 KiB 未満）は通常共有バッファへ集約し、MTLBuffer 個数増大を防ぐ。
+      guard tensorByteLength >= 64 * 1024,
+        tensorOffset >= 0,
+        tensorOffset + tensorByteLength <= fileByteCount
+      else {
+        return nil
+      }
+      let pageSize = Int(getpagesize())
+      guard pageSize > 0 else { return nil }
+      let alignedStart = tensorOffset & ~(pageSize - 1)
+      let rawEnd = tensorOffset + tensorByteLength
+      let alignedEnd = min(fileByteCount, (rawEnd + pageSize - 1) & ~(pageSize - 1))
+      let mapLength = alignedEnd - alignedStart
+      let maxBufLen = Int(mtlDevice.maxBufferLength)
+      guard mapLength > 0, mapLength <= maxBufLen else { return nil }
+
+      let rawPtr = UnsafeMutableRawPointer(mutating: fileBase.advanced(by: alignedStart))
+      guard
+        let mtlBuf = mtlDevice.makeBuffer(
+          bytesNoCopy: rawPtr,
+          length: mapLength,
+          options: .storageModeShared,
+          deallocator: nil
+        )
+      else {
+        return nil
+      }
+
+      let relativeOffset = tensorOffset - alignedStart
+      lock.lock()
+      let id = nextBufferId
+      nextBufferId &+= 1
+      allocations[id] = Allocation(
+        id: id,
+        mtlBuffer: mtlBuf,
+        byteCount: mapLength,
+        usage: .weights,
+        isZeroCopy: true,
+        owner: owner
+      )
+      lock.unlock()
+      let devBuf = DeviceBuffer(
+        id: id,
+        byteCount: mapLength,
+        usage: .weights,
+        backendTag: Self.backendTag
+      )
+      return (buffer: devBuf, byteOffset: relativeOffset)
+    }
+
+    public func releaseBuffer(_ buffer: DeviceBuffer) {
+      guard buffer.backendTag == Self.backendTag else { return }
+      lock.lock()
+      guard let alloc = allocations.removeValue(forKey: buffer.id) else {
+        lock.unlock()
+        return
+      }
+      if activeCommandBuffer != nil || !inFlightCommandBuffers.isEmpty {
+        deferredReleases.append(alloc)
+      } else {
+        recycleAllocationLocked(alloc)
+      }
+      lock.unlock()
+    }
+
+    private func recycleAllocationLocked(_ alloc: Allocation) {
+      guard !alloc.isZeroCopy, alloc.usage == .storage,
+        let bucket = Self.poolBucketIndex(for: alloc.mtlBuffer.length)
+      else {
+        return
+      }
+      if freeStoragePools[bucket].count < Self.maxBuffersPerBucket {
+        freeStoragePools[bucket].append(alloc.mtlBuffer)
+      }
+    }
+
+    internal func lookupAllocation(_ buffer: DeviceBuffer) throws -> Allocation {
+      guard buffer.backendTag == Self.backendTag else {
+        throw BackendError.invalidBufferHandle(id: buffer.id, backend: buffer.backendTag)
+      }
+      lock.lock()
+      let alloc = allocations[buffer.id]
+      lock.unlock()
+      guard let alloc else {
+        throw MetalError.invalidBuffer(id: buffer.id)
+      }
+      return alloc
+    }
+
+    // MARK: - 転送・クリア
+
+    public func upload(
+      _ data: UnsafeRawBufferPointer,
+      to buffer: DeviceBuffer,
+      offset: Int
+    ) throws {
+      let alloc = try lookupAllocation(buffer)
+      let (end, overflow) = offset.addingReportingOverflow(data.count)
+      guard offset >= 0, !overflow, end <= alloc.byteCount else {
+        throw BackendError.outOfBoundsAccess(
+          offset: offset, length: data.count, capacity: alloc.byteCount
+        )
+      }
+      guard data.count > 0, let src = data.baseAddress else { return }
+      let t0 = BackendProfileCounters.seconds
+      lock.lock()
+      if touchedBufferIDs.contains(buffer.id) || !inFlightCommandBuffers.isEmpty {
+        try flushAndWaitLocked()
+      }
+      memcpy(alloc.mtlBuffer.contents().advanced(by: offset), src, data.count)
+      counters.hostUploadBytes &+= UInt64(data.count)
+      counters.transferMs += (BackendProfileCounters.seconds - t0) * 1000.0
+      lock.unlock()
+    }
+
+    public func download(
+      from buffer: DeviceBuffer,
+      offset: Int,
+      into dest: UnsafeMutableRawBufferPointer
+    ) throws {
+      let alloc = try lookupAllocation(buffer)
+      let (end, overflow) = offset.addingReportingOverflow(dest.count)
+      guard offset >= 0, !overflow, end <= alloc.byteCount else {
+        throw BackendError.outOfBoundsAccess(
+          offset: offset, length: dest.count, capacity: alloc.byteCount
+        )
+      }
+      guard dest.count > 0, let dst = dest.baseAddress else { return }
+      let t0 = BackendProfileCounters.seconds
+      lock.lock()
+      try flushAndWaitLocked()
+      memcpy(dst, alloc.mtlBuffer.contents().advanced(by: offset), dest.count)
+      counters.hostDownloadBytes &+= UInt64(dest.count)
+      counters.transferMs += (BackendProfileCounters.seconds - t0) * 1000.0
+      lock.unlock()
+    }
+
+    public func downloadBatch(_ segments: [BufferDownloadSegment]) throws -> [Data] {
+      if segments.isEmpty { return [] }
+      var allocs: [Allocation] = []
+      allocs.reserveCapacity(segments.count)
+      for seg in segments {
+        let alloc = try lookupAllocation(seg.buffer)
+        let (end, overflow) = seg.offset.addingReportingOverflow(seg.byteCount)
+        guard seg.offset >= 0, seg.byteCount >= 0, !overflow, end <= alloc.byteCount else {
+          throw BackendError.outOfBoundsAccess(
+            offset: seg.offset, length: seg.byteCount, capacity: alloc.byteCount
+          )
+        }
+        allocs.append(alloc)
+      }
+      let t0 = BackendProfileCounters.seconds
+      lock.lock()
+      try flushAndWaitLocked()
+      var results: [Data] = []
+      results.reserveCapacity(segments.count)
+      var totalBytes: UInt64 = 0
+      for (seg, alloc) in zip(segments, allocs) {
+        if seg.byteCount == 0 {
+          results.append(Data())
+        } else {
+          let src = alloc.mtlBuffer.contents().advanced(by: seg.offset)
+          results.append(Data(bytes: src, count: seg.byteCount))
+          totalBytes &+= UInt64(seg.byteCount)
+        }
+      }
+      counters.hostDownloadBytes &+= totalBytes
+      counters.transferMs += (BackendProfileCounters.seconds - t0) * 1000.0
+      lock.unlock()
+      return results
+    }
+
+    public func clearBuffer(_ buffer: DeviceBuffer, offset: Int, byteCount: Int) throws {
+      let alloc = try lookupAllocation(buffer)
+      let (end, overflow) = offset.addingReportingOverflow(byteCount)
+      guard offset >= 0, byteCount >= 0, !overflow, end <= alloc.byteCount else {
+        throw BackendError.outOfBoundsAccess(
+          offset: offset, length: byteCount, capacity: alloc.byteCount
+        )
+      }
+      guard byteCount > 0 else { return }
+      lock.lock()
+      if !touchedBufferIDs.contains(buffer.id) && inFlightCommandBuffers.isEmpty {
+        memset(alloc.mtlBuffer.contents().advanced(by: offset), 0, byteCount)
+        lock.unlock()
+        return
+      }
+      // 飛行中のコマンドバッファと順序を保つため同一コマンドバッファ上で Blit fill を行う。
+      if let enc = activeEncoder {
+        enc.endEncoding()
+        activeEncoder = nil
+      }
+      let cmdBuf: MTLCommandBuffer
+      if let existing = activeCommandBuffer {
+        cmdBuf = existing
+      } else {
+        guard let created = commandQueue.makeCommandBuffer() else {
+          lock.unlock()
+          throw MetalError.commandBufferFailed(reason: "makeCommandBuffer returned nil")
+        }
+        activeCommandBuffer = created
+        cmdBuf = created
+      }
+      guard let blit = cmdBuf.makeBlitCommandEncoder() else {
+        lock.unlock()
+        throw MetalError.commandBufferFailed(reason: "makeBlitCommandEncoder returned nil")
+      }
+      blit.fill(buffer: alloc.mtlBuffer, range: offset..<(offset + byteCount), value: 0)
+      blit.endEncoding()
+      touchedBufferIDs.insert(buffer.id)
+      lock.unlock()
+    }
+
+    // MARK: - コマンドエンコード・送信・同期
+
+    internal func encodeCompute(
+      label: String,
+      pipeline: MTLComputePipelineState,
+      gridGroups: MTLSize,
+      threadgroupSize: MTLSize,
+      touchedIDs: [UInt64],
+      configure: (MTLComputeCommandEncoder) -> Void
+    ) throws {
+      guard gridGroups.width > 0, gridGroups.height > 0, gridGroups.depth > 0 else { return }
+      lock.lock()
+      defer { lock.unlock() }
+
+      if gpuTimingEnabled {
+        // タイミング計測時はカーネル単位で GPU 実行時間を厳密計測する。
+        try flushAndWaitLocked()
+        guard let cmdBuf = commandQueue.makeCommandBuffer(),
+          let enc = cmdBuf.makeComputeCommandEncoder()
+        else {
+          throw MetalError.commandBufferFailed(reason: "Failed to start timed command buffer.")
+        }
+        enc.setComputePipelineState(pipeline)
+        configure(enc)
+        enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: threadgroupSize)
+        enc.endEncoding()
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+        counters.queueSubmits &+= 1
+        counters.fenceWaits &+= 1
+        if let err = cmdBuf.error {
+          throw MetalError.commandBufferFailed(reason: err.localizedDescription)
+        }
+        let elapsedMs = max(0.0, (cmdBuf.gpuEndTime - cmdBuf.gpuStartTime) * 1000.0)
+        var entry = gpuTimingByName[label] ?? (0, 0.0)
+        entry.calls &+= 1
+        entry.ms += elapsedMs
+        gpuTimingByName[label] = entry
+        return
+      }
+
+      let enc: MTLComputeCommandEncoder
+      if let existing = activeEncoder {
+        enc = existing
+      } else {
+        let cmdBuf: MTLCommandBuffer
+        if let existingCB = activeCommandBuffer {
+          cmdBuf = existingCB
+        } else {
+          guard let created = commandQueue.makeCommandBuffer() else {
+            throw MetalError.commandBufferFailed(reason: "makeCommandBuffer returned nil")
+          }
+          activeCommandBuffer = created
+          cmdBuf = created
+        }
+        guard let createdEnc = cmdBuf.makeComputeCommandEncoder() else {
+          throw MetalError.commandBufferFailed(reason: "makeComputeCommandEncoder returned nil")
+        }
+        activeEncoder = createdEnc
+        enc = createdEnc
+      }
+
+      enc.setComputePipelineState(pipeline)
+      configure(enc)
+      enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: threadgroupSize)
+      for id in touchedIDs {
+        touchedBufferIDs.insert(id)
+      }
+    }
+
+    public func kickPendingWork() throws {
+      lock.lock()
+      defer { lock.unlock() }
+      guard let cmdBuf = activeCommandBuffer else { return }
+      if let enc = activeEncoder {
+        enc.endEncoding()
+        activeEncoder = nil
+      }
+      activeCommandBuffer = nil
+      cmdBuf.commit()
+      counters.queueSubmits &+= 1
+      inFlightCommandBuffers.append(cmdBuf)
+    }
+
+    public func flushAndWait() throws {
+      lock.lock()
+      defer { lock.unlock() }
+      try flushAndWaitLocked()
+    }
+
+    private func flushAndWaitLocked() throws {
+      if let enc = activeEncoder {
+        enc.endEncoding()
+        activeEncoder = nil
+      }
+      if let cmdBuf = activeCommandBuffer {
+        activeCommandBuffer = nil
+        cmdBuf.commit()
+        counters.queueSubmits &+= 1
+        inFlightCommandBuffers.append(cmdBuf)
+      }
+      if !inFlightCommandBuffers.isEmpty {
+        let t0 = BackendProfileCounters.seconds
+        let pending = inFlightCommandBuffers
+        inFlightCommandBuffers.removeAll(keepingCapacity: true)
+        for cb in pending {
+          cb.waitUntilCompleted()
+          counters.fenceWaits &+= 1
+          if let err = cb.error {
+            touchedBufferIDs.removeAll(keepingCapacity: true)
+            drainDeferredReleasesLocked()
+            throw MetalError.commandBufferFailed(reason: err.localizedDescription)
+          }
+        }
+        counters.fenceWaitMs += (BackendProfileCounters.seconds - t0) * 1000.0
+      }
+      touchedBufferIDs.removeAll(keepingCapacity: true)
+      drainDeferredReleasesLocked()
+    }
+
+    private func flushAndWaitLockedNoThrow() {
+      lock.lock()
+      defer { lock.unlock() }
+      try? flushAndWaitLocked()
+    }
+
+    private func drainDeferredReleasesLocked() {
+      guard !deferredReleases.isEmpty else { return }
+      let toRecycle = deferredReleases
+      deferredReleases.removeAll(keepingCapacity: true)
+      for alloc in toRecycle {
+        recycleAllocationLocked(alloc)
+      }
+    }
+  }
+#else
+  public final class MetalDevice: @unchecked Sendable {
+    public static let backendTag = "metal"
+    public static let isSupportedPlatform = false
+    public static var isAvailable: Bool { false }
+  }
+#endif

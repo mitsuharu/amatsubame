@@ -1,7 +1,6 @@
 // 単一 GGUF v2/v3 ファイルのゼロコピー mmap リーダー（Qwen4-35B-A3B 限定サブセット）。
 
 import AmatsubameCore
-
 import Foundation
 
 public enum GGUFMetadataValue: Sendable, Equatable {
@@ -297,6 +296,25 @@ public final class GGUFFile: Sendable {
       return false
     }
     return mappedFile.readDirect(offset: meta.byteOffset + offset, into: destination, count: count)
+  }
+
+  public func hostMappedSlice(
+    for name: String,
+    byteSubrange: Range<Int>? = nil
+  ) -> HostMappedSlice? {
+    guard let meta = tensors[name], let base = mappedFile.readOnlyBasePointer else { return nil }
+    let relStart = byteSubrange?.lowerBound ?? 0
+    let len = byteSubrange?.count ?? meta.byteLength
+    guard relStart >= 0, len > 0, relStart + len <= meta.byteLength else { return nil }
+    let absStart = meta.byteOffset + relStart
+    guard absStart + len <= mappedFile.byteCount else { return nil }
+    return HostMappedSlice(
+      fileBase: base,
+      fileByteCount: mappedFile.byteCount,
+      tensorOffset: absStart,
+      tensorByteLength: len,
+      owner: mappedFile
+    )
   }
 
   public static func mapGGMLType(_ rawType: UInt32, tensorName: String) throws -> QuantFormat {

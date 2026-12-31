@@ -19,6 +19,12 @@ import PackageDescription
   let enableCVulkan = false
 #endif
 
+#if os(macOS)
+  let enableMetal = true
+#else
+  let enableMetal = false
+#endif
+
 var vulkanTargetDependencies: [Target.Dependency] = [
   "AmatsubameCore",
   "AmatsubameBackend",
@@ -63,6 +69,13 @@ var targets: [Target] = [
     ] : []
   ),
   .target(
+    name: "AmatsubameMetal",
+    dependencies: ["AmatsubameCore", "AmatsubameBackend"],
+    exclude: enableMetal ? [] : ["Shaders"],
+    resources: enableMetal ? [.copy("Shaders")] : [],
+    linkerSettings: enableMetal ? [.linkedFramework("Metal")] : []
+  ),
+  .target(
     name: "AmatsubameModel",
     dependencies: ["AmatsubameCore", "AmatsubameWeights", "AmatsubameBackend"]
   ),
@@ -90,6 +103,7 @@ var targets: [Target] = [
       "AmatsubameBackend",
       "AmatsubameCPU",
       "AmatsubameVulkan",
+      "AmatsubameMetal",
       "AmatsubameModel",
       "AmatsubameServer",
     ]
@@ -148,6 +162,17 @@ var targets: [Target] = [
     ]
   ),
   .testTarget(
+    name: "AmatsubameMetalTests",
+    dependencies: [
+      "AmatsubameCore",
+      "AmatsubameWeights",
+      "AmatsubameBackend",
+      "AmatsubameCPU",
+      "AmatsubameMetal",
+      "AmatsubameModel",
+    ]
+  ),
+  .testTarget(
     name: "AmatsubameModelTests",
     dependencies: [
       "AmatsubameCore",
@@ -196,6 +221,7 @@ let package = Package(
     .library(name: "AmatsubameBackend", targets: ["AmatsubameBackend"]),
     .library(name: "AmatsubameCPU", targets: ["AmatsubameCPU"]),
     .library(name: "AmatsubameVulkan", targets: ["AmatsubameVulkan"]),
+    .library(name: "AmatsubameMetal", targets: ["AmatsubameMetal"]),
     .library(name: "AmatsubameModel", targets: ["AmatsubameModel"]),
     .library(name: "AmatsubameServer", targets: ["AmatsubameServer"]),
   ],
