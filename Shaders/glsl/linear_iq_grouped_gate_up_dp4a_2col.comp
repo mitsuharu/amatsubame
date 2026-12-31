@@ -97,17 +97,11 @@ void main() {
   uint expertId = tiles[tileOff + 0u];
   uint rCount = tiles[tileOff + 1u];
   uint yRow0 = tiles[tileOff + 2u];
-  uint yRow1 = tiles[tileOff + 3u];
-  uint yRow2 = tiles[tileOff + 4u];
-  uint yRow3 = tiles[tileOff + 5u];
 
   uint xStride = pc.inputStride & 0x00FFFFFFu;
   uint topK = (pc.inputStride >> 24u) & 0x7Fu;
   bool perSlot = (pc.inputStride & 0x80000000u) != 0u;
   uint xBase0 = pc.xBlockOffset + (perSlot ? yRow0 : (yRow0 / topK)) * xStride;
-  uint xBase1 = pc.xBlockOffset + (perSlot ? yRow1 : (yRow1 / topK)) * xStride;
-  uint xBase2 = pc.xBlockOffset + (perSlot ? yRow2 : (yRow2 / topK)) * xStride;
-  uint xBase3 = pc.xBlockOffset + (perSlot ? yRow3 : (yRow3 / topK)) * xStride;
 
   uint numBlocks = pc.inFeatures >> 8u;
   uint rowBytes = numBlocks * IQ_BLOCK_BYTES;
@@ -120,20 +114,34 @@ void main() {
   uint l = laneId & 3u;
   uint xWordOff = 2u + (l << 1u);
 
+  // b = 0 の 4 方向ブロック（Gate/Up x col0/col1）を事前先発行し、
+  // 各ステップで b + 1 を先行ロードして GDDR7 レイテンシを iqDecode8Shfl + dp4a と隠蔽する。
+  uint gb0 = gBase0 & 3u, ub0 = uBase0 & 3u, gb1 = gBase1 & 3u, ub1 = uBase1 & 3u;
+  uint gw0 = (laneId < ((gb0 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wU32[(gBase0 >> 2u) + laneId] : 0u;
+  uint uw0 = (laneId < ((ub0 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wUpU32[(uBase0 >> 2u) + laneId] : 0u;
+  uint gw1 = (laneId < ((gb1 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wU32[(gBase1 >> 2u) + laneId] : 0u;
+  uint uw1 = (laneId < ((ub1 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wUpU32[(uBase1 >> 2u) + laneId] : 0u;
+
   if (rCount == 1u) {
     float g0 = 0.0, u0 = 0.0, g1 = 0.0, u1 = 0.0;
     for (uint b = 0u; b < numBlocks; ++b) {
-      uint bOffBytes = b * IQ_BLOCK_BYTES;
-      uint bg0 = gBase0 + bOffBytes;
-      uint bu0 = uBase0 + bOffBytes;
-      uint bg1 = gBase1 + bOffBytes;
-      uint bu1 = uBase1 + bOffBytes;
-
-      uint gb0 = bg0 & 3u, ub0 = bu0 & 3u, gb1 = bg1 & 3u, ub1 = bu1 & 3u;
-      uint gw0 = (laneId < ((gb0 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wU32[(bg0 >> 2u) + laneId] : 0u;
-      uint uw0 = (laneId < ((ub0 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wUpU32[(bu0 >> 2u) + laneId] : 0u;
-      uint gw1 = (laneId < ((gb1 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wU32[(bg1 >> 2u) + laneId] : 0u;
-      uint uw1 = (laneId < ((ub1 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wUpU32[(bu1 >> 2u) + laneId] : 0u;
+      uint ngw0 = 0u, nuw0 = 0u, ngw1 = 0u, nuw1 = 0u;
+      uint ngb0 = 0u, nub0 = 0u, ngb1 = 0u, nub1 = 0u;
+      if (b + 1u < numBlocks) {
+        uint nbOff = (b + 1u) * IQ_BLOCK_BYTES;
+        uint nbg0 = gBase0 + nbOff;
+        uint nbu0 = uBase0 + nbOff;
+        uint nbg1 = gBase1 + nbOff;
+        uint nbu1 = uBase1 + nbOff;
+        ngb0 = nbg0 & 3u;
+        nub0 = nbu0 & 3u;
+        ngb1 = nbg1 & 3u;
+        nub1 = nbu1 & 3u;
+        ngw0 = (laneId < ((ngb0 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wU32[(nbg0 >> 2u) + laneId] : 0u;
+        nuw0 = (laneId < ((nub0 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wUpU32[(nbu0 >> 2u) + laneId] : 0u;
+        ngw1 = (laneId < ((ngb1 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wU32[(nbg1 >> 2u) + laneId] : 0u;
+        nuw1 = (laneId < ((nub1 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wUpU32[(nbu1 >> 2u) + laneId] : 0u;
+      }
 
       uint xb = xBase0 + (b * 8u + ib32) * 10u;
       float dx = uintBitsToFloat(xQ8[xb]);
@@ -158,10 +166,20 @@ void main() {
       iqDecode8Shfl(uw1, ub1, ib32, l, gLo, gHi, signs, sc);
       u1 += (sc * dx) * float(dotPacked4x8EXT(iqApplySign4x8(gLo, signs), xLo)
                             + dotPacked4x8EXT(iqApplySign4x8(gHi, signs >> 4u), xHi));
+
+      gw0 = ngw0; uw0 = nuw0; gw1 = ngw1; uw1 = nuw1;
+      gb0 = ngb0; ub0 = nub0; gb1 = ngb1; ub1 = nub1;
     }
     storeSiluMul(laneId, yRow0, col0, hasCol1, g0, u0, g1, u1);
     return;
   }
+
+  uint yRow1 = tiles[tileOff + 3u];
+  uint yRow2 = tiles[tileOff + 4u];
+  uint yRow3 = tiles[tileOff + 5u];
+  uint xBase1 = pc.xBlockOffset + (perSlot ? yRow1 : (yRow1 / topK)) * xStride;
+  uint xBase2 = pc.xBlockOffset + (perSlot ? yRow2 : (yRow2 / topK)) * xStride;
+  uint xBase3 = pc.xBlockOffset + (perSlot ? yRow3 : (yRow3 / topK)) * xStride;
 
   float g0_0 = 0.0, g0_1 = 0.0, g0_2 = 0.0, g0_3 = 0.0;
   float u0_0 = 0.0, u0_1 = 0.0, u0_2 = 0.0, u0_3 = 0.0;
@@ -169,17 +187,23 @@ void main() {
   float u1_0 = 0.0, u1_1 = 0.0, u1_2 = 0.0, u1_3 = 0.0;
 
   for (uint b = 0u; b < numBlocks; ++b) {
-    uint bOffBytes = b * IQ_BLOCK_BYTES;
-    uint bg0 = gBase0 + bOffBytes;
-    uint bu0 = uBase0 + bOffBytes;
-    uint bg1 = gBase1 + bOffBytes;
-    uint bu1 = uBase1 + bOffBytes;
-
-    uint gb0 = bg0 & 3u, ub0 = bu0 & 3u, gb1 = bg1 & 3u, ub1 = bu1 & 3u;
-    uint gw0 = (laneId < ((gb0 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wU32[(bg0 >> 2u) + laneId] : 0u;
-    uint uw0 = (laneId < ((ub0 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wUpU32[(bu0 >> 2u) + laneId] : 0u;
-    uint gw1 = (laneId < ((gb1 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wU32[(bg1 >> 2u) + laneId] : 0u;
-    uint uw1 = (laneId < ((ub1 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wUpU32[(bu1 >> 2u) + laneId] : 0u;
+    uint ngw0 = 0u, nuw0 = 0u, ngw1 = 0u, nuw1 = 0u;
+    uint ngb0 = 0u, nub0 = 0u, ngb1 = 0u, nub1 = 0u;
+    if (b + 1u < numBlocks) {
+      uint nbOff = (b + 1u) * IQ_BLOCK_BYTES;
+      uint nbg0 = gBase0 + nbOff;
+      uint nbu0 = uBase0 + nbOff;
+      uint nbg1 = gBase1 + nbOff;
+      uint nbu1 = uBase1 + nbOff;
+      ngb0 = nbg0 & 3u;
+      nub0 = nbu0 & 3u;
+      ngb1 = nbg1 & 3u;
+      nub1 = nbu1 & 3u;
+      ngw0 = (laneId < ((ngb0 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wU32[(nbg0 >> 2u) + laneId] : 0u;
+      nuw0 = (laneId < ((nub0 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wUpU32[(nbu0 >> 2u) + laneId] : 0u;
+      ngw1 = (laneId < ((ngb1 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wU32[(nbg1 >> 2u) + laneId] : 0u;
+      nuw1 = (laneId < ((nub1 + IQ_BLOCK_BYTES + 3u) >> 2u)) ? wUpU32[(nbu1 >> 2u) + laneId] : 0u;
+    }
 
     uint subOff = (b * 8u + ib32) * 10u;
 
@@ -201,7 +225,7 @@ void main() {
         g0_0 += (scG * dx) * float(dotPacked4x8EXT(qLoG, xLo) + dotPacked4x8EXT(qHiG, xHi));
         u0_0 += (scU * dx) * float(dotPacked4x8EXT(qLoU, xLo) + dotPacked4x8EXT(qHiU, xHi));
       }
-      if (rCount > 1u) {
+      {
         uint xb = xBase1 + subOff;
         float dx = uintBitsToFloat(xQ8[xb]);
         int xLo = int(xQ8[xb + xWordOff]);
@@ -245,7 +269,7 @@ void main() {
         g1_0 += (scG * dx) * float(dotPacked4x8EXT(qLoG, xLo) + dotPacked4x8EXT(qHiG, xHi));
         u1_0 += (scU * dx) * float(dotPacked4x8EXT(qLoU, xLo) + dotPacked4x8EXT(qHiU, xHi));
       }
-      if (rCount > 1u) {
+      {
         uint xb = xBase1 + subOff;
         float dx = uintBitsToFloat(xQ8[xb]);
         int xLo = int(xQ8[xb + xWordOff]);
@@ -270,12 +294,13 @@ void main() {
         u1_3 += (scU * dx) * float(dotPacked4x8EXT(qLoU, xLo) + dotPacked4x8EXT(qHiU, xHi));
       }
     }
+
+    gw0 = ngw0; uw0 = nuw0; gw1 = ngw1; uw1 = nuw1;
+    gb0 = ngb0; ub0 = nub0; gb1 = ngb1; ub1 = nub1;
   }
 
   storeSiluMul(laneId, yRow0, col0, hasCol1, g0_0, u0_0, g1_0, u1_0);
-  if (rCount > 1u) {
-    storeSiluMul(laneId, yRow1, col0, hasCol1, g0_1, u0_1, g1_1, u1_1);
-  }
+  storeSiluMul(laneId, yRow1, col0, hasCol1, g0_1, u0_1, g1_1, u1_1);
   if (rCount > 2u) {
     storeSiluMul(laneId, yRow2, col0, hasCol1, g0_2, u0_2, g1_2, u1_2);
   }
