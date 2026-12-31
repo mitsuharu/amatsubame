@@ -833,6 +833,524 @@ struct MetalBackendTests {
       let gpuTopK = try gpu.moeRouterTopK(logits: gpuLogits, topK: 8, normalizeWeights: true)
       #expect(cpuTopK.indices == gpuTopK.indices)
       #expect(maxAbsDiff(cpuTopK.weights, gpuTopK.weights) < 1e-5)
+
+      // 5. Metal 4 Chunkwise Parallel WY GDN Prefill (seqLen=45 [非32倍数], headKDim=128, headVDim=128)
+      do {
+        let wySeq = 45
+        let wyKH = 2
+        let wyVH = 4
+        let wyDim = 128
+        let wyConvDim = wyKH * wyDim * 2 + wyVH * wyDim
+        let wyConv: [Float] = (0..<(wySeq * wyConvDim)).map {
+          Float(sin(Double($0) * 0.031)) * 0.5
+        }
+        let wyRawA: [Float] = (0..<(wySeq * wyVH)).map { Float(cos(Double($0) * 0.17)) * 0.6 }
+        let wyRawB: [Float] = (0..<(wySeq * wyVH)).map { Float(sin(Double($0) * 0.23)) * 0.8 }
+        let wyALog: [Float] = [-1.1, -0.7, -1.4, -0.6]
+        let wyDtB: [Float] = [0.1, -0.2, 0.3, -0.1]
+        let wyInitSt: [Float] = (0..<(wyVH * wyDim * wyDim)).map {
+          Float(cos(Double($0) * 0.019)) * 0.05
+        }
+        let cConv = try cpu.uploadFloat32(wyConv, shape: TensorShape([wySeq, wyConvDim]))
+        let gConv = try gpu.uploadFloat32(wyConv, shape: TensorShape([wySeq, wyConvDim]))
+        let cA = try cpu.uploadFloat32(wyRawA, shape: TensorShape([wySeq, wyVH]))
+        let gA = try gpu.uploadFloat32(wyRawA, shape: TensorShape([wySeq, wyVH]))
+        let cB = try cpu.uploadFloat32(wyRawB, shape: TensorShape([wySeq, wyVH]))
+        let gB = try gpu.uploadFloat32(wyRawB, shape: TensorShape([wySeq, wyVH]))
+        let cAL = try cpu.uploadFloat32(wyALog, shape: TensorShape([wyVH]))
+        let gAL = try gpu.uploadFloat32(wyALog, shape: TensorShape([wyVH]))
+        let cDT = try cpu.uploadFloat32(wyDtB, shape: TensorShape([wyVH]))
+        let gDT = try gpu.uploadFloat32(wyDtB, shape: TensorShape([wyVH]))
+        let cS = try cpu.uploadFloat32(wyInitSt, shape: TensorShape([wyVH, wyDim, wyDim]))
+        let gS = try gpu.uploadFloat32(wyInitSt, shape: TensorShape([wyVH, wyDim, wyDim]))
+        let cO = try cpu.allocateTensor(shape: TensorShape([wySeq, wyVH * wyDim]))
+        let gO = try gpu.allocateTensor(shape: TensorShape([wySeq, wyVH * wyDim]))
+        defer {
+          for b in [
+            cConv.buffer, gConv.buffer, cA.buffer, gA.buffer, cB.buffer, gB.buffer,
+            cAL.buffer, gAL.buffer, cDT.buffer, gDT.buffer, cS.buffer, gS.buffer,
+            cO.buffer, gO.buffer,
+          ] {
+            if b.backendTag == CPUBackend.backendTag { cpu.release(b) } else { gpu.release(b) }
+          }
+        }
+        try cpu.gatedDeltaNetRecurrence(
+          convOut: cConv, rawA: cA, rawB: cB, aLog: cAL, dtBias: cDT,
+          numKHeads: wyKH, numVHeads: wyVH, headKDim: wyDim, headVDim: wyDim,
+          tiledKeyHeads: false, state: cS, output: cO)
+        try gpu.gatedDeltaNetRecurrence(
+          convOut: gConv, rawA: gA, rawB: gB, aLog: gAL, dtBias: gDT,
+          numKHeads: wyKH, numVHeads: wyVH, headKDim: wyDim, headVDim: wyDim,
+          tiledKeyHeads: false, state: gS, output: gO)
+        let outDiff = maxAbsDiff(try cpu.downloadFloat32(cO), try gpu.downloadFloat32(gO))
+        let stDiff = maxAbsDiff(try cpu.downloadFloat32(cS), try gpu.downloadFloat32(gS))
+        #expect(outDiff < 5e-3, "WY GDN outDiff=\(outDiff)")
+        #expect(stDiff < 5e-3, "WY GDN stDiff=\(stDiff)")
+      }
+
+      // 6. Metal 4 Tiled FlashAttention (FP16 KV, headDim=256, GQA 16/2, seqLen=19, pastLen=17)
+      do {
+        let faSeq = 19
+        let faPast = 17
+        let faTotal = faPast + faSeq
+        let nQH = 16
+        let nKVH = 2
+        let hDim = 256
+        let qArr: [Float] = (0..<(faSeq * nQH * hDim)).map { Float(sin(Double($0) * 0.017)) * 0.4 }
+        let kArr: [Float] = (0..<(faTotal * nKVH * hDim)).map {
+          Float(cos(Double($0) * 0.023)) * 0.4
+        }
+        let vArr: [Float] = (0..<(faTotal * nKVH * hDim)).map {
+          Float(sin(Double($0) * 0.029)) * 0.4
+        }
+        let kF16 = kArr.map { Float16($0) }
+        let vF16 = vArr.map { Float16($0) }
+        let kF32FromF16 = kF16.map { Float($0) }
+        let vF32FromF16 = vF16.map { Float($0) }
+        let cQ = try cpu.uploadFloat32(qArr, shape: TensorShape([faSeq, nQH, hDim]))
+        let gQ = try gpu.uploadFloat32(qArr, shape: TensorShape([faSeq, nQH, hDim]))
+        let cK = try cpu.uploadFloat32(kF32FromF16, shape: TensorShape([faTotal, nKVH, hDim]))
+        let cV = try cpu.uploadFloat32(vF32FromF16, shape: TensorShape([faTotal, nKVH, hDim]))
+        let gKBuf = try gpu.allocate(bytes: kF16.count * 2, usage: .storage)
+        let gVBuf = try gpu.allocate(bytes: vF16.count * 2, usage: .storage)
+        try kF16.withUnsafeBytes { try gpu.upload($0, to: gKBuf, offset: 0) }
+        try vF16.withUnsafeBytes { try gpu.upload($0, to: gVBuf, offset: 0) }
+        let gK = try TensorView(
+          buffer: gKBuf, shape: TensorShape([faTotal, nKVH, hDim]), dtype: .float16)
+        let gV = try TensorView(
+          buffer: gVBuf, shape: TensorShape([faTotal, nKVH, hDim]), dtype: .float16)
+        let cO = try cpu.allocateTensor(shape: TensorShape([faSeq, nQH, hDim]))
+        let gO = try gpu.allocateTensor(shape: TensorShape([faSeq, nQH, hDim]))
+        defer {
+          for b in [cQ.buffer, cK.buffer, cV.buffer, cO.buffer] { cpu.release(b) }
+          for b in [gQ.buffer, gKBuf, gVBuf, gO.buffer] { gpu.release(b) }
+        }
+        let sc = 1.0 / sqrtf(Float(hDim))
+        try cpu.causalGQAAttention(
+          q: cQ, k: cK, v: cV, pastLen: faPast, scale: sc, output: cO)
+        try gpu.causalGQAAttention(
+          q: gQ, k: gK, v: gV, pastLen: faPast, scale: sc, output: gO)
+        let faDiff = maxAbsDiff(try cpu.downloadFloat32(cO), try gpu.downloadFloat32(gO))
+        #expect(faDiff < 3e-3, "Metal 4 FlashAttention faDiff=\(faDiff)")
+      }
+
+      // 7. Narrow-N Metal 4 gemm_m4_32x32 (outFeatures=260 非32倍数端数, inFeatures=2048, Q8_0 / Q5_K)
+      do {
+        let narrowRows = 35
+        let narrowOut = 260
+        let narrowIn = 2048
+        let xNarrow: [Float] = (0..<(narrowRows * narrowIn)).map {
+          Float(sin(Double($0) * 0.013)) * 0.25
+        }
+        let cXN = try cpu.uploadFloat32(xNarrow, shape: TensorShape([narrowRows, narrowIn]))
+        let gXN = try gpu.uploadFloat32(xNarrow, shape: TensorShape([narrowRows, narrowIn]))
+        defer {
+          cpu.release(cXN.buffer)
+          gpu.release(gXN.buffer)
+        }
+        for (idx, fmt) in [QuantFormat.ggmlQ80, .ggmlQ5K].enumerated() {
+          let wBytes = try makeSyntheticQuantBytes(
+            fmt: fmt, rows: narrowOut, cols: narrowIn, seed: 301 + idx * 17)
+          let cWBuf = try cpu.allocate(bytes: wBytes.count, usage: .weights)
+          let gWBuf = try gpu.allocate(bytes: wBytes.count, usage: .weights)
+          try wBytes.withUnsafeBytes {
+            try cpu.upload($0, to: cWBuf, offset: 0)
+            try gpu.upload($0, to: gWBuf, offset: 0)
+          }
+          let cW = try MatrixWeightView(
+            buffer: cWBuf, outFeatures: narrowOut, inFeatures: narrowIn, quantFormat: fmt,
+            byteOffset: 0)
+          let gW = try MatrixWeightView(
+            buffer: gWBuf, outFeatures: narrowOut, inFeatures: narrowIn, quantFormat: fmt,
+            byteOffset: 0)
+          let cY = try cpu.allocateTensor(shape: TensorShape([narrowRows, narrowOut]))
+          let gY = try gpu.allocateTensor(shape: TensorShape([narrowRows, narrowOut]))
+          defer {
+            cpu.release(cWBuf)
+            gpu.release(gWBuf)
+            cpu.release(cY.buffer)
+            gpu.release(gY.buffer)
+          }
+          try cpu.linear(input: cXN, weight: cW, output: cY)
+          try gpu.linear(input: gXN, weight: gW, output: gY)
+          let cArr = try cpu.downloadFloat32(cY)
+          let gArr = try gpu.downloadFloat32(gY)
+          let diff = maxAbsDiff(cArr, gArr)
+          let maxMag = max(Float(1.0), cArr.map { abs($0) }.max() ?? 1.0)
+          #expect(diff / maxMag < 3e-3, "gemm_m4_32x32 \(fmt) rel=\(diff / maxMag)")
+        }
+      }
+
+      // 8. Decode Q8_0 (4-col/SG 端数 259x2048 + Split-K 128-thread 260x4096) & BF16 Decode (131x256)
+      do {
+        for (outDim, inDim) in [(259, 2048), (260, 4096)] {
+          let xVec: [Float] = (0..<inDim).map { Float(cos(Double($0) * 0.019)) * 0.3 }
+          let wBytes = try makeSyntheticQuantBytes(
+            fmt: .ggmlQ80, rows: outDim, cols: inDim, seed: outDim + inDim)
+          let cX = try cpu.uploadFloat32(xVec, shape: TensorShape([1, inDim]))
+          let gX = try gpu.uploadFloat32(xVec, shape: TensorShape([1, inDim]))
+          let cWBuf = try cpu.allocate(bytes: wBytes.count, usage: .weights)
+          let gWBuf = try gpu.allocate(bytes: wBytes.count, usage: .weights)
+          try wBytes.withUnsafeBytes {
+            try cpu.upload($0, to: cWBuf, offset: 0)
+            try gpu.upload($0, to: gWBuf, offset: 0)
+          }
+          let cW = try MatrixWeightView(
+            buffer: cWBuf, outFeatures: outDim, inFeatures: inDim, quantFormat: .ggmlQ80,
+            byteOffset: 0)
+          let gW = try MatrixWeightView(
+            buffer: gWBuf, outFeatures: outDim, inFeatures: inDim, quantFormat: .ggmlQ80,
+            byteOffset: 0)
+          let cY = try cpu.allocateTensor(shape: TensorShape([1, outDim]))
+          let gY = try gpu.allocateTensor(shape: TensorShape([1, outDim]))
+          defer {
+            cpu.release(cX.buffer)
+            gpu.release(gX.buffer)
+            cpu.release(cWBuf)
+            gpu.release(gWBuf)
+            cpu.release(cY.buffer)
+            gpu.release(gY.buffer)
+          }
+          try cpu.linear(input: cX, weight: cW, output: cY)
+          try gpu.linear(input: gX, weight: gW, output: gY)
+          let diff = maxAbsDiff(try cpu.downloadFloat32(cY), try gpu.downloadFloat32(gY))
+          #expect(diff < 2e-3, "Q8_0 decode [\(outDim)x\(inDim)] diff=\(diff)")
+        }
+
+        // BF16 Decode (linear_bf16_decode_f32)
+        let bfOut = 131
+        let bfIn = 256
+        let xBF: [Float] = (0..<bfIn).map { Float(sin(Double($0) * 0.031)) * 0.5 }
+        var wBF = [UInt16](repeating: 0, count: bfOut * bfIn)
+        for i in 0..<wBF.count {
+          let v = Float(cos(Double(i) * 0.017)) * 0.4
+          wBF[i] = UInt16(truncatingIfNeeded: v.bitPattern >> 16)
+        }
+        let cX = try cpu.uploadFloat32(xBF, shape: TensorShape([1, bfIn]))
+        let gX = try gpu.uploadFloat32(xBF, shape: TensorShape([1, bfIn]))
+        let cWBuf = try cpu.allocate(bytes: wBF.count * 2, usage: .weights)
+        let gWBuf = try gpu.allocate(bytes: wBF.count * 2, usage: .weights)
+        try wBF.withUnsafeBytes {
+          try cpu.upload($0, to: cWBuf, offset: 0)
+          try gpu.upload($0, to: gWBuf, offset: 0)
+        }
+        let cW = try MatrixWeightView(
+          buffer: cWBuf, outFeatures: bfOut, inFeatures: bfIn, quantFormat: .none(.bfloat16),
+          byteOffset: 0)
+        let gW = try MatrixWeightView(
+          buffer: gWBuf, outFeatures: bfOut, inFeatures: bfIn, quantFormat: .none(.bfloat16),
+          byteOffset: 0)
+        let cY = try cpu.allocateTensor(shape: TensorShape([1, bfOut]))
+        let gY = try gpu.allocateTensor(shape: TensorShape([1, bfOut]))
+        defer {
+          cpu.release(cX.buffer)
+          gpu.release(gX.buffer)
+          cpu.release(cWBuf)
+          gpu.release(gWBuf)
+          cpu.release(cY.buffer)
+          gpu.release(gY.buffer)
+        }
+        try cpu.linear(input: cX, weight: cW, output: cY)
+        try gpu.linear(input: gX, weight: gW, output: gY)
+        let bfDiff = maxAbsDiff(try cpu.downloadFloat32(cY), try gpu.downloadFloat32(gY))
+        #expect(bfDiff < 1e-4, "BF16 decode diff=\(bfDiff)")
+      }
+
+      // 9. Metal 4 FP16/Atomic Grouped MoE Prefill (Q4_K / Q5_K) + Fused MoE Decode (Router+SGate+Down)
+      do {
+        let numExp = 4
+        let topK = 2
+        let hid = 256
+        let inter = 512
+        let mSeq = 18
+        let gateExpBytes = try makeSyntheticQuantBytes(
+          fmt: .ggmlQ4K, rows: numExp * inter, cols: hid, seed: 501)
+        let upExpBytes = try makeSyntheticQuantBytes(
+          fmt: .ggmlQ4K, rows: numExp * inter, cols: hid, seed: 502)
+        let downExpBytes = try makeSyntheticQuantBytes(
+          fmt: .ggmlQ5K, rows: numExp * hid, cols: inter, seed: 503)
+        let gateStride = gateExpBytes.count / numExp
+        let upStride = upExpBytes.count / numExp
+        let downStride = downExpBytes.count / numExp
+
+        let cGBuf = try cpu.allocate(bytes: gateExpBytes.count, usage: .weights)
+        let gGBuf = try gpu.allocate(bytes: gateExpBytes.count, usage: .weights)
+        let cUBuf = try cpu.allocate(bytes: upExpBytes.count, usage: .weights)
+        let gUBuf = try gpu.allocate(bytes: upExpBytes.count, usage: .weights)
+        let cDBuf = try cpu.allocate(bytes: downExpBytes.count, usage: .weights)
+        let gDBuf = try gpu.allocate(bytes: downExpBytes.count, usage: .weights)
+        try gateExpBytes.withUnsafeBytes {
+          try cpu.upload($0, to: cGBuf, offset: 0)
+          try gpu.upload($0, to: gGBuf, offset: 0)
+        }
+        try upExpBytes.withUnsafeBytes {
+          try cpu.upload($0, to: cUBuf, offset: 0)
+          try gpu.upload($0, to: gUBuf, offset: 0)
+        }
+        try downExpBytes.withUnsafeBytes {
+          try cpu.upload($0, to: cDBuf, offset: 0)
+          try gpu.upload($0, to: gDBuf, offset: 0)
+        }
+        defer {
+          for b in [cGBuf, cUBuf, cDBuf] { cpu.release(b) }
+          for b in [gGBuf, gUBuf, gDBuf] { gpu.release(b) }
+        }
+
+        let gGateMat = try #require(
+          ExpertMatrix(
+            first: try MatrixWeightView(
+              buffer: gGBuf, outFeatures: inter, inFeatures: hid, quantFormat: .ggmlQ4K,
+              byteOffset: 0),
+            stride: gateStride, count: numExp))
+        let gUpMat = try #require(
+          ExpertMatrix(
+            first: try MatrixWeightView(
+              buffer: gUBuf, outFeatures: inter, inFeatures: hid, quantFormat: .ggmlQ4K,
+              byteOffset: 0),
+            stride: upStride, count: numExp))
+        let gDownMat = try #require(
+          ExpertMatrix(
+            first: try MatrixWeightView(
+              buffer: gDBuf, outFeatures: hid, inFeatures: inter, quantFormat: .ggmlQ5K,
+              byteOffset: 0),
+            stride: downStride, count: numExp))
+
+        // Prefill Metal 4 Atomic MoE (合成重み d=0.25 でも活性化が FP16 表現域に収まる振幅を使用)
+        let xPref: [Float] = (0..<(mSeq * hid)).map { Float(sin(Double($0) * 0.023)) * 0.005 }
+        let logitsPref: [Float] = (0..<(mSeq * numExp)).map { Float(cos(Double($0) * 0.37)) }
+        let gXP = try gpu.uploadFloat32(xPref, shape: TensorShape([mSeq, hid]))
+        let gLP = try gpu.uploadFloat32(logitsPref, shape: TensorShape([mSeq, numExp]))
+        let gTopkP = try gpu.allocate(bytes: mSeq * 2 * topK * 4, usage: .storage)
+        let initAcc = [Float](repeating: 0.125, count: mSeq * hid)
+        let gAccP = try gpu.uploadFloat32(initAcc, shape: TensorShape([mSeq, hid]))
+        defer {
+          for b in [gXP.buffer, gLP.buffer, gTopkP, gAccP.buffer] { gpu.release(b) }
+        }
+        try gpu.moeRouterTopKDevice(
+          logits: gLP, topK: topK, normalizeWeights: true, outPacked: gTopkP)
+        try gpu.forwardIndirectMoERoutedPrefill(
+          input: gXP, gate: gGateMat, up: gUpMat, down: gDownMat, topkPacked: gTopkP, topK: topK,
+          accum: gAccP)
+        let gpuMoEPref = try gpu.downloadFloat32(gAccP)
+
+        // CPU 参照計算
+        let cLP = try cpu.uploadFloat32(logitsPref, shape: TensorShape([mSeq, numExp]))
+        defer { cpu.release(cLP.buffer) }
+        let routed = try cpu.moeRouterTopK(logits: cLP, topK: topK, normalizeWeights: true)
+        var cpuMoEPref = initAcc
+        for t in 0..<mSeq {
+          let xRow = Array(xPref[(t * hid)..<((t + 1) * hid)])
+          let cXRow = try cpu.uploadFloat32(xRow, shape: TensorShape([1, hid]))
+          defer { cpu.release(cXRow.buffer) }
+          for k in 0..<topK {
+            let e = routed.indices[t * topK + k]
+            let w = routed.weights[t * topK + k]
+            let cGW = try MatrixWeightView(
+              buffer: cGBuf, outFeatures: inter, inFeatures: hid, quantFormat: .ggmlQ4K,
+              byteOffset: e * gateStride)
+            let cUW = try MatrixWeightView(
+              buffer: cUBuf, outFeatures: inter, inFeatures: hid, quantFormat: .ggmlQ4K,
+              byteOffset: e * upStride)
+            let cDW = try MatrixWeightView(
+              buffer: cDBuf, outFeatures: hid, inFeatures: inter, quantFormat: .ggmlQ5K,
+              byteOffset: e * downStride)
+            let cG = try cpu.allocateTensor(shape: TensorShape([1, inter]))
+            let cU = try cpu.allocateTensor(shape: TensorShape([1, inter]))
+            let cA = try cpu.allocateTensor(shape: TensorShape([1, inter]))
+            let cO = try cpu.allocateTensor(shape: TensorShape([1, hid]))
+            defer {
+              for b in [cG.buffer, cU.buffer, cA.buffer, cO.buffer] { cpu.release(b) }
+            }
+            try cpu.linear(input: cXRow, weight: cGW, output: cG)
+            try cpu.linear(input: cXRow, weight: cUW, output: cU)
+            try cpu.siluMul(gate: cG, up: cU, output: cA)
+            try cpu.linear(input: cA, weight: cDW, output: cO)
+            let outArr = try cpu.downloadFloat32(cO)
+            for d in 0..<hid { cpuMoEPref[t * hid + d] += w * outArr[d] }
+          }
+        }
+        let moePrefDiff = maxAbsDiff(cpuMoEPref, gpuMoEPref)
+        let moePrefMag = max(Float(1.0), cpuMoEPref.map { abs($0) }.max() ?? 1.0)
+        #expect(
+          moePrefDiff / moePrefMag < 5e-3,
+          "Metal 4 Atomic MoE Prefill rel=\(moePrefDiff / moePrefMag)")
+
+        // Fused MoE Decode (linear_f32_decode_router_sgate_f32 + parallel-expert Q5_K down)
+        let routerW: [Float] = (0..<(numExp * hid)).map { Float(sin(Double($0) * 0.041)) * 0.2 }
+        let sGateW: [Float] = (0..<hid).map { Float(cos(Double($0) * 0.029)) * 0.2 }
+        let sGateBytes = try makeSyntheticQuantBytes(
+          fmt: .ggmlQ80, rows: inter, cols: hid, seed: 504)
+        let sUpBytes = try makeSyntheticQuantBytes(
+          fmt: .ggmlQ80, rows: inter, cols: hid, seed: 505)
+        let sDownBytes = try makeSyntheticQuantBytes(
+          fmt: .ggmlQ80, rows: hid, cols: inter, seed: 506)
+        let gRWB = try gpu.uploadFloat32(routerW, shape: TensorShape([numExp, hid])).buffer
+        let gSGWB = try gpu.uploadFloat32(sGateW, shape: TensorShape([1, hid])).buffer
+        let gSGB = try gpu.allocate(bytes: sGateBytes.count, usage: .weights)
+        let gSUB = try gpu.allocate(bytes: sUpBytes.count, usage: .weights)
+        let gSDB = try gpu.allocate(bytes: sDownBytes.count, usage: .weights)
+        try sGateBytes.withUnsafeBytes { try gpu.upload($0, to: gSGB, offset: 0) }
+        try sUpBytes.withUnsafeBytes { try gpu.upload($0, to: gSUB, offset: 0) }
+        try sDownBytes.withUnsafeBytes { try gpu.upload($0, to: gSDB, offset: 0) }
+        let xDec = Array(xPref[0..<hid])
+        let gXDec = try gpu.uploadFloat32(xDec, shape: TensorShape([1, hid]))
+        defer {
+          for b in [gRWB, gSGWB, gSGB, gSUB, gSDB, gXDec.buffer] { gpu.release(b) }
+        }
+        let gOutDec = try gpu.forwardIndirectMoEDecode(
+          hiddenStates: gXDec,
+          routerGate: try MatrixWeightView(
+            buffer: gRWB, outFeatures: numExp, inFeatures: hid, quantFormat: .none(.float32),
+            byteOffset: 0),
+          sharedGateProj: try MatrixWeightView(
+            buffer: gSGB, outFeatures: inter, inFeatures: hid, quantFormat: .ggmlQ80, byteOffset: 0
+          ),
+          sharedUpProj: try MatrixWeightView(
+            buffer: gSUB, outFeatures: inter, inFeatures: hid, quantFormat: .ggmlQ80, byteOffset: 0
+          ),
+          sharedDownProj: try MatrixWeightView(
+            buffer: gSDB, outFeatures: hid, inFeatures: inter, quantFormat: .ggmlQ80, byteOffset: 0
+          ),
+          sharedExpertGate: try MatrixWeightView(
+            buffer: gSGWB, outFeatures: 1, inFeatures: hid, quantFormat: .none(.float32),
+            byteOffset: 0),
+          routedGate: gGateMat, routedUp: gUpMat, routedDown: gDownMat,
+          topK: topK, normalizeWeights: true, preQuantizedInputQ81: nil)
+        #expect(gOutDec != nil)
+        if let gOutDec {
+          defer { gpu.release(gOutDec.buffer) }
+          let gpuDecArr = try gpu.downloadFloat32(gOutDec)
+          #expect(gpuDecArr.allSatisfy { $0.isFinite })
+          // CPU 参照 (routed + shared)
+          let cXDec = try cpu.uploadFloat32(xDec, shape: TensorShape([1, hid]))
+          let cRWB = try cpu.uploadFloat32(routerW, shape: TensorShape([numExp, hid])).buffer
+          let cSGWB = try cpu.uploadFloat32(sGateW, shape: TensorShape([1, hid])).buffer
+          let cSGB = try cpu.allocate(bytes: sGateBytes.count, usage: .weights)
+          let cSUB = try cpu.allocate(bytes: sUpBytes.count, usage: .weights)
+          let cSDB = try cpu.allocate(bytes: sDownBytes.count, usage: .weights)
+          try sGateBytes.withUnsafeBytes { try cpu.upload($0, to: cSGB, offset: 0) }
+          try sUpBytes.withUnsafeBytes { try cpu.upload($0, to: cSUB, offset: 0) }
+          try sDownBytes.withUnsafeBytes { try cpu.upload($0, to: cSDB, offset: 0) }
+          let cRL = try cpu.allocateTensor(shape: TensorShape([1, numExp]))
+          let cSL = try cpu.allocateTensor(shape: TensorShape([1, 1]))
+          let cSG = try cpu.allocateTensor(shape: TensorShape([1, inter]))
+          let cSU = try cpu.allocateTensor(shape: TensorShape([1, inter]))
+          let cSA = try cpu.allocateTensor(shape: TensorShape([1, inter]))
+          let cSO = try cpu.allocateTensor(shape: TensorShape([1, hid]))
+          defer {
+            for b in [
+              cXDec.buffer, cRWB, cSGWB, cSGB, cSUB, cSDB,
+              cRL.buffer, cSL.buffer, cSG.buffer, cSU.buffer, cSA.buffer, cSO.buffer,
+            ] { cpu.release(b) }
+          }
+          try cpu.linear(
+            input: cXDec,
+            weight: try MatrixWeightView(
+              buffer: cRWB, outFeatures: numExp, inFeatures: hid, quantFormat: .none(.float32),
+              byteOffset: 0), output: cRL)
+          try cpu.linear(
+            input: cXDec,
+            weight: try MatrixWeightView(
+              buffer: cSGWB, outFeatures: 1, inFeatures: hid, quantFormat: .none(.float32),
+              byteOffset: 0), output: cSL)
+          let decRouted = try cpu.moeRouterTopK(logits: cRL, topK: topK, normalizeWeights: true)
+          try cpu.linear(
+            input: cXDec,
+            weight: try MatrixWeightView(
+              buffer: cSGB, outFeatures: inter, inFeatures: hid, quantFormat: .ggmlQ80,
+              byteOffset: 0), output: cSG)
+          try cpu.linear(
+            input: cXDec,
+            weight: try MatrixWeightView(
+              buffer: cSUB, outFeatures: inter, inFeatures: hid, quantFormat: .ggmlQ80,
+              byteOffset: 0), output: cSU)
+          try cpu.siluMul(gate: cSG, up: cSU, output: cSA)
+          try cpu.linear(
+            input: cSA,
+            weight: try MatrixWeightView(
+              buffer: cSDB, outFeatures: hid, inFeatures: inter, quantFormat: .ggmlQ80,
+              byteOffset: 0), output: cSO)
+          let sLogit = try cpu.downloadFloat32(cSL)[0]
+          let sGateScale = 1.0 / (1.0 + exp(-sLogit))
+          let sOutArr = try cpu.downloadFloat32(cSO)
+          var cpuDecArr = sOutArr.map { $0 * sGateScale }
+          for k in 0..<topK {
+            let e = decRouted.indices[k]
+            let w = decRouted.weights[k]
+            let cG = try cpu.allocateTensor(shape: TensorShape([1, inter]))
+            let cU = try cpu.allocateTensor(shape: TensorShape([1, inter]))
+            let cA = try cpu.allocateTensor(shape: TensorShape([1, inter]))
+            let cO = try cpu.allocateTensor(shape: TensorShape([1, hid]))
+            defer { for b in [cG.buffer, cU.buffer, cA.buffer, cO.buffer] { cpu.release(b) } }
+            try cpu.linear(
+              input: cXDec,
+              weight: try MatrixWeightView(
+                buffer: cGBuf, outFeatures: inter, inFeatures: hid, quantFormat: .ggmlQ4K,
+                byteOffset: e * gateStride), output: cG)
+            try cpu.linear(
+              input: cXDec,
+              weight: try MatrixWeightView(
+                buffer: cUBuf, outFeatures: inter, inFeatures: hid, quantFormat: .ggmlQ4K,
+                byteOffset: e * upStride), output: cU)
+            try cpu.siluMul(gate: cG, up: cU, output: cA)
+            try cpu.linear(
+              input: cA,
+              weight: try MatrixWeightView(
+                buffer: cDBuf, outFeatures: hid, inFeatures: inter, quantFormat: .ggmlQ5K,
+                byteOffset: e * downStride), output: cO)
+            let outArr = try cpu.downloadFloat32(cO)
+            for d in 0..<hid { cpuDecArr[d] += w * outArr[d] }
+          }
+          let decDiff = maxAbsDiff(cpuDecArr, gpuDecArr)
+          let decMag = max(Float(1.0), cpuDecArr.map { abs($0) }.max() ?? 1.0)
+          #expect(decDiff / decMag < 5e-3, "Fused MoE Decode rel=\(decDiff / decMag)")
+        }
+      }
+
+      // 10. Zero-barrier Split-K GQA Stage 1 + 1-SG float4 Stage 2 (seq=1, pastLen=95, headDim=256, FP16 KV)
+      do {
+        let decPast = 95
+        let decTotal = decPast + 1
+        let nQH = 8
+        let nKVH = 2
+        let hDim = 256
+        let qArr: [Float] = (0..<(nQH * hDim)).map { Float(sin(Double($0) * 0.013)) * 0.35 }
+        let kArr: [Float] = (0..<(decTotal * nKVH * hDim)).map {
+          Float(cos(Double($0) * 0.019)) * 0.35
+        }
+        let vArr: [Float] = (0..<(decTotal * nKVH * hDim)).map {
+          Float(sin(Double($0) * 0.027)) * 0.35
+        }
+        let kF16 = kArr.map { Float16($0) }
+        let vF16 = vArr.map { Float16($0) }
+        let cQ = try cpu.uploadFloat32(qArr, shape: TensorShape([1, nQH, hDim]))
+        let gQ = try gpu.uploadFloat32(qArr, shape: TensorShape([1, nQH, hDim]))
+        let cK = try cpu.uploadFloat32(
+          kF16.map { Float($0) }, shape: TensorShape([decTotal, nKVH, hDim]))
+        let cV = try cpu.uploadFloat32(
+          vF16.map { Float($0) }, shape: TensorShape([decTotal, nKVH, hDim]))
+        let gKBuf = try gpu.allocate(bytes: kF16.count * 2, usage: .storage)
+        let gVBuf = try gpu.allocate(bytes: vF16.count * 2, usage: .storage)
+        try kF16.withUnsafeBytes { try gpu.upload($0, to: gKBuf, offset: 0) }
+        try vF16.withUnsafeBytes { try gpu.upload($0, to: gVBuf, offset: 0) }
+        let gK = try TensorView(
+          buffer: gKBuf, shape: TensorShape([decTotal, nKVH, hDim]), dtype: .float16)
+        let gV = try TensorView(
+          buffer: gVBuf, shape: TensorShape([decTotal, nKVH, hDim]), dtype: .float16)
+        let cO = try cpu.allocateTensor(shape: TensorShape([1, nQH, hDim]))
+        let gO = try gpu.allocateTensor(shape: TensorShape([1, nQH, hDim]))
+        defer {
+          for b in [cQ.buffer, cK.buffer, cV.buffer, cO.buffer] { cpu.release(b) }
+          for b in [gQ.buffer, gKBuf, gVBuf, gO.buffer] { gpu.release(b) }
+        }
+        let sc = 1.0 / sqrtf(Float(hDim))
+        try cpu.causalGQAAttention(
+          q: cQ, k: cK, v: cV, pastLen: decPast, scale: sc, output: cO)
+        try gpu.causalGQAAttention(
+          q: gQ, k: gK, v: gV, pastLen: decPast, scale: sc, output: gO)
+        let skDiff = maxAbsDiff(try cpu.downloadFloat32(cO), try gpu.downloadFloat32(gO))
+        #expect(skDiff < 1e-3, "Split-K GQA 1-SG Stage1+Stage2 skDiff=\(skDiff)")
+      }
     #endif
   }
 }

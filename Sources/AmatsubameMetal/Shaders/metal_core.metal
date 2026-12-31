@@ -60,6 +60,98 @@ kernel void rmsnorm_f32(
   }
 }
 
+// Metal 4 Prefill 向け RMSNorm + FP16 シャドウ同時書き出し（cast_f32_to_f16 ディスパッチ削減）:
+// groupSize == 2048 の主経路は 2×float4 をレジスタ保持して xData 再読出も排除する。
+kernel void rmsnorm_f16shadow_f32(
+    device const float* xData [[buffer(0)]],
+    device const uint8_t* wBytes [[buffer(1)]],
+    device float* yData [[buffer(2)]],
+    device half* yHalf [[buffer(3)]],
+    constant RMSNormParams& pc [[buffer(4)]],
+    uint3 tgId [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simdLane [[thread_index_in_simdgroup]],
+    uint simdId [[simdgroup_index_in_threadgroup]]) {
+  uint groupIdx = tgId.x;
+  uint row = tgId.y;
+  uint groupsPerRow = pc.cols / pc.groupSize;
+  if (row >= pc.rows || groupIdx >= groupsPerRow) return;
+
+  uint base = row * pc.cols + groupIdx * pc.groupSize;
+  uint xBase = pc.xOffset + base;
+  uint yBase = pc.yOffset + base;
+  uint wElemBase = (pc.weightCount == pc.groupSize) ? 0u : (groupIdx * pc.groupSize);
+  device const uint8_t* wPtr = wBytes + pc.wOffset;
+
+  if (pc.groupSize == 2048u) {
+    uint d0 = tid * 4u;
+    uint d1 = d0 + 1024u;
+    float4 v0 = float4(*reinterpret_cast<device const packed_float4*>(xData + xBase + d0));
+    float4 v1 = float4(*reinterpret_cast<device const packed_float4*>(xData + xBase + d1));
+    float sumSq = simd_sum(dot(v0, v0) + dot(v1, v1));
+    threadgroup float warpSums[8];
+    if (simdLane == 0u) warpSums[simdId] = sumSq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = (warpSums[0] + warpSums[1]) + (warpSums[2] + warpSums[3])
+      + (warpSums[4] + warpSums[5]) + (warpSums[6] + warpSums[7]);
+    float invRms = rsqrt(total * (1.0f / 2048.0f) + pc.eps);
+
+    uint w0 = wElemBase + d0;
+    uint w1 = wElemBase + d1;
+    float4 nw0, nw1;
+    if (pc.weightDType == 0u) {
+      device const float* wf = reinterpret_cast<device const float*>(wPtr);
+      nw0 = float4(*reinterpret_cast<device const packed_float4*>(wf + w0));
+      nw1 = float4(*reinterpret_cast<device const packed_float4*>(wf + w1));
+    } else if (pc.weightDType == 1u) {
+      nw0 = float4(read_bf16_le(wPtr + (w0 + 0u) * 2u), read_bf16_le(wPtr + (w0 + 1u) * 2u),
+                   read_bf16_le(wPtr + (w0 + 2u) * 2u), read_bf16_le(wPtr + (w0 + 3u) * 2u));
+      nw1 = float4(read_bf16_le(wPtr + (w1 + 0u) * 2u), read_bf16_le(wPtr + (w1 + 1u) * 2u),
+                   read_bf16_le(wPtr + (w1 + 2u) * 2u), read_bf16_le(wPtr + (w1 + 3u) * 2u));
+    } else {
+      nw0 = float4(read_f16_le(wPtr + (w0 + 0u) * 2u), read_f16_le(wPtr + (w0 + 1u) * 2u),
+                   read_f16_le(wPtr + (w0 + 2u) * 2u), read_f16_le(wPtr + (w0 + 3u) * 2u));
+      nw1 = float4(read_f16_le(wPtr + (w1 + 0u) * 2u), read_f16_le(wPtr + (w1 + 1u) * 2u),
+                   read_f16_le(wPtr + (w1 + 2u) * 2u), read_f16_le(wPtr + (w1 + 3u) * 2u));
+    }
+    float4 o0 = v0 * invRms * (pc.weightOffset + nw0);
+    float4 o1 = v1 * invRms * (pc.weightOffset + nw1);
+    *reinterpret_cast<device packed_float4*>(yData + yBase + d0) = packed_float4(o0);
+    *reinterpret_cast<device packed_float4*>(yData + yBase + d1) = packed_float4(o1);
+    *reinterpret_cast<device half4*>(yHalf + base + d0) = half4(o0);
+    *reinterpret_cast<device half4*>(yHalf + base + d1) = half4(o1);
+    return;
+  }
+
+  float sumSq = 0.0f;
+  for (uint i = tid; i < pc.groupSize; i += 256u) {
+    float v = xData[xBase + i];
+    sumSq = fma(v, v, sumSq);
+  }
+  sumSq = simd_sum(sumSq);
+  threadgroup float warpSums[8];
+  if (simdLane == 0u) warpSums[simdId] = sumSq;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = (warpSums[0] + warpSums[1]) + (warpSums[2] + warpSums[3])
+    + (warpSums[4] + warpSums[5]) + (warpSums[6] + warpSums[7]);
+  float invRms = rsqrt(total / float(pc.groupSize) + pc.eps);
+
+  for (uint i = tid; i < pc.groupSize; i += 256u) {
+    uint wi = wElemBase + i;
+    float wVal;
+    if (pc.weightDType == 0u) {
+      wVal = reinterpret_cast<device const float*>(wPtr)[wi];
+    } else if (pc.weightDType == 1u) {
+      wVal = read_bf16_le(wPtr + wi * 2u);
+    } else {
+      wVal = read_f16_le(wPtr + wi * 2u);
+    }
+    float outVal = xData[xBase + i] * invRms * (pc.weightOffset + wVal);
+    yData[yBase + i] = outVal;
+    yHalf[base + i] = half(outVal);
+  }
+}
+
 struct UnaryParams {
   uint count;
   uint op; // 0=silu, 1=sigmoid, 2=scale, 3=scaledSilu, 4=scaledSigmoidScale

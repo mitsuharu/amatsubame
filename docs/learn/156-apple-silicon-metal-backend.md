@@ -100,16 +100,45 @@ Apple M5（`MTLGPUFamilyApple10` / `MTLGPUFamilyMetal4`, macOS 26+）では、�
 
 ---
 
-## 5. Apple M5 実測サマリー（Pass 0 → Metal 4 最適化 v2 & `llama.cpp` 比較）
+## 5. Metal 4 最適化 v3（`llama.cpp` 同等・超過へ導いた決定打）
+
+v2 時点で `llama.cpp b13729` の 85〜95% へ到達していた残差をプロファイル分析し、Prefill・Decode・メモリ常駐の 3 軸からさらに踏み込んだ最適化を実装しました。
+
+### 5.1 Metal 4 GQA タイル化 FlashAttention・FP16/Atomic MoE・狭幅 `32×32` GEMM
+
+- **`gqa_attention_m4_f16kv_f32`（`M=16, BK_KV=32, D=256`, 15.2 KiB smem）**: 1 KV head あたり `gqaGroup` 個の Q head × `(16 / gqaGroup)` トークンを 16 行の `Q [16×256]` タイルへ束ね、Neural Accelerator の `matmul2d` で $Q K^\top$（4× `16×32×64`）と $P V$（4× `16×64×32`）を直接実行します。長文 `pp2048` の Attention 時間を `-552 ms` 以上削減し、`UD-IQ2_M pp2048` **`900.9–923.5 tok/s`**（`llama.cpp` 比 **+25–28%**）、`UD-Q4_K_M pp2048` **`851.5–872.0 tok/s`**（**+30–33%**）へ引き上げました。
+- **FP16/ハードウェア `atomic_float` 融合 Grouped MoE Prefill（`moe_gu_m4_t` / `moe_dn_m4_t`）**: 中間活性化 `actBuf` を FP16 化して転送量を半減し、`moe_dn_m4_t` からハードウェア `atomic_fetch_add_explicit` で `accum` へ直接重み付き加算することで、最大 5.1 GB（`pp2048`）に達していた中間 `expOutBuf` と 40 回の `moe_reduce_weighted_id` ディスパッチを完全撤廃しました。併せて `Q5_K`/`IQ3_XXS`/`IQ3_S`/`IQ2_S` のスーパーブロックヘッダ復号を K ループ外へホイストしています。
+- **狭幅 `N` 専用 `gemm_m4_32x32_devA_t`（`BM=32, BN=32, BK=64`）＆ FP16 シャドウ出力融合**: `hc_down [260×8192]`（80 回）や `sharedExpert [512×2048]`（80 回）の短文 Prefill グリッド数を `5 TG → 18 TG` へ増加させ、さらに `rmsnorm_f16shadow_f32` / `hc_stream_inject_rmsnorm_f16shadow_f32` で後続 GEMM 用の `gemm_m4_a_half` を同時生成して `cast_f32_to_f16` を削減しました。
+
+### 5.2 Decode 帯域飽和（SWAR `uchar4`・並列 Expert MoE Down・Split-K `hc_down`・1-SG Split-K GQA）
+
+- **SWAR `uchar4` / `packed_ushort4` / `uint4` ベクトル化 & `half4` 内積**: `Q4_K`/`Q5_K`/`Q6_K`/`IQ2_S`/`IQ3_XXS`/`IQ3_S`/`IQ4_XS` のビット抽出を 32-bit SWAR（`as_type<uchar4>`）と 128-bit `uint4` / 64-bit `packed_ushort4` / `uint2` ロードへ統一し、K-Quant・IQ 形式の積和に Apple M5 の 2× スループット FP16 `dot(half4, half4)`（FP32 累積）を活用しました。
+- **専用 Decode カーネル群**:
+  - `linear_q8_0_decode_f32`（64 threads = 2 SGs × 2 cols/SG, 4 lanes/block コアレス `packed_ushort4`）
+  - `linear_q8_0_decode_1col_f32`（`hc_down [260×8192]` 向け 128 threads = 4 SGs の K 方向 Split-K 協調で 520 SGs 稼働：`2.18 → 1.56 ms`）
+  - `hc_up_decode_256_f32`（`inFeatures == 256` ゼロバリア＋4 ストリーム展開で 4× MLP）
+  - `linear_bf16_decode_f32`（`packed_ushort4`→`uint4 << 16` で 2× 高速化：`0.89 → 0.43 ms`）
+  - `linear_f32_decode_router_sgate_f32`（`routerGate [256×2048]` + `sharedExpertGate [1×2048]` 融合＋2× アンロール）
+  - `moe_down_reduce_shared_t`（`routedInterDim == 512` の `Q4_K`/`Q5_K` を 4 Expert/SG、`IQ3_S`/`IQ3_XXS` を 2 Expert/SG で並列処理し、`IQ2_S` には 8 KiB `sGrid[2048]` SRAM LUT を適用）
+  - `gqa_attention_splitk_stage1_f32` / `stage2_f32`（`validKV >= 64` でゼロバリア 1-SG `half4`/`float4` Split-K 化、`gqa_attention` を `1.57 → 0.21 ms` へ短縮）
+
+### 5.3 SLC ホット同一 CB スクラッチプール & macOS 15+ `MTLResidencySet`
+
+- **SLC ホット同一 CB `inFlightStoragePools`（idle 優先 6 本 FIFO ローテーション）**: 1 コマンドバッファ内で解放されたスクラッチバッファを 6 本ローテーションで安全に再利用し（`>= 64 KiB` 再利用時のみ `memoryBarrier(scope: .buffers)`、CB コミット時に必ず回収キューへ移動して CB 跨ぎ共有を禁止）、作業セットを Apple M5 の L2 / SLC に留めて `pp256` を `-99 ms`・Decode を `-1.1 ms/tok` 短縮しました。
+- **早期キック調整（`activeDispatchCount == 36`, 約 2 層 = GPU ~1.1 ms）＆ `MTLResidencySet`**: 先頭 36 ディスパッチの早期コミットで CB #1 → CB #2 間の GPU 飢餓バブルをゼロ化しつつ、`MTLResidencySet`（macOS 15+）でモデル重みを GPU ページテーブルへ常駐固定してページフォルトスパイクを排除しました。
+
+---
+
+## 6. Apple M5 実測サマリー（Pass 0 → Metal 4 最適化 v3 & `llama.cpp` 比較）
 
 詳細は [docs/performance.md](../performance.md) §1.0b を参照してください。
 
 - **`UD-IQ2_M`（13.3 GiB GPU 本体・ゼロコピー常駐）**:
-  - `load`: **`273–282 ms`**（CPU 比 ~52× 高速）
-  - `decode tg64 @ d=64`: **`22.08 → 40.28–40.88 tok/s`**（+85%、`llama.cpp b13729` `44.67 tok/s` の **90.2–91.5%**、CPU Golden 64/64 完全一致）
-  - `pp64 / pp256 / pp2048`: **`386.75 / 637.55 / 653.69 tok/s`**（`llama.cpp` の **88.1–92.4%**、PR #233 比 **1.86–2.34×**）
+  - `load`: **`131–288 ms`**（CPU 比 ~50–110× 高速）
+  - `pp64 / pp256 / pp2048`: **`450.0–456.3 / 803.3 / 900.9–923.5 tok/s`**（`llama.cpp b13729` 比 **104–128% 超過**）
+  - `decode tg64 @ d=64`: **`22.08 → 44.22–44.83 tok/s`**（+103%、`llama.cpp b13729` `44.51 tok/s` の **99.3–100.7%**）
 - **`UD-Q4_K_M`（21.2 GiB GPU 本体・ゼロコピー常駐）**:
-  - `load`: **`535–565 ms`**
-  - `decode tg64 @ d=64..256`: **`24.92 → 31.12–31.75 tok/s`**（`llama.cpp b13729` `33.95 tok/s` の **91.7–93.5%**）
-  - `MTP draft=3`: **`46.80 tok/s`**（`95.83%` 受諾・**`llama.cpp` 非 MTP 比 137.8% 圧勝**・64/64 完全一致）
-  - `pp64 / pp256 / pp2048`: **`300.67–327.01 / 553.73 / 615.53 tok/s`**（`pp2048` は `llama.cpp` の **95.0%**、PR #233 比 **3.60×**）
+  - `load`: **`534–632 ms`**
+  - `pp64 / pp256 / pp2048`: **`395.4–398.2 / 716.5–725.2 / 851.5–872.0 tok/s`**（`llama.cpp b13729` 比 **106–133% 超過**）
+  - `decode tg64 @ d=64`: **`24.92 → 33.49–33.52 tok/s`**（`llama.cpp b13729` `33.53 tok/s` の **100.0% 完全同等**）
+  - `MTP draft=3`: **`61.69 tok/s`**（`92.00%` 受諾・**`llama.cpp` 非 MTP 比 184.0% 圧勝**・通常生成と完全一致）
