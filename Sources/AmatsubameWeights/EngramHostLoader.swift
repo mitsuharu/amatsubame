@@ -205,8 +205,10 @@ public final class EngramHostLoader: @unchecked Sendable {
           guard let rawBase = raw.baseAddress else { return }
           let dstAddr = Int(bitPattern: dstBase)
           let srcAddr = Int(bitPattern: rawBase)
-          if count >= 64 {
-            CPUWorkerPool.shared.parallelForRange(count: count, minChunkPerThread: 32) {
+          if count >= 8 {
+            CPUWorkerPool.shared.parallelForRange(
+              count: count, minChunkPerThread: count >= 64 ? 32 : 2
+            ) {
               start, end in
               let outPtr = UnsafeMutablePointer<Float>(bitPattern: dstAddr)!
               let inPtr = UnsafeRawPointer(bitPattern: srcAddr)!

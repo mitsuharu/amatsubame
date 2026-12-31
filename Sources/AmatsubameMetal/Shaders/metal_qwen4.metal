@@ -55,6 +55,86 @@ kernel void hc_up_sigmoid_mul_mean_f32(
   uint t = tgId.y;
   if (t >= pc.seqLen) return;
 
+  // 高速ゼロバリア経路 (inFeatures == 256, Q6_K / Q8_0):
+  // 各レーンが担当する 8 要素を downData から 1 回だけレジスタへロード＋scaledSilu 適用し、
+  // threadgroup memory・バリア一切ゼロで全 4 ストリームを再利用する（Decode 80 回の主要ホットスポット）。
+  if (pc.inFeatures == 256u && (pc.upFormatCode == 6u || pc.upFormatCode == 3u)) {
+    if (d >= pc.hiddenSize) return;
+    device const float* dPtr = downData + pc.downOffset + t * pc.downRowStride;
+    uint stride = pc.hcCount * pc.hiddenSize;
+    uint nBase = pc.normedOffset + t * stride + d;
+    float sum = 0.0f;
+    if (pc.upFormatCode == 6u) {
+      uint halfIdx = lane >> 4u;
+      uint isHi = (lane >> 3u) & 1u;
+      uint j4 = (lane & 7u) << 2u;
+      uint scOff = j4 >> 4u;
+      device const float* xh = dPtr + halfIdx * 128u + isHi * 64u + j4;
+      float4 xA = float4(*reinterpret_cast<device const packed_float4*>(xh));
+      float4 xB = float4(*reinterpret_cast<device const packed_float4*>(xh + 32u));
+      if (pc.downScale > 0.0f) {
+        float4 sA = xA * pc.downScale; xA = sA / (1.0f + exp(-sA));
+        float4 sB = xB * pc.downScale; xB = sB / (1.0f + exp(-sB));
+      }
+      uint shA = isHi * 4u;
+      uint shB = shA + 2u;
+      uint nibSh = isHi * 4u;
+      for (uint s = 0u; s < pc.hcCount; ++s) {
+        device const uint8_t* blk = upBytes + size_t(pc.upByteOffset)
+          + size_t(s * pc.hiddenSize + d) * size_t(pc.upRowByteSize);
+        float dm = read_f16_le(blk + 208u);
+        device const uint8_t* ql = blk + halfIdx * 64u + j4;
+        device const uint8_t* qh = blk + 128u + halfIdx * 32u + j4;
+        device const int8_t* sc = reinterpret_cast<device const int8_t*>(blk + 192u + halfIdx * 8u);
+        uint32_t ql0 = read_u32_le(ql);
+        uint32_t ql32 = read_u32_le(ql + 32u);
+        uint32_t qhw = read_u32_le(qh);
+        float4 qA = float4(
+          float(int((((ql0 >> (0u + nibSh)) & 0x0Fu) | (((qhw >> (0u + shA)) & 3u) << 4u))) - 32),
+          float(int((((ql0 >> (8u + nibSh)) & 0x0Fu) | (((qhw >> (8u + shA)) & 3u) << 4u))) - 32),
+          float(int((((ql0 >> (16u + nibSh)) & 0x0Fu) | (((qhw >> (16u + shA)) & 3u) << 4u))) - 32),
+          float(int((((ql0 >> (24u + nibSh)) & 0x0Fu) | (((qhw >> (24u + shA)) & 3u) << 4u))) - 32));
+        float4 qB = float4(
+          float(int((((ql32 >> (0u + nibSh)) & 0x0Fu) | (((qhw >> (0u + shB)) & 3u) << 4u))) - 32),
+          float(int((((ql32 >> (8u + nibSh)) & 0x0Fu) | (((qhw >> (8u + shB)) & 3u) << 4u))) - 32),
+          float(int((((ql32 >> (16u + nibSh)) & 0x0Fu) | (((qhw >> (16u + shB)) & 3u) << 4u))) - 32),
+          float(int((((ql32 >> (24u + nibSh)) & 0x0Fu) | (((qhw >> (24u + shB)) & 3u) << 4u))) - 32));
+        float scA = float(sc[(isHi ? 4u : 0u) + scOff]);
+        float scB = float(sc[(isHi ? 6u : 2u) + scOff]);
+        float u = simd_sum(dm * (scA * dot(qA, xA) + scB * dot(qB, xB)));
+        if (lane == 0u) {
+          sum += normedData[nBase + s * pc.hiddenSize] / (1.0f + exp(-u));
+        }
+      }
+    } else { // Q8_0 (inFeatures == 256 -> 8 blocks × 4 sub4 = 32 lanes exact)
+      uint b = lane >> 2u;
+      uint off = (lane & 3u) << 3u;
+      device const float* xp = dPtr + b * 32u + off;
+      float4 xv0 = float4(*reinterpret_cast<device const packed_float4*>(xp));
+      float4 xv1 = float4(*reinterpret_cast<device const packed_float4*>(xp + 4u));
+      if (pc.downScale > 0.0f) {
+        float4 s0 = xv0 * pc.downScale; xv0 = s0 / (1.0f + exp(-s0));
+        float4 s1 = xv1 * pc.downScale; xv1 = s1 / (1.0f + exp(-s1));
+      }
+      for (uint s = 0u; s < pc.hcCount; ++s) {
+        device const uint8_t* blk = upBytes + size_t(pc.upByteOffset)
+          + size_t(s * pc.hiddenSize + d) * size_t(pc.upRowByteSize) + b * 34u;
+        float dm = read_f16_le(blk);
+        device const uint8_t* qs = blk + 2u + off;
+        float4 q0 = float4(char4(*reinterpret_cast<device const packed_char4*>(qs)));
+        float4 q1 = float4(char4(*reinterpret_cast<device const packed_char4*>(qs + 4u)));
+        float u = simd_sum(dm * (dot(q0, xv0) + dot(q1, xv1)));
+        if (lane == 0u) {
+          sum += normedData[nBase + s * pc.hiddenSize] / (1.0f + exp(-u));
+        }
+      }
+    }
+    if (lane == 0u) {
+      outData[pc.outOffset + t * pc.hiddenSize + d] = sum / float(pc.hcCount);
+    }
+    return;
+  }
+
   threadgroup float sDown[512];
   uint downBase = pc.downOffset + t * pc.downRowStride;
   for (uint k = tid; k < pc.inFeatures && k < 512u; k += 128u) {
@@ -241,6 +321,56 @@ kernel void hc_stream_inject_rmsnorm_f32(
   uint blkBase = pc.blockOffset + t * pc.hiddenSize;
   float raw = injectW[pc.weightOffset + t * pc.injectRowStride + s];
   float sc = (pc.postScale > 0.0f) ? (pc.postScale / (1.0f + exp(-raw * pc.preScale))) : raw;
+
+  // 高速経路 (hiddenSize == 2048): 各スレッドが 8 要素 (2 x float4) をレジスタに保持し、
+  // outRes への書き出し後に DRAM 再読出ゼロで outNorm を直接計算する（メモリ帯域 33% 削減）。
+  if (pc.hiddenSize == 2048u) {
+    uint d0 = tid * 4u;
+    uint d1 = d0 + 1024u;
+    float4 v0 = fma(
+      float4(*reinterpret_cast<device const packed_float4*>(blockOut + blkBase + d0)),
+      sc,
+      float4(*reinterpret_cast<device const packed_float4*>(residual + pc.resOffset + streamBase + d0)));
+    float4 v1 = fma(
+      float4(*reinterpret_cast<device const packed_float4*>(blockOut + blkBase + d1)),
+      sc,
+      float4(*reinterpret_cast<device const packed_float4*>(residual + pc.resOffset + streamBase + d1)));
+    *reinterpret_cast<device packed_float4*>(outRes + pc.outResOffset + streamBase + d0) = packed_float4(v0);
+    *reinterpret_cast<device packed_float4*>(outRes + pc.outResOffset + streamBase + d1) = packed_float4(v1);
+
+    float sumSq = simd_sum(dot(v0, v0) + dot(v1, v1));
+    threadgroup float warpSums[8];
+    if (simdLane == 0u) warpSums[simdId] = sumSq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = (warpSums[0] + warpSums[1]) + (warpSums[2] + warpSums[3])
+      + (warpSums[4] + warpSums[5]) + (warpSums[6] + warpSums[7]);
+    float invRms = rsqrt(total * (1.0f / 2048.0f) + pc.eps);
+
+    device const uint8_t* nwPtr = normWBytes + pc.normWByteOffset;
+    uint wBase0 = s * 2048u + d0;
+    uint wBase1 = s * 2048u + d1;
+    float4 nw0, nw1;
+    if (pc.normWDType == 0u) {
+      device const float* nwf = reinterpret_cast<device const float*>(nwPtr);
+      nw0 = float4(*reinterpret_cast<device const packed_float4*>(nwf + wBase0));
+      nw1 = float4(*reinterpret_cast<device const packed_float4*>(nwf + wBase1));
+    } else if (pc.normWDType == 1u) {
+      nw0 = float4(read_bf16_le(nwPtr + (wBase0 + 0u) * 2u), read_bf16_le(nwPtr + (wBase0 + 1u) * 2u),
+                   read_bf16_le(nwPtr + (wBase0 + 2u) * 2u), read_bf16_le(nwPtr + (wBase0 + 3u) * 2u));
+      nw1 = float4(read_bf16_le(nwPtr + (wBase1 + 0u) * 2u), read_bf16_le(nwPtr + (wBase1 + 1u) * 2u),
+                   read_bf16_le(nwPtr + (wBase1 + 2u) * 2u), read_bf16_le(nwPtr + (wBase1 + 3u) * 2u));
+    } else {
+      nw0 = float4(read_f16_le(nwPtr + (wBase0 + 0u) * 2u), read_f16_le(nwPtr + (wBase0 + 1u) * 2u),
+                   read_f16_le(nwPtr + (wBase0 + 2u) * 2u), read_f16_le(nwPtr + (wBase0 + 3u) * 2u));
+      nw1 = float4(read_f16_le(nwPtr + (wBase1 + 0u) * 2u), read_f16_le(nwPtr + (wBase1 + 1u) * 2u),
+                   read_f16_le(nwPtr + (wBase1 + 2u) * 2u), read_f16_le(nwPtr + (wBase1 + 3u) * 2u));
+    }
+    *reinterpret_cast<device packed_float4*>(outNorm + pc.outNormOffset + streamBase + d0) =
+      packed_float4(v0 * invRms * (pc.weightOffsetVal + nw0));
+    *reinterpret_cast<device packed_float4*>(outNorm + pc.outNormOffset + streamBase + d1) =
+      packed_float4(v1 * invRms * (pc.weightOffsetVal + nw1));
+    return;
+  }
 
   float sumSq = 0.0f;
   for (uint d = tid; d < pc.hiddenSize; d += 256u) {
@@ -652,6 +782,235 @@ kernel void gated_deltanet_step_f32(
     if (dvCount > 2u) stateData[idx + 2u] = s2.w;
     if (dvCount > 3u) stateData[idx + 3u] = s3.w;
   }
+}
+
+// Prefill 高速 GDN: ステップ前処理 (L2 正規化 Q/K + decay/beta を (t, head) ごとに 1 回だけ計算)
+struct GDNPrepParams {
+  uint seqLen;
+  uint numKHeads;
+  uint numVHeads;
+  uint headKDim;
+  uint headVDim;
+  uint convOffset;
+  uint rawAOffset;
+  uint rawBOffset;
+  uint aLogOffset;
+  uint dtBiasOffset;
+  float qScale;
+};
+
+kernel void gdn_prep_qk_ab_f32(
+    device const float* convData [[buffer(0)]],
+    device const float* rawAData [[buffer(1)]],
+    device const float* rawBData [[buffer(2)]],
+    device const float* aLogData [[buffer(3)]],
+    device const float* dtBiasData [[buffer(4)]],
+    device float* qNormOut [[buffer(5)]],
+    device float* kNormOut [[buffer(6)]],
+    device float2* decayBetaOut [[buffer(7)]],
+    constant GDNPrepParams& pc [[buffer(8)]],
+    uint2 tgId [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  uint head = tgId.x;
+  uint t = tgId.y;
+  if (t >= pc.seqLen) return;
+  uint keyDim = pc.numKHeads * pc.headKDim;
+  uint valueDim = pc.numVHeads * pc.headVDim;
+  uint convDim = keyDim * 2u + valueDim;
+
+  if (head < pc.numKHeads) {
+    uint kBase = lane * 4u;
+    uint convBase = pc.convOffset + t * convDim;
+    uint qOff = convBase + head * pc.headKDim + kBase;
+    uint kOff = convBase + keyDim + head * pc.headKDim + kBase;
+    float4 qRaw = (kBase + 3u < pc.headKDim)
+      ? float4(*reinterpret_cast<device const packed_float4*>(convData + qOff))
+      : float4(
+          (kBase + 0u < pc.headKDim) ? convData[qOff + 0u] : 0.0f,
+          (kBase + 1u < pc.headKDim) ? convData[qOff + 1u] : 0.0f,
+          (kBase + 2u < pc.headKDim) ? convData[qOff + 2u] : 0.0f, 0.0f);
+    float4 kRaw = (kBase + 3u < pc.headKDim)
+      ? float4(*reinterpret_cast<device const packed_float4*>(convData + kOff))
+      : float4(
+          (kBase + 0u < pc.headKDim) ? convData[kOff + 0u] : 0.0f,
+          (kBase + 1u < pc.headKDim) ? convData[kOff + 1u] : 0.0f,
+          (kBase + 2u < pc.headKDim) ? convData[kOff + 2u] : 0.0f, 0.0f);
+    float qInv = rsqrt(simd_sum(dot(qRaw, qRaw)) + 1e-6f) * pc.qScale;
+    float kInv = rsqrt(simd_sum(dot(kRaw, kRaw)) + 1e-6f);
+    float4 qv = qRaw * qInv;
+    float4 kv = kRaw * kInv;
+    uint dstOff = (t * pc.numKHeads + head) * pc.headKDim + kBase;
+    if (kBase + 3u < pc.headKDim) {
+      *reinterpret_cast<device packed_float4*>(qNormOut + dstOff) = packed_float4(qv);
+      *reinterpret_cast<device packed_float4*>(kNormOut + dstOff) = packed_float4(kv);
+    } else {
+      if (kBase + 0u < pc.headKDim) { qNormOut[dstOff + 0u] = qv.x; kNormOut[dstOff + 0u] = kv.x; }
+      if (kBase + 1u < pc.headKDim) { qNormOut[dstOff + 1u] = qv.y; kNormOut[dstOff + 1u] = kv.y; }
+      if (kBase + 2u < pc.headKDim) { qNormOut[dstOff + 2u] = qv.z; kNormOut[dstOff + 2u] = kv.z; }
+    }
+  }
+  if (head < pc.numVHeads && lane == 0u) {
+    uint abIdx = t * pc.numVHeads + head;
+    float negExpALog = -exp(aLogData[pc.aLogOffset + head]);
+    float aPlusBias = rawAData[pc.rawAOffset + abIdx] + dtBiasData[pc.dtBiasOffset + head];
+    float softplus = (aPlusBias > 20.0f) ? aPlusBias : log(1.0f + exp(aPlusBias));
+    float decay = exp(negExpALog * softplus);
+    float beta = 1.0f / (1.0f + exp(-rawBData[pc.rawBOffset + abIdx]));
+    decayBetaOut[abIdx] = float2(decay, beta);
+  }
+}
+
+// 事前正規化済み Q/K/decay/beta を使う高速 Prefill GDN 再帰（8 dv 列/simdgroup で Q/K 読出とループを半減）
+kernel void gated_deltanet_prefill_f32(
+    device const float* convData [[buffer(0)]],
+    device const float* qNormData [[buffer(1)]],
+    device const float* kNormData [[buffer(2)]],
+    device const float2* decayBetaData [[buffer(3)]],
+    device float* stateData [[buffer(4)]],
+    device float* outData [[buffer(5)]],
+    constant GDNStepParams& pc [[buffer(6)]],
+    uint2 tgId [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simdId [[simdgroup_index_in_threadgroup]]) {
+  uint hv = tgId.x;
+  uint dv0 = (tgId.y * 4u + simdId) * 8u;
+  if (hv >= pc.numVHeads || dv0 >= pc.headVDim) return;
+  uint dvCount = min(8u, pc.headVDim - dv0);
+  bool dvFull8 = (dvCount == 8u);
+
+  uint gvaRepeat = pc.numVHeads / pc.numKHeads;
+  uint hk = (pc.tiledKeyHeads != 0u) ? (hv % pc.numKHeads) : (hv / gvaRepeat);
+  uint keyDim = pc.numKHeads * pc.headKDim;
+  uint valueDim = pc.numVHeads * pc.headVDim;
+  uint convDim = keyDim * 2u + valueDim;
+  uint stateHeadStride = pc.headKDim * pc.headVDim;
+
+  uint kBase = lane * 4u;
+  bool kFull = (kBase + 3u) < pc.headKDim;
+  bool k0v = (kBase + 0u) < pc.headKDim;
+  bool k1v = (kBase + 1u) < pc.headKDim;
+  bool k2v = (kBase + 2u) < pc.headKDim;
+  bool k3v = kFull;
+
+  float4 s0 = float4(0.0f), s1 = float4(0.0f), s2 = float4(0.0f), s3 = float4(0.0f);
+  float4 s4 = float4(0.0f), s5 = float4(0.0f), s6 = float4(0.0f), s7 = float4(0.0f);
+  uint stHeadBase = pc.stateOffset + hv * stateHeadStride + dv0;
+
+#define LOAD_GDN_STATE_ROW(K_OFF, COMP) \
+  { \
+    uint idx = stHeadBase + (K_OFF) * pc.headVDim; \
+    if (dvFull8) { \
+      float4 r0 = float4(*reinterpret_cast<device const packed_float4*>(stateData + idx)); \
+      float4 r1 = float4(*reinterpret_cast<device const packed_float4*>(stateData + idx + 4u)); \
+      s0.COMP = r0.x; s1.COMP = r0.y; s2.COMP = r0.z; s3.COMP = r0.w; \
+      s4.COMP = r1.x; s5.COMP = r1.y; s6.COMP = r1.z; s7.COMP = r1.w; \
+    } else { \
+      s0.COMP = stateData[idx]; \
+      if (dvCount > 1u) s1.COMP = stateData[idx + 1u]; \
+      if (dvCount > 2u) s2.COMP = stateData[idx + 2u]; \
+      if (dvCount > 3u) s3.COMP = stateData[idx + 3u]; \
+      if (dvCount > 4u) s4.COMP = stateData[idx + 4u]; \
+      if (dvCount > 5u) s5.COMP = stateData[idx + 5u]; \
+      if (dvCount > 6u) s6.COMP = stateData[idx + 6u]; \
+      if (dvCount > 7u) s7.COMP = stateData[idx + 7u]; \
+    } \
+  }
+  if (k0v) LOAD_GDN_STATE_ROW(kBase + 0u, x)
+  if (k1v) LOAD_GDN_STATE_ROW(kBase + 1u, y)
+  if (k2v) LOAD_GDN_STATE_ROW(kBase + 2u, z)
+  if (k3v) LOAD_GDN_STATE_ROW(kBase + 3u, w)
+#undef LOAD_GDN_STATE_ROW
+
+  for (uint t = 0u; t < pc.seqLen; ++t) {
+    uint qkOff = (t * pc.numKHeads + hk) * pc.headKDim + kBase;
+    float4 qVal = kFull ? float4(*reinterpret_cast<device const packed_float4*>(qNormData + qkOff))
+      : float4(k0v ? qNormData[qkOff] : 0.0f, k1v ? qNormData[qkOff + 1u] : 0.0f, k2v ? qNormData[qkOff + 2u] : 0.0f, 0.0f);
+    float4 kVal = kFull ? float4(*reinterpret_cast<device const packed_float4*>(kNormData + qkOff))
+      : float4(k0v ? kNormData[qkOff] : 0.0f, k1v ? kNormData[qkOff + 1u] : 0.0f, k2v ? kNormData[qkOff + 2u] : 0.0f, 0.0f);
+    float2 db = decayBetaData[t * pc.numVHeads + hv];
+    float decay = db.x;
+    float beta = db.y;
+
+    uint vBase = pc.convOffset + t * convDim + keyDim * 2u + hv * pc.headVDim + dv0;
+    float4 vv0, vv1;
+    if (dvFull8) {
+      vv0 = float4(*reinterpret_cast<device const packed_float4*>(convData + vBase));
+      vv1 = float4(*reinterpret_cast<device const packed_float4*>(convData + vBase + 4u));
+    } else {
+      vv0 = float4(convData[vBase], (dvCount > 1u) ? convData[vBase + 1u] : 0.0f,
+                   (dvCount > 2u) ? convData[vBase + 2u] : 0.0f, (dvCount > 3u) ? convData[vBase + 3u] : 0.0f);
+      vv1 = float4((dvCount > 4u) ? convData[vBase + 4u] : 0.0f, (dvCount > 5u) ? convData[vBase + 5u] : 0.0f,
+                   (dvCount > 6u) ? convData[vBase + 6u] : 0.0f, 0.0f);
+    }
+
+    s0 *= decay; s1 *= decay; s2 *= decay; s3 *= decay;
+    s4 *= decay; s5 *= decay; s6 *= decay; s7 *= decay;
+
+    float kv0 = simd_sum(dot(s0, kVal));
+    float kv1 = simd_sum(dot(s1, kVal));
+    float kv2 = simd_sum(dot(s2, kVal));
+    float kv3 = simd_sum(dot(s3, kVal));
+    float kv4 = simd_sum(dot(s4, kVal));
+    float kv5 = simd_sum(dot(s5, kVal));
+    float kv6 = simd_sum(dot(s6, kVal));
+    float kv7 = simd_sum(dot(s7, kVal));
+
+    s0 = fma(kVal, (vv0.x - kv0) * beta, s0);
+    s1 = fma(kVal, (vv0.y - kv1) * beta, s1);
+    s2 = fma(kVal, (vv0.z - kv2) * beta, s2);
+    s3 = fma(kVal, (vv0.w - kv3) * beta, s3);
+    s4 = fma(kVal, (vv1.x - kv4) * beta, s4);
+    s5 = fma(kVal, (vv1.y - kv5) * beta, s5);
+    s6 = fma(kVal, (vv1.z - kv6) * beta, s6);
+    s7 = fma(kVal, (vv1.w - kv7) * beta, s7);
+
+    float o0 = simd_sum(dot(s0, qVal));
+    float o1 = simd_sum(dot(s1, qVal));
+    float o2 = simd_sum(dot(s2, qVal));
+    float o3 = simd_sum(dot(s3, qVal));
+    float o4 = simd_sum(dot(s4, qVal));
+    float o5 = simd_sum(dot(s5, qVal));
+    float o6 = simd_sum(dot(s6, qVal));
+    float o7 = simd_sum(dot(s7, qVal));
+
+    if (lane == 0u) {
+      uint oBase = pc.outOffset + t * valueDim + hv * pc.headVDim + dv0;
+      if (dvFull8) {
+        *reinterpret_cast<device packed_float4*>(outData + oBase) = packed_float4(o0, o1, o2, o3);
+        *reinterpret_cast<device packed_float4*>(outData + oBase + 4u) = packed_float4(o4, o5, o6, o7);
+      } else {
+        outData[oBase + 0u] = o0;
+        if (dvCount > 1u) outData[oBase + 1u] = o1;
+        if (dvCount > 2u) outData[oBase + 2u] = o2;
+        if (dvCount > 3u) outData[oBase + 3u] = o3;
+        if (dvCount > 4u) outData[oBase + 4u] = o4;
+        if (dvCount > 5u) outData[oBase + 5u] = o5;
+        if (dvCount > 6u) outData[oBase + 6u] = o6;
+      }
+    }
+  }
+
+#define STORE_GDN_STATE_ROW(K_OFF, COMP) \
+  { \
+    uint idx = stHeadBase + (K_OFF) * pc.headVDim; \
+    if (dvFull8) { \
+      *reinterpret_cast<device packed_float4*>(stateData + idx) = packed_float4(s0.COMP, s1.COMP, s2.COMP, s3.COMP); \
+      *reinterpret_cast<device packed_float4*>(stateData + idx + 4u) = packed_float4(s4.COMP, s5.COMP, s6.COMP, s7.COMP); \
+    } else { \
+      stateData[idx] = s0.COMP; \
+      if (dvCount > 1u) stateData[idx + 1u] = s1.COMP; \
+      if (dvCount > 2u) stateData[idx + 2u] = s2.COMP; \
+      if (dvCount > 3u) stateData[idx + 3u] = s3.COMP; \
+      if (dvCount > 4u) stateData[idx + 4u] = s4.COMP; \
+      if (dvCount > 5u) stateData[idx + 5u] = s5.COMP; \
+      if (dvCount > 6u) stateData[idx + 6u] = s6.COMP; \
+    } \
+  }
+  if (k0v) STORE_GDN_STATE_ROW(kBase + 0u, x)
+  if (k1v) STORE_GDN_STATE_ROW(kBase + 1u, y)
+  if (k2v) STORE_GDN_STATE_ROW(kBase + 2u, z)
+  if (k3v) STORE_GDN_STATE_ROW(kBase + 3u, w)
+#undef STORE_GDN_STATE_ROW
 }
 
 struct GDNRMSNormGateParams {
