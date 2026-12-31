@@ -648,13 +648,15 @@ Milestone 29 完了後の全体再プロファイルで特定した「高頻度 
 | --- | --- | --- | --- | --- | --- |
 | **36-1** | 完了（PR #231） | **macOS 開発ルール・CI `macos` ランナー節約制御・Xcode 26.5 ビルド修正** | `docs/macos-development.md` / `AGENTS.md` ルール明文化、`.github/workflows/ci.yml` `macos` ジョブの `if: github.base_ref == 'main'` 制御、`Package.swift` `platforms: [.macOS(.v14)]`、Xcode 26.5（Swift 6.3.2）SIL 修正、Apple M5 CPU 実モデル＋Unsloth `llama.cpp b13729` ベースライン確立 | — | **Neon** |
 | **36-2** | 完了（PR #232） | **`AmatsubameMetal` コア実装・Unified Memory ゼロコピー `mmap`・全 18 量子化形式 MSL** | `MappedFile` / `WeightStore` / `WeightLoader` / `MetalDevice` による `mmap -> MTLBuffer(bytesNoCopy:)` ゼロコピーロード（0.3〜0.5 秒）、全 18 量子化形式 Linear・Hyper-Connections・PLE・GatedDeltaNet・Split-K / Sparse Attention・Indirect MoE・GPU Sampling・Vision MSL カーネル、CLI `--backend metal` / `auto` 優先選択、macOS テレメトリ、CPU 厳密一致テスト 6 件（Tiny Qwen4 E2E & MTP 含む） | `156-apple-silicon-metal-backend.md` | **Neon** |
-| **36-3** | 完了（本 PR） | **Apple M5 Metal 高速化（適応 SIMD GEMV・融合 HC/MoE・`simdgroup_half8x8` Dense & Grouped MoE Prefill・ゼロバリア GDN/Attention）** | 適応 32-lane スーパーブロック GEMV・2 列共有 `Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`・融合 `hc_up_sigmoid_mul_mean`（`9.64→1.68 ms`）・融合 `forwardIndirectMoEDecode` / `Batch4`＋テンプレート特殊化・`BM=64×64` 256 スレッド並列ロード＋直接 `simdgroup_store` Dense Prefill GEMM・`BM=16` GPU タイル集約 Grouped MoE Prefill・ゼロバリア 1-SG GDN（`98.4→28.7 ms`）＆ FlashAttention・Blit KV リサイズ・32 GiB スクラッチプール上限調整を実装。**Apple M5 実測 `UD-IQ2_M` `tg64 = 38.14 tok/s`（+73%）・`pp2048 = 350.88 tok/s`、`UD-Q4_K_M` `tg64 = 30.91 tok/s`（`llama.cpp` 比 91.0%）・MTP `draft=3` `42.33 tok/s`（`llama.cpp` 非 MTP 比 124.7%!!）** | `156-apple-silicon-metal-backend.md` | **Neon** |
+| **36-3** | 完了（PR #233） | **Apple M5 Metal 高速化 v1（適応 SIMD GEMV・融合 HC/MoE・`simdgroup_half8x8` Dense & Grouped MoE Prefill・ゼロバリア GDN/Attention）** | 適応 32-lane スーパーブロック GEMV・2 列共有 `Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`・融合 `hc_up_sigmoid_mul_mean`（`9.64→1.68 ms`）・融合 `forwardIndirectMoEDecode` / `Batch4`＋テンプレート特殊化・`BM=64×64` 256 スレッド並列ロード＋直接 `simdgroup_store` Dense Prefill GEMM・`BM=16` GPU タイル集約 Grouped MoE Prefill・ゼロバリア 1-SG GDN（`98.4→28.7 ms`）＆ FlashAttention・Blit KV リサイズ・32 GiB スクラッチプール上限調整を実装。**Apple M5 実測 `UD-IQ2_M` `tg64 = 38.14 tok/s`（+73%）・`pp2048 = 350.88 tok/s`、`UD-Q4_K_M` `tg64 = 30.91 tok/s`・MTP `draft=3` `42.33 tok/s`** | `156-apple-silicon-metal-backend.md` | **Neon** |
+| **36-4** | 完了（PR #235） | **Apple M5+ Metal 4 Neural Accelerator（`mpp::tensor_ops::matmul2d`）最適化 v2** | Metal 4 `matmul2d` Dense GEMM（`devHalfA` FP16 入力キャッシュ・`BK=64`・小グリッド `BM=32` 切替）・融合 `hc_up_m4_devA_t`・`BM=16/32` `bsPair` Grouped MoE・`sIQ4`/`sGrid` threadgroup SRAM LUT・事前正規化 `dv8` GDN Prefill・32T ゼロバリア Router Top-K・2 列共有 GEMV・CB 単位パイプライン遅延解放回収を実装。**`UD-IQ2_M` `pp2048 = 653.69 tok/s` / `tg64 = 40.88 tok/s`、`UD-Q4_K_M` `pp2048 = 615.53 tok/s`（3.60×） / `tg64 = 31.75 tok/s` / MTP `46.80 tok/s`** | `156-apple-silicon-metal-backend.md` | **Neon** |
+| **36-5** | 完了（PR #236・#234） | **Metal 4 FlashAttention・FP16/Atomic MoE・SWAR Decode・SLC プール・`MTLResidencySet` 最適化 v3 ＆ `main` 統合（Milestone 31 完了）** | Metal 4 GQA タイル化 FlashAttention（`gqa_attention_m4_f16kv_f32`）・FP16/ハードウェア `atomic_float` 融合 Grouped MoE Prefill（最大 5.1 GB `expOutBuf` 撤廃）・狭幅 `N` 専用 `gemm_m4_32x32`・FP16 シャドウ Norm 出力融合・SWAR `uchar4`/`packed_ushort4`/`uint4` ＆ `half4` 内積・並列 Expert MoE Down・128T Split-K `hc_down`・4 ストリーム展開 `hc_up_decode_256`・ゼロバリア 1-SG Split-K GQA（Stage 1/2）・SLC ホット同一 CB スクラッチプール再利用・macOS 15+ `MTLResidencySet` 常駐固定を実装し、Ubuntu/Windows/macOS 全 3 OS CI 通過後に `main` 統合。**Apple M5 実測 `UD-IQ2_M` `pp64=456.3` / `pp256=803.3` / `pp2048=923.5` / `tg64=44.22–44.83 tok/s`、`UD-Q4_K_M` `pp64=398.2` / `pp256=725.2` / `pp2048=872.0` / `tg64=33.49–33.52 tok/s` / MTP `draft=3` `61.69 tok/s`（全主要指標で `llama.cpp b13729` 同等以上を達成!!）** | `156-apple-silicon-metal-backend.md` | **Neon** |
 
 ---
 
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜35（Milestone 1〜30・`v0.1.6`）と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
+完了済み Phase 0〜36（Milestone 1〜31）と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
 
 > **`v0.1.6` 時点の天井到達状況と今後の高速化方針**:
 > Phase 35 完了時点で、単一カーネル内部のマイクロ最適化余地はほぼ 0.5% 未満のハードウェア実効天井へ到達しています（Decode 主要 GEMV は GDDR7 448 GB/s の **94〜96%**、Prefill は全量子化 CoopMat `uvec2`/ゼロ `sC`＋全補助カーネル 128-bit `vec4` 化済み）。ここからさらに **+3〜30%+** の速度を引き出すには、単一シェーダー内の命令削減ではなく **「ディスパッチ間バリアバブルの解消」「複数カーネル・中間バッファの跨ぎ融合」「マルチ GPU 層分割の動的校正」「MTP ドラフト語彙圧縮」「Continuous Batching」** といった構造的な改善が有効です。
@@ -681,6 +683,32 @@ Milestone 29 完了後の全体再プロファイルで特定した「高頻度 
 7. **単機ハイブリッドオフロード（12 GB / 16 GB `UD-Q4_K_M`）の次層先読み DMA ＆ `AVX-512 VNNI` 対応**:
    - 前層隠れ状態からの軽量 Router 先行予測（Speculative Expert Prefetch）による Pinned DMA 転送隠蔽と、CPU フォールバック側の `AVX-512 VNNI`（Zen 4/5・対応 Intel CPU）拡張。
 
+### X-0b. macOS / Apple Silicon（Metal 4 / Unified Memory）のさらなる高速化バックログ（Phase 36 実機プロファイル由来・推奨: Neon）
+
+Phase 36（Milestone 31）完了時点で、Apple M5（32 GiB）の `UD-IQ2_M` / `UD-Q4_K_M` は Prefill（`pp64`〜`pp2048`）で `llama.cpp b13729` を **+4〜33% 超過**、Decode（`tg64`）でも **同等〜超過（`99.3–100.7%` / `100.0%`、MTP `draft=3` は `61.69 tok/s` = `184%`）** へ到達しています。ここからさらに Apple Silicon の理論帯域・演算性能を引き出すための次期施策です。
+
+1. **`.concurrent` Compute Encoder（非直列ディスパッチ）＋依存ベース軽量バリア化（Decode `+3〜5%`・`pp64` `+5〜10%` 余地）**:
+   - **計測根拠**: v3 実測で `UD-IQ2_M` Decode は純 GPU カーネル合計 `21.47 ms`（`46.58 tok/s` 相当）に対し壁時計 `22.31 ms/tok`、`UD-Q4_K_M` も純 GPU 合計 `28.94–29.29 ms` に対し壁時計 `29.83 ms/tok` と、**約 `0.6–0.8 ms/tok` のシリアルエンコーダ間ギャップ（~700 発火 × ~0.8 µs）** が残っている。
+   - **施策**: `MTLDispatchType.concurrent` エンコーダを導入し、データ独立なディスパッチ群（MoE 層の `linear_F32_router_sgate` + `moe_router_topk` と Shared Expert `linear_gate_up_silu`、Attention の `Q`/`K`/`V`・Indexer 射影等）を GPU コア上で同時実行させ、依存境界のみ `memoryBarrier(scope: .buffers)` を発行する。
+2. **Metal 4 ネイティブ Command Encoding（`MTL4CommandBuffer` / `MTL4ComputeCommandEncoder` / `MTL4ArgumentTable`, macOS 26+）＆ CPU ホットパス軽量化**:
+   - **計測根拠**: 現状は macOS 14+ 互換の Metal 3 エンコーダから Metal 4 シェーダーを起動しており、毎トークン ~700 回のエンコードとロック／辞書ルックアップで CPU 側 `~0.6–0.75 ms/tok` を消費している。
+   - **施策**: macOS 26+ 実行時に `MTL4CommandBuffer`・`MTL4CommandAllocator` 再利用・`MTL4ArgumentTable` バインディングへ切り替え、`MetalDevice` の `lookupAllocation`・`pipeline(named:)`・`touchedIDs` のロック回数と一時配列確保を削減する。
+3. **長文コンテキスト Decode（`d >= 2048`）の GQA グループ共有 FlashDecoding ＆ `Q8_0` KV 最適化（`tg16 @ d=2048` `+8〜15%` 余地）**:
+   - **計測根拠**: `UD-IQ2_M` で `d=64`（`44.83 tok/s`）は `llama.cpp`（`44.51 tok/s`）を上回る一方、`d=2048`（`36.22–37.68 tok/s`）は `llama.cpp`（`40.81 tok/s`）比 89–92% に留まる。
+   - **施策**: `gqa_attention_splitk_stage1_f32` を 1 TG = 1 KV head × 8 Q heads 共有型（FlashDecoding）へ拡張して K/V 読込帯域を最大 8× 削減し、`f16` KV 経路の `half4` 内積化および `--kv-precision q8`（`Q8_0` KV）専用 1-SG Split-K 経路を最適化する。
+4. **MTP 投機的デコード（`seq = 2..4` 検証バッチ）の Metal 4 `BM=8` / 専用 4 行共有 GEMV 化（`MTP draft=3` `+15〜25%` 余地）**:
+   - **計測根拠**: `UD-Q4_K_M` の `MTP draft=3` は `61.69 tok/s`（`16.21 ms/tok`）に到達しているが、`seq = 2..4` の Dense / MoE 射影は非特化マルチ行 GEMV（`linear_q8_0_f32` / `linear_quant_f32`）へ落ちており、重み 1 回読込あたりの 4 トークン再利用効率に改善余地が大きい。
+   - **施策**: `seq = 2..4` 専用の 4 行同時共有重み GEMV（`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ*`）と Metal 4 `BM=8` タイル GEMM、さらにドラフト `lm_head` 短縮語彙フィルタ（X-0 #5 と共通）を導入する。
+5. **Decode 主要 GEMV（`Q8_0` / `Q6_K` / `Q4_K` / `Q5_K`）の理論帯域天井詰め（実効 `120–129 GB/s → 138+ GB/s`, `+3〜6%` 余地）**:
+   - **計測根拠**: Apple M5 理論帯域 ~153 GB/s（`gated_deltanet_step` で 140+ GB/s 実測）に対し、`linear_Q8_0[12352×2048]` / `[248320×2048]` は `121–123 GB/s`、`linear_Q8_0[2048×4096]`・`linear_Q6_K[2048×4096]` は `105–107 GB/s` に留まっている。
+   - **施策**: オンザフライ `Q8_1` 入力量子化＋`int8` 内積経路や、行方向プリフェッチアンロール・TG サイズ適応調整を A/B 検証し、全主要量子化 GEMV を 135+ GB/s 圏へ引き上げる。
+6. **Metal 3（M1〜M4 / macOS 14〜15）向け `simdgroup_half8x8` FlashAttention Prefill ＆ M1–M4 実機チューニング**:
+   - Apple M5+ 専用 `gqa_attention_m4_f16kv_f32` の Metal 3 版（`simdgroup_half8x8` タイル化 GQA FlashAttention）を追加し、M1〜M4 環境でも長文 `pp2048` 以降の Prefill を大幅に高速化する。
+7. **Unified Memory 16–32 GiB 環境での超長文（`4K〜128K`）・超大容量モデル向け動的 `MTLResidencySet` 予算制御＆ハイブリッドオフロード連携**:
+   - 32 GiB Mac で 21+ GiB GPU 重み＋11.5 GiB Engram＋長文 KV を扱う際、`recommendedMaxWorkingSetSize` 超過による macOS VM 圧縮・スワップを防ぐため、コールド Expert の `MTLResidencySet` 動的除外・オンデマンド再常駐と階層オフロード連携を整備する。
+8. **Apple Silicon NEON / Accelerate（`CAmatsubameSIMD` ARM64 経路）**:
+   - CPU フォールバック・Engram / PLE 集計・量子化前処理の ARM64 NEON SIMD 最適化により、ホスト側前処理（`ple` 等）と CPU-only 推論を高速化する。
+
 ### X-1. 次世代アーキテクチャ・大規模構造拡張（中〜大テーマ・推奨: Neon）
 
 - **Continuous Batching（マルチリクエスト並列スケジューラ / Paged KV）**:
@@ -704,10 +732,8 @@ Milestone 29 完了後の全体再プロファイルで特定した「高頻度 
 
 ### X-3. 対応プラットフォーム・モデル・配布拡大
 
-1. **macOS 配布・追加最適化（後続フェーズ・`MetalBackend` コア＆基本最適化は Phase 36 で完了）**:
-   - **Apple Silicon 追加 Metal 最適化**: `pp64` 向け小バッチ `BM=32` / 大バッチ `BM=64` 動的切替、`MTLResidencySet`（macOS 15+）、`simdgroup_matrix` FlashAttention-2 Prefill、32 GiB 環境での 21+ GiB モデル長文時ハイブリッドオフロード連携。
-   - **Apple Silicon NEON / Accelerate（`CAmatsubameSIMD` ARM64 経路）**: CPU フォールバックや小規模演算の NEON SIMD 最適化。
-   - **ネイティブ配布体験**: macOS `.app` バンドル（添付済みの `amatsubame-macOS-1024.png` / `AppIcon.icns` 適用）、独立ウィンドウ起動、Homebrew Formula / `.dmg` 配布。
+1. **macOS ネイティブ配布体験（Metal コア・Metal 4 v1〜v3 最適化は Phase 36 で完了、追加高速化は `X-0b` を参照）**:
+   - macOS `.app` バンドル（添付済みの `amatsubame-macOS-1024.png` / `AppIcon.icns` 適用）、独立ウィンドウ起動、公証（Notarization）対応 `.dmg` / Homebrew Tap 配布。
 2. **他モデルアーキテクチャ対応（例: `deepseek41` / DeepSeek v4.1 Flash、Qwen3 等）**: `AmatsubameModel` にモデルグラフ抽象化を導入し、`ModelManager` で自動切替できるように拡張。
 3. **パッケージマネージャ・バイナリ本配布（`v1.0.0` リリース時実施・生成基盤は Phase 17-5 で準備完了）**:
    - 商用アプリストア（Microsoft Store / Mac App Store）ではなく、**GitHub Releases のプリビルドバイナリ配布を軸に、主要パッケージマネージャ経由での導入・更新を目標**とする。
