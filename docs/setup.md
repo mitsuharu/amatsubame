@@ -116,6 +116,27 @@ glslc --version
 vulkaninfo --summary
 ```
 
+## 3.5 macOS（Apple Silicon / Metal）でのセットアップ手順
+
+macOS 14 以降の Apple Silicon マシンでは、外部 Vulkan SDK や追加 SwiftPM 依存なしで標準の Xcode / Metal フレームワークのみでビルド・GPU 推論が可能です。
+
+1. **Xcode 26 以降（Swift 6.3+）** と Command Line Tools を導入します。
+2. リポジトリ直下でビルド・テスト・実モデル推論を実行します（MSL シェーダは `Bundle.module` から実行時コンパイルされるため追加ビルドツールは不要です）。
+
+```sh
+# ビルド（Release 推奨）
+swift build -c release
+
+# Tier 1 テスト + Tier 3 Metal テスト（Apple Silicon 実機）
+AMATSUBAME_RUN_METAL_TESTS=1 swift test
+
+# Metal バックエンドで推論・ベンチマーク（--backend auto で自動的に Metal を選択）
+.build/release/amatsubame bench /path/to/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf --backend metal --prompt-tokens 256 --decode-tokens 64 --kv-precision f16
+.build/release/amatsubame run /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --backend auto --chat --prompt "Hello!"
+```
+
+macOS 向け開発ブランチ・CI 運用ルールは [docs/macos-development.md](macos-development.md) を参照してください。
+
 ## 4. 実モデルのダウンロード目安（Phase 4 以降・Tier 4 用）
 
 Tier 1〜3 の開発・テストでは **実モデルのダウンロードは不要** です（数十 MB の Tiny Qwen4 モデルを使用します）。

@@ -640,6 +640,18 @@ Milestone 29 完了後の全体再プロファイルで特定した「高頻度 
 
 ---
 
+## Phase 36: macOS（Apple Silicon）ネイティブ対応 ＆ Metal バックエンド最適化（完了・Milestone 31）
+
+専用統合ブランチ `feature/macos-support` で進めた macOS 完全対応・Apple Silicon Metal 最適化フェーズです（GitHub Actions `macos` ランナー節約のため中間 PR はローカル Apple M5 実機検証＋Ubuntu/Windows CI 確認で進め、`main` 統合時に全 3 OS ランナーで最終検証）。
+
+| 順序 | 状態 | 項目 | 内容・狙い | 学習教材 (`docs/learn/`) | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
+| **36-1** | 完了（PR #231） | **macOS 開発ルール・CI `macos` ランナー節約制御・Xcode 26.5 ビルド修正** | `docs/macos-development.md` / `AGENTS.md` ルール明文化、`.github/workflows/ci.yml` `macos` ジョブの `if: github.base_ref == 'main'` 制御、`Package.swift` `platforms: [.macOS(.v14)]`、Xcode 26.5（Swift 6.3.2）SIL 修正、Apple M5 CPU 実モデル＋Unsloth `llama.cpp b13729` ベースライン確立 | — | **Neon** |
+| **36-2** | 完了（PR #232） | **`AmatsubameMetal` コア実装・Unified Memory ゼロコピー `mmap`・全 18 量子化形式 MSL** | `MappedFile` / `WeightStore` / `WeightLoader` / `MetalDevice` による `mmap -> MTLBuffer(bytesNoCopy:)` ゼロコピーロード（0.3〜0.5 秒）、全 18 量子化形式 Linear・Hyper-Connections・PLE・GatedDeltaNet・Split-K / Sparse Attention・Indirect MoE・GPU Sampling・Vision MSL カーネル、CLI `--backend metal` / `auto` 優先選択、macOS テレメトリ、CPU 厳密一致テスト 6 件（Tiny Qwen4 E2E & MTP 含む） | `156-apple-silicon-metal-backend.md` | **Neon** |
+| **36-3** | 完了（本 PR） | **Apple M5 Metal 高速化（適応 SIMD GEMV・融合 HC/MoE・`simdgroup_half8x8` Dense & Grouped MoE Prefill・ゼロバリア GDN/Attention）** | 適応 32-lane スーパーブロック GEMV・2 列共有 `Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`・融合 `hc_up_sigmoid_mul_mean`（`9.64→1.68 ms`）・融合 `forwardIndirectMoEDecode` / `Batch4`＋テンプレート特殊化・`BM=64×64` 256 スレッド並列ロード＋直接 `simdgroup_store` Dense Prefill GEMM・`BM=16` GPU タイル集約 Grouped MoE Prefill・ゼロバリア 1-SG GDN（`98.4→28.7 ms`）＆ FlashAttention・Blit KV リサイズ・32 GiB スクラッチプール上限調整を実装。**Apple M5 実測 `UD-IQ2_M` `tg64 = 38.14 tok/s`（+73%）・`pp2048 = 350.88 tok/s`、`UD-Q4_K_M` `tg64 = 30.91 tok/s`（`llama.cpp` 比 91.0%）・MTP `draft=3` `42.33 tok/s`（`llama.cpp` 非 MTP 比 124.7%!!）** | `156-apple-silicon-metal-backend.md` | **Neon** |
+
+---
+
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
 完了済み Phase 0〜35（Milestone 1〜30・`v0.1.6`）と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
@@ -692,10 +704,10 @@ Milestone 29 完了後の全体再プロファイルで特定した「高頻度 
 
 ### X-3. 対応プラットフォーム・モデル・配布拡大
 
-1. **macOS 完全対応（Apple Silicon / Metal — 後続フェーズ）**:
-   - **`MetalBackend` 実装**: `ComputeBackend` プロトコル準拠の Metal Compute シェーダー（RMSNorm / RoPE / GatedDeltaNet / Sparse Attention / 量子化 GEMV・GEMM / `simdgroup_matrix`）を実装し、Apple Silicon の Unified Memory（GPU/CPU ゼロコピー共有）を活かした高速推論に対応。
+1. **macOS 配布・追加最適化（後続フェーズ・`MetalBackend` コア＆基本最適化は Phase 36 で完了）**:
+   - **Apple Silicon 追加 Metal 最適化**: `pp64` 向け小バッチ `BM=32` / 大バッチ `BM=64` 動的切替、`MTLResidencySet`（macOS 15+）、`simdgroup_matrix` FlashAttention-2 Prefill、32 GiB 環境での 21+ GiB モデル長文時ハイブリッドオフロード連携。
    - **Apple Silicon NEON / Accelerate（`CAmatsubameSIMD` ARM64 経路）**: CPU フォールバックや小規模演算の NEON SIMD 最適化。
-   - **ネイティブ配布体験**: macOS `.app` バンドル（添付済みの `amatsubame-macOS-1024.png` / `AppIcon.icns` 適用）、独立ウィンドウ起動、Homebrew Formula / `.dmg` 配布、macOS 向けシステム監視（メモリ・GPU テレメトリ）。
+   - **ネイティブ配布体験**: macOS `.app` バンドル（添付済みの `amatsubame-macOS-1024.png` / `AppIcon.icns` 適用）、独立ウィンドウ起動、Homebrew Formula / `.dmg` 配布。
 2. **他モデルアーキテクチャ対応（例: `deepseek41` / DeepSeek v4.1 Flash、Qwen3 等）**: `AmatsubameModel` にモデルグラフ抽象化を導入し、`ModelManager` で自動切替できるように拡張。
 3. **パッケージマネージャ・バイナリ本配布（`v1.0.0` リリース時実施・生成基盤は Phase 17-5 で準備完了）**:
    - 商用アプリストア（Microsoft Store / Mac App Store）ではなく、**GitHub Releases のプリビルドバイナリ配布を軸に、主要パッケージマネージャ経由での導入・更新を目標**とする。

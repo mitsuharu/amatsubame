@@ -10,8 +10,8 @@
 ## 必須の制約
 
 - 言語・ツールチェーン: Swift 6.x（Strict Concurrency 準拠）。
-- 対応プラットフォーム: Linux（Ubuntu 26.04 LTS）と Windows を主対象とし、macOS は任意対応（将来 `MetalBackend` を差し替えられる構造を維持する）。
-- バックエンド抽象化: すべての演算は `ComputeBackend` プロトコル越しに呼び出す。まず参照実装の `CPUBackend`、主軸の `VulkanBackend` を実装し、起動時の Capability 判定でカーネル経路（ベース経路 / Cooperative Matrix・FP8 / 将来の FP4）を切り替える。
+- 対応プラットフォーム: Linux（Ubuntu 26.04 LTS）・Windows・macOS（Apple Silicon / Metal）。macOS 向けの開発・ブランチ・CI 運用ルールは [docs/macos-development.md](docs/macos-development.md) に従う。
+- バックエンド抽象化: すべての演算は `ComputeBackend` プロトコル越しに呼び出す。参照実装の `CPUBackend`、Linux/Windows 主軸の `VulkanBackend`、macOS 主軸の `MetalBackend` を差し替え可能に保ち、起動時の Capability 判定でカーネル経路を切り替える。
 - 依存ライブラリの方針: 推論コア（テンソル表現、量子化、オフロード管理、Vulkan カーネル、モデルグラフ）は外部推論ランタイムに依存せず自前実装する。SwiftPM 依存は CLI 引数解析や HTTP サーバーなど周辺領域の最小限に留める。
 - モデル仕様の裏取り: `Qwen4-35B-A3B` のハイパーパラメータ・テンソル名・形状・数式は推測で書かず、公式 `config.json`、テンソルヘッダ、および PyTorch リファレンス実装で必ず検証する。
 - マルチモーダル（Vision）は初期フェーズの対象外とし、まずテキスト推論に集中する。
@@ -31,6 +31,17 @@
   - **定型・実装タスク（他の軽量・標準モデルを使用）**: 確定済み設計に沿ったボイラープレート実装、ユニットテスト追加、CLI サブコマンドや設定パーサの肉付け、ドキュメントの軽微な修正、CI 整備。
 - **品質と開発内容を最優先**とする。設計の整合性や数値精度に不安がある場合、または手戻りが増えそうな場合は、トークン節約より品質を優先して Neon で実施する。
 - PR ロードマップ（[docs/roadmap.md](docs/roadmap.md)）に各 PR の推奨モデル区分を併記する。
+
+### macOS 開発・Metal 最適化の運用ルール（抜粋）
+
+詳細は [docs/macos-development.md](docs/macos-development.md) を参照してください。
+
+- **専用統合ブランチで開発する**: 既存の Linux / Windows / Vulkan 経路へ影響を出さないため、macOS 対応・Metal 最適化の変更は専用統合ブランチ（`feature/macos-support`）へ集約して動作確認を行ってから `main` へ取り込む。
+- **PR 粒度は機能群・マイルストーン単位**: 統合ブランチ向けの PR は極小に刻まず、まとまった機能・最適化単位である程度大きく保つ。
+- **GitHub Actions `macos` ランナーの節約**:
+  - `.github/workflows/ci.yml` の `macos` ジョブは `if: github.base_ref == 'main'` で `main` 向け PR のみ実行する。
+  - 統合ブランチ向けの中間 PR では、macOS 側のビルド・テスト・実モデル検証をローカル Mac 実機で担保し、CI では `ubuntu` / `windows` の非退行を確認する。
+  - 統合ブランチから `main` へマージする PR では、必ず GitHub Actions の `macos` ランナーを含む全ジョブの実行完了・成功を待ってからマージする。
 
 ### ブランチ・コミット・PR
 
@@ -117,6 +128,9 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json AMATSUBAME_RUN_VULKAN_TEST
 
 # Tier 3 Vulkan テスト（ローカル RTX 4070 実機）
 AMATSUBAME_RUN_VULKAN_TESTS=1 swift test --filter VulkanTests
+
+# Tier 3 Metal テスト（ローカル Apple Silicon 実機）
+AMATSUBAME_RUN_METAL_TESTS=1 swift test --filter MetalTests
 
 # フォーマット確認（Swift 6 同梱の swift format）
 swift format lint --recursive Sources Tests

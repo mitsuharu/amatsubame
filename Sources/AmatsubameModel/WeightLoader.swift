@@ -28,6 +28,41 @@ public enum WeightLoader {
     }
   }
 
+  internal static func loadOrMapWeightBuffer(
+    named name: String,
+    byteLength: Int,
+    from store: any WeightStore,
+    onto backend: any ComputeBackend
+  ) throws -> (buffer: DeviceBuffer, byteOffset: Int) {
+    if let slice = store.hostMappedSlice(for: name),
+      slice.tensorByteLength == byteLength,
+      let mapped = try backend.tryMapReadOnlyHostSlice(
+        fileBase: slice.fileBase,
+        fileByteCount: slice.fileByteCount,
+        tensorOffset: slice.tensorOffset,
+        tensorByteLength: slice.tensorByteLength,
+        owner: slice.owner
+      )
+    {
+      return mapped
+    }
+    let buffer = try backend.allocate(bytes: byteLength, usage: .weights)
+    do {
+      try uploadTensor(
+        named: name,
+        byteLength: byteLength,
+        from: store,
+        to: buffer,
+        offset: 0,
+        onto: backend
+      )
+      return (buffer, 0)
+    } catch {
+      backend.release(buffer)
+      throw error
+    }
+  }
+
   public static func loadTensor(
     named name: String,
     expectedShape: [Int],
@@ -47,16 +82,13 @@ public enum WeightLoader {
     guard case .none(let dtype) = meta.quantFormat else {
       throw WeightsError.unsupportedFloatConversion(tensor: name, format: meta.quantFormat)
     }
-    let buffer = try backend.allocate(bytes: meta.byteLength, usage: .weights)
-    try uploadTensor(
+    let (buffer, byteOffset) = try loadOrMapWeightBuffer(
       named: name,
       byteLength: meta.byteLength,
       from: store,
-      to: buffer,
-      offset: 0,
       onto: backend
     )
-    return try TensorView(buffer: buffer, shape: meta.shape, dtype: dtype)
+    return try TensorView(buffer: buffer, shape: meta.shape, dtype: dtype, byteOffset: byteOffset)
   }
 
   // 小規模な正規化ベクトル（q_norm / k_norm 等）を Float32 に正規化してロードする。
@@ -127,20 +159,18 @@ public enum WeightLoader {
         actual: meta.shape.dimensions
       )
     }
-    let buffer = try backend.allocate(bytes: meta.byteLength, usage: .weights)
-    try uploadTensor(
+    let (buffer, byteOffset) = try loadOrMapWeightBuffer(
       named: name,
       byteLength: meta.byteLength,
       from: store,
-      to: buffer,
-      offset: 0,
       onto: backend
     )
     return try MatrixWeightView(
       buffer: buffer,
       outFeatures: outFeatures,
       inFeatures: inFeatures,
-      quantFormat: meta.quantFormat
+      quantFormat: meta.quantFormat,
+      byteOffset: byteOffset
     )
   }
 

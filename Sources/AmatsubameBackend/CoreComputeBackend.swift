@@ -54,6 +54,13 @@ public protocol CoreComputeBackend: Sendable {
     offset: Int,
     readChunk: (_ dst: UnsafeMutableRawPointer, _ srcOffset: Int, _ count: Int) throws -> Bool
   ) throws -> Bool
+  func tryMapReadOnlyHostSlice(
+    fileBase: UnsafeRawPointer,
+    fileByteCount: Int,
+    tensorOffset: Int,
+    tensorByteLength: Int,
+    owner: AnyObject
+  ) throws -> (buffer: DeviceBuffer, byteOffset: Int)?
   func download(
     from buffer: DeviceBuffer,
     offset: Int,
@@ -168,6 +175,16 @@ extension CoreComputeBackend {
     readChunk: (_ dst: UnsafeMutableRawPointer, _ srcOffset: Int, _ count: Int) throws -> Bool
   ) throws -> Bool {
     false
+  }
+
+  public func tryMapReadOnlyHostSlice(
+    fileBase: UnsafeRawPointer,
+    fileByteCount: Int,
+    tensorOffset: Int,
+    tensorByteLength: Int,
+    owner: AnyObject
+  ) throws -> (buffer: DeviceBuffer, byteOffset: Int)? {
+    nil
   }
 
   public func downloadBatch(_ segments: [BufferDownloadSegment]) throws -> [Data] {

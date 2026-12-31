@@ -186,6 +186,15 @@ public final class MappedFile: @unchecked Sendable {
     #endif
   }
 
+  /// ゼロコピー GPU マッピング（Apple Silicon Metal `makeBuffer(bytesNoCopy:)` 等）向けの読み取り専用ベースポインタ。
+  public var readOnlyBasePointer: UnsafeRawPointer? {
+    #if canImport(Darwin) || canImport(Glibc) || os(Windows)
+      return basePointer.map { UnsafeRawPointer($0) }
+    #else
+      return nil
+    #endif
+  }
+
   /// Windows 上で MapViewOfFile の 4 KiB ソフトページフォルト（WorkingSetLock 競合）を迂回し、
   /// プール済み独立 HANDLE による ReadFile でファイル区間を直接 destination（Vulkan ステージング等）へ読み込む。
   /// 複数 GPU ロードスレッドから同時に安全に呼び出せる。非対応プラットフォームでは false を返す。

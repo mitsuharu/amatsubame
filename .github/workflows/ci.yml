@@ -108,8 +108,10 @@ jobs:
 
   macos:
     name: macOS (Xcode 26)
-    # macOS は任意対応だが、将来 MetalBackend を差し替えられる構造を壊さないため
-    # プリインストールの Xcode 26.6（Swift 6.x）でビルドとユニットテストを検証する。
+    # macOS ランナーは GitHub Actions の利用枠消費が大きい（Linux 比 10×）ため、
+    # 開発用統合ブランチ（feature/macos-support 等）向けの中間 PR ではローカル Mac 実機ビルドで担保し、
+    # main ブランチへのマージ PR 時のみ GitHub macOS ランナーを実行して完了を待つ。
+    if: github.base_ref == 'main'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
