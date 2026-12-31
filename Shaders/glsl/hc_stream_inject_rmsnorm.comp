@@ -16,7 +16,7 @@ layout(set = 0, binding = 0) readonly buffer ResidualBuf {
 layout(set = 0, binding = 1) readonly buffer BlockBuf {
   vec4 blockData4[];
 };
-layout(set = 0, binding = 4) writeonly buffer OutResidualBuf {
+layout(set = 0, binding = 4) buffer OutResidualBuf {
   vec4 outResidualData4[];
 };
 layout(set = 0, binding = 5) writeonly buffer OutNormedBuf {
@@ -29,7 +29,7 @@ layout(set = 0, binding = 0) readonly buffer ResidualBuf {
 layout(set = 0, binding = 1) readonly buffer BlockBuf {
   float blockData[];
 };
-layout(set = 0, binding = 4) writeonly buffer OutResidualBuf {
+layout(set = 0, binding = 4) buffer OutResidualBuf {
   float outResidualData[];
 };
 layout(set = 0, binding = 5) writeonly buffer OutNormedBuf {
@@ -68,11 +68,12 @@ layout(push_constant) uniform PushConstants {
   uint injectRowStride;
 } pc;
 
-shared float sWarp[8];
-#ifdef MULTI_STREAM_4
+#if defined(VEC4_IO) && defined(MULTI_STREAM_4)
 shared vec4 sWarp4[8];
-#endif
+#else
+shared float sWarp[8];
 shared float sFallback[256];
+#endif
 
 #ifndef VEC4_IO
 float loadNormWeight(uint elemIdx) {
@@ -112,6 +113,7 @@ vec4 loadNormWeight4(uint elemIdx) {
 }
 #endif
 
+#if !(defined(VEC4_IO) && defined(MULTI_STREAM_4))
 float reduceSum256(float partial, uint tid) {
   if (gl_SubgroupSize == 32u) {
     float wSum = subgroupAdd(partial);
@@ -132,91 +134,120 @@ float reduceSum256(float partial, uint tid) {
   }
   return sFallback[0];
 }
+#endif
 
 void main() {
 #if defined(VEC4_IO) && defined(MULTI_STREAM_4)
-  // 4 ストリーム同時融合経路（hcCount == 4, hiddenSize <= 2048, seqLen >= 16）:
+  // 4 ストリーム同時融合経路（hcCount == 4, hiddenSize <= 2048, seqLen >= 16, Wave32 専用）:
   // 1 WG = 1 トークン（4 ストリーム一括）で blockData4 の読込を 4->1 回、
   // WG 発火数と barrier() を 4->1 回へ削減する。
+  // s=0..3 をスカラ展開して動的配列スピルを防ぎ、normWDtypeMode 分岐を 1 回へ巻き上げる。
   uint t = gl_WorkGroupID.y;
   if (t >= pc.seqLen) {
     return;
   }
   uint tid = gl_LocalInvocationID.x;
   uint vecCount = pc.hiddenSize >> 2u;
-  uint streamVecStride = vecCount;
   uint tokenBase = t * (4u * pc.hiddenSize);
   uint resTokenVecBase = (pc.resOffset + tokenBase) >> 2u;
   uint outResTokenVecBase = (pc.outResOffset + tokenBase) >> 2u;
   uint outNormTokenVecBase = (pc.outNormedOffset + tokenBase) >> 2u;
   uint blkVecBase = (pc.blockOffset + t * pc.hiddenSize) >> 2u;
 
-  float injectScales[4];
   uint iwBase = pc.injectWeightOffset + t * pc.injectRowStride;
-  for (uint s = 0u; s < 4u; ++s) {
-    float rawW = injectWeightData[iwBase + s];
-    injectScales[s] =
-        (pc.postScale > 0.0) ? (pc.postScale / (1.0 + exp(-rawW * pc.preScale))) : rawW;
-  }
+  float rw0 = injectWeightData[iwBase + 0u];
+  float rw1 = injectWeightData[iwBase + 1u];
+  float rw2 = injectWeightData[iwBase + 2u];
+  float rw3 = injectWeightData[iwBase + 3u];
+  float sc0 = (pc.postScale > 0.0) ? (pc.postScale / (1.0 + exp(-rw0 * pc.preScale))) : rw0;
+  float sc1 = (pc.postScale > 0.0) ? (pc.postScale / (1.0 + exp(-rw1 * pc.preScale))) : rw1;
+  float sc2 = (pc.postScale > 0.0) ? (pc.postScale / (1.0 + exp(-rw2 * pc.preScale))) : rw2;
+  float sc3 = (pc.postScale > 0.0) ? (pc.postScale / (1.0 + exp(-rw3 * pc.preScale))) : rw3;
 
   bool has0 = tid < vecCount;
   bool has1 = (tid + 256u) < vecCount;
   vec4 b0 = has0 ? blockData4[blkVecBase + tid] : vec4(0.0);
   vec4 b1 = has1 ? blockData4[blkVecBase + tid + 256u] : vec4(0.0);
 
-  vec4 c0[4];
-  vec4 c1[4];
-  vec4 partial4 = vec4(0.0);
-  for (uint s = 0u; s < 4u; ++s) {
-    uint sOff = s * streamVecStride;
-    float sc = injectScales[s];
-    float ps = 0.0;
-    if (has0) {
-      vec4 v0 = residualData4[resTokenVecBase + sOff + tid] + b0 * sc;
-      outResidualData4[outResTokenVecBase + sOff + tid] = v0;
-      c0[s] = v0;
-      ps += dot(v0, v0);
-    }
-    if (has1) {
-      vec4 v1 = residualData4[resTokenVecBase + sOff + tid + 256u] + b1 * sc;
-      outResidualData4[outResTokenVecBase + sOff + tid + 256u] = v1;
-      c1[s] = v1;
-      ps += dot(v1, v1);
-    }
-    partial4[s] = ps;
+  vec4 c0_0 = vec4(0.0), c0_1 = vec4(0.0), c0_2 = vec4(0.0), c0_3 = vec4(0.0);
+  vec4 c1_0 = vec4(0.0), c1_1 = vec4(0.0), c1_2 = vec4(0.0), c1_3 = vec4(0.0);
+  float p0 = 0.0, p1 = 0.0, p2 = 0.0, p3 = 0.0;
+
+  if (has0) {
+    uint rBase = resTokenVecBase + tid;
+    uint oBase = outResTokenVecBase + tid;
+    c0_0 = residualData4[rBase + 0u * vecCount] + b0 * sc0;
+    c0_1 = residualData4[rBase + 1u * vecCount] + b0 * sc1;
+    c0_2 = residualData4[rBase + 2u * vecCount] + b0 * sc2;
+    c0_3 = residualData4[rBase + 3u * vecCount] + b0 * sc3;
+    outResidualData4[oBase + 0u * vecCount] = c0_0;
+    outResidualData4[oBase + 1u * vecCount] = c0_1;
+    outResidualData4[oBase + 2u * vecCount] = c0_2;
+    outResidualData4[oBase + 3u * vecCount] = c0_3;
+    p0 = dot(c0_0, c0_0);
+    p1 = dot(c0_1, c0_1);
+    p2 = dot(c0_2, c0_2);
+    p3 = dot(c0_3, c0_3);
+  }
+  if (has1) {
+    uint rBase = resTokenVecBase + tid + 256u;
+    uint oBase = outResTokenVecBase + tid + 256u;
+    c1_0 = residualData4[rBase + 0u * vecCount] + b1 * sc0;
+    c1_1 = residualData4[rBase + 1u * vecCount] + b1 * sc1;
+    c1_2 = residualData4[rBase + 2u * vecCount] + b1 * sc2;
+    c1_3 = residualData4[rBase + 3u * vecCount] + b1 * sc3;
+    outResidualData4[oBase + 0u * vecCount] = c1_0;
+    outResidualData4[oBase + 1u * vecCount] = c1_1;
+    outResidualData4[oBase + 2u * vecCount] = c1_2;
+    outResidualData4[oBase + 3u * vecCount] = c1_3;
+    p0 += dot(c1_0, c1_0);
+    p1 += dot(c1_1, c1_1);
+    p2 += dot(c1_2, c1_2);
+    p3 += dot(c1_3, c1_3);
   }
 
-  vec4 sumSq4;
-  if (gl_SubgroupSize == 32u) {
-    vec4 wSum = subgroupAdd(partial4);
-    if ((tid & 31u) == 0u) {
-      sWarp4[tid >> 5u] = wSum;
-    }
-    barrier();
-    sumSq4 = ((sWarp4[0] + sWarp4[1]) + (sWarp4[2] + sWarp4[3]))
-           + ((sWarp4[4] + sWarp4[5]) + (sWarp4[6] + sWarp4[7]));
-  } else {
-    sumSq4 = vec4(
-      reduceSum256(partial4.x, tid),
-      reduceSum256(partial4.y, tid),
-      reduceSum256(partial4.z, tid),
-      reduceSum256(partial4.w, tid)
-    );
+  vec4 wSum = subgroupAdd(vec4(p0, p1, p2, p3));
+  if ((tid & 31u) == 0u) {
+    sWarp4[tid >> 5u] = wSum;
   }
+  barrier();
+  vec4 sumSq4 = ((sWarp4[0] + sWarp4[1]) + (sWarp4[2] + sWarp4[3]))
+              + ((sWarp4[4] + sWarp4[5]) + (sWarp4[6] + sWarp4[7]));
   vec4 invRms4 = inversesqrt(sumSq4 * (1.0 / float(pc.hiddenSize)) + vec4(pc.eps));
 
-  for (uint s = 0u; s < 4u; ++s) {
-    uint sOff = s * streamVecStride;
-    uint streamElemOff = s * pc.hiddenSize;
-    float ir = invRms4[s];
+  uint nwBase4 = pc.normWByteOffset >> 4u;
+  vec4 wOff = vec4(pc.normWeightOffset);
+  if (pc.normWDtypeMode == 0u) {
     if (has0) {
-      vec4 scale0 = vec4(pc.normWeightOffset) + loadNormWeight4(streamElemOff + (tid << 2u));
-      outNormedData4[outNormTokenVecBase + sOff + tid] = c0[s] * (ir * scale0);
+      uint oBase = outNormTokenVecBase + tid;
+      outNormedData4[oBase + 0u * vecCount] = c0_0 * (invRms4.x * (wOff + uintBitsToFloat(normWU4[nwBase4 + 0u * vecCount + tid])));
+      outNormedData4[oBase + 1u * vecCount] = c0_1 * (invRms4.y * (wOff + uintBitsToFloat(normWU4[nwBase4 + 1u * vecCount + tid])));
+      outNormedData4[oBase + 2u * vecCount] = c0_2 * (invRms4.z * (wOff + uintBitsToFloat(normWU4[nwBase4 + 2u * vecCount + tid])));
+      outNormedData4[oBase + 3u * vecCount] = c0_3 * (invRms4.w * (wOff + uintBitsToFloat(normWU4[nwBase4 + 3u * vecCount + tid])));
     }
     if (has1) {
-      vec4 scale1 =
-          vec4(pc.normWeightOffset) + loadNormWeight4(streamElemOff + ((tid + 256u) << 2u));
-      outNormedData4[outNormTokenVecBase + sOff + tid + 256u] = c1[s] * (ir * scale1);
+      uint oBase = outNormTokenVecBase + tid + 256u;
+      uint nIdx = nwBase4 + tid + 256u;
+      outNormedData4[oBase + 0u * vecCount] = c1_0 * (invRms4.x * (wOff + uintBitsToFloat(normWU4[nIdx + 0u * vecCount])));
+      outNormedData4[oBase + 1u * vecCount] = c1_1 * (invRms4.y * (wOff + uintBitsToFloat(normWU4[nIdx + 1u * vecCount])));
+      outNormedData4[oBase + 2u * vecCount] = c1_2 * (invRms4.z * (wOff + uintBitsToFloat(normWU4[nIdx + 2u * vecCount])));
+      outNormedData4[oBase + 3u * vecCount] = c1_3 * (invRms4.w * (wOff + uintBitsToFloat(normWU4[nIdx + 3u * vecCount])));
+    }
+  } else {
+    if (has0) {
+      uint oBase = outNormTokenVecBase + tid;
+      outNormedData4[oBase + 0u * vecCount] = c0_0 * (invRms4.x * (wOff + loadNormWeight4(0u * pc.hiddenSize + (tid << 2u))));
+      outNormedData4[oBase + 1u * vecCount] = c0_1 * (invRms4.y * (wOff + loadNormWeight4(1u * pc.hiddenSize + (tid << 2u))));
+      outNormedData4[oBase + 2u * vecCount] = c0_2 * (invRms4.z * (wOff + loadNormWeight4(2u * pc.hiddenSize + (tid << 2u))));
+      outNormedData4[oBase + 3u * vecCount] = c0_3 * (invRms4.w * (wOff + loadNormWeight4(3u * pc.hiddenSize + (tid << 2u))));
+    }
+    if (has1) {
+      uint oBase = outNormTokenVecBase + tid + 256u;
+      uint d1 = (tid + 256u) << 2u;
+      outNormedData4[oBase + 0u * vecCount] = c1_0 * (invRms4.x * (wOff + loadNormWeight4(0u * pc.hiddenSize + d1)));
+      outNormedData4[oBase + 1u * vecCount] = c1_1 * (invRms4.y * (wOff + loadNormWeight4(1u * pc.hiddenSize + d1)));
+      outNormedData4[oBase + 2u * vecCount] = c1_2 * (invRms4.z * (wOff + loadNormWeight4(2u * pc.hiddenSize + d1)));
+      outNormedData4[oBase + 3u * vecCount] = c1_3 * (invRms4.w * (wOff + loadNormWeight4(3u * pc.hiddenSize + d1)));
     }
   }
   return;
@@ -275,7 +306,7 @@ void main() {
     float invRms = inversesqrt(sumSq / float(pc.hiddenSize) + pc.eps);
 
     for (uint vIdx = tid; vIdx < vecCount; vIdx += 256u) {
-      vec4 v = residualData4[resVecBase + vIdx] + blockData4[blkVecBase + vIdx] * injectScale;
+      vec4 v = outResidualData4[outResVecBase + vIdx];
       vec4 scale = vec4(pc.normWeightOffset) + loadNormWeight4(streamElemOff + (vIdx << 2u));
       outNormedData4[outNormVecBase + vIdx] = v * (invRms * scale);
     }
@@ -319,7 +350,7 @@ void main() {
     float invRms = inversesqrt(sumSq / float(pc.hiddenSize) + pc.eps);
 
     for (uint d = tid; d < pc.hiddenSize; d += 256u) {
-      float v = residualData[resBase + d] + blockData[blkBase + d] * injectScale;
+      float v = outResidualData[outResBase + d];
       float scale = pc.normWeightOffset + loadNormWeight(streamElemOff + d);
       outNormedData[outNormBase + d] = v * invRms * scale;
     }

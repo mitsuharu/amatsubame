@@ -425,10 +425,10 @@ extension Qwen4Model {
         injectionWeights: attnInject,
         isRawLogits: attnMix.injectionWeightsAreRawLogits,
         injectionWeightRowStride: attnMix.injectionWeightRowStride,
+        inPlace: true,
         nextHyperConnection: layer.mlpHyperConnection,
         backend: backend
       )
-      backend.release(hiddenStates.buffer)
       hiddenStates = afterAttn
 
       // MoE サブブロック
@@ -485,10 +485,10 @@ extension Qwen4Model {
           injectionWeights: mlpInject,
           isRawLogits: mlpMix.injectionWeightsAreRawLogits,
           injectionWeightRowStride: mlpMix.injectionWeightRowStride,
+          inPlace: true,
           nextHyperConnection: nextHC,
           backend: backend
         )
-        backend.release(hiddenStates.buffer)
         hiddenStates = afterMLP
         precomputedNormed = nextNormed
       } else {
@@ -498,9 +498,9 @@ extension Qwen4Model {
           injectionWeights: mlpInject,
           isRawLogits: mlpMix.injectionWeightsAreRawLogits,
           injectionWeightRowStride: mlpMix.injectionWeightRowStride,
+          inPlace: true,
           backend: backend
         )
-        backend.release(hiddenStates.buffer)
         hiddenStates = afterMLP
       }
       if profile { tHC += (BackendProfileCounters.seconds - sHC3) * 1000.0 }
