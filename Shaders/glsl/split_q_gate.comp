@@ -2,8 +2,20 @@
 
 // Qwen4 SparseAttention の q_proj 出力 [seqLen, numHeads, 2 * headDim] を
 // GPU 上で Q [seqLen, numHeads, headDim] と Gate [seqLen, numHeads, headDim] へ分割する。
+// - -DVEC4_IO: headDim が 4 の倍数かつ 16B 整列時に 128-bit vec4 転送（LDG/STG.E.128）を行う。
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef VEC4_IO
+layout(set = 0, binding = 0) readonly buffer QGateBuf {
+  vec4 qGateData4[];
+};
+layout(set = 0, binding = 1) writeonly buffer QBuf {
+  vec4 qData4[];
+};
+layout(set = 0, binding = 2) writeonly buffer GateBuf {
+  vec4 gateData4[];
+};
+#else
 layout(set = 0, binding = 0) readonly buffer QGateBuf {
   float qGateData[];
 };
@@ -13,10 +25,11 @@ layout(set = 0, binding = 1) writeonly buffer QBuf {
 layout(set = 0, binding = 2) writeonly buffer GateBuf {
   float gateData[];
 };
+#endif
 
 layout(push_constant) uniform PushConstants {
-  uint totalElements; // seqLen * numHeads * headDim
-  uint headDim;
+  uint totalElements; // seqLen * numHeads * headDim（VEC4_IO 時は vec4 要素数）
+  uint headDim;       // VEC4_IO 時は headDim / 4
 } pc;
 
 void main() {
@@ -27,6 +40,11 @@ void main() {
   uint headIdx = idx / pc.headDim;
   uint d = idx - headIdx * pc.headDim;
   uint srcBase = headIdx * (pc.headDim * 2u);
+#ifdef VEC4_IO
+  qData4[idx] = qGateData4[srcBase + d];
+  gateData4[idx] = qGateData4[srcBase + pc.headDim + d];
+#else
   qData[idx] = qGateData[srcBase + d];
   gateData[idx] = qGateData[srcBase + pc.headDim + d];
+#endif
 }

@@ -133,9 +133,9 @@ import Foundation
       let hiddenSize = output.shape.dimensions[1]
       if seqLen == 0 || hiddenSize == 0 { return }
 
-      let lAlloc = try device.lookupAllocation(for: logits.buffer)
-      let nAlloc = try device.lookupAllocation(for: normed.buffer)
-      let yAlloc = try device.lookupAllocation(for: output.buffer)
+      let (lBuf, nBuf, yBuf) = try device.lookupBuffers(
+        logits.buffer, normed.buffer, output.buffer
+      )
 
       struct HCMixReducePC {
         let seqLen: UInt32
@@ -145,8 +145,14 @@ import Foundation
         let normedOffset: UInt32
         let yOffset: UInt32
       }
+      let useVec4 =
+        hiddenSize.isMultiple(of: 4)
+        && logits.byteOffset.isMultiple(of: 16)
+        && normed.byteOffset.isMultiple(of: 16)
+        && output.byteOffset.isMultiple(of: 16)
+      let pipeName = useVec4 ? "hc_sigmoid_mul_reduce_vec4" : "hc_sigmoid_mul_reduce"
       let pipe = try pipelines.pipeline(
-        named: "hc_sigmoid_mul_reduce",
+        named: pipeName,
         bindingCount: 3,
         pushConstantSize: MemoryLayout<HCMixReducePC>.size
       )
@@ -158,13 +164,16 @@ import Foundation
         normedOffset: UInt32(normed.byteOffset / 4),
         yOffset: UInt32(output.byteOffset / 4)
       )
+      let workX = useVec4 ? (hiddenSize / 4) : hiddenSize
       try pipe.dispatch3(
-        lAlloc.buffer,
-        nAlloc.buffer,
-        yAlloc.buffer,
+        lBuf,
+        nBuf,
+        yBuf,
         pushConstants: pc,
-        groupCountX: UInt32((hiddenSize + 255) / 256),
-        groupCountY: UInt32(seqLen)
+        groupCountX: UInt32((workX + 255) / 256),
+        groupCountY: UInt32(seqLen),
+        timingLabel: device.isGPUTimingEnabled
+          ? "\(pipeName)[\(seqLen)x\(hiddenSize)]" : nil
       )
     }
 
@@ -1668,24 +1677,38 @@ import Foundation
       let totalElements = qOut.shape.elementCount
       if totalElements == 0 { return }
 
-      let srcAlloc = try device.lookupAllocation(for: qGate.buffer)
-      let qAlloc = try device.lookupAllocation(for: qOut.buffer)
-      let gAlloc = try device.lookupAllocation(for: gateOut.buffer)
+      let (srcBuf, qBuf, gBuf) = try device.lookupBuffers(
+        qGate.buffer, qOut.buffer, gateOut.buffer
+      )
 
       struct SplitPC {
         let totalElements: UInt32
         let headDim: UInt32
       }
+      let useVec4 =
+        headDim.isMultiple(of: 4)
+        && totalElements.isMultiple(of: 4)
+        && qGate.byteOffset == 0
+        && qOut.byteOffset == 0
+        && gateOut.byteOffset == 0
+      let pipeName = useVec4 ? "split_q_gate_vec4" : "split_q_gate"
       let pipe = try pipelines.pipeline(
-        named: "split_q_gate",
+        named: pipeName,
         bindingCount: 3,
         pushConstantSize: MemoryLayout<SplitPC>.size
       )
-      let pc = SplitPC(totalElements: UInt32(totalElements), headDim: UInt32(headDim))
-      try pipe.dispatch(
-        buffers: [srcAlloc.buffer, qAlloc.buffer, gAlloc.buffer],
+      let workElems = useVec4 ? (totalElements / 4) : totalElements
+      let workHeadDim = useVec4 ? (headDim / 4) : headDim
+      let pc = SplitPC(
+        totalElements: UInt32(workElems),
+        headDim: UInt32(workHeadDim)
+      )
+      try pipe.dispatch3(
+        srcBuf,
+        qBuf,
+        gBuf,
         pushConstants: pc,
-        groupCountX: UInt32((totalElements + 255) / 256),
+        groupCountX: UInt32((workElems + 255) / 256),
         writeBindingMask: (1 << 1) | (1 << 2)
       )
     }
