@@ -626,7 +626,7 @@ Phase 33 完了後の `2× UD-Q4_K_M` (`pp2048` / `pp4096`) および `1× UD-IQ
 
 ---
 
-## Phase 35: Prefill 構造的ボトルネック解体（補助カーネル `vec4` 化・Split-K 融合・時間タイル `vec4` Conv1D）（完了 — Milestone 30 達成）
+## Phase 35: Prefill 構造的ボトルネック解体（補助カーネル `vec4` 化・Split-K 融合・時間タイル `vec4` Conv1D）（完了・PR #226〜#228・Milestone 30 達成・`v0.1.6`）
 
 Milestone 29 完了後の全体再プロファイルで特定した「高頻度 Prefill 補助カーネル（`hc_sigmoid_mul_reduce`・`silu_mul_tiles`・`split_q_gate`）のスカラー `float[]` 残存」「`HyperConnection.mix`＋`Qwen4GatedDeltaNet.inProjBAFused`（110 回/chunk）の `reduce_splitk`＋`split_columns` 分離によるフルバリア・中間バッファ往復」「`causal_conv1d_silu` の 32-WG 直列スカラー実行（`8.06 GB` on `pp4096`）および `attn_qkv_split_norm_rope` / PLE 非インプレース加算」の 3 本の構造的ボトルネックを 1 PR = 1 概念・厳密 A/B 実証で完遂したフェーズです。
 
