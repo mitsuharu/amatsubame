@@ -9,6 +9,56 @@
 
 ## 1. 最新サマリー & `llama.cpp` 実機比較
 
+### 1.0b macOS Apple Silicon（Apple M5 32 GiB Unified Memory・Metal 同士の実機比較：`amatsubame` Metal vs Unsloth 同梱 `llama.cpp` Metal）
+
+Apple Silicon Unified Memory 上で `AmatsubameMetal`（ゼロコピー `mmap -> MTLBuffer(bytesNoCopy:)`＋適応 SIMD GEMV＋融合 HC / MoE＋テンプレート特殊化 `simdgroup_half8x8` Dense / Grouped MoE Prefill GEMM＋ゼロバリア GatedDeltaNet / FlashAttention）と、Unsloth Desktop App 同梱の `llama.cpp`（Metal）を同一マシン・同一モデル・同一 KV 精度（`f16`）で比較した実測結果です（2026-12-31・Release ビルド・診断環境変数すべて解除）。
+
+- **ハードウェア**: Apple M5（32 GiB Unified Memory、`MTLGPUFamilyApple10` / `MTLGPUFamilyMetal4`、Metal working set 上限 `25,559 MiB`、`maxBufferLength = 19,169 MiB`、Xcode 26.5 / Swift 6.3.2）
+- **対象モデル**:
+  - `UD-IQ2_M`: `unsloth/Qwen4-35B-A3B-GGUF`（`UD-IQ2_M`、2 分割 GGUF 計 25.4 GiB・GPU 本体 ~13.3 GiB＋Engram 11.5 GiB）
+  - `UD-Q4_K_M`: `unsloth/Qwen4-35B-A3B-GGUF`（`UD-Q4_K_M`、2 分割 GGUF 計 33.7 GiB・GPU 本体 ~21.2 GiB＋Engram 11.5 GiB）
+- **`llama.cpp` Metal 条件**: Unsloth Desktop 同梱 `llama-bench`（build `7108cc444 (13729)`、`MTL0 Apple M5`、`has tensor = true`、`-fa 1 -ctk f16 -ctv f16 -r 2`）
+- **Unsloth 同梱 MLX の確認結果**: `/Users/mitsuharu/.unsloth/studio/unsloth_studio/bin/python` の `mlx 0.33.0` / `mlx_lm 0.32.2` を確認したところ、`mlx_lm 0.32.2` の対応アーキテクチャは `qwen3_5_moe` / `qwen3_next` 等までで **`qwen4` / `qwen4_moe` 未対応** かつローカルキャッシュに MLX 形式重みが存在しないため、MLX 比較は対象外（未実施）としています。
+
+#### (M1) `Qwen4-35B-A3B-UD-IQ2_M`（Apple M5 32 GiB・`f16` KV・全 40 層＋MTP ゼロコピー常駐）
+
+| 指標（`f16` KV） | `amatsubame` Metal (**PR C: 最適化後**) | `amatsubame` Metal (PR B: 初期ベースライン) | `amatsubame` CPU (Apple M5) | Unsloth `llama.cpp b13729` Metal | **PR C / `llama.cpp` 比** |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **モデルロード時間** | **`273–302 ms`** *(ゼロコピー `bytesNoCopy`)* | `292–399 ms` | `14,576 ms` | — | **CPU 比 ~50× 高速** |
+| **Prefill `pp64`** | **`164.94–213.44 tok/s`** *(BM=32時 `213.44`, BM=64時 `164.94`)* | `11.81` *(cold)* / `34.37 tok/s` *(warm)* | `6.43 tok/s` | `428.38 ± 1.29 tok/s` | **38.5–49.8%（PR B 比 6.2×）** |
+| **Prefill `pp256`** | **`343.02 tok/s`** (`746.31 ms`) | — | — | `723.41 ± 16.32 tok/s` | **47.4%（Pass 2 比 +26.6%）** |
+| **Prefill `pp2048`** | **`350.88 tok/s`** (`5,836.78 ms`) | — | — | `707.71 ± 1.71 tok/s` | **49.6%（長文 100% 安定）** |
+| **Decode `tg64 @ d=64`** | **`37.82 tok/s`** (`26.44 ms/tok`, CPU Golden 8/8 一致) | `22.08 tok/s` (`45.30 ms/tok`) | `3.00 tok/s` (`333.0 ms/tok`) | `44.67 ± 0.31 tok/s` *(`d=0`: `42.84`)* | **84.7%（PR B 比 +71.3%・CPU 比 12.6×）** |
+| **Decode `tg64 @ d=256`** | **`38.14 tok/s`** (`26.22 ms/tok`) | — | — | ~`44 tok/s` | **85.4%** |
+| **長文 Decode `tg64 @ d=2048`** | **`33.37 tok/s`** (`29.97 ms/tok`) | — | — | `40.81 ± 2.89 tok/s` | **81.8%** |
+| **Decode MTP `draft=3` (`pp64`)** | **`31.50 tok/s`** *(受諾 63.1%・`2.78 tok/step`・64/64 非投機完全一致)* | `12.32 tok/s` | — | — *(MTP 未有効)* | **PR B 比 2.56×（64/64 完全一致）** |
+
+#### (M2) `Qwen4-35B-A3B-UD-Q4_K_M`（Apple M5 32 GiB・`f16` KV・21.2 GiB GPU 本体ゼロコピー常駐）
+
+| 指標（`f16` KV） | `amatsubame` Metal (**PR C: 最適化後**) | `amatsubame` Metal (PR B: 初期ベースライン) | Unsloth `llama.cpp b13729` Metal | **PR C / `llama.cpp` 比** |
+| --- | ---: | ---: | ---: | ---: |
+| **モデルロード時間** | **`542–567 ms`** *(34.5 GiB GGUF ゼロコピー常駐)* | `540.36 ms` | — | **0.55 秒ロード** |
+| **Prefill `pp64`** | **`192.66 tok/s`** (`332.18 ms`) | `50.15 tok/s` (`1,276.1 ms`) | `351.14 ± 3.05 tok/s` | **54.9%（PR B 比 3.84×）** |
+| **Prefill `pp256`** | **`307.46 tok/s`** (`832.62 ms`) | — | `652.73 ± 7.76 tok/s` | **47.1%** |
+| **Prefill `pp2048`** *(注 M1)* | **`171.20 tok/s`** (`11,962.8 ms`；プール上限調整前 `59.36`) | — | `648.16 ± 17.66 tok/s` | **26.4%（32 GiB 物理 RAM 境界）** |
+| **Decode `tg64 @ d=64`** | **`30.91 tok/s`** (`32.36 ms/tok`) | `24.92 tok/s` (`40.13 ms/tok`) | `33.95 ± 0.08 tok/s` *(`d=0`: `33.95`)* | **91.0%（PR B 比 +24.0%!!）** |
+| **Decode `tg64 @ d=256`** | **`30.47 tok/s`** (`32.82 ms/tok`) | — | ~`33.9 tok/s` | **89.9%** |
+| **Decode MTP `draft=3` (`pp64`)** | **`42.33 tok/s`** (`23.63 ms/tok`, 受諾 `90.2%`, `3.56 tok/step`, 64/64 一致) | — | — *(MTP 未有効)* | **`llama.cpp` 非 MTP 比 124.7% 超過!!** |
+
+*(注 M1: `UD-Q4_K_M` は GPU 本体 21.2 GiB に加えて Engram 11.5 GiB を持つため、32 GiB 物理 RAM の macOS 環境で `pp2048` 時に多数の Engram N-gram ページへ同時アクセスすると macOS VM ページ回収が介入します。`MetalDevice` のスクラッチ再利用プール上限を 16 MiB × 4 へ抑えることで `59.36 → 171.20 tok/s`（2.88×）まで改善しましたが、32 GiB 環境で長文 2K+ を快適かつ安定稼働させる用途には `UD-IQ2_M`（GPU 本体 13.3 GiB、`pp2048 = 350.88 tok/s`・`tg64 @ d=2048 = 33.37 tok/s`）が最適です。)*
+
+#### (M3) PR C 段階別最適化推移（Apple M5・`f16` KV・クリーン Release）
+
+| 段階 | 主な最適化内容 | `UD-IQ2_M` `tg64` | `UD-IQ2_M` `pp256` | `UD-Q4_K_M` `tg64` | `UD-Q4_K_M` `pp256` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **PR B（Pass 0）** | 初期 `MetalBackend` コア実装＋ゼロコピー `bytesNoCopy` | `22.08 tok/s` | `~34 tok/s` *(pp64)* | `24.92 tok/s` | `~50 tok/s` *(pp64)* |
+| **Pass 1** | 32-lane スーパーブロック GEMV・融合 HC Up・融合 Decode/Batch4 MoE・Vec4 GDN・Unretained CB | `31.82 tok/s` (+44%) | `59.70 tok/s` *(pp64)* | `28.96 tok/s` (+16%) | `71.70 tok/s` *(pp64)* |
+| **Pass 2** | 適応レーン分割・ネイティブ 16/32bit ロード・`simdgroup_half8x8` Dense & Grouped MoE GEMM | `35.59 tok/s` (+61%) | `270.94 tok/s` | `30.38 tok/s` (+22%) | `255.86 tok/s` |
+| **Pass 3** | 全 12 形式テンプレート特殊化・`BM=16` Grouped MoE・ゼロバリア 1-SG GDN・2 列共有 Q4/Q5/Q6K | `36.28 tok/s` (+64%) | `328.28 tok/s` | `31.00 tok/s` (+24%) | `307.42 tok/s` |
+| **Pass 4（最終）** | `BM=64×64` 256T 並列ロード＋直接 `simdgroup_store`・ゼロバリア FlashAttention・特殊化 Decode MoE・Blit KV リサイズ・プール上限調整 | **`37.82–38.14 tok/s`** (+73%) | **`343.02 tok/s`** *(pp2048: `350.88`)* | **`30.91 tok/s`** *(MTP: **`42.33`**)* | **`307.46 tok/s`** |
+
+---
+
 ### 1.0 Windows + RTX 5060 Ti 16 GB（Vulkan 同士の実機比較：`amatsubame` PR #99 vs `llama.cpp` Vulkan b13559）
 
 バックエンド・ハードウェア・GPU クロック条件を完全に揃えた **同一マシン・同日・同一モデル・同一 Vulkan バックエンド** での実測比較です。Windows WDDM 下での副 GPU クロック制約（`1,530 MHz`）有無による差を明確にするため、**(A1) 両 GPU フルブースト統一比較（2026-12-24・Phase 9 完了時点）** と **(A2) GPU 1 `1,530 MHz` 制約下比較（2026-12-23・Phase 9 着手前）** の両方を併記します。

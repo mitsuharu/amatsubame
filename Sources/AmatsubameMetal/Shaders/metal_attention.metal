@@ -183,7 +183,38 @@ struct GQAParams {
   uint selectedStride;
 };
 
-// 1 Threadgroup (128 threads = 4 simdgroups) = 1 (qHead, qPos) 担当、online softmax で任意 headDim <= 256 に対応。
+inline float4 load_kv_vec4(
+    device const uint8_t* kvBytes,
+    uint kvMode,
+    uint baseByteOffset,
+    uint rowIndex,
+    uint headDim,
+    uint d0) {
+  if (kvMode == 1u) { // F16 (最頻出: 8B コアレスドロード)
+    device const half* ptr = reinterpret_cast<device const half*>(kvBytes + baseByteOffset)
+      + size_t(rowIndex) * size_t(headDim) + d0;
+    return float4(float(ptr[0]), float(ptr[1]), float(ptr[2]), float(ptr[3]));
+  } else if (kvMode == 0u) { // F32
+    device const float* ptr = reinterpret_cast<device const float*>(kvBytes + baseByteOffset)
+      + size_t(rowIndex) * size_t(headDim) + d0;
+    return float4(ptr[0], ptr[1], ptr[2], ptr[3]);
+  } else { // Q8_0
+    uint blocksPerRow = headDim >> 5u;
+    uint qBytes = headDim;
+    uint scaleBytes = (blocksPerRow * 2u + 15u) & ~15u;
+    uint rowStrideBytes = qBytes + scaleBytes;
+    device const uint8_t* rowPtr = kvBytes + baseByteOffset + size_t(rowIndex) * size_t(rowStrideBytes);
+    float sc = read_f16_le(rowPtr + qBytes + (d0 >> 5u) * 2u);
+    device const int8_t* qp = reinterpret_cast<device const int8_t*>(rowPtr + d0);
+    return float4(float(qp[0]), float(qp[1]), float(qp[2]), float(qp[3])) * sc;
+  }
+}
+
+// ゼロバリア 1-Simdgroup FlashAttention カーネル（Prefill / 短〜中コンテキスト）:
+// 1 Threadgroup (128 threads = 4 simdgroups) = 4 つの qHead を独立並列実行。
+// 各レーンが最大 8 要素（2x float4: d0 = lane*4, d1 = lane*4 + 128）を完全レジスタ常駐し、
+// 全リダクションをハードウェア 1 サイクル simd_sum で完結させることで KV ループ内の
+// threadgroup_barrier を完全にゼロ化する！
 kernel void gqa_attention_f32(
     device const float* qData [[buffer(0)]],
     device const uint8_t* kBytes [[buffer(1)]],
@@ -191,10 +222,9 @@ kernel void gqa_attention_f32(
     device float* outData [[buffer(3)]],
     constant GQAParams& pc [[buffer(4)]],
     uint2 tgId [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint simdLane [[thread_index_in_simdgroup]],
+    uint lane [[thread_index_in_simdgroup]],
     uint simdId [[simdgroup_index_in_threadgroup]]) {
-  uint qh = tgId.x;
+  uint qh = tgId.x * 4u + simdId;
   uint qi = tgId.y;
   if (qh >= pc.numQHeads || qi >= pc.seqLen) return;
 
@@ -203,48 +233,65 @@ kernel void gqa_attention_f32(
   uint validKV = min(pc.pastLen + qi + 1u, pc.totalKVLen);
   uint qBase = pc.qOffset + (qi * pc.numQHeads + qh) * pc.headDim;
 
-  // headDim <= 256: 各スレッドは d0 = tid, d1 = tid + 128 の最大 2 要素をレジスタ常駐。
-  bool has0 = (tid < pc.headDim);
-  bool has1 = ((tid + 128u) < pc.headDim);
-  float q0 = has0 ? qData[qBase + tid] : 0.0f;
-  float q1 = has1 ? qData[qBase + tid + 128u] : 0.0f;
-  float acc0 = 0.0f;
-  float acc1 = 0.0f;
+  uint d0 = lane * 4u;
+  uint d1 = d0 + 128u;
+  bool has0 = (d0 < pc.headDim);
+  bool has1 = (d1 < pc.headDim);
+
+  float4 q0 = float4(0.0f);
+  float4 q1 = float4(0.0f);
+  if (has0) {
+    device const float* qp = qData + qBase + d0;
+    q0 = float4(qp[0], qp[1], qp[2], qp[3]);
+  }
+  if (has1) {
+    device const float* qp = qData + qBase + d1;
+    q1 = float4(qp[0], qp[1], qp[2], qp[3]);
+  }
+
+  float4 acc0 = float4(0.0f);
+  float4 acc1 = float4(0.0f);
   float m = -INFINITY;
   float l = 0.0f;
-
-  threadgroup float warpBuf[4];
 
   for (uint kv = 0u; kv < validKV; ++kv) {
     uint rowIdx = kv * pc.numKVHeads + kh;
     float dotPart = 0.0f;
-    if (has0) dotPart = fma(q0, load_kv_elem(kBytes, pc.kvMode, pc.kByteOffset, rowIdx, pc.headDim, tid), dotPart);
-    if (has1) dotPart = fma(q1, load_kv_elem(kBytes, pc.kvMode, pc.kByteOffset, rowIdx, pc.headDim, tid + 128u), dotPart);
-    dotPart = simd_sum(dotPart);
-    if (simdLane == 0u) warpBuf[simdId] = dotPart;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float score = ((warpBuf[0] + warpBuf[1]) + (warpBuf[2] + warpBuf[3])) * pc.scale;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (has0) dotPart += dot(q0, load_kv_vec4(kBytes, pc.kvMode, pc.kByteOffset, rowIdx, pc.headDim, d0));
+    if (has1) dotPart += dot(q1, load_kv_vec4(kBytes, pc.kvMode, pc.kByteOffset, rowIdx, pc.headDim, d1));
+    float score = simd_sum(dotPart) * pc.scale;
 
     float mNew = max(m, score);
     float alpha = (m > -1e30f) ? exp(m - mNew) : 0.0f;
     float p = exp(score - mNew);
     l = l * alpha + p;
     if (has0) {
-      float v0 = load_kv_elem(vBytes, pc.kvMode, pc.vByteOffset, rowIdx, pc.headDim, tid);
-      acc0 = fma(p, v0, acc0 * alpha);
+      float4 v0 = load_kv_vec4(vBytes, pc.kvMode, pc.vByteOffset, rowIdx, pc.headDim, d0);
+      acc0 = fma(float4(p), v0, acc0 * alpha);
     }
     if (has1) {
-      float v1 = load_kv_elem(vBytes, pc.kvMode, pc.vByteOffset, rowIdx, pc.headDim, tid + 128u);
-      acc1 = fma(p, v1, acc1 * alpha);
+      float4 v1 = load_kv_vec4(vBytes, pc.kvMode, pc.vByteOffset, rowIdx, pc.headDim, d1);
+      acc1 = fma(float4(p), v1, acc1 * alpha);
     }
     m = mNew;
   }
 
   float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
   uint outBase = pc.outOffset + (qi * pc.numQHeads + qh) * pc.headDim;
-  if (has0) outData[outBase + tid] = acc0 * invL;
-  if (has1) outData[outBase + tid + 128u] = acc1 * invL;
+  if (has0) {
+    float4 o0 = acc0 * invL;
+    outData[outBase + d0 + 0u] = o0.x;
+    outData[outBase + d0 + 1u] = o0.y;
+    outData[outBase + d0 + 2u] = o0.z;
+    outData[outBase + d0 + 3u] = o0.w;
+  }
+  if (has1) {
+    float4 o1 = acc1 * invL;
+    outData[outBase + d1 + 0u] = o1.x;
+    outData[outBase + d1 + 1u] = o1.y;
+    outData[outBase + d1 + 2u] = o1.z;
+    outData[outBase + d1 + 3u] = o1.w;
+  }
 }
 
 // Split-K FlashDecoding Stage 1 (Dense): grid = (numQHeads, numSplits, seqLen)

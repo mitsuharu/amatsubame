@@ -42,9 +42,10 @@ Studio の「エンジン・API」で計算バックエンドを `auto` また�
 
 ## 主な特徴
 
-- **Swift 6.x クロスプラットフォーム**: Linux（Ubuntu 26.04 LTS）・Windows を主対象とし、macOS は現在 CPU 動作（実験的・任意対応）。将来 `MetalBackend` による Apple Silicon 完全対応を予定。
-- **高速 Vulkan + AVX2 ハイブリッド推論エンジン**:
+- **Swift 6.x クロスプラットフォーム**: Linux（Ubuntu 26.04 LTS）・Windows（Vulkan Compute）および **macOS（Apple Silicon Metal GPU・Unified Memory ゼロコピー常駐）** に対応。
+- **高速 Vulkan / Metal + AVX2 ハイブリッド推論エンジン**:
   - `VulkanBackend`: GPU 常駐 KV/SSM・ハードウェア `dp4a` 量子化行列積・4-warp 高占有率 GEMV・GGUF 結合射影ゼロコピー共有・VRAM アリーナ自動スラブ配置・GPU/CPU 非同期オーバーラップ。
+  - `MetalBackend`（macOS Apple Silicon）: `mmap -> MTLBuffer(bytesNoCopy:)` ゼロコピーロード（0.3〜0.5 秒）・全 18 量子化形式対応・適応 SIMD GEMV・融合 HC/MoE・テンプレート特殊化 `simdgroup_half8x8` Dense / Grouped MoE Prefill・ゼロバリア GatedDeltaNet / FlashAttention。Apple M5（32 GiB）実測で `Qwen4-35B-A3B-UD-IQ2_M` **`tg64 = 38.1 tok/s` / `pp2048 = 350.9 tok/s`**、`UD-Q4_K_M` **`tg64 = 30.9 tok/s`（`llama.cpp` 比 91%）/ MTP `draft=3` `42.3 tok/s`（`llama.cpp` 非 MTP 比 125%）**。
   - RTX 4070（12 GB VRAM）+ Ryzen 7 5700X（64 GB RAM）での `Qwen4-35B-A3B-UD-Q4_K_M` 実測: **`pp64 = 152.79 tok/s`**、**`tg16 = 37.1〜38.5 tok/s`**（単発ピーク `45.0 tok/s`）。
 - **Qwen4 固有構造へのネイティブ対応**:
   - 4 ストリーム Hyper-Connections（`hc_count=4`）、Hybrid Attention 40 層（GatedDeltaNet 30 層 + Qwen Sparse Attention 10 層）、256 エキスパート MoE（Top-8 + Shared Expert）、Engram / PLE ゼロ VRAM オフロード、MTP 投機的デコード、GGUF v3（`Q8_0` / `Q4_K` / `Q5_K` / `Q6_K` / `IQ4_NL` / `IQ4_XS`）＆ Safetensors 対応。
@@ -58,7 +59,7 @@ Studio の「エンジン・API」で計算バックエンドを `auto` また�
 
 リポジトリ直下で実行します。Ubuntu と Windows では不足したビルド環境をインストール時に導入できます。その他の Linux と macOS では下記「開発環境の構築」を参照し、Swift 6.4 と、Linux では Vulkan 開発パッケージを先に用意してください。
 
-### Linux（Ubuntu 26.04 LTS 推奨） / macOS（CPU 実験的対応）
+### Linux（Ubuntu 26.04 LTS 推奨） / macOS（Apple Silicon Metal 対応）
 
 Ubuntu では通常ユーザーで `./Scripts/install.sh --update-path` を実行します。不足分を確認して `y` と答えると、次の順で準備してビルドを続けます。
 
@@ -67,7 +68,7 @@ Ubuntu では通常ユーザーで `./Scripts/install.sh --update-path` を実�
 
 確認を省略するには `./Scripts/install.sh --install-dependencies --update-path` を使います。sudo の認証は別途必要です。`--skip-build` でも配置元を調べるため Swift は必要です。`--uninstall` は依存環境を変更しません。GPU ドライバーや検証用ツールは必要に応じて下記の手動手順で導入してください。
 
-> **macOS についての補足**: 現在 macOS は Xcode 26 / Swift 6 でのビルドおよび **`CPUBackend` のみ**動作します（GPU 加速は未実装）。Apple Silicon 向けの `MetalBackend`・Unified Memory 最適化・`.app` バンドル対応は [docs/roadmap.md](docs/roadmap.md) の Phase 8+（優先度 C）で計画しています。
+> **macOS（Apple Silicon）についての補足**: macOS 14+（Xcode 26 / Swift 6）では **`MetalBackend` が既定（`--backend auto` で自動選択、`--backend metal` で明示指定可）** として動作し、Unified Memory のゼロコピー `mmap` マッピングにより `Qwen4-35B-A3B` を 0.3〜0.5 秒で GPU 常駐推論できます。macOS 向けの開発・テスト手順は [docs/macos-development.md](docs/macos-development.md) と [docs/setup.md](docs/setup.md) を参照してください。
 
 ```sh
 # プリビルド安定版を導入（Swift ビルド環境不要・SHA-256 検証付き・x86_64 Linux）

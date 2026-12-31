@@ -12,6 +12,7 @@ import Foundation
     private static let shaderFiles: [String] = [
       "metal_core.metal",
       "metal_linear.metal",
+      "metal_gemm.metal",
       "metal_qwen4.metal",
       "metal_attention.metal",
       "metal_moe.metal",

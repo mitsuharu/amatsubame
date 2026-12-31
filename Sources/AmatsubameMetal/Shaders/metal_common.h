@@ -28,11 +28,11 @@ inline uint32_t read_u32_le(device const uint8_t* p) {
 }
 
 inline float read_f16_le(device const uint8_t* p) {
-  return float(as_type<half>(read_u16_le(p)));
+  return float(*reinterpret_cast<device const half*>(p));
 }
 
 inline float read_bf16_le(device const uint8_t* p) {
-  return as_type<float>(uint32_t(read_u16_le(p)) << 16u);
+  return as_type<float>(uint32_t(*reinterpret_cast<device const uint16_t*>(p)) << 16u);
 }
 
 inline float e8m0_to_fp32_half(uint8_t x) {
@@ -114,17 +114,20 @@ inline float dot_q4_k_subpair(device const uint8_t* blk, uint subPair, device co
   float dm1 = dmin * float(m1);
   float d2 = d * float(sc2);
   float dm2 = dmin * float(m2);
-  device const uint8_t* q = blk + 16 + subPair * 32u;
+  device const uint32_t* q32 = reinterpret_cast<device const uint32_t*>(blk + 16u + subPair * 32u);
   float sumQ1 = 0.0f, sumX1 = 0.0f;
   float sumQ2 = 0.0f, sumX2 = 0.0f;
-  for (uint l = 0u; l < 32u; ++l) {
-    uint8_t byte = q[l];
-    float x1 = x[l];
-    float x2 = x[32u + l];
-    sumQ1 = fma(float(byte & 0x0Fu), x1, sumQ1);
-    sumX1 += x1;
-    sumQ2 = fma(float(byte >> 4u), x2, sumQ2);
-    sumX2 += x2;
+  for (uint i = 0u; i < 8u; ++i) {
+    uint32_t qw = q32[i];
+    uint l = i << 2u;
+    float4 x1 = float4(x[l], x[l + 1u], x[l + 2u], x[l + 3u]);
+    float4 x2 = float4(x[32u + l], x[33u + l], x[34u + l], x[35u + l]);
+    float4 q1 = float4(float(qw & 0x0Fu), float((qw >> 8u) & 0x0Fu), float((qw >> 16u) & 0x0Fu), float((qw >> 24u) & 0x0Fu));
+    float4 q2 = float4(float((qw >> 4u) & 0x0Fu), float((qw >> 12u) & 0x0Fu), float((qw >> 20u) & 0x0Fu), float((qw >> 28u) & 0x0Fu));
+    sumQ1 += dot(q1, x1);
+    sumX1 += (x1.x + x1.y) + (x1.z + x1.w);
+    sumQ2 += dot(q2, x2);
+    sumX2 += (x2.x + x2.y) + (x2.z + x2.w);
   }
   return fma(d1, sumQ1, -dm1 * sumX1) + fma(d2, sumQ2, -dm2 * sumX2);
 }
@@ -139,23 +142,36 @@ inline float dot_q5_k_subpair(device const uint8_t* blk, uint subPair, device co
   float dm1 = dmin * float(m1);
   float d2 = d * float(sc2);
   float dm2 = dmin * float(m2);
-  device const uint8_t* qh = blk + 16;
-  device const uint8_t* ql = blk + 48 + subPair * 32u;
-  uint8_t u1 = uint8_t(1u << (subPair * 2u));
-  uint8_t u2 = uint8_t(2u << (subPair * 2u));
+  device const uint32_t* qh32 = reinterpret_cast<device const uint32_t*>(blk + 16u);
+  device const uint32_t* ql32 = reinterpret_cast<device const uint32_t*>(blk + 48u + subPair * 32u);
+  uint sh1 = subPair * 2u;
+  uint sh2 = sh1 + 1u;
   float sumQ1 = 0.0f, sumX1 = 0.0f;
   float sumQ2 = 0.0f, sumX2 = 0.0f;
-  for (uint l = 0u; l < 32u; ++l) {
-    uint8_t byte = ql[l];
-    uint8_t hb = qh[l];
-    float q1 = float((byte & 0x0Fu) + ((hb & u1) != 0u ? 16u : 0u));
-    float q2 = float((byte >> 4u) + ((hb & u2) != 0u ? 16u : 0u));
-    float x1 = x[l];
-    float x2 = x[32u + l];
-    sumQ1 = fma(q1, x1, sumQ1);
-    sumX1 += x1;
-    sumQ2 = fma(q2, x2, sumQ2);
-    sumX2 += x2;
+  for (uint i = 0u; i < 8u; ++i) {
+    uint32_t qlw = ql32[i];
+    uint32_t qhw = qh32[i];
+    uint l = i << 2u;
+    float4 x1 = float4(x[l], x[l + 1u], x[l + 2u], x[l + 3u]);
+    float4 x2 = float4(x[32u + l], x[33u + l], x[34u + l], x[35u + l]);
+    uint h0 = (qhw >> 0u) & 0xFFu;
+    uint h1 = (qhw >> 8u) & 0xFFu;
+    uint h2 = (qhw >> 16u) & 0xFFu;
+    uint h3 = (qhw >> 24u) & 0xFFu;
+    float4 q1 = float4(
+      float(((qlw >> 0u) & 0x0Fu) + (((h0 >> sh1) & 1u) << 4u)),
+      float(((qlw >> 8u) & 0x0Fu) + (((h1 >> sh1) & 1u) << 4u)),
+      float(((qlw >> 16u) & 0x0Fu) + (((h2 >> sh1) & 1u) << 4u)),
+      float(((qlw >> 24u) & 0x0Fu) + (((h3 >> sh1) & 1u) << 4u)));
+    float4 q2 = float4(
+      float(((qlw >> 4u) & 0x0Fu) + (((h0 >> sh2) & 1u) << 4u)),
+      float(((qlw >> 12u) & 0x0Fu) + (((h1 >> sh2) & 1u) << 4u)),
+      float(((qlw >> 20u) & 0x0Fu) + (((h2 >> sh2) & 1u) << 4u)),
+      float(((qlw >> 28u) & 0x0Fu) + (((h3 >> sh2) & 1u) << 4u)));
+    sumQ1 += dot(q1, x1);
+    sumX1 += (x1.x + x1.y) + (x1.z + x1.w);
+    sumQ2 += dot(q2, x2);
+    sumX2 += (x2.x + x2.y) + (x2.z + x2.w);
   }
   return fma(d1, sumQ1, -dm1 * sumX1) + fma(d2, sumQ2, -dm2 * sumX2);
 }
@@ -435,4 +451,236 @@ inline float dot_nvfp4_block(device const uint8_t* blk, device const float* x) {
     acc = fma(d, s, acc);
   }
   return acc;
+}
+
+// MARK: - 32-Lane-Per-Superblock Vectorized Dot Helpers (100% SIMD Utilization even for K=256/512)
+
+template <typename XPtr>
+inline float iq_dot4_ptr(uint gWord, uint s4, XPtr x) {
+  float a0 = float(gWord & 0xFFu);
+  float a1 = float((gWord >> 8u) & 0xFFu);
+  float a2 = float((gWord >> 16u) & 0xFFu);
+  float a3 = float((gWord >> 24u) & 0xFFu);
+  float v0 = ((s4 & 1u) != 0u) ? -a0 : a0;
+  float v1 = ((s4 & 2u) != 0u) ? -a1 : a1;
+  float v2 = ((s4 & 4u) != 0u) ? -a2 : a2;
+  float v3 = ((s4 & 8u) != 0u) ? -a3 : a3;
+  return fma(v0, x[0], fma(v1, x[1], fma(v2, x[2], v3 * x[3])));
+}
+
+// Q8_0 (32 elems/blk): 4 lanes/blk × 8 elems/lane
+template <typename XPtr>
+inline float dot_q8_0_lane4(device const uint8_t* blk, uint sub4, XPtr x) {
+  float d = read_f16_le(blk);
+  uint off = sub4 << 3u;
+  device const int8_t* qs = reinterpret_cast<device const int8_t*>(blk + 2u + off);
+  float4 q0 = float4(float(qs[0]), float(qs[1]), float(qs[2]), float(qs[3]));
+  float4 q1 = float4(float(qs[4]), float(qs[5]), float(qs[6]), float(qs[7]));
+  float4 x0 = float4(x[off + 0u], x[off + 1u], x[off + 2u], x[off + 3u]);
+  float4 x1 = float4(x[off + 4u], x[off + 5u], x[off + 6u], x[off + 7u]);
+  return d * (dot(q0, x0) + dot(q1, x1));
+}
+
+// Q4_K (256 elems/blk): 32 lanes/blk × 8 elems/lane
+template <typename XPtr>
+inline float dot_q4_k_lane(device const uint8_t* blk, uint lane, XPtr x) {
+  float d = read_f16_le(blk);
+  float dmin = read_f16_le(blk + 2u);
+  uint sp = lane >> 3u;
+  uint j = (lane & 7u) << 2u;
+  uint sc1, m1, sc2, m2;
+  get_scale_min_k4(sp * 2u, blk + 4u, sc1, m1);
+  get_scale_min_k4(sp * 2u + 1u, blk + 4u, sc2, m2);
+  uint32_t qw = read_u32_le(blk + 16u + sp * 32u + j);
+  float4 qLo = float4(
+    float(qw & 0x0Fu), float((qw >> 8u) & 0x0Fu),
+    float((qw >> 16u) & 0x0Fu), float((qw >> 24u) & 0x0Fu));
+  float4 qHi = float4(
+    float((qw >> 4u) & 0x0Fu), float((qw >> 12u) & 0x0Fu),
+    float((qw >> 20u) & 0x0Fu), float((qw >> 28u) & 0x0Fu));
+  XPtr xp = x + sp * 64u + j;
+  float4 xLo = float4(xp[0], xp[1], xp[2], xp[3]);
+  float4 xHi = float4(xp[32], xp[33], xp[34], xp[35]);
+  float s1 = fma(d * float(sc1), dot(qLo, xLo), -(dmin * float(m1)) * (xLo.x + xLo.y + xLo.z + xLo.w));
+  float s2 = fma(d * float(sc2), dot(qHi, xHi), -(dmin * float(m2)) * (xHi.x + xHi.y + xHi.z + xHi.w));
+  return s1 + s2;
+}
+
+// Q5_K (256 elems/blk): 32 lanes/blk × 8 elems/lane
+template <typename XPtr>
+inline float dot_q5_k_lane(device const uint8_t* blk, uint lane, XPtr x) {
+  float d = read_f16_le(blk);
+  float dmin = read_f16_le(blk + 2u);
+  uint sp = lane >> 3u;
+  uint j = (lane & 7u) << 2u;
+  uint sc1, m1, sc2, m2;
+  get_scale_min_k4(sp * 2u, blk + 4u, sc1, m1);
+  get_scale_min_k4(sp * 2u + 1u, blk + 4u, sc2, m2);
+  uint32_t qlw = read_u32_le(blk + 48u + sp * 32u + j);
+  uint32_t qhw = read_u32_le(blk + 16u + j);
+  uint sh1 = sp * 2u;
+  uint sh2 = sh1 + 1u;
+  uint h0 = (qhw >> 0u) & 0xFFu;
+  uint h1 = (qhw >> 8u) & 0xFFu;
+  uint h2 = (qhw >> 16u) & 0xFFu;
+  uint h3 = (qhw >> 24u) & 0xFFu;
+  float4 qLo = float4(
+    float(((qlw >> 0u) & 0x0Fu) + (((h0 >> sh1) & 1u) << 4u)),
+    float(((qlw >> 8u) & 0x0Fu) + (((h1 >> sh1) & 1u) << 4u)),
+    float(((qlw >> 16u) & 0x0Fu) + (((h2 >> sh1) & 1u) << 4u)),
+    float(((qlw >> 24u) & 0x0Fu) + (((h3 >> sh1) & 1u) << 4u)));
+  float4 qHi = float4(
+    float(((qlw >> 4u) & 0x0Fu) + (((h0 >> sh2) & 1u) << 4u)),
+    float(((qlw >> 12u) & 0x0Fu) + (((h1 >> sh2) & 1u) << 4u)),
+    float(((qlw >> 20u) & 0x0Fu) + (((h2 >> sh2) & 1u) << 4u)),
+    float(((qlw >> 28u) & 0x0Fu) + (((h3 >> sh2) & 1u) << 4u)));
+  XPtr xp = x + sp * 64u + j;
+  float4 xLo = float4(xp[0], xp[1], xp[2], xp[3]);
+  float4 xHi = float4(xp[32], xp[33], xp[34], xp[35]);
+  float s1 = fma(d * float(sc1), dot(qLo, xLo), -(dmin * float(m1)) * (xLo.x + xLo.y + xLo.z + xLo.w));
+  float s2 = fma(d * float(sc2), dot(qHi, xHi), -(dmin * float(m2)) * (xHi.x + xHi.y + xHi.z + xHi.w));
+  return s1 + s2;
+}
+
+// Q6_K (256 elems/blk): 32 lanes/blk × 8 elems/lane (coalesced across j=0..15)
+template <typename XPtr>
+inline float dot_q6_k_lane(device const uint8_t* blk, uint lane, XPtr x) {
+  float d = read_f16_le(blk + 208u);
+  uint halfIdx = lane >> 4u;
+  uint j = lane & 15u;
+  device const uint8_t* ql = blk + halfIdx * 64u;
+  device const uint8_t* qh = blk + 128u + halfIdx * 32u;
+  device const int8_t* sc = reinterpret_cast<device const int8_t*>(blk + 192u + halfIdx * 8u);
+  XPtr xh = x + halfIdx * 128u;
+
+  uint8_t ql0a = ql[j];
+  uint8_t ql32a = ql[j + 32u];
+  uint8_t qha = qh[j];
+  float acc = 0.0f;
+  acc = fma(float(sc[0]) * float(int((ql0a & 0x0Fu) | (((qha >> 0u) & 3u) << 4u)) - 32), xh[j + 0u], acc);
+  acc = fma(float(sc[2]) * float(int((ql32a & 0x0Fu) | (((qha >> 2u) & 3u) << 4u)) - 32), xh[j + 32u], acc);
+  acc = fma(float(sc[4]) * float(int((ql0a >> 4u) | (((qha >> 4u) & 3u) << 4u)) - 32), xh[j + 64u], acc);
+  acc = fma(float(sc[6]) * float(int((ql32a >> 4u) | (((qha >> 6u) & 3u) << 4u)) - 32), xh[j + 96u], acc);
+
+  uint j16 = j + 16u;
+  uint8_t ql0b = ql[j16];
+  uint8_t ql32b = ql[j16 + 32u];
+  uint8_t qhb = qh[j16];
+  acc = fma(float(sc[1]) * float(int((ql0b & 0x0Fu) | (((qhb >> 0u) & 3u) << 4u)) - 32), xh[j16 + 0u], acc);
+  acc = fma(float(sc[3]) * float(int((ql32b & 0x0Fu) | (((qhb >> 2u) & 3u) << 4u)) - 32), xh[j16 + 32u], acc);
+  acc = fma(float(sc[5]) * float(int((ql0b >> 4u) | (((qhb >> 4u) & 3u) << 4u)) - 32), xh[j16 + 64u], acc);
+  acc = fma(float(sc[7]) * float(int((ql32b >> 4u) | (((qhb >> 6u) & 3u) << 4u)) - 32), xh[j16 + 96u], acc);
+  return d * acc;
+}
+
+// IQ4_XS (256 elems/blk): 32 lanes/blk × 8 elems/lane
+template <typename XPtr>
+inline float dot_iq4_xs_lane(device const uint8_t* blk, uint lane, XPtr x) {
+  uint ib = lane >> 2u;
+  uint qOff = (lane & 3u) << 2u;
+  float d = read_f16_le(blk);
+  uint scalesH = read_u16_le(blk + 2u);
+  uint lowNib = (blk[4u + (ib >> 1u)] >> (4u * (ib & 1u))) & 0x0Fu;
+  uint highBits = ((scalesH >> (2u * ib)) & 0x03u) << 4u;
+  float dl = d * float(int(lowNib | highBits) - 32);
+  uint32_t qw = read_u32_le(blk + 8u + ib * 16u + qOff);
+  XPtr xp = x + ib * 32u + qOff;
+  float4 qLo = float4(
+    float(kIQ4NLValues[(qw >> 0u) & 0x0Fu]), float(kIQ4NLValues[(qw >> 8u) & 0x0Fu]),
+    float(kIQ4NLValues[(qw >> 16u) & 0x0Fu]), float(kIQ4NLValues[(qw >> 24u) & 0x0Fu]));
+  float4 qHi = float4(
+    float(kIQ4NLValues[(qw >> 4u) & 0x0Fu]), float(kIQ4NLValues[(qw >> 12u) & 0x0Fu]),
+    float(kIQ4NLValues[(qw >> 20u) & 0x0Fu]), float(kIQ4NLValues[(qw >> 28u) & 0x0Fu]));
+  float4 xLo = float4(xp[0], xp[1], xp[2], xp[3]);
+  float4 xHi = float4(xp[16], xp[17], xp[18], xp[19]);
+  return dl * (dot(qLo, xLo) + dot(qHi, xHi));
+}
+
+// IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S (256 elems/blk): 32 lanes/blk × 8 elems/lane
+template <typename XPtr>
+inline float dot_iq2_xxs_lane(
+    device const uint8_t* blk, uint lane, XPtr x, device const uint32_t* iqGrid) {
+  uint ib32 = lane >> 2u;
+  uint l = lane & 3u;
+  float d = read_f16_le(blk);
+  uint32_t aux0 = read_u32_le(blk + 2u + ib32 * 8u);
+  uint32_t aux1 = read_u32_le(blk + 6u + ib32 * 8u);
+  float scale = d * (0.5f + float(aux1 >> 28u)) * 0.25f;
+  uint gIdx = (aux0 >> (l * 8u)) & 0xFFu;
+  uint gLo = iqGrid[0u + (gIdx << 1u)];
+  uint gHi = iqGrid[0u + (gIdx << 1u) + 1u];
+  uint signs = iq_expand_ksign7(aux1 >> (7u * l));
+  XPtr xp = x + ib32 * 32u + l * 8u;
+  return scale * (iq_dot4_ptr(gLo, signs & 0x0Fu, xp) + iq_dot4_ptr(gHi, signs >> 4u, xp + 4u));
+}
+
+template <typename XPtr>
+inline float dot_iq2_xs_lane(
+    device const uint8_t* blk, uint lane, XPtr x, device const uint32_t* iqGrid) {
+  uint ib32 = lane >> 2u;
+  uint l = lane & 3u;
+  float d = read_f16_le(blk);
+  uint8_t scByte = blk[66u + ib32];
+  float scale = d * (0.5f + float((l < 2u) ? (scByte & 0x0Fu) : (scByte >> 4u))) * 0.25f;
+  uint q16 = read_u16_le(blk + 2u + (ib32 * 4u + l) * 2u);
+  uint gIdx = q16 & 511u;
+  uint gLo = iqGrid[512u + (gIdx << 1u)];
+  uint gHi = iqGrid[512u + (gIdx << 1u) + 1u];
+  uint signs = iq_expand_ksign7(q16 >> 9u);
+  XPtr xp = x + ib32 * 32u + l * 8u;
+  return scale * (iq_dot4_ptr(gLo, signs & 0x0Fu, xp) + iq_dot4_ptr(gHi, signs >> 4u, xp + 4u));
+}
+
+template <typename XPtr>
+inline float dot_iq2_s_lane(
+    device const uint8_t* blk, uint lane, XPtr x, device const uint32_t* iqGrid) {
+  uint ib32 = lane >> 2u;
+  uint l = lane & 3u;
+  float d = read_f16_le(blk);
+  uint8_t scByte = blk[74u + ib32];
+  float scale = d * (0.5f + float((l < 2u) ? (scByte & 0x0Fu) : (scByte >> 4u))) * 0.25f;
+  uint8_t qh = blk[66u + ib32];
+  uint qLo = blk[2u + ib32 * 4u + l];
+  uint gIdx = qLo | ((uint(qh) << (8u - 2u * l)) & 0x300u);
+  uint gLo = iqGrid[1536u + (gIdx << 1u)];
+  uint gHi = iqGrid[1536u + (gIdx << 1u) + 1u];
+  uint signs = blk[34u + ib32 * 4u + l];
+  XPtr xp = x + ib32 * 32u + l * 8u;
+  return scale * (iq_dot4_ptr(gLo, signs & 0x0Fu, xp) + iq_dot4_ptr(gHi, signs >> 4u, xp + 4u));
+}
+
+template <typename XPtr>
+inline float dot_iq3_xxs_lane(
+    device const uint8_t* blk, uint lane, XPtr x, device const uint32_t* iqGrid) {
+  uint ib32 = lane >> 2u;
+  uint l = lane & 3u;
+  float d = read_f16_le(blk);
+  uint32_t aux32 = read_u32_le(blk + 66u + ib32 * 4u);
+  float scale = d * (0.5f + float(aux32 >> 28u)) * 0.5f;
+  uint q16 = read_u16_le(blk + 2u + ib32 * 8u + (l << 1u));
+  uint gLo = iqGrid[3584u + (q16 & 0xFFu)];
+  uint gHi = iqGrid[3584u + (q16 >> 8u)];
+  uint signs = iq_expand_ksign7(aux32 >> (7u * l));
+  XPtr xp = x + ib32 * 32u + l * 8u;
+  return scale * (iq_dot4_ptr(gLo, signs & 0x0Fu, xp) + iq_dot4_ptr(gHi, signs >> 4u, xp + 4u));
+}
+
+template <typename XPtr>
+inline float dot_iq3_s_lane(
+    device const uint8_t* blk, uint lane, XPtr x, device const uint32_t* iqGrid) {
+  uint ib32 = lane >> 2u;
+  uint l = lane & 3u;
+  float d = read_f16_le(blk);
+  uint8_t scByte = blk[106u + (ib32 >> 1u)];
+  uint scNib = ((ib32 & 1u) != 0u) ? (scByte >> 4u) : (scByte & 0x0Fu);
+  float scale = d * float(1u + 2u * scNib);
+  uint8_t qh = blk[66u + ib32];
+  uint q16 = read_u16_le(blk + 2u + ib32 * 8u + (l << 1u));
+  uint gIdx0 = (q16 & 0xFFu) | ((uint(qh) << (8u - 2u * l)) & 256u);
+  uint gIdx1 = (q16 >> 8u) | ((uint(qh) << (7u - 2u * l)) & 256u);
+  uint gLo = iqGrid[3840u + gIdx0];
+  uint gHi = iqGrid[3840u + gIdx1];
+  uint signs = blk[74u + ib32 * 4u + l];
+  XPtr xp = x + ib32 * 32u + l * 8u;
+  return scale * (iq_dot4_ptr(gLo, signs & 0x0Fu, xp) + iq_dot4_ptr(gHi, signs >> 4u, xp + 4u));
 }

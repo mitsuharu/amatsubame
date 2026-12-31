@@ -242,7 +242,7 @@ import Foundation
       try device.encodeCompute(
         label: "gqa_attention",
         pipeline: pso,
-        gridGroups: MTLSize(width: numQHeads, height: seqLen, depth: 1),
+        gridGroups: MTLSize(width: (numQHeads + 3) / 4, height: seqLen, depth: 1),
         threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
         touchedIDs: [q.buffer.id, k.buffer.id, v.buffer.id, output.buffer.id]
       ) { enc in

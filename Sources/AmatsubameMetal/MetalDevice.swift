@@ -45,9 +45,11 @@ import Foundation
     private var nextBufferId: UInt64 = 1
     private var allocations: [UInt64: Allocation] = [:]
 
-    // スクラッチ（.storage）バッファの 2 冪サイズバケット別再利用プール（最大 64 MiB）。
-    private static let maxPoolBucketShift = 26  // 64 MiB
-    private static let maxBuffersPerBucket = 24
+    // スクラッチ（.storage）バッファの 2 冪サイズバケット別再利用プール（最大 16 MiB × 4 本）。
+    // 32 GiB Unified Memory 環境で 21+ GiB モデル常駐時に長文 Prefill がスワップ領域へ溢れるのを防ぐため
+    // プール滞留上限を低く抑え、Decode/Prefill の高頻度小〜中バッファのみを高速再利用する。
+    private static let maxPoolBucketShift = 24  // 16 MiB
+    private static let maxBuffersPerBucket = 4
     private var freeStoragePools: [[MTLBuffer]] = Array(
       repeating: [], count: maxPoolBucketShift + 1
     )
@@ -391,7 +393,7 @@ import Foundation
       if let existing = activeCommandBuffer {
         cmdBuf = existing
       } else {
-        guard let created = commandQueue.makeCommandBuffer() else {
+        guard let created = commandQueue.makeCommandBufferWithUnretainedReferences() else {
           lock.unlock()
           throw MetalError.commandBufferFailed(reason: "makeCommandBuffer returned nil")
         }
@@ -405,6 +407,56 @@ import Foundation
       blit.fill(buffer: alloc.mtlBuffer, range: offset..<(offset + byteCount), value: 0)
       blit.endEncoding()
       touchedBufferIDs.insert(buffer.id)
+      lock.unlock()
+    }
+
+    public func copyBuffer(
+      from src: DeviceBuffer,
+      sourceOffset: Int,
+      to dst: DeviceBuffer,
+      destinationOffset: Int,
+      byteCount: Int
+    ) throws {
+      guard byteCount > 0 else { return }
+      let srcAlloc = try lookupAllocation(src)
+      let dstAlloc = try lookupAllocation(dst)
+      guard sourceOffset >= 0, sourceOffset + byteCount <= srcAlloc.byteCount,
+        destinationOffset >= 0, destinationOffset + byteCount <= dstAlloc.byteCount
+      else {
+        throw BackendError.outOfBoundsAccess(
+          offset: destinationOffset, length: byteCount, capacity: dstAlloc.byteCount
+        )
+      }
+      lock.lock()
+      if let enc = activeEncoder {
+        enc.endEncoding()
+        activeEncoder = nil
+      }
+      let cmdBuf: MTLCommandBuffer
+      if let existing = activeCommandBuffer {
+        cmdBuf = existing
+      } else {
+        guard let created = commandQueue.makeCommandBufferWithUnretainedReferences() else {
+          lock.unlock()
+          throw MetalError.commandBufferFailed(reason: "makeCommandBuffer returned nil")
+        }
+        activeCommandBuffer = created
+        cmdBuf = created
+      }
+      guard let blit = cmdBuf.makeBlitCommandEncoder() else {
+        lock.unlock()
+        throw MetalError.commandBufferFailed(reason: "makeBlitCommandEncoder returned nil")
+      }
+      blit.copy(
+        from: srcAlloc.mtlBuffer,
+        sourceOffset: sourceOffset,
+        to: dstAlloc.mtlBuffer,
+        destinationOffset: destinationOffset,
+        size: byteCount
+      )
+      blit.endEncoding()
+      touchedBufferIDs.insert(src.id)
+      touchedBufferIDs.insert(dst.id)
       lock.unlock()
     }
 
@@ -425,7 +477,7 @@ import Foundation
       if gpuTimingEnabled {
         // タイミング計測時はカーネル単位で GPU 実行時間を厳密計測する。
         try flushAndWaitLocked()
-        guard let cmdBuf = commandQueue.makeCommandBuffer(),
+        guard let cmdBuf = commandQueue.makeCommandBufferWithUnretainedReferences(),
           let enc = cmdBuf.makeComputeCommandEncoder()
         else {
           throw MetalError.commandBufferFailed(reason: "Failed to start timed command buffer.")
@@ -457,7 +509,7 @@ import Foundation
         if let existingCB = activeCommandBuffer {
           cmdBuf = existingCB
         } else {
-          guard let created = commandQueue.makeCommandBuffer() else {
+          guard let created = commandQueue.makeCommandBufferWithUnretainedReferences() else {
             throw MetalError.commandBufferFailed(reason: "makeCommandBuffer returned nil")
           }
           activeCommandBuffer = created
@@ -473,6 +525,81 @@ import Foundation
       enc.setComputePipelineState(pipeline)
       configure(enc)
       enc.dispatchThreadgroups(gridGroups, threadsPerThreadgroup: threadgroupSize)
+      for id in touchedIDs {
+        touchedBufferIDs.insert(id)
+      }
+    }
+
+    internal func encodeComputeIndirect(
+      label: String,
+      pipeline: MTLComputePipelineState,
+      indirectBuffer: MTLBuffer,
+      indirectBufferOffset: Int,
+      threadgroupSize: MTLSize,
+      touchedIDs: [UInt64],
+      configure: (MTLComputeCommandEncoder) -> Void
+    ) throws {
+      lock.lock()
+      defer { lock.unlock() }
+
+      if gpuTimingEnabled {
+        try flushAndWaitLocked()
+        guard let cmdBuf = commandQueue.makeCommandBufferWithUnretainedReferences(),
+          let enc = cmdBuf.makeComputeCommandEncoder()
+        else {
+          throw MetalError.commandBufferFailed(reason: "Failed to start timed indirect command.")
+        }
+        enc.setComputePipelineState(pipeline)
+        configure(enc)
+        enc.dispatchThreadgroups(
+          indirectBuffer: indirectBuffer,
+          indirectBufferOffset: indirectBufferOffset,
+          threadsPerThreadgroup: threadgroupSize
+        )
+        enc.endEncoding()
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+        counters.queueSubmits &+= 1
+        counters.fenceWaits &+= 1
+        if let err = cmdBuf.error {
+          throw MetalError.commandBufferFailed(reason: err.localizedDescription)
+        }
+        let elapsedMs = max(0.0, (cmdBuf.gpuEndTime - cmdBuf.gpuStartTime) * 1000.0)
+        var entry = gpuTimingByName[label] ?? (0, 0.0)
+        entry.calls &+= 1
+        entry.ms += elapsedMs
+        gpuTimingByName[label] = entry
+        return
+      }
+
+      let enc: MTLComputeCommandEncoder
+      if let existing = activeEncoder {
+        enc = existing
+      } else {
+        let cmdBuf: MTLCommandBuffer
+        if let existingCB = activeCommandBuffer {
+          cmdBuf = existingCB
+        } else {
+          guard let created = commandQueue.makeCommandBufferWithUnretainedReferences() else {
+            throw MetalError.commandBufferFailed(reason: "makeCommandBuffer returned nil")
+          }
+          activeCommandBuffer = created
+          cmdBuf = created
+        }
+        guard let createdEnc = cmdBuf.makeComputeCommandEncoder() else {
+          throw MetalError.commandBufferFailed(reason: "makeComputeCommandEncoder returned nil")
+        }
+        activeEncoder = createdEnc
+        enc = createdEnc
+      }
+
+      enc.setComputePipelineState(pipeline)
+      configure(enc)
+      enc.dispatchThreadgroups(
+        indirectBuffer: indirectBuffer,
+        indirectBufferOffset: indirectBufferOffset,
+        threadsPerThreadgroup: threadgroupSize
+      )
       for id in touchedIDs {
         touchedBufferIDs.insert(id)
       }
