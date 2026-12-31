@@ -567,9 +567,14 @@ public struct Qwen4GatedDeltaNet: Sendable {
 
       if let fusedBA = inProjBAFused {
         let baStride = numVHeads * 2
-        let combined = try backend.allocateTensor(shape: try TensorShape([seqLen, baStride]))
-        try backend.linear(input: hiddenStates, weight: fusedBA, output: combined)
         if seqLen == 1 || canUseStridedFused {
+          let combined = try backend.allocateTensor(shape: try TensorShape([seqLen, baStride]))
+          do {
+            try backend.linear(input: hiddenStates, weight: fusedBA, output: combined)
+          } catch {
+            backend.release(combined.buffer)
+            throw error
+          }
           fusedBAOut = combined
           bRowStride = (seqLen == 1) ? numVHeads : baStride
           aRowStride = (seqLen == 1) ? numVHeads : baStride
@@ -586,7 +591,6 @@ public struct Qwen4GatedDeltaNet: Sendable {
             byteOffset: combined.byteOffset + numVHeads * 4
           )
         } else {
-          defer { backend.release(combined.buffer) }
           fusedBAOut = nil
           bRowStride = numVHeads
           aRowStride = numVHeads
@@ -594,8 +598,16 @@ public struct Qwen4GatedDeltaNet: Sendable {
           do {
             let av = try backend.allocateTensor(shape: try TensorShape([seqLen, numVHeads]))
             do {
-              try backend.splitLastDim(
-                input: combined, firstCols: numVHeads, first: bv, second: av)
+              // Prefill の BA 結合射影（[64x2048] Split-K）は集約と列分割を 1 カーネルへ融合し、
+              // 毎チャンク 30 回の中間バッファ確保・split_columns 発火・フルバリアを撤廃する。
+              try backend.linearSplitLastDim(
+                input: hiddenStates,
+                weight: fusedBA,
+                firstCols: numVHeads,
+                firstSiluScale: 0.0,
+                first: bv,
+                second: av
+              )
               bView = bv
               aView = av
             } catch {

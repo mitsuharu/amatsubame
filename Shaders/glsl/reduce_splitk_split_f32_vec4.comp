@@ -1,0 +1,84 @@
+#version 450
+
+// Split-K CoopMat の部分和 partial[splitK, rows, firstCols + secondCols] を
+// 決定論的順序で総和しながら 2 つの連続出力テンソル [rows, firstCols] / [rows, secondCols] へ
+// 128-bit vec4（LDG.E.128 / STG.E.128）で直接書き戻す融合カーネル。
+// firstSiluScale != 0.0 の場合は first 側へ scaledSilu(v * firstSiluScale) をインプレース適用する。
+// local_size_x = 64 の 2D グリッドストライド（X = 1 [totalCols4 <= 96] または ceil(totalCols4/64), Y = rows）により:
+// - 整数除算（idx / totalCols4）を完全排除
+// - HC [seq, 256+4]（totalCols4 = 65）で 1 スレッドだけの端数 WG 発火（3× WG 膨張）を回避し、
+//   1 周目 64 スレッド全稼働（均一 scaledSilu）＋スレッド 0 で残り 1 vec4（inject）を同 WG 内で完結させる
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer PartialBuf {
+  vec4 partialData4[];
+};
+layout(set = 0, binding = 1) writeonly buffer DstABuf {
+  vec4 dstAData4[];
+};
+layout(set = 0, binding = 2) writeonly buffer DstBBuf {
+  vec4 dstBData4[];
+};
+
+layout(push_constant) uniform PushConstants {
+  uint rows;
+  uint firstCols4;
+  uint secondCols4;
+  uint splitK;
+  uint dstAOffset4;
+  uint dstBOffset4;
+  float firstSiluScale;
+} pc;
+
+void main() {
+  uint row = gl_WorkGroupID.y;
+  uint totalCols4 = pc.firstCols4 + pc.secondCols4;
+  if (row >= pc.rows) {
+    return;
+  }
+
+  uint totalVec4 = pc.rows * totalCols4;
+  uint rowBase = row * totalCols4;
+  uint dstABase = pc.dstAOffset4 + row * pc.firstCols4;
+  uint dstBBase = pc.dstBOffset4 + row * pc.secondCols4;
+  uint colStride = gl_NumWorkGroups.x * 64u;
+
+  for (uint col4 = gl_GlobalInvocationID.x; col4 < totalCols4; col4 += colStride) {
+    uint idx = rowBase + col4;
+    // 左から右への加算順序を厳密に維持しつつ、4 本単位の 128-bit LDG で
+    // レジスタ使用量を抑えながらメモリレイテンシを隠蔽する。
+    vec4 acc = vec4(0.0);
+    if (pc.splitK == 4u) {
+      vec4 p0 = partialData4[idx];
+      vec4 p1 = partialData4[totalVec4 + idx];
+      vec4 p2 = partialData4[2u * totalVec4 + idx];
+      vec4 p3 = partialData4[3u * totalVec4 + idx];
+      acc = ((p0 + p1) + p2) + p3;
+    } else if (pc.splitK == 8u) {
+      vec4 p0 = partialData4[idx];
+      vec4 p1 = partialData4[totalVec4 + idx];
+      vec4 p2 = partialData4[2u * totalVec4 + idx];
+      vec4 p3 = partialData4[3u * totalVec4 + idx];
+      acc = ((p0 + p1) + p2) + p3;
+      vec4 p4 = partialData4[4u * totalVec4 + idx];
+      vec4 p5 = partialData4[5u * totalVec4 + idx];
+      vec4 p6 = partialData4[6u * totalVec4 + idx];
+      vec4 p7 = partialData4[7u * totalVec4 + idx];
+      acc = (((acc + p4) + p5) + p6) + p7;
+    } else {
+      for (uint s = 0u; s < pc.splitK; ++s) {
+        acc += partialData4[s * totalVec4 + idx];
+      }
+    }
+
+    if (col4 < pc.firstCols4) {
+      if (pc.firstSiluScale != 0.0) {
+        vec4 s = acc * pc.firstSiluScale;
+        acc = s / (vec4(1.0) + exp(-s));
+      }
+      dstAData4[dstABase + col4] = acc;
+    } else {
+      dstBData4[dstBBase + (col4 - pc.firstCols4)] = acc;
+    }
+  }
+}

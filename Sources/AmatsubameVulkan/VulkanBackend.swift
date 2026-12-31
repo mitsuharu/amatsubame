@@ -423,6 +423,369 @@ import Foundation
       )
     }
 
+    private func dispatchReduceSplitKSplit(
+      partialVk: VkBuffer,
+      dstABuf: VkBuffer,
+      dstBBuf: VkBuffer,
+      rows: Int,
+      firstCols: Int,
+      secondCols: Int,
+      splitK: Int,
+      dstAByteOffset: Int,
+      dstBByteOffset: Int,
+      firstSiluScale: Float
+    ) throws {
+      struct ReduceSplitKSplitPC {
+        let rows: UInt32
+        let firstCols4: UInt32
+        let secondCols4: UInt32
+        let splitK: UInt32
+        let dstAOffset4: UInt32
+        let dstBOffset4: UInt32
+        let firstSiluScale: Float
+      }
+      let firstCols4 = firstCols / 4
+      let secondCols4 = secondCols / 4
+      let totalCols4 = firstCols4 + secondCols4
+      let pipe = try pipelines.pipeline(
+        named: "reduce_splitk_split_f32_vec4",
+        bindingCount: 3,
+        pushConstantSize: MemoryLayout<ReduceSplitKSplitPC>.size
+      )
+      let groupCountX = (totalCols4 <= 96) ? 1 : ((totalCols4 + 63) / 64)
+      try pipe.dispatch3(
+        partialVk,
+        dstABuf,
+        dstBBuf,
+        pushConstants: ReduceSplitKSplitPC(
+          rows: UInt32(rows),
+          firstCols4: UInt32(firstCols4),
+          secondCols4: UInt32(secondCols4),
+          splitK: UInt32(splitK),
+          dstAOffset4: UInt32(dstAByteOffset / 16),
+          dstBOffset4: UInt32(dstBByteOffset / 16),
+          firstSiluScale: firstSiluScale
+        ),
+        groupCountX: UInt32(groupCountX),
+        groupCountY: UInt32(rows),
+        writeBindingMask: (1 << 1) | (1 << 2),
+        timingLabel: device.isGPUTimingEnabled
+          ? "reduce_splitk_split_f32_vec4[\(rows)x\(firstCols)+\(secondCols)]" : nil
+      )
+    }
+
+    public func linearSplitLastDim(
+      input: TensorView,
+      weight: MatrixWeightView,
+      firstCols: Int,
+      firstSiluScale: Float,
+      first: TensorView,
+      second: TensorView
+    ) throws {
+      try requireFloat32(input, operation: "linearSplitLastDim.input")
+      try requireFloat32(first, operation: "linearSplitLastDim.first")
+      try requireFloat32(second, operation: "linearSplitLastDim.second")
+      guard input.shape.rank == 2 else {
+        throw BackendError.shapeMismatch(
+          operation: "linearSplitLastDim",
+          expected: "rank 2",
+          actual: "\(input.shape)"
+        )
+      }
+      let rows = input.shape.dimensions[0]
+      let inDim = input.shape.dimensions[1]
+      guard inDim == weight.inFeatures else {
+        throw BackendError.shapeMismatch(
+          operation: "linearSplitLastDim.input",
+          expected: "last dim \(weight.inFeatures)",
+          actual: "\(inDim)"
+        )
+      }
+      let outFeatures = weight.outFeatures
+      let secondCols = outFeatures - firstCols
+      guard firstCols >= 0, secondCols >= 0,
+        first.shape.dimensions == [rows, firstCols],
+        second.shape.dimensions == [rows, secondCols]
+      else {
+        throw BackendError.shapeMismatch(
+          operation: "linearSplitLastDim",
+          expected: "[\(rows), \(firstCols)] + [\(rows), \(secondCols)]",
+          actual: "\(first.shape) + \(second.shape)"
+        )
+      }
+      if rows == 0 || outFeatures == 0 { return }
+
+      // 16B 整列済み Split-K CoopMat 経路では reduce_splitk と split_columns を 1 カーネルへ融合し、
+      // 中間 combined バッファ確保・追加ディスパッチ・フルバリアを完全撤廃する。
+      if input.byteOffset.isMultiple(of: 16),
+        firstCols.isMultiple(of: 4),
+        secondCols.isMultiple(of: 4),
+        first.byteOffset.isMultiple(of: 16),
+        second.byteOffset.isMultiple(of: 16)
+      {
+        let selectedKernel = try dispatcher.selectLinearKernel(
+          rows: rows,
+          outFeatures: outFeatures,
+          inFeatures: inDim,
+          format: weight.quantFormat,
+          byteOffset: weight.byteOffset
+        )
+        let totalElems = rows * outFeatures
+        switch selectedKernel {
+        case .cooperativeMatrixQ80, .cooperativeMatrixQ80Tile64x32, .cooperativeMatrixQ80Tile32:
+          let tileColDim = (selectedKernel == .cooperativeMatrixQ80) ? 64 : 32
+          let tileRowDim = (selectedKernel == .cooperativeMatrixQ80Tile32) ? 32 : 64
+          let gx = (outFeatures + tileColDim - 1) / tileColDim
+          let gy = (rows + tileRowDim - 1) / tileRowDim
+          let baseWGs = gx * gy
+          var splitK = 1
+          if totalElems <= 262_144 && baseWGs < 128 && inDim >= 1024 {
+            let desired = max(1, (128 + baseWGs - 1) / max(1, baseWGs))
+            for candidate in [8, 4, 2] {
+              if desired >= candidate,
+                inDim >= candidate * 256,
+                inDim.isMultiple(of: candidate * 32)
+              {
+                splitK = candidate
+                break
+              }
+            }
+          }
+          if splitK > 1 {
+            struct CoopMatQ80SplitKPC {
+              let rows: UInt32
+              let outFeatures: UInt32
+              let inFeatures: UInt32
+              let xOffset: UInt32
+              let wByteOffset: UInt32
+              let yOffset: UInt32
+              let splitK: UInt32
+            }
+            let partialBuf = try persistentScratchBuffer(
+              .f32CoopMatSplitK,
+              minBytes: splitK * totalElems * MemoryLayout<Float>.stride
+            )
+            let (xBuf, wBuf, partialVk, dstABuf, dstBBuf) = try device.lookupBuffers(
+              input.buffer, weight.buffer, partialBuf, first.buffer, second.buffer
+            )
+            let pipe = try pipelines.pipeline(
+              named: selectedKernel.rawValue,
+              bindingCount: 3,
+              pushConstantSize: MemoryLayout<CoopMatQ80SplitKPC>.size
+            )
+            let pc = CoopMatQ80SplitKPC(
+              rows: UInt32(rows),
+              outFeatures: UInt32(outFeatures),
+              inFeatures: UInt32(inDim),
+              xOffset: UInt32(input.byteOffset / 4),
+              wByteOffset: UInt32(weight.byteOffset),
+              yOffset: 0,
+              splitK: UInt32(splitK)
+            )
+            try pipe.dispatch3(
+              xBuf,
+              wBuf,
+              partialVk,
+              pushConstants: pc,
+              groupCountX: UInt32(gx),
+              groupCountY: UInt32(gy),
+              groupCountZ: UInt32(splitK),
+              timingLabel: device.isGPUTimingEnabled
+                ? "\(selectedKernel.rawValue)_sk\(splitK)[\(outFeatures)x\(inDim)]" : nil
+            )
+            try dispatchReduceSplitKSplit(
+              partialVk: partialVk,
+              dstABuf: dstABuf,
+              dstBBuf: dstBBuf,
+              rows: rows,
+              firstCols: firstCols,
+              secondCols: secondCols,
+              splitK: splitK,
+              dstAByteOffset: first.byteOffset,
+              dstBByteOffset: second.byteOffset,
+              firstSiluScale: firstSiluScale
+            )
+            dispatcher.recordDispatch(selectedKernel)
+            return
+          }
+
+        case .cooperativeMatrixF32:
+          let gx = (outFeatures + 31) / 32
+          let gy = (rows + 63) / 64
+          let baseWGs = gx * gy
+          var splitK = 1
+          if totalElems <= 262_144 && baseWGs < 128 {
+            let desired = max(1, (128 + baseWGs - 1) / max(1, baseWGs))
+            for candidate in [8, 4, 2] {
+              if desired >= candidate,
+                inDim >= candidate * 64,
+                inDim.isMultiple(of: candidate * 32)
+              {
+                splitK = candidate
+                break
+              }
+            }
+          }
+          if splitK > 1 {
+            struct CoopMatF32PC {
+              let rows: UInt32
+              let outFeatures: UInt32
+              let inFeatures: UInt32
+              let xOffset: UInt32
+              let wOffset: UInt32
+              let yOffset: UInt32
+              let splitK: UInt32
+            }
+            let partialBuf = try persistentScratchBuffer(
+              .f32CoopMatSplitK,
+              minBytes: splitK * totalElems * MemoryLayout<Float>.stride
+            )
+            let (xBuf, wBuf, partialVk, dstABuf, dstBBuf) = try device.lookupBuffers(
+              input.buffer, weight.buffer, partialBuf, first.buffer, second.buffer
+            )
+            let pipe = try pipelines.pipeline(
+              named: selectedKernel.rawValue,
+              bindingCount: 3,
+              pushConstantSize: MemoryLayout<CoopMatF32PC>.size
+            )
+            let pc = CoopMatF32PC(
+              rows: UInt32(rows),
+              outFeatures: UInt32(outFeatures),
+              inFeatures: UInt32(inDim),
+              xOffset: UInt32(input.byteOffset / 4),
+              wOffset: UInt32(weight.byteOffset / 4),
+              yOffset: 0,
+              splitK: UInt32(splitK)
+            )
+            try pipe.dispatch3(
+              xBuf,
+              wBuf,
+              partialVk,
+              pushConstants: pc,
+              groupCountX: UInt32(gx),
+              groupCountY: UInt32(gy),
+              groupCountZ: UInt32(splitK),
+              timingLabel: device.isGPUTimingEnabled
+                ? "\(selectedKernel.rawValue)_sk\(splitK)[\(outFeatures)x\(inDim)]" : nil
+            )
+            try dispatchReduceSplitKSplit(
+              partialVk: partialVk,
+              dstABuf: dstABuf,
+              dstBBuf: dstBBuf,
+              rows: rows,
+              firstCols: firstCols,
+              secondCols: secondCols,
+              splitK: splitK,
+              dstAByteOffset: first.byteOffset,
+              dstBByteOffset: second.byteOffset,
+              firstSiluScale: firstSiluScale
+            )
+            dispatcher.recordDispatch(selectedKernel)
+            return
+          }
+
+        case .cooperativeMatrixQ4K, .cooperativeMatrixQ4KTile64x32,
+          .cooperativeMatrixQ5K, .cooperativeMatrixQ5KTile64x32,
+          .cooperativeMatrixQ6K, .cooperativeMatrixQ6KTile64x32:
+          let tileColDim: Int
+          switch selectedKernel {
+          case .cooperativeMatrixQ4KTile64x32, .cooperativeMatrixQ5KTile64x32,
+            .cooperativeMatrixQ6KTile64x32:
+            tileColDim = 32
+          default:
+            tileColDim = 64
+          }
+          let gx = (outFeatures + tileColDim - 1) / tileColDim
+          let gy = (rows + 63) / 64
+          let baseWGs = gx * gy
+          let numSuperBlocks = inDim / 256
+          var splitK = 1
+          if totalElems <= 262_144 && (baseWGs < 64 || (baseWGs < 128 && rows <= 64))
+            && numSuperBlocks >= 4
+          {
+            let desired = max(1, (128 + baseWGs - 1) / max(1, baseWGs))
+            for candidate in [8, 4, 2] {
+              if desired >= candidate, numSuperBlocks >= candidate * 2 {
+                splitK = candidate
+                break
+              }
+            }
+          }
+          if splitK > 1 {
+            struct CoopMatKQuantSplitKPC {
+              let rows: UInt32
+              let outFeatures: UInt32
+              let inFeatures: UInt32
+              let xOffset: UInt32
+              let wByteOffset: UInt32
+              let yOffset: UInt32
+              let splitK: UInt32
+            }
+            let partialBuf = try persistentScratchBuffer(
+              .f32CoopMatSplitK,
+              minBytes: splitK * totalElems * MemoryLayout<Float>.stride
+            )
+            let (xBuf, wBuf, partialVk, dstABuf, dstBBuf) = try device.lookupBuffers(
+              input.buffer, weight.buffer, partialBuf, first.buffer, second.buffer
+            )
+            let pipe = try pipelines.pipeline(
+              named: selectedKernel.rawValue,
+              bindingCount: 3,
+              pushConstantSize: MemoryLayout<CoopMatKQuantSplitKPC>.size
+            )
+            let pc = CoopMatKQuantSplitKPC(
+              rows: UInt32(rows),
+              outFeatures: UInt32(outFeatures),
+              inFeatures: UInt32(inDim),
+              xOffset: UInt32(input.byteOffset / 4),
+              wByteOffset: UInt32(weight.byteOffset),
+              yOffset: 0,
+              splitK: UInt32(splitK)
+            )
+            try pipe.dispatch3(
+              xBuf,
+              wBuf,
+              partialVk,
+              pushConstants: pc,
+              groupCountX: UInt32(gx),
+              groupCountY: UInt32(gy),
+              groupCountZ: UInt32(splitK),
+              timingLabel: device.isGPUTimingEnabled
+                ? "\(selectedKernel.rawValue)_sk\(splitK)[\(outFeatures)x\(inDim)]" : nil
+            )
+            try dispatchReduceSplitKSplit(
+              partialVk: partialVk,
+              dstABuf: dstABuf,
+              dstBBuf: dstBBuf,
+              rows: rows,
+              firstCols: firstCols,
+              secondCols: secondCols,
+              splitK: splitK,
+              dstAByteOffset: first.byteOffset,
+              dstBByteOffset: second.byteOffset,
+              firstSiluScale: firstSiluScale
+            )
+            dispatcher.recordDispatch(selectedKernel)
+            return
+          }
+
+        default:
+          break
+        }
+      }
+
+      let combined = try allocateTensor(shape: try TensorShape([rows, outFeatures]))
+      defer { release(combined.buffer) }
+      try linear(input: input, weight: weight, output: combined)
+      try splitLastDim(
+        input: combined,
+        firstCols: firstCols,
+        firstSiluScale: firstSiluScale,
+        first: first,
+        second: second
+      )
+    }
+
     public func linear(
       input: TensorView,
       weight: MatrixWeightView,
