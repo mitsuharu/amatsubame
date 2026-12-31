@@ -4,6 +4,25 @@
 // - 通常版: 1 スレッド = 1 チャネル c を担当し、全 seqLen ステップの畳み込みと convHistory 更新を完結。
 // - -DCAPTURE_SNAPSHOTS (causal_conv1d_silu_snap): MTP 検証バッチ（seqLen = 2..4）の各ステップ t = 0..seqLen-2
 //   終了時点の convHistory をレジスタから直接 snap0..2 へ書き出し、180+ 回の個別ステップ/コピー発火を排除する。
+// - -DTILED_VEC4 (causal_conv1d_silu_tiled_vec4): Prefill（seqLen >= 16, kernelSize == 4, histLen == 3）向け
+//   2D 時間タイル（16 tok/tile）× 128-bit vec4 化。tileY == 0 のみが初期 histData を読込み完了後に末尾 3 tok で
+//   上書きするため、WG 間のデータ競合・追加バリア・追加 VRAM ゼロで SM 並列度を 32 WG -> 128〜512 WG へ拡大する。
+#ifdef TILED_VEC4
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InputBuf {
+  vec4 xData4[];
+};
+layout(set = 0, binding = 1) readonly buffer WeightBuf {
+  vec4 wData4[];
+};
+layout(set = 0, binding = 2) buffer HistoryBuf {
+  float histData[];
+};
+layout(set = 0, binding = 3) writeonly buffer OutputBuf {
+  vec4 yData4[];
+};
+#else
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer InputBuf {
@@ -18,6 +37,7 @@ layout(set = 0, binding = 2) buffer HistoryBuf {
 layout(set = 0, binding = 3) writeonly buffer OutputBuf {
   float yData[];
 };
+#endif
 #ifdef CAPTURE_SNAPSHOTS
 layout(set = 0, binding = 4) writeonly buffer Snap0Buf {
   float snap0Data[];
@@ -41,6 +61,92 @@ layout(push_constant) uniform PushConstants {
 } pc;
 
 void main() {
+#ifdef TILED_VEC4
+  uint c4 = gl_GlobalInvocationID.x;
+  uint convDim4 = pc.convDim >> 2u;
+  if (c4 >= convDim4) {
+    return;
+  }
+  uint tileY = gl_WorkGroupID.y;
+  uint t0 = tileY << 4u;
+  if (t0 >= pc.seqLen) {
+    return;
+  }
+  uint tEnd = min(t0 + 16u, pc.seqLen);
+  uint xOff4 = pc.xOffset >> 2u;
+  uint yOff4 = pc.yOffset >> 2u;
+
+  // 4 チャネル分の重み [4, 4] を 128-bit LDG × 4 でロードしレジスタ内で転置する。
+  uint cBase = c4 << 2u;
+  vec4 wr0 = wData4[cBase + 0u];
+  vec4 wr1 = wData4[cBase + 1u];
+  vec4 wr2 = wData4[cBase + 2u];
+  vec4 wr3 = wData4[cBase + 3u];
+  vec4 w0 = vec4(wr0.x, wr1.x, wr2.x, wr3.x);
+  vec4 w1 = vec4(wr0.y, wr1.y, wr2.y, wr3.y);
+  vec4 w2 = vec4(wr0.z, wr1.z, wr2.z, wr3.z);
+  vec4 w3 = vec4(wr0.w, wr1.w, wr2.w, wr3.w);
+
+  // 先頭タイル（tileY == 0）のみ histData を読み、後続タイル（t0 >= 16）は
+  // xData4[t0 - 3 .. t0 - 1] から直接前段コンテキストを取得する。
+  vec4 h0;
+  vec4 h1;
+  vec4 h2;
+  if (tileY == 0u) {
+    uint hb0 = cBase * 3u;
+    h0 = vec4(histData[hb0 + 0u], histData[hb0 + 3u], histData[hb0 + 6u], histData[hb0 + 9u]);
+    h1 = vec4(histData[hb0 + 1u], histData[hb0 + 4u], histData[hb0 + 7u], histData[hb0 + 10u]);
+    h2 = vec4(histData[hb0 + 2u], histData[hb0 + 5u], histData[hb0 + 8u], histData[hb0 + 11u]);
+  } else {
+    h0 = xData4[xOff4 + (t0 - 3u) * convDim4 + c4];
+    h1 = xData4[xOff4 + (t0 - 2u) * convDim4 + c4];
+    h2 = xData4[xOff4 + (t0 - 1u) * convDim4 + c4];
+  }
+
+  // 2 ステップアンロールで次トークンの LDG.E.128 を現在トークンの exp()/div() と重複実行する。
+  uint t = t0;
+  for (; t + 1u < tEnd; t += 2u) {
+    vec4 x0 = xData4[xOff4 + t * convDim4 + c4];
+    vec4 x1 = xData4[xOff4 + (t + 1u) * convDim4 + c4];
+    vec4 a0 = h0 * w0 + h1 * w1 + h2 * w2 + x0 * w3;
+    vec4 a1 = h1 * w0 + h2 * w1 + x0 * w2 + x1 * w3;
+    yData4[yOff4 + t * convDim4 + c4] = a0 / (vec4(1.0) + exp(-a0));
+    yData4[yOff4 + (t + 1u) * convDim4 + c4] = a1 / (vec4(1.0) + exp(-a1));
+    h0 = h2;
+    h1 = x0;
+    h2 = x1;
+  }
+  if (t < tEnd) {
+    vec4 xCur = xData4[xOff4 + t * convDim4 + c4];
+    vec4 acc = h0 * w0 + h1 * w1 + h2 * w2 + xCur * w3;
+    yData4[yOff4 + t * convDim4 + c4] = acc / (vec4(1.0) + exp(-acc));
+    h0 = h1;
+    h1 = h2;
+    h2 = xCur;
+  }
+
+  // histData の読込と同一スレッド（tileY == 0）がシーケンス末尾 3 トークンを書き戻すため、
+  // 他タイル（tileY > 0）は histData へ一切触れず WAR 競合が構造上発生しない。
+  if (tileY == 0u && pc.updateHistory != 0u) {
+    vec4 l0 = (tEnd == pc.seqLen) ? h0 : xData4[xOff4 + (pc.seqLen - 3u) * convDim4 + c4];
+    vec4 l1 = (tEnd == pc.seqLen) ? h1 : xData4[xOff4 + (pc.seqLen - 2u) * convDim4 + c4];
+    vec4 l2 = (tEnd == pc.seqLen) ? h2 : xData4[xOff4 + (pc.seqLen - 1u) * convDim4 + c4];
+    uint hb0 = cBase * 3u;
+    histData[hb0 + 0u] = l0.x;
+    histData[hb0 + 1u] = l1.x;
+    histData[hb0 + 2u] = l2.x;
+    histData[hb0 + 3u] = l0.y;
+    histData[hb0 + 4u] = l1.y;
+    histData[hb0 + 5u] = l2.y;
+    histData[hb0 + 6u] = l0.z;
+    histData[hb0 + 7u] = l1.z;
+    histData[hb0 + 8u] = l2.z;
+    histData[hb0 + 9u] = l0.w;
+    histData[hb0 + 10u] = l1.w;
+    histData[hb0 + 11u] = l2.w;
+  }
+  return;
+#else
   uint c = gl_GlobalInvocationID.x;
   if (c >= pc.convDim) {
     return;
@@ -213,5 +319,6 @@ void main() {
       }
     }
   }
+#endif
 #endif
 }

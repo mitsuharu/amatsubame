@@ -339,10 +339,9 @@ extension Qwen4Model {
           }
         }
 
-        let nextHidden = try backend.allocateTensor(shape: hiddenStates.shape)
-        try backend.elementwiseAdd(lhs: hiddenStates, rhs: pleOut, output: nextHidden)
-        backend.release(hiddenStates.buffer)
-        hiddenStates = nextHidden
+        // 要素加算は同一インデックスの独立読込→書込のため、hiddenStates へ直接インプレース加算して
+        // 8 MiB 一時バッファ確保と L2 ライトアロケートを省く。
+        try backend.elementwiseAdd(lhs: hiddenStates, rhs: pleOut, output: hiddenStates)
         if profile { tPLE += (BackendProfileCounters.seconds - s) * 1000.0 }
       }
 

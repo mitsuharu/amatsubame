@@ -1534,8 +1534,18 @@ import Foundation
         let xOffset: UInt32
         let yOffset: UInt32
       }
+      let useTiledVec4 =
+        kernelSize == 4
+        && histLen == 3
+        && seqLen >= 16
+        && convDim.isMultiple(of: 4)
+        && input.byteOffset.isMultiple(of: 16)
+        && output.byteOffset.isMultiple(of: 16)
+        && weight.byteOffset == 0
+        && history.byteOffset == 0
+      let pipeName = useTiledVec4 ? "causal_conv1d_silu_tiled_vec4" : "causal_conv1d_silu"
       let pipe = try pipelines.pipeline(
-        named: "causal_conv1d_silu",
+        named: pipeName,
         bindingCount: 4,
         pushConstantSize: MemoryLayout<Conv1DPC>.size
       )
@@ -1548,11 +1558,16 @@ import Foundation
         xOffset: UInt32(input.byteOffset / 4),
         yOffset: UInt32(output.byteOffset / 4)
       )
+      let gx = useTiledVec4 ? UInt32(((convDim / 4) + 63) / 64) : UInt32((convDim + 255) / 256)
+      let gy = useTiledVec4 ? UInt32((seqLen + 15) / 16) : 1
       try pipe.dispatch4(
         xBuf, wBuf, hBuf, yBuf,
         pushConstants: pc,
-        groupCountX: UInt32((convDim + 255) / 256),
-        writeBindingMask: updateHistory ? ((1 << 2) | (1 << 3)) : (1 << 3)
+        groupCountX: gx,
+        groupCountY: gy,
+        writeBindingMask: updateHistory ? ((1 << 2) | (1 << 3)) : (1 << 3),
+        timingLabel: device.isGPUTimingEnabled
+          ? "\(pipeName)[\(seqLen)x\(convDim)]" : nil
       )
     }
 

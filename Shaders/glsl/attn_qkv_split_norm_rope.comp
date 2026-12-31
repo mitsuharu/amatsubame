@@ -61,6 +61,17 @@ shared float sVal[256];
 
 float computeInvRms(float partial) {
   float sub = subgroupAdd(partial);
+  // Wave32 環境（RTX / RDNA）では 8 ワープの和を全スレッドで直接合算し、
+  // バリアを 2 回 -> 1 回へ半減しつつ tid == 0 直列ループを撤廃する。
+  if (gl_SubgroupSize == 32u) {
+    if ((gl_LocalInvocationID.x & 31u) == 0u) {
+      sWarp[gl_LocalInvocationID.x >> 5u] = sub;
+    }
+    barrier();
+    float total = ((((((sWarp[0] + sWarp[1]) + sWarp[2]) + sWarp[3])
+                     + sWarp[4]) + sWarp[5]) + sWarp[6]) + sWarp[7];
+    return inversesqrt(total / float(pc.headDim) + pc.eps);
+  }
   if (subgroupElect()) {
     sWarp[gl_SubgroupID] = sub;
   }
