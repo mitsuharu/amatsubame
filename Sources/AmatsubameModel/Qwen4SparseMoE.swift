@@ -220,9 +220,8 @@ public struct Qwen4SparseMoE: Sendable {
       switch gateUpLayout {
       case .fused(let key, let format, let sliceBytes):
         let totalBytes = sliceBytes * numExperts
-        let gateUpBuf = try backend.allocate(bytes: totalBytes, usage: .weights)
-        try WeightLoader.uploadTensor(
-          named: key, byteLength: totalBytes, from: store, to: gateUpBuf, offset: 0, onto: backend)
+        let (gateUpBuf, gateUpBaseOffset) = try WeightLoader.loadOrMapWeightBuffer(
+          named: key, byteLength: totalBytes, from: store, onto: backend)
         var gateUpViews: [MatrixWeightView] = []
         gateUpViews.reserveCapacity(numExperts)
         for e in 0..<numExperts {
@@ -232,7 +231,7 @@ public struct Qwen4SparseMoE: Sendable {
               outFeatures: 2 * moeIntermediateSize,
               inFeatures: hiddenSize,
               quantFormat: format,
-              byteOffset: e * sliceBytes
+              byteOffset: gateUpBaseOffset + e * sliceBytes
             )
           )
         }
@@ -242,13 +241,11 @@ public struct Qwen4SparseMoE: Sendable {
 
       case .split(let gKey, let uKey, let gFormat, let uFormat, let gSlice, let uSlice):
         let gateBytes = gSlice * numExperts
-        let gateBuf = try backend.allocate(bytes: gateBytes, usage: .weights)
-        try WeightLoader.uploadTensor(
-          named: gKey, byteLength: gateBytes, from: store, to: gateBuf, offset: 0, onto: backend)
+        let (gateBuf, gateBaseOffset) = try WeightLoader.loadOrMapWeightBuffer(
+          named: gKey, byteLength: gateBytes, from: store, onto: backend)
         let upBytes = uSlice * numExperts
-        let upBuf = try backend.allocate(bytes: upBytes, usage: .weights)
-        try WeightLoader.uploadTensor(
-          named: uKey, byteLength: upBytes, from: store, to: upBuf, offset: 0, onto: backend)
+        let (upBuf, upBaseOffset) = try WeightLoader.loadOrMapWeightBuffer(
+          named: uKey, byteLength: upBytes, from: store, onto: backend)
         var gViews: [MatrixWeightView] = []
         var uViews: [MatrixWeightView] = []
         gViews.reserveCapacity(numExperts)
@@ -260,7 +257,7 @@ public struct Qwen4SparseMoE: Sendable {
               outFeatures: moeIntermediateSize,
               inFeatures: hiddenSize,
               quantFormat: gFormat,
-              byteOffset: e * gSlice
+              byteOffset: gateBaseOffset + e * gSlice
             )
           )
           uViews.append(
@@ -269,7 +266,7 @@ public struct Qwen4SparseMoE: Sendable {
               outFeatures: moeIntermediateSize,
               inFeatures: hiddenSize,
               quantFormat: uFormat,
-              byteOffset: e * uSlice
+              byteOffset: upBaseOffset + e * uSlice
             )
           )
         }
@@ -278,10 +275,8 @@ public struct Qwen4SparseMoE: Sendable {
         self.expertUpViews = uViews
       }
 
-      let downBuf = try backend.allocate(bytes: downMeta.byteLength, usage: .weights)
-      try WeightLoader.uploadTensor(
-        named: downKey, byteLength: downMeta.byteLength, from: store, to: downBuf, offset: 0,
-        onto: backend)
+      let (downBuf, downBaseOffset) = try WeightLoader.loadOrMapWeightBuffer(
+        named: downKey, byteLength: downMeta.byteLength, from: store, onto: backend)
       var downViews: [MatrixWeightView] = []
       downViews.reserveCapacity(numExperts)
       for e in 0..<numExperts {
@@ -291,7 +286,7 @@ public struct Qwen4SparseMoE: Sendable {
             outFeatures: hiddenSize,
             inFeatures: moeIntermediateSize,
             quantFormat: downMeta.quantFormat,
-            byteOffset: e * downSliceBytes
+            byteOffset: downBaseOffset + e * downSliceBytes
           )
         )
       }

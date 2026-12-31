@@ -1,6 +1,7 @@
 import AmatsubameBackend
 import AmatsubameCPU
 import AmatsubameCore
+import AmatsubameMetal
 import AmatsubameModel
 import AmatsubameServer
 import AmatsubameTokenizer
@@ -99,9 +100,9 @@ struct AmatsubameCLI {
       \(AmatsubameInfo.name) \(AmatsubameInfo.version) (target: \(AmatsubameInfo.targetModel))
       Usage:
         amatsubame inspect <model-dir-or-gguf> [--ple <engram.gguf>] [--tensors]
-        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--image <img.png>] [--mmproj <mmproj.gguf>] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--adaptive-draft] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--min-p P] [--presence-penalty P] [--frequency-penalty F] [--repetition-penalty R] [--seed S]
-        amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--adaptive-draft] [--json]
-        amatsubame serve [model-dir-or-gguf] [--mmproj <mmproj.gguf>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--open|--window] [--tray] [--tray-hotkey <ctrl+alt+a|none>] [--backend cpu|vulkan|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K]
+        amatsubame run <model-dir-or-gguf> (--tokens "1,2,3" | --prompt "text") [--image <img.png>] [--mmproj <mmproj.gguf>] [--backend cpu|vulkan|metal|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--adaptive-draft] [--max-tokens N] [--temp T] [--top-k K] [--top-p P] [--min-p P] [--presence-penalty P] [--frequency-penalty F] [--repetition-penalty R] [--seed S]
+        amatsubame bench <model-dir-or-gguf> [--backend cpu|vulkan|metal|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--prompt-tokens N] [--decode-tokens N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K] [--adaptive-draft] [--json]
+        amatsubame serve [model-dir-or-gguf] [--mmproj <mmproj.gguf>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--open|--window] [--tray] [--tray-hotkey <ctrl+alt+a|none>] [--backend cpu|vulkan|metal|auto] [--gpus all|<uuid1,uuid2>] [--vram-budget MiB] [--resident-layers N] [--offload-slabs N] [--miss-strategy hybrid-warmup|dma-fallback|hybrid|dma] [--kv-precision f32|f16|q8] [--speculative] [--draft-tokens K]
         amatsubame app [model-dir-or-gguf] [--mmproj <mmproj.gguf>] [--models-dir <dir>] [--host 127.0.0.1] [--port 8080] [--window|--browser|--no-open] [--window-width W] [--window-height H] [--keep-alive] [--tray] [--tray-hotkey <ctrl+alt+a|none>] [--gpus all|<uuid1,uuid2>]
         amatsubame dsh-config [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
         amatsubame harness-config [dsh|codex|opencode|continue|aider|cline] [--host 127.0.0.1] [--port 8080] [--model Qwen4-35B-A3B-UD-Q4_K_M]
@@ -1515,10 +1516,16 @@ struct AmatsubameCLI {
     switch backendName {
     case "cpu":
       backend = CPUBackend()
+    case "metal":
+      placement = nil
+      backend = try MetalBackend()
     case "vulkan":
       backend = try VulkanBackend(preference: preference)
     case "auto":
-      if explicit != nil {
+      if MetalDevice.isSupportedPlatform, let mtl = try? MetalBackend() {
+        placement = nil
+        backend = mtl
+      } else if explicit != nil {
         backend = try VulkanBackend(preference: preference)
       } else if VulkanDevice.isSupportedPlatform,
         let vk = try? VulkanBackend(preference: preference)
@@ -1534,7 +1541,7 @@ struct AmatsubameCLI {
       }
     default:
       throw ModelError.invalidSamplingParameter(
-        "Unknown --backend '\(backendName)'. Use cpu, vulkan, or auto."
+        "Unknown --backend '\(backendName)'. Use cpu, vulkan, metal, or auto."
       )
     }
 
@@ -1846,9 +1853,27 @@ struct AmatsubameCLI {
     return "\(whole).\(fracText)"
   }
 
-  /// `nvidia-smi` 非対応の Vulkan GPU（AMD Radeon / Intel Arc 等）を
+  /// `nvidia-smi` 非対応の GPU（macOS Apple Silicon Metal / Linux・Windows の AMD・Intel Vulkan）を
   /// `SystemTelemetryCollector` および `GPUPlacement` から自動認識できるように登録する。
   private static func registerVulkanTelemetryProvider() {
+    if MetalDevice.isSupportedPlatform {
+      SystemTelemetryCollector.shared.setFallbackGPUProvider {
+        MetalTelemetry.enumerateDevices().map { dev in
+          GPUHardwareMetrics(
+            name: dev.name,
+            index: dev.index,
+            uuid: dev.uuid,
+            utilizationPercent: nil,
+            vramUsedBytes: dev.vramUsedBytes,
+            vramTotalBytes: dev.vramTotalBytes,
+            temperatureC: nil,
+            powerWatts: nil,
+            powerLimitWatts: nil
+          )
+        }
+      }
+      return
+    }
     guard VulkanDevice.isSupportedPlatform else { return }
     SystemTelemetryCollector.shared.setFallbackGPUProvider {
       let all = VulkanDevice.enumerateTelemetryDevices()

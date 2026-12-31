@@ -1,5 +1,4 @@
 import AmatsubameModel
-
 // リアルタイムパフォーマンスモニター向けの GPU / CPU / RAM ハードウェアメトリクス。
 import Foundation
 
@@ -8,6 +7,8 @@ import Foundation
 // nvidia-smi 未導入環境（AMD / Intel Arc / CI / macOS）でもフォールバックプロバイダ（Vulkan 直接列挙）で GPU を認識する。
 #if os(Windows)
   import WinSDK
+#elseif os(macOS)
+  import Darwin
 #endif
 
 public struct GPUHardwareMetrics: Sendable, Codable, Equatable {
@@ -238,6 +239,16 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
         ramTotal = memStatus.ullTotalPhys
         ramUsed = memStatus.ullTotalPhys &- min(memStatus.ullTotalPhys, memStatus.ullAvailPhys)
       }
+    #elseif os(macOS)
+      if let ticks = Self.readMacOSCPUTicks() {
+        newCPUTicks = ticks
+        if let prevCPU {
+          cpuPercent = Self.computeCPUUsagePercent(previous: prevCPU, current: ticks)
+        }
+      }
+      if let used = Self.readMacOSMemoryUsedBytes(totalBytes: ramTotal) {
+        ramUsed = used
+      }
     #endif
 
     let nvidiaGPUs = smiPath.map { Self.queryNvidiaSmi(executablePath: $0) } ?? []
@@ -266,6 +277,44 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
   #if os(Windows)
     private static func fileTimeToUInt64(_ ft: FILETIME) -> UInt64 {
       (UInt64(ft.dwHighDateTime) << 32) | UInt64(ft.dwLowDateTime)
+    }
+  #elseif os(macOS)
+    private static func readMacOSCPUTicks() -> (total: UInt64, idle: UInt64)? {
+      var cpuInfo = host_cpu_load_info_data_t()
+      var count = mach_msg_type_number_t(
+        MemoryLayout<host_cpu_load_info_data_t>.size / MemoryLayout<integer_t>.size
+      )
+      let kr = withUnsafeMutablePointer(to: &cpuInfo) { ptr in
+        ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+          host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, intPtr, &count)
+        }
+      }
+      guard kr == KERN_SUCCESS else { return nil }
+      let user = UInt64(cpuInfo.cpu_ticks.0)
+      let sys = UInt64(cpuInfo.cpu_ticks.1)
+      let idle = UInt64(cpuInfo.cpu_ticks.2)
+      let nice = UInt64(cpuInfo.cpu_ticks.3)
+      let total = user &+ sys &+ idle &+ nice
+      return (total: total, idle: idle)
+    }
+
+    private static func readMacOSMemoryUsedBytes(totalBytes: UInt64) -> UInt64? {
+      var stats = vm_statistics64_data_t()
+      var count = mach_msg_type_number_t(
+        MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size
+      )
+      let kr = withUnsafeMutablePointer(to: &stats) { ptr in
+        ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+          host_statistics64(mach_host_self(), HOST_VM_INFO64, intPtr, &count)
+        }
+      }
+      guard kr == KERN_SUCCESS else { return nil }
+      let pageSize = UInt64(getpagesize())
+      let active = UInt64(stats.active_count)
+      let wired = UInt64(stats.wire_count)
+      let compressed = UInt64(stats.compressor_page_count)
+      let used = (active &+ wired &+ compressed) &* pageSize
+      return min(totalBytes, used)
     }
   #endif
 
