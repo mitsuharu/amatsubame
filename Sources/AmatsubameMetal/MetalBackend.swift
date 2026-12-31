@@ -311,6 +311,54 @@ import Foundation
         yOffset: UInt32(output.byteOffset / 4)
       )
 
+      // Apple Silicon simdgroup_half8x8 ハードウェア行列エンジン経路（Prefill rows >= 8）:
+      // BM=64, BN=64, BK=32 (256 threads = 8 simdgroups) + フォーマット特殊化により
+      // 重み DRAM 帯域を最大 64 分の 1 に圧縮する。
+      if rows >= 8, inF.isMultiple(of: 32), let sgName = Self.denseGemmKernelName(for: fmtCode) {
+        let pso = try pipelines.pipeline(named: sgName)
+        let sgGrid = MTLSize(
+          width: (weight.outFeatures + 63) / 64,
+          height: (rows + 63) / 64,
+          depth: 1
+        )
+        try device.encodeCompute(
+          label: "gemm_sg_\(weight.quantFormat.displayName)[\(weight.outFeatures)x\(inF)]",
+          pipeline: pso,
+          gridGroups: sgGrid,
+          threadgroupSize: MTLSize(width: 256, height: 1, depth: 1),
+          touchedIDs: [input.buffer.id, weight.buffer.id, output.buffer.id]
+        ) { enc in
+          enc.setBuffer(xAlloc.mtlBuffer, offset: 0, index: 0)
+          enc.setBuffer(wAlloc.mtlBuffer, offset: 0, index: 1)
+          enc.setBuffer(yAlloc.mtlBuffer, offset: 0, index: 2)
+          enc.setBuffer(device.iqGridBuffer, offset: 0, index: 3)
+          enc.setBytes(&pc, length: MemoryLayout<LinearParams>.stride, index: 4)
+        }
+        return
+      }
+
+      // Decode (rows == 1) 向け Q4_K / Q5_K / Q6_K 特殊化 2-Col/Simdgroup 高速経路
+      if rows == 1, fmtCode == 4 || fmtCode == 5 || fmtCode == 6 {
+        let decName =
+          (fmtCode == 4)
+          ? "linear_q4_k_decode_f32"
+          : ((fmtCode == 5) ? "linear_q5_k_decode_f32" : "linear_q6_k_decode_f32")
+        let pso = try pipelines.pipeline(named: decName)
+        try device.encodeCompute(
+          label: "linear_\(weight.quantFormat.displayName)[\(weight.outFeatures)x\(inF)]",
+          pipeline: pso,
+          gridGroups: MTLSize(width: (weight.outFeatures + 7) / 8, height: 1, depth: 1),
+          threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
+          touchedIDs: [input.buffer.id, weight.buffer.id, output.buffer.id]
+        ) { enc in
+          enc.setBuffer(xAlloc.mtlBuffer, offset: 0, index: 0)
+          enc.setBuffer(wAlloc.mtlBuffer, offset: 0, index: 1)
+          enc.setBuffer(yAlloc.mtlBuffer, offset: 0, index: 2)
+          enc.setBytes(&pc, length: MemoryLayout<LinearParams>.stride, index: 3)
+        }
+        return
+      }
+
       let gridX = (weight.outFeatures + 3) / 4
       let gridY = (rows + 3) / 4
       let grid = MTLSize(width: gridX, height: gridY, depth: 1)
@@ -332,10 +380,14 @@ import Foundation
         }
       } else if fmtCode == 3 {
         let pso = try pipelines.pipeline(named: "linear_q8_0_f32")
+        let q8Grid =
+          (rows == 1)
+          ? MTLSize(width: (weight.outFeatures + 7) / 8, height: 1, depth: 1)
+          : grid
         try device.encodeCompute(
           label: "linear_Q8_0[\(weight.outFeatures)x\(inF)]",
           pipeline: pso,
-          gridGroups: grid,
+          gridGroups: q8Grid,
           threadgroupSize: tg,
           touchedIDs: [input.buffer.id, weight.buffer.id, output.buffer.id]
         ) { enc in
@@ -359,6 +411,119 @@ import Foundation
           enc.setBuffer(device.iqGridBuffer, offset: 0, index: 3)
           enc.setBytes(&pc, length: MemoryLayout<LinearParams>.stride, index: 4)
         }
+      }
+    }
+
+    internal static func denseGemmKernelName(for fmtCode: UInt32) -> String? {
+      switch fmtCode {
+      case 0: return "gemm_sg_f32"
+      case 1: return "gemm_sg_f16"
+      case 2: return "gemm_sg_bf16"
+      case 3: return "gemm_sg_q8_0"
+      case 4: return "gemm_sg_q4_k"
+      case 5: return "gemm_sg_q5_k"
+      case 6: return "gemm_sg_q6_k"
+      case 9: return "gemm_sg_iq4_nl"
+      case 10: return "gemm_sg_iq4_xs"
+      case 13: return "gemm_sg_iq2_s"
+      case 14: return "gemm_sg_iq3_xxs"
+      case 15: return "gemm_sg_iq3_s"
+      default: return nil
+      }
+    }
+
+    internal static func moeGemmKernelNames(for fmtCode: UInt32) -> (gu: String, dn: String)? {
+      switch fmtCode {
+      case 0: return ("moe_gu_sg_f32", "moe_dn_sg_f32")
+      case 1: return ("moe_gu_sg_f16", "moe_dn_sg_f16")
+      case 2: return ("moe_gu_sg_bf16", "moe_dn_sg_bf16")
+      case 3: return ("moe_gu_sg_q8_0", "moe_dn_sg_q8_0")
+      case 4: return ("moe_gu_sg_q4_k", "moe_dn_sg_q4_k")
+      case 5: return ("moe_gu_sg_q5_k", "moe_dn_sg_q5_k")
+      case 6: return ("moe_gu_sg_q6_k", "moe_dn_sg_q6_k")
+      case 9: return ("moe_gu_sg_iq4_nl", "moe_dn_sg_iq4_nl")
+      case 10: return ("moe_gu_sg_iq4_xs", "moe_dn_sg_iq4_xs")
+      case 13: return ("moe_gu_sg_iq2_s", "moe_dn_sg_iq2_s")
+      case 14: return ("moe_gu_sg_iq3_xxs", "moe_dn_sg_iq3_xxs")
+      case 15: return ("moe_gu_sg_iq3_s", "moe_dn_sg_iq3_s")
+      default: return nil
+      }
+    }
+
+    internal func linearGateUpSiLU(
+      input: TensorView,
+      gateWeight: MatrixWeightView,
+      upWeight: MatrixWeightView,
+      output: TensorView
+    ) throws {
+      try requireFloat32(input, operation: "linearGateUpSiLU.input")
+      try requireFloat32(output, operation: "linearGateUpSiLU.output")
+      let inF = gateWeight.inFeatures
+      let outF = gateWeight.outFeatures
+      let rows = input.shape.elementCount / inF
+      if rows == 0 || outF == 0 { return }
+      guard let gFmt = Self.formatCode(for: gateWeight.quantFormat),
+        let uFmt = Self.formatCode(for: upWeight.quantFormat)
+      else {
+        let gBuf = try allocateTensor(shape: output.shape)
+        let uBuf = try allocateTensor(shape: output.shape)
+        defer {
+          release(gBuf.buffer)
+          release(uBuf.buffer)
+        }
+        try linear(input: input, weight: gateWeight, output: gBuf)
+        try linear(input: input, weight: upWeight, output: uBuf)
+        try siluMul(gate: gBuf, up: uBuf, output: output)
+        return
+      }
+      let gRowBytes = try gateWeight.quantFormat.byteCount(forElementCount: inF)
+      let uRowBytes = try upWeight.quantFormat.byteCount(forElementCount: inF)
+      let xA = try device.lookupAllocation(input.buffer)
+      let gA = try device.lookupAllocation(gateWeight.buffer)
+      let uA = try device.lookupAllocation(upWeight.buffer)
+      let yA = try device.lookupAllocation(output.buffer)
+      struct DenseGateUpParams {
+        var rows: UInt32
+        var outFeatures: UInt32
+        var inFeatures: UInt32
+        var gateRowByteSize: UInt32
+        var upRowByteSize: UInt32
+        var gateFormatCode: UInt32
+        var upFormatCode: UInt32
+        var xOffset: UInt32
+        var gateByteOffset: UInt32
+        var upByteOffset: UInt32
+        var yOffset: UInt32
+      }
+      var pc = DenseGateUpParams(
+        rows: UInt32(rows),
+        outFeatures: UInt32(outF),
+        inFeatures: UInt32(inF),
+        gateRowByteSize: UInt32(gRowBytes),
+        upRowByteSize: UInt32(uRowBytes),
+        gateFormatCode: gFmt,
+        upFormatCode: uFmt,
+        xOffset: UInt32(input.byteOffset / 4),
+        gateByteOffset: UInt32(gateWeight.byteOffset),
+        upByteOffset: UInt32(upWeight.byteOffset),
+        yOffset: UInt32(output.byteOffset / 4)
+      )
+      let pso = try pipelines.pipeline(named: "linear_gate_up_silu_f32")
+      try device.encodeCompute(
+        label: "linear_gate_up_silu",
+        pipeline: pso,
+        gridGroups: MTLSize(width: (outF + 3) / 4, height: rows, depth: 1),
+        threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
+        touchedIDs: [
+          input.buffer.id, gateWeight.buffer.id, upWeight.buffer.id, output.buffer.id,
+        ]
+      ) { enc in
+        enc.setBuffer(xA.mtlBuffer, offset: 0, index: 0)
+        enc.setBuffer(gA.mtlBuffer, offset: 0, index: 1)
+        enc.setBuffer(uA.mtlBuffer, offset: 0, index: 2)
+        enc.setBuffer(yA.mtlBuffer, offset: 0, index: 3)
+        enc.setBuffer(device.iqGridBuffer, offset: 0, index: 4)
+        enc.setBytes(&pc, length: MemoryLayout<DenseGateUpParams>.stride, index: 5)
       }
     }
 
@@ -930,10 +1095,53 @@ import Foundation
       dstElementOffset: Int,
       dstDType: DType
     ) throws {
-      try requireFloat32(srcK, operation: "copyTensorSlice.srcK")
       let count = srcK.shape.elementCount
       if count == 0 { return }
       let hasV = (srcV != nil && dstV != nil)
+
+      // 同一 DType 間（KV キャッシュ拡張時の F16->F16 / Q8->Q8 / F32->F32 コピー等）は
+      // ハードウェア Blit コピーで高速かつ型安全に転送する。
+      if srcK.dtype == dstDType {
+        let headDim = srcK.shape.dimensions.last ?? count
+        let byteCount: Int
+        let dstByteOffset: Int
+        switch dstDType {
+        case .float32:
+          byteCount = count * 4
+          dstByteOffset = dstElementOffset * 4
+        case .float16, .bfloat16:
+          byteCount = count * 2
+          dstByteOffset = dstElementOffset * 2
+        case .int8:
+          let blocksPerRow = headDim / 32
+          let scaleBytes = (blocksPerRow * 2 + 15) & ~15
+          let rowStride = headDim + scaleBytes
+          byteCount = (count / headDim) * rowStride
+          dstByteOffset = (dstElementOffset / headDim) * rowStride
+        default:
+          throw BackendError.unsupportedDType(
+            operation: "copyTensorSlice.dstDType", dtype: dstDType)
+        }
+        try device.copyBuffer(
+          from: srcK.buffer,
+          sourceOffset: srcK.byteOffset,
+          to: dstK,
+          destinationOffset: dstByteOffset,
+          byteCount: byteCount
+        )
+        if hasV, let srcV, let dstV {
+          try device.copyBuffer(
+            from: srcV.buffer,
+            sourceOffset: srcV.byteOffset,
+            to: dstV,
+            destinationOffset: dstByteOffset,
+            byteCount: byteCount
+          )
+        }
+        return
+      }
+
+      try requireFloat32(srcK, operation: "copyTensorSlice.srcK")
       let skAlloc = try device.lookupAllocation(srcK.buffer)
       let svAlloc = hasV ? try device.lookupAllocation(srcV!.buffer) : skAlloc
       let dkAlloc = try device.lookupAllocation(dstK)

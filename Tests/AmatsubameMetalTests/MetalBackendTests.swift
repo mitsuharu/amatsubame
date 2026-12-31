@@ -112,6 +112,30 @@ struct MetalBackendTests {
     #expect(maxAbsDiff(try cpu.downloadFloat32(cpuRY), try gpu.downloadFloat32(gpuRY)) < 1e-4)
 
     // 5. In-place HyperConnection Inject + per-stream RMSNorm
+    // (+ F16->F16 copyTensorSlice KV resize check)
+    let kvElemCount = 2 * 64
+    let kvSrcData: [Float] = (0..<kvElemCount).map { Float(sin(Double($0) * 0.17)) }
+    let gpuKvF32 = try gpu.uploadFloat32(kvSrcData, shape: TensorShape([2, 64]))
+    let gpuKvF16A = try gpu.allocate(bytes: kvElemCount * 2, usage: .storage)
+    let gpuKvF16B = try gpu.allocate(bytes: kvElemCount * 2, usage: .storage)
+    defer {
+      gpu.release(gpuKvF32.buffer)
+      gpu.release(gpuKvF16A)
+      gpu.release(gpuKvF16B)
+    }
+    try gpu.copyTensorSlice(
+      srcK: gpuKvF32, srcV: nil, dstK: gpuKvF16A, dstV: nil, dstElementOffset: 0, dstDType: .float16
+    )
+    let f16ViewA = try TensorView(
+      buffer: gpuKvF16A, shape: TensorShape([2, 64]), dtype: .float16)
+    try gpu.copyTensorSlice(
+      srcK: f16ViewA, srcV: nil, dstK: gpuKvF16B, dstV: nil, dstElementOffset: 0, dstDType: .float16
+    )
+    var f16BytesA = [UInt8](repeating: 0, count: kvElemCount * 2)
+    var f16BytesB = [UInt8](repeating: 0, count: kvElemCount * 2)
+    try f16BytesA.withUnsafeMutableBytes { try gpu.download(from: gpuKvF16A, offset: 0, into: $0) }
+    try f16BytesB.withUnsafeMutableBytes { try gpu.download(from: gpuKvF16B, offset: 0, into: $0) }
+    #expect(f16BytesA == f16BytesB)
     let hcCount = 4
     let hidden = 32
     let hcWidth = hcCount * hidden
@@ -159,20 +183,9 @@ struct MetalBackendTests {
     guard shouldRunMetalTests else { return }
     let cpu = CPUBackend()
     let gpu = try MetalBackend()
-    let rows = 5
     let inF = 256
-    let outF = 32
-    let xData: [Float] = (0..<(rows * inF)).map { Float(sin(Double($0) * 0.031)) * 0.5 }
-    let cpuX = try cpu.uploadFloat32(xData, shape: TensorShape([rows, inF]))
-    let gpuX = try gpu.uploadFloat32(xData, shape: TensorShape([rows, inF]))
-    let cpuY = try cpu.allocateTensor(shape: TensorShape([rows, outF]))
-    let gpuY = try gpu.allocateTensor(shape: TensorShape([rows, outF]))
-    defer {
-      cpu.release(cpuX.buffer)
-      gpu.release(gpuX.buffer)
-      cpu.release(cpuY.buffer)
-      gpu.release(gpuY.buffer)
-    }
+    let outF = 70
+    let testRowCounts = [1, 5, 35]
 
     let formats: [QuantFormat] = [
       .none(.float32), .none(.float16), .none(.bfloat16),
@@ -251,10 +264,31 @@ struct MetalBackendTests {
         buffer: cpuWBuf, outFeatures: outF, inFeatures: inF, quantFormat: fmt)
       let gpuW = try MatrixWeightView(
         buffer: gpuWBuf, outFeatures: outF, inFeatures: inF, quantFormat: fmt)
-      try cpu.linear(input: cpuX, weight: cpuW, output: cpuY)
-      try gpu.linear(input: gpuX, weight: gpuW, output: gpuY)
-      let diff = maxAbsDiff(try cpu.downloadFloat32(cpuY), try gpu.downloadFloat32(gpuY))
-      #expect(diff < 1e-3, "Format \(fmt.displayName) diff \(diff) exceeded tolerance")
+      for rows in testRowCounts {
+        let xData: [Float] = (0..<(rows * inF)).map { Float(sin(Double($0) * 0.031)) * 0.5 }
+        let cpuX = try cpu.uploadFloat32(xData, shape: TensorShape([rows, inF]))
+        let gpuX = try gpu.uploadFloat32(xData, shape: TensorShape([rows, inF]))
+        let cpuY = try cpu.allocateTensor(shape: TensorShape([rows, outF]))
+        let gpuY = try gpu.allocateTensor(shape: TensorShape([rows, outF]))
+        defer {
+          cpu.release(cpuX.buffer)
+          gpu.release(gpuX.buffer)
+          cpu.release(cpuY.buffer)
+          gpu.release(gpuY.buffer)
+        }
+        try cpu.linear(input: cpuX, weight: cpuW, output: cpuY)
+        try gpu.linear(input: gpuX, weight: gpuW, output: gpuY)
+        let cpuOut = try cpu.downloadFloat32(cpuY)
+        let gpuOut = try gpu.downloadFloat32(gpuY)
+        let diff = maxAbsDiff(cpuOut, gpuOut)
+        let maxMag = max(Float(1.0), cpuOut.map { abs($0) }.max() ?? 1.0)
+        let relDiff = diff / maxMag
+        let tol: Float = (rows >= 8) ? 2e-3 : 1e-3
+        #expect(
+          relDiff < tol,
+          "Format \(fmt.displayName) rows=\(rows) absDiff=\(diff) relDiff=\(relDiff) exceeded tolerance"
+        )
+      }
     }
   }
 

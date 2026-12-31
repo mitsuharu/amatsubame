@@ -265,7 +265,13 @@ import Foundation
         upByteOffset: UInt32(up.first.byteOffset),
         yOffset: UInt32(output.byteOffset / 4)
       )
-      let pso = try pipelines.pipeline(named: "linear_indirect_gate_up_silu_f32")
+      let guKernelName: String
+      if gFmt == uFmt, let spec = Self.moeDecodeKernelNames(for: gFmt) {
+        guKernelName = spec.gu
+      } else {
+        guKernelName = "linear_indirect_gate_up_silu_f32"
+      }
+      let pso = try pipelines.pipeline(named: guKernelName)
       try device.encodeCompute(
         label: "moe_gate_up_silu_\(gate.first.quantFormat.displayName)",
         pipeline: pso,
@@ -326,6 +332,402 @@ import Foundation
         enc.setBuffer(eA.mtlBuffer, offset: 0, index: 1)
         enc.setBuffer(tkA.mtlBuffer, offset: 0, index: 2)
         enc.setBytes(&pc, length: MemoryLayout<MoEReduceIdParams>.stride, index: 3)
+      }
+    }
+
+    private static func moeDecodeKernelNames(for fmtCode: UInt32) -> (gu: String, dn: String)? {
+      switch fmtCode {
+      case 4: return ("moe_gu_dec_q4_k", "moe_dn_dec_q4_k")
+      case 5: return ("moe_gu_dec_q5_k", "moe_dn_dec_q5_k")
+      case 6: return ("moe_gu_dec_q6_k", "moe_dn_dec_q6_k")
+      case 10: return ("moe_gu_dec_iq4_xs", "moe_dn_dec_iq4_xs")
+      case 13: return ("moe_gu_dec_iq2_s", "moe_dn_dec_iq2_s")
+      case 14: return ("moe_gu_dec_iq3_xxs", "moe_dn_dec_iq3_xxs")
+      case 15: return ("moe_gu_dec_iq3_s", "moe_dn_dec_iq3_s")
+      default: return nil
+      }
+    }
+
+    public func forwardIndirectMoERoutedPrefill(
+      input: TensorView,
+      gate: ExpertMatrix,
+      up: ExpertMatrix,
+      down: ExpertMatrix,
+      topkPacked: DeviceBuffer,
+      topK: Int,
+      accum: TensorView
+    ) throws {
+      let seqLen = input.shape.dimensions[0]
+      let inF = gate.first.inFeatures
+      let interF = gate.first.outFeatures
+      let hiddenF = down.first.outFeatures
+      let totalSlots = seqLen * topK
+      guard seqLen >= 4, gate.count <= 256,
+        inF.isMultiple(of: 32), interF.isMultiple(of: 32),
+        let gFmt = Self.formatCode(for: gate.first.quantFormat),
+        let uFmt = Self.formatCode(for: up.first.quantFormat),
+        let dFmt = Self.formatCode(for: down.first.quantFormat),
+        gFmt == uFmt,
+        let guNames = Self.moeGemmKernelNames(for: gFmt),
+        let dnNames = Self.moeGemmKernelNames(for: dFmt)
+      else {
+        // 小バッチまたは非対応フォーマットは標準間接経路へフォールバック
+        let act = try allocateTensor(shape: try TensorShape([totalSlots, interF]))
+        defer { release(act.buffer) }
+        let out = try allocateTensor(shape: try TensorShape([totalSlots, hiddenF]))
+        defer { release(out.buffer) }
+        try linearIndirectGateUpSiLU(
+          input: input, gate: gate, up: up, topkPacked: topkPacked, topK: topK, output: act)
+        try linearIndirectExperts(
+          input: act, perSlotInput: true, matrix: down, topkPacked: topkPacked, topK: topK,
+          output: out)
+        try moeReduceWeightedDevice(
+          accum: accum, expertOutputs: out, topkPacked: topkPacked, topK: topK)
+        return
+      }
+
+      // タイル配列: BM=16 なので MoEExpertTile16 = (2 + 16 + 16) * 4 = 136 bytes
+      let maxTiles = max(1, totalSlots)
+      let tilesBuf = try persistentScratch("moe_prefill_tiles", minBytes: maxTiles * 136)
+      let indirectGUBuf = try persistentScratch("moe_prefill_ind_gu", minBytes: 16)
+      let indirectDownBuf = try persistentScratch("moe_prefill_ind_dn", minBytes: 16)
+      let actBuf = try persistentScratch("moe_prefill_act", minBytes: totalSlots * interF * 4)
+      let expOutBuf = try persistentScratch("moe_prefill_out", minBytes: totalSlots * hiddenF * 4)
+      let actView = try TensorView(
+        buffer: actBuf, shape: TensorShape([totalSlots, interF]), dtype: .float32)
+      let expOutView = try TensorView(
+        buffer: expOutBuf, shape: TensorShape([totalSlots, hiddenF]), dtype: .float32)
+
+      let tkA = try device.lookupAllocation(topkPacked)
+      let tilesA = try device.lookupAllocation(tilesBuf)
+      let indGUA = try device.lookupAllocation(indirectGUBuf)
+      let indDnA = try device.lookupAllocation(indirectDownBuf)
+
+      // 1. GPU Expert タイル構築 + 間接ディスパッチ引数生成
+      struct MoETileBuildParams {
+        var seqLen: UInt32
+        var topK: UInt32
+        var numExperts: UInt32
+        var gateUpGridX: UInt32
+        var downGridX: UInt32
+      }
+      var buildPC = MoETileBuildParams(
+        seqLen: UInt32(seqLen),
+        topK: UInt32(topK),
+        numExperts: UInt32(gate.count),
+        gateUpGridX: UInt32((interF + 63) / 64),
+        downGridX: UInt32((hiddenF + 63) / 64)
+      )
+      let buildPSO = try pipelines.pipeline(named: "moe_build_expert_tiles_f32")
+      try device.encodeCompute(
+        label: "moe_build_tiles",
+        pipeline: buildPSO,
+        gridGroups: MTLSize(width: 1, height: 1, depth: 1),
+        threadgroupSize: MTLSize(width: 256, height: 1, depth: 1),
+        touchedIDs: [topkPacked.id, tilesBuf.id, indirectGUBuf.id, indirectDownBuf.id]
+      ) { enc in
+        enc.setBuffer(tkA.mtlBuffer, offset: 0, index: 0)
+        enc.setBuffer(tilesA.mtlBuffer, offset: 0, index: 1)
+        enc.setBuffer(indGUA.mtlBuffer, offset: 0, index: 2)
+        enc.setBuffer(indDnA.mtlBuffer, offset: 0, index: 3)
+        enc.setBytes(&buildPC, length: MemoryLayout<MoETileBuildParams>.stride, index: 4)
+      }
+
+      // 2. Grouped Gate + Up + SiLU (simdgroup_half8x8)
+      let xA = try device.lookupAllocation(input.buffer)
+      let gA = try device.lookupAllocation(gate.first.buffer)
+      let uA = try device.lookupAllocation(up.first.buffer)
+      let actA = try device.lookupAllocation(actBuf)
+      let gRowBytes = try gate.first.quantFormat.byteCount(forElementCount: inF)
+      let uRowBytes = try up.first.quantFormat.byteCount(forElementCount: inF)
+      struct MoEGroupedGateUpParams {
+        var outFeatures: UInt32
+        var inFeatures: UInt32
+        var gateRowByteSize: UInt32
+        var upRowByteSize: UInt32
+        var gateExpertStride: UInt32
+        var upExpertStride: UInt32
+        var gateFormatCode: UInt32
+        var upFormatCode: UInt32
+        var xOffset: UInt32
+        var gateByteOffset: UInt32
+        var upByteOffset: UInt32
+        var yOffset: UInt32
+      }
+      var guPC = MoEGroupedGateUpParams(
+        outFeatures: UInt32(interF),
+        inFeatures: UInt32(inF),
+        gateRowByteSize: UInt32(gRowBytes),
+        upRowByteSize: UInt32(uRowBytes),
+        gateExpertStride: UInt32(gate.stride),
+        upExpertStride: UInt32(up.stride),
+        gateFormatCode: gFmt,
+        upFormatCode: uFmt,
+        xOffset: UInt32(input.byteOffset / 4),
+        gateByteOffset: UInt32(gate.first.byteOffset),
+        upByteOffset: UInt32(up.first.byteOffset),
+        yOffset: 0
+      )
+      let guPSO = try pipelines.pipeline(named: guNames.gu)
+      try device.encodeComputeIndirect(
+        label: "moe_grouped_gu_sg_\(gate.first.quantFormat.displayName)",
+        pipeline: guPSO,
+        indirectBuffer: indGUA.mtlBuffer,
+        indirectBufferOffset: 0,
+        threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
+        touchedIDs: [
+          input.buffer.id, gate.first.buffer.id, up.first.buffer.id, tilesBuf.id, actBuf.id,
+        ]
+      ) { enc in
+        enc.setBuffer(xA.mtlBuffer, offset: 0, index: 0)
+        enc.setBuffer(gA.mtlBuffer, offset: 0, index: 1)
+        enc.setBuffer(uA.mtlBuffer, offset: 0, index: 2)
+        enc.setBuffer(tilesA.mtlBuffer, offset: 0, index: 3)
+        enc.setBuffer(actA.mtlBuffer, offset: 0, index: 4)
+        enc.setBuffer(device.iqGridBuffer, offset: 0, index: 5)
+        enc.setBytes(&guPC, length: MemoryLayout<MoEGroupedGateUpParams>.stride, index: 6)
+      }
+
+      // 3. Grouped Down Projection (simdgroup_half8x8)
+      let dA = try device.lookupAllocation(down.first.buffer)
+      let outA = try device.lookupAllocation(expOutBuf)
+      let dRowBytes = try down.first.quantFormat.byteCount(forElementCount: interF)
+      struct MoEGroupedDownParams {
+        var outFeatures: UInt32
+        var inFeatures: UInt32
+        var rowByteSize: UInt32
+        var expertStride: UInt32
+        var formatCode: UInt32
+        var xOffset: UInt32
+        var wByteOffset: UInt32
+        var yOffset: UInt32
+      }
+      var dnPC = MoEGroupedDownParams(
+        outFeatures: UInt32(hiddenF),
+        inFeatures: UInt32(interF),
+        rowByteSize: UInt32(dRowBytes),
+        expertStride: UInt32(down.stride),
+        formatCode: dFmt,
+        xOffset: 0,
+        wByteOffset: UInt32(down.first.byteOffset),
+        yOffset: 0
+      )
+      let dnPSO = try pipelines.pipeline(named: dnNames.dn)
+      try device.encodeComputeIndirect(
+        label: "moe_grouped_dn_sg_\(down.first.quantFormat.displayName)",
+        pipeline: dnPSO,
+        indirectBuffer: indDnA.mtlBuffer,
+        indirectBufferOffset: 0,
+        threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
+        touchedIDs: [actView.buffer.id, down.first.buffer.id, tilesBuf.id, expOutView.buffer.id]
+      ) { enc in
+        enc.setBuffer(actA.mtlBuffer, offset: 0, index: 0)
+        enc.setBuffer(dA.mtlBuffer, offset: 0, index: 1)
+        enc.setBuffer(tilesA.mtlBuffer, offset: 0, index: 2)
+        enc.setBuffer(outA.mtlBuffer, offset: 0, index: 3)
+        enc.setBuffer(device.iqGridBuffer, offset: 0, index: 4)
+        enc.setBytes(&dnPC, length: MemoryLayout<MoEGroupedDownParams>.stride, index: 5)
+      }
+
+      // 4. Weighted Reduce into accum
+      try moeReduceWeightedDevice(
+        accum: accum, expertOutputs: expOutView, topkPacked: topkPacked, topK: topK)
+    }
+
+    public func forwardIndirectMoEDecode(
+      hiddenStates: TensorView,
+      routerGate: MatrixWeightView,
+      sharedGateProj: MatrixWeightView,
+      sharedUpProj: MatrixWeightView,
+      sharedDownProj: MatrixWeightView,
+      sharedExpertGate: MatrixWeightView,
+      routedGate: ExpertMatrix,
+      routedUp: ExpertMatrix,
+      routedDown: ExpertMatrix,
+      topK: Int,
+      normalizeWeights: Bool,
+      preQuantizedInputQ81: DeviceBuffer?
+    ) throws -> TensorView? {
+      try forwardIndirectMoEFusedSmallBatch(
+        hiddenStates: hiddenStates,
+        routerGate: routerGate,
+        sharedGateProj: sharedGateProj,
+        sharedUpProj: sharedUpProj,
+        sharedDownProj: sharedDownProj,
+        sharedExpertGate: sharedExpertGate,
+        routedGate: routedGate,
+        routedUp: routedUp,
+        routedDown: routedDown,
+        topK: topK,
+        normalizeWeights: normalizeWeights
+      )
+    }
+
+    public func forwardIndirectMoEBatch4(
+      hiddenStates: TensorView,
+      routerGate: MatrixWeightView,
+      sharedGateProj: MatrixWeightView,
+      sharedUpProj: MatrixWeightView,
+      sharedDownProj: MatrixWeightView,
+      sharedExpertGate: MatrixWeightView,
+      routedGate: ExpertMatrix,
+      routedUp: ExpertMatrix,
+      routedDown: ExpertMatrix,
+      topK: Int,
+      normalizeWeights: Bool,
+      preQuantizedInputQ81: DeviceBuffer?
+    ) throws -> TensorView? {
+      try forwardIndirectMoEFusedSmallBatch(
+        hiddenStates: hiddenStates,
+        routerGate: routerGate,
+        sharedGateProj: sharedGateProj,
+        sharedUpProj: sharedUpProj,
+        sharedDownProj: sharedDownProj,
+        sharedExpertGate: sharedExpertGate,
+        routedGate: routedGate,
+        routedUp: routedUp,
+        routedDown: routedDown,
+        topK: topK,
+        normalizeWeights: normalizeWeights
+      )
+    }
+
+    private func forwardIndirectMoEFusedSmallBatch(
+      hiddenStates: TensorView,
+      routerGate: MatrixWeightView,
+      sharedGateProj: MatrixWeightView,
+      sharedUpProj: MatrixWeightView,
+      sharedDownProj: MatrixWeightView,
+      sharedExpertGate: MatrixWeightView,
+      routedGate: ExpertMatrix,
+      routedUp: ExpertMatrix,
+      routedDown: ExpertMatrix,
+      topK: Int,
+      normalizeWeights: Bool
+    ) throws -> TensorView? {
+      guard hiddenStates.shape.rank == 2 else { return nil }
+      let seqLen = hiddenStates.shape.dimensions[0]
+      let hiddenSize = hiddenStates.shape.dimensions[1]
+      guard (1...4).contains(seqLen),
+        let rDownFmt = Self.formatCode(for: routedDown.first.quantFormat),
+        let sDownFmt = Self.formatCode(for: sharedDownProj.quantFormat)
+      else {
+        return nil
+      }
+
+      let numExperts = routerGate.outFeatures
+      let routedInter = routedGate.first.outFeatures
+      let sharedInter = sharedGateProj.outFeatures
+
+      // 永続スクラッチバッファを再利用して Decode/MTP 毎層の中間バッファ確保・解放コストを削減
+      let routerLogitsBuf = try persistentScratch(
+        "moe_router_logits", minBytes: seqLen * numExperts * 4)
+      let routerLogits = try TensorView(
+        buffer: routerLogitsBuf, shape: TensorShape([seqLen, numExperts]), dtype: .float32)
+      let topkPackedBuf = try persistentScratch(
+        "moe_topk_packed", minBytes: seqLen * 2 * topK * 4)
+      let sharedGateBuf = try persistentScratch("moe_shared_gate", minBytes: seqLen * 4)
+      let sharedGateLogits = try TensorView(
+        buffer: sharedGateBuf, shape: TensorShape([seqLen, 1]), dtype: .float32)
+      let sharedActBuf = try persistentScratch(
+        "moe_shared_act", minBytes: seqLen * sharedInter * 4)
+      let sharedAct = try TensorView(
+        buffer: sharedActBuf, shape: TensorShape([seqLen, sharedInter]), dtype: .float32)
+      let routedActBuf = try persistentScratch(
+        "moe_routed_act", minBytes: seqLen * topK * routedInter * 4)
+      let routedAct = try TensorView(
+        buffer: routedActBuf, shape: TensorShape([seqLen * topK, routedInter]), dtype: .float32)
+
+      // 1. Router + Shared Gate + Shared Gate+Up+SiLU
+      try linear(input: hiddenStates, weight: routerGate, output: routerLogits)
+      try linear(input: hiddenStates, weight: sharedExpertGate, output: sharedGateLogits)
+      try linearGateUpSiLU(
+        input: hiddenStates, gateWeight: sharedGateProj, upWeight: sharedUpProj, output: sharedAct)
+      // 2. Router Top-K
+      try moeRouterTopKDevice(
+        logits: routerLogits, topK: topK, normalizeWeights: normalizeWeights,
+        outPacked: topkPackedBuf)
+      // 3. Routed Gate + Up + SiLU
+      try linearIndirectGateUpSiLU(
+        input: hiddenStates, gate: routedGate, up: routedUp, topkPacked: topkPackedBuf,
+        topK: topK, output: routedAct)
+
+      // 4. 融合 Routed Down + Weighted Reduce + Shared Down + Sigmoid Gate Add -> output
+      let output = try allocateTensor(shape: try TensorShape([seqLen, hiddenSize]))
+      do {
+        let rRowBytes = try routedDown.first.quantFormat.byteCount(forElementCount: routedInter)
+        let sRowBytes = try sharedDownProj.quantFormat.byteCount(forElementCount: sharedInter)
+        let rActA = try device.lookupAllocation(routedAct.buffer)
+        let rWA = try device.lookupAllocation(routedDown.first.buffer)
+        let tkA = try device.lookupAllocation(topkPackedBuf)
+        let sActA = try device.lookupAllocation(sharedAct.buffer)
+        let sWA = try device.lookupAllocation(sharedDownProj.buffer)
+        let sgA = try device.lookupAllocation(sharedGateLogits.buffer)
+        let oA = try device.lookupAllocation(output.buffer)
+        struct MoEDownReduceSharedParams {
+          var seqLen: UInt32
+          var topK: UInt32
+          var hiddenSize: UInt32
+          var routedInterDim: UInt32
+          var sharedInterDim: UInt32
+          var routedRowByteSize: UInt32
+          var routedExpertStride: UInt32
+          var routedFormatCode: UInt32
+          var sharedRowByteSize: UInt32
+          var sharedFormatCode: UInt32
+          var routedActOffset: UInt32
+          var routedWByteOffset: UInt32
+          var sharedActOffset: UInt32
+          var sharedWByteOffset: UInt32
+          var sharedGateLogitOffset: UInt32
+          var outOffset: UInt32
+        }
+        var pc = MoEDownReduceSharedParams(
+          seqLen: UInt32(seqLen),
+          topK: UInt32(topK),
+          hiddenSize: UInt32(hiddenSize),
+          routedInterDim: UInt32(routedInter),
+          sharedInterDim: UInt32(sharedInter),
+          routedRowByteSize: UInt32(rRowBytes),
+          routedExpertStride: UInt32(routedDown.stride),
+          routedFormatCode: rDownFmt,
+          sharedRowByteSize: UInt32(sRowBytes),
+          sharedFormatCode: sDownFmt,
+          routedActOffset: UInt32(routedAct.byteOffset / 4),
+          routedWByteOffset: UInt32(routedDown.first.byteOffset),
+          sharedActOffset: UInt32(sharedAct.byteOffset / 4),
+          sharedWByteOffset: UInt32(sharedDownProj.byteOffset),
+          sharedGateLogitOffset: UInt32(sharedGateLogits.byteOffset / 4),
+          outOffset: UInt32(output.byteOffset / 4)
+        )
+        let dnKernelName =
+          Self.moeDecodeKernelNames(for: rDownFmt)?.dn ?? "moe_down_reduce_shared_f32"
+        let pso = try pipelines.pipeline(named: dnKernelName)
+        try device.encodeCompute(
+          label: "moe_down_reduce_shared_\(routedDown.first.quantFormat.displayName)",
+          pipeline: pso,
+          gridGroups: MTLSize(width: (hiddenSize + 3) / 4, height: seqLen, depth: 1),
+          threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
+          touchedIDs: [
+            routedAct.buffer.id, routedDown.first.buffer.id, topkPackedBuf.id,
+            sharedAct.buffer.id, sharedDownProj.buffer.id, sharedGateLogits.buffer.id,
+            output.buffer.id,
+          ]
+        ) { enc in
+          enc.setBuffer(rActA.mtlBuffer, offset: 0, index: 0)
+          enc.setBuffer(rWA.mtlBuffer, offset: 0, index: 1)
+          enc.setBuffer(tkA.mtlBuffer, offset: 0, index: 2)
+          enc.setBuffer(sActA.mtlBuffer, offset: 0, index: 3)
+          enc.setBuffer(sWA.mtlBuffer, offset: 0, index: 4)
+          enc.setBuffer(sgA.mtlBuffer, offset: 0, index: 5)
+          enc.setBuffer(oA.mtlBuffer, offset: 0, index: 6)
+          enc.setBuffer(device.iqGridBuffer, offset: 0, index: 7)
+          enc.setBytes(&pc, length: MemoryLayout<MoEDownReduceSharedParams>.stride, index: 8)
+        }
+        return output
+      } catch {
+        release(output.buffer)
+        throw error
       }
     }
   }

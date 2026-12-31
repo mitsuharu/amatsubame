@@ -55,6 +55,163 @@ import Foundation
       }
     }
 
+    public func hyperConnectionUpSigmoidMulMean(
+      downAct: TensorView,
+      upWeight: MatrixWeightView,
+      normed: TensorView,
+      hcCount: Int,
+      output: TensorView
+    ) throws {
+      try hyperConnectionUpSigmoidMulMean(
+        downInput: downAct,
+        downScale: 0.0,
+        upWeight: upWeight,
+        normed: normed,
+        hcCount: hcCount,
+        output: output
+      )
+    }
+
+    public func hyperConnectionUpSigmoidMulMean(
+      downInput: TensorView,
+      downScale: Float,
+      upWeight: MatrixWeightView,
+      normed: TensorView,
+      hcCount: Int,
+      output: TensorView
+    ) throws {
+      let seqLen = output.shape.dimensions[0]
+      let inF = upWeight.inFeatures
+      if seqLen <= 8, inF <= 512,
+        try dispatchFusedHCUpSigmoidMulMean(
+          downInput: downInput,
+          inFeatures: inF,
+          downRowStride: downInput.shape.dimensions.last ?? inF,
+          downScale: downScale,
+          upWeight: upWeight,
+          normed: normed,
+          hcCount: hcCount,
+          output: output
+        )
+      {
+        return
+      }
+      // フォールバック（長文 Prefill 等: GEMM 経路 + hc_sigmoid_mul_mean）
+      let downAct: TensorView
+      let ownsDownAct: Bool
+      if downScale > 0.0 {
+        let act = try allocateTensor(shape: downInput.shape)
+        try scaledSilu(input: downInput, scale: downScale, output: act)
+        downAct = act
+        ownsDownAct = true
+      } else {
+        downAct = downInput
+        ownsDownAct = false
+      }
+      defer { if ownsDownAct { release(downAct.buffer) } }
+      let logits = try allocateTensor(shape: normed.shape)
+      defer { release(logits.buffer) }
+      try linear(input: downAct, weight: upWeight, output: logits)
+      try hyperConnectionSigmoidMulMean(
+        logits: logits, normed: normed, hcCount: hcCount, output: output
+      )
+    }
+
+    public func tryHyperConnectionUpSigmoidMulMeanStrided(
+      combinedInput: TensorView,
+      inFeatures: Int,
+      downScale: Float,
+      upWeight: MatrixWeightView,
+      normed: TensorView,
+      hcCount: Int,
+      output: TensorView
+    ) throws -> Bool {
+      let seqLen = output.shape.dimensions[0]
+      guard seqLen <= 8, inFeatures <= 512 else { return false }
+      return try dispatchFusedHCUpSigmoidMulMean(
+        downInput: combinedInput,
+        inFeatures: inFeatures,
+        downRowStride: combinedInput.shape.dimensions.last ?? inFeatures,
+        downScale: downScale,
+        upWeight: upWeight,
+        normed: normed,
+        hcCount: hcCount,
+        output: output
+      )
+    }
+
+    private func dispatchFusedHCUpSigmoidMulMean(
+      downInput: TensorView,
+      inFeatures: Int,
+      downRowStride: Int,
+      downScale: Float,
+      upWeight: MatrixWeightView,
+      normed: TensorView,
+      hcCount: Int,
+      output: TensorView
+    ) throws -> Bool {
+      guard let fmtCode = Self.formatCode(for: upWeight.quantFormat),
+        fmtCode <= 6
+      else {
+        return false
+      }
+      try requireFloat32(downInput, operation: "hcUpSigmoidMulMean.down")
+      try requireFloat32(normed, operation: "hcUpSigmoidMulMean.normed")
+      try requireFloat32(output, operation: "hcUpSigmoidMulMean.output")
+      let seqLen = output.shape.dimensions[0]
+      let hiddenSize = output.shape.dimensions[1]
+      if seqLen == 0 || hiddenSize == 0 || hcCount == 0 { return true }
+      let rowBytes = try upWeight.quantFormat.byteCount(forElementCount: inFeatures)
+      let dA = try device.lookupAllocation(downInput.buffer)
+      let uA = try device.lookupAllocation(upWeight.buffer)
+      let nA = try device.lookupAllocation(normed.buffer)
+      let oA = try device.lookupAllocation(output.buffer)
+      struct HCUpSigmoidMulMeanParams {
+        var seqLen: UInt32
+        var hcCount: UInt32
+        var hiddenSize: UInt32
+        var inFeatures: UInt32
+        var downRowStride: UInt32
+        var upRowByteSize: UInt32
+        var upFormatCode: UInt32
+        var downScale: Float
+        var downOffset: UInt32
+        var upByteOffset: UInt32
+        var normedOffset: UInt32
+        var outOffset: UInt32
+      }
+      var pc = HCUpSigmoidMulMeanParams(
+        seqLen: UInt32(seqLen),
+        hcCount: UInt32(hcCount),
+        hiddenSize: UInt32(hiddenSize),
+        inFeatures: UInt32(inFeatures),
+        downRowStride: UInt32(downRowStride),
+        upRowByteSize: UInt32(rowBytes),
+        upFormatCode: fmtCode,
+        downScale: downScale,
+        downOffset: UInt32(downInput.byteOffset / 4),
+        upByteOffset: UInt32(upWeight.byteOffset),
+        normedOffset: UInt32(normed.byteOffset / 4),
+        outOffset: UInt32(output.byteOffset / 4)
+      )
+      let pso = try pipelines.pipeline(named: "hc_up_sigmoid_mul_mean_f32")
+      try device.encodeCompute(
+        label: "hc_up_fused_\(upWeight.quantFormat.displayName)",
+        pipeline: pso,
+        gridGroups: MTLSize(width: (hiddenSize + 3) / 4, height: seqLen, depth: 1),
+        threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
+        touchedIDs: [downInput.buffer.id, upWeight.buffer.id, normed.buffer.id, output.buffer.id]
+      ) { enc in
+        enc.setBuffer(dA.mtlBuffer, offset: 0, index: 0)
+        enc.setBuffer(uA.mtlBuffer, offset: 0, index: 1)
+        enc.setBuffer(nA.mtlBuffer, offset: 0, index: 2)
+        enc.setBuffer(oA.mtlBuffer, offset: 0, index: 3)
+        enc.setBuffer(device.iqGridBuffer, offset: 0, index: 4)
+        enc.setBytes(&pc, length: MemoryLayout<HCUpSigmoidMulMeanParams>.stride, index: 5)
+      }
+      return true
+    }
+
     public func hyperConnectionSigmoidMulMean(
       logits: TensorView,
       normed: TensorView,
@@ -720,7 +877,7 @@ import Foundation
       try device.encodeCompute(
         label: "gated_deltanet_step",
         pipeline: pso,
-        gridGroups: MTLSize(width: numVHeads, height: headVDim, depth: 1),
+        gridGroups: MTLSize(width: numVHeads, height: (headVDim + 15) / 16, depth: 1),
         threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
         touchedIDs: touched
       ) { enc in
