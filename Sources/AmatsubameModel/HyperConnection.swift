@@ -454,6 +454,7 @@ public struct HyperConnection: Sendable {
     injectionWeights: TensorView,
     isRawLogits: Bool = false,
     injectionWeightRowStride: Int? = nil,
+    inPlace: Bool = false,
     backend: any ComputeBackend
   ) throws -> TensorView {
     guard hyperInput.shape.rank == 2, hyperInput.shape.dimensions[1] == hcWidth else {
@@ -479,7 +480,7 @@ public struct HyperConnection: Sendable {
       )
     }
 
-    let output = try backend.allocateTensor(shape: hyperInput.shape)
+    let output = inPlace ? hyperInput : try backend.allocateTensor(shape: hyperInput.shape)
     let rowStride = injectionWeightRowStride ?? hcCount
     if isRawLogits {
       try backend.hyperConnectionStreamInject(
@@ -506,12 +507,14 @@ public struct HyperConnection: Sendable {
   }
 
   // 残差注入と次段 HyperConnection のグループ RMSNorm を 1 カーネルへ融合して同時出力する。
+  // inPlace == true のとき hyperInput を直接更新して 8 MiB バッファ確保と L2 キャッシュフットプリントを削減する。
   public func combineAndNorm(
     hyperInput: TensorView,
     blockOutput: TensorView,
     injectionWeights: TensorView,
     isRawLogits: Bool = false,
     injectionWeightRowStride: Int? = nil,
+    inPlace: Bool = false,
     nextHyperConnection: HyperConnection,
     backend: any ComputeBackend
   ) throws -> (residual: TensorView, normed: TensorView) {
@@ -538,12 +541,12 @@ public struct HyperConnection: Sendable {
       )
     }
 
-    let outResidual = try backend.allocateTensor(shape: hyperInput.shape)
+    let outResidual = inPlace ? hyperInput : try backend.allocateTensor(shape: hyperInput.shape)
     let outNormed: TensorView
     do {
       outNormed = try backend.allocateTensor(shape: hyperInput.shape)
     } catch {
-      backend.release(outResidual.buffer)
+      if !inPlace { backend.release(outResidual.buffer) }
       throw error
     }
     do {
@@ -562,7 +565,7 @@ public struct HyperConnection: Sendable {
       )
       return (outResidual, outNormed)
     } catch {
-      backend.release(outResidual.buffer)
+      if !inPlace { backend.release(outResidual.buffer) }
       backend.release(outNormed.buffer)
       throw error
     }
