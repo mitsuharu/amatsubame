@@ -73,16 +73,43 @@ Prefill の `seqLen * topK` 割当を GPU 単一スレッドグループ（`moe_
 
 ---
 
-## 4. Apple M5 実測サマリー（Pass 0 → Pass 4 推移 & `llama.cpp` 比較）
+## 4. Metal 4 ハードウェア Neural Accelerator（`mpp::tensor_ops::matmul2d`）と Apple M5 最適化 v2
+
+Apple M5（`MTLGPUFamilyApple10` / `MTLGPUFamilyMetal4`, macOS 26+）では、従来の `simdgroup_half8x8`（~3.0 TFLOPS）に加えて **Metal 4 ハードウェア Neural Accelerator**（`#include <metal_tensor>` + `mpp::tensor_ops::matmul2d`）が利用可能であり、同一 `half × half -> float` 行列積で **~13.0+ TFLOPS（約 4.3×）** の演算スループットを発揮します。
+
+`AmatsubameMetal` では起動時の Capability 判定（`#available(macOS 26.0, *) && mtl.supportsFamily(.metal4)`）により、`metal_gemm_m4.metal` を `MTLLanguageVersion.version4_0` でオンラインコンパイルして自動切替し、M1〜M4 や macOS 14〜15 では既存の Metal 3 `simdgroup_half8x8` 経路へ透過的にフォールバックします。
+
+### 4.1 `devHalfA` 直接入力 + `BK=64` Dense GEMM と FP16 入力キャッシュ
+
+- **`cast_f32_to_f16_vec4` + `gemm_m4_devA_t<kFmt, kBM>`**: 入力 `A` を FP16 変換して `device half` テンソルとして直接 `matmul2d` へ渡すことで、共有メモリを `Bs [64×64]`（8 KiB）のみに圧縮しつつ `BK=64`（1 スレッド = 32 連続要素フルサブブロック）でバリア回数と量子化ヘッダ読出を半減しました。
+- **FP16 入力キャッシュ（`cachedHalfCastKey`）**: 同じ入力バッファを連続参照する射影群（`Q/K/V`, `QKV/Z/A/B`, `Router/SharedGate/SharedUp`）で冗長な FP16 変換をスキップし、`writeIDs` で非破壊ディスパッチ（`moe_router_topk` 等）を跨いでも安全に維持します。
+- **小グリッド `BM=32` 適応選択**: `((N+63)/64) * ((M+63)/64) < 36` の細長行列（`hc_down [260×8192]` 等）では `BM=32` を選んでスレッドグループ数を倍増し、GPU コア占有率を引き上げます（`18.96 → 14.83 ms`）。
+
+### 4.2 融合 Prefill `hc_up_m4`・`bsPair` Grouped MoE・`sIQ4`/`sGrid` SRAM キャッシュ
+
+- **融合 `hc_up_m4_devA_t`（`BM=32/64, BK=64`）**: Prefill 時の Hyper-Connections Up 射影（80 回/chunk）で発生していた中間 `logits [seqLen, 8192]`（`pp256` で 640 MB 往復）と `scaledSilu` / `hc_sigmoid_mul_mean` ディスパッチを完全統合し、`accT` レジスタ内 `cooperative_tensor` 累積で 1 パス完結します。
+- **`moe_gu_m4_t` / `moe_dn_m4_t`（`BM=16` [pp64..384] / `BM=32` [pp512..2048+], `BK=32`, `bsPair` 2-barrier）**: `BsG + BsU` 同時ロードで K-step あたり 2 バリアに抑え、レジスタ内 SwiGLU と連続コアレス `Cs` 書き出しで実効帯域を最大化します。
+- **Apple Silicon `constant` キャッシュ発散回避（`threadgroup` SRAM LUT）**: Apple GPU ではスレッド毎に発散するインデックスで `constant` メモリ（`kIQ4NLValues` 等）を引くと SIMD レーンがシリアライズされます。`IQ4_XS`/`IQ4_NL` の 16 要素 LUT（32 B）を `threadgroup half sIQ4[16]`、`IQ3_XXS`/`IQ3_S`/`IQ2_S` のグリッド LUT（1〜8 KiB）を `threadgroup uint32_t sGrid[...]` へ事前ロードすることで、発散ストールを完全解消しました（`moe_grouped_gu_m4_IQ4_XS`: `45.6 → 32.7 ms`）。
+
+### 4.3 Decode・GDN・メモリ管理の追加最適化
+
+- **2 列共有入力 SIMD GEMV（`Q4_K`/`Q5_K`/`Q6_K`/`IQ3_XXS`/`IQ4_XS`/`F32`）**: 1 simdgroup が 2 出力列（または MoE Gate+Up 2 行）で入力 `x` をレジスタ共有し、`Q6_K` は `uint32_t` + `packed_float4` ベクトル化でロード命令数を 1/4 に圧縮（`moe_gate_up_silu_IQ3_XXS`: `2.81 → 2.16 ms`）。
+- **ゼロバリア Decode HC-Up（`inFeatures == 256`）＆ 32-thread ゼロバリア Router Top-K**: `hc_up_sigmoid_mul_mean_f32` は各レーンが担当 8 要素をレジスタへ 1 回ロード＋`scaledSilu` して 4 ストリームを再利用（`1.71 → 1.34 ms`）、`moe_router_topk_32_f32` は 1 simdgroup 完結（`0.84 → <0.15 ms`）。
+- **事前正規化 `dv8` GDN Prefill**: `gdn_prep_qk_ab_f32` で Q/K L2 正規化と `decay/beta` を事前計算し、`gated_deltanet_prefill_f32` で 8 列 `dv`/simdgroup 処理して `q/k` 読出を半減（`28.6 → 18.5 ms`）。
+- **CB 単位パイプライン遅延解放（`MetalDevice`）**: 解放バッファをコマンドバッファ単位で紐付け、`256 MiB` 滞留で非ブロッキング早期コミット・完了済み CB から即座にプール回収し、`1 GiB` 超過時も最古の CB のみ待つことで 32 GiB Unified Memory での `pp2048` スワップを完全解消しました（`UD-Q4_K_M pp2048`: `171.2 → 615.5 tok/s` [3.60×]）。
+
+---
+
+## 5. Apple M5 実測サマリー（Pass 0 → Metal 4 最適化 v2 & `llama.cpp` 比較）
 
 詳細は [docs/performance.md](../performance.md) §1.0b を参照してください。
 
 - **`UD-IQ2_M`（13.3 GiB GPU 本体・ゼロコピー常駐）**:
-  - `load`: `399 ms → 273–302 ms`
-  - `decode tg64 @ d=256`: **`22.08 → 38.14 tok/s`（+72.7%、CPU 比 12.7×、CPU Golden & MTP 64/64 完全一致）**
-  - `pp256 / pp2048`: **`34.37 → 343.02 / 350.88 tok/s`（約 10× 高速）**
+  - `load`: **`273–282 ms`**（CPU 比 ~52× 高速）
+  - `decode tg64 @ d=64`: **`22.08 → 40.28–40.88 tok/s`**（+85%、`llama.cpp b13729` `44.67 tok/s` の **90.2–91.5%**、CPU Golden 64/64 完全一致）
+  - `pp64 / pp256 / pp2048`: **`386.75 / 637.55 / 653.69 tok/s`**（`llama.cpp` の **88.1–92.4%**、PR #233 比 **1.86–2.34×**）
 - **`UD-Q4_K_M`（21.2 GiB GPU 本体・ゼロコピー常駐）**:
-  - `load`: `542–567 ms`
-  - `decode tg64 @ d=64`: **`24.92 → 30.91 tok/s`（Unsloth `llama.cpp b13729` Metal `33.95 tok/s` の 91.0%）**
-  - `MTP draft=3`: **`42.33 tok/s`（90.2% 受諾・`llama.cpp` 非 MTP 比 124.7%・64/64 完全一致）**
-  - `pp64 / pp256`: **`50.15 → 192.66 / 307.46 tok/s`**
+  - `load`: **`535–565 ms`**
+  - `decode tg64 @ d=64..256`: **`24.92 → 31.12–31.75 tok/s`**（`llama.cpp b13729` `33.95 tok/s` の **91.7–93.5%**）
+  - `MTP draft=3`: **`46.80 tok/s`**（`95.83%` 受諾・**`llama.cpp` 非 MTP 比 137.8% 圧勝**・64/64 完全一致）
+  - `pp64 / pp256 / pp2048`: **`300.67–327.01 / 553.73 / 615.53 tok/s`**（`pp2048` は `llama.cpp` の **95.0%**、PR #233 比 **3.60×**）
