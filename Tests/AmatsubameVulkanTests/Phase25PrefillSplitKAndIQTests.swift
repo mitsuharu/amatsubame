@@ -391,5 +391,171 @@ import Testing
         #expect(cos > 0.999, "IQ MoE CoopMat combo=\(cIdx) cos=\(cos)")
       }
     }
+
+    private func packQ80(_ outF: Int, _ inF: Int, seed: UInt64) -> [UInt8] {
+      let blocksPerRow = inF / 32
+      let rowBytes = blocksPerRow * 34
+      var bytes = [UInt8](repeating: 0, count: outF * rowBytes)
+      var state = seed
+      func nextByte() -> UInt8 {
+        state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        return UInt8(truncatingIfNeeded: state >> 56)
+      }
+      for r in 0..<outF {
+        for b in 0..<blocksPerRow {
+          let off = r * rowBytes + b * 34
+          let scale = Float16Bits(0.02 + Float(b % 5) * 0.004).bitPattern
+          bytes[off + 0] = UInt8(scale & 0xFF)
+          bytes[off + 1] = UInt8(scale >> 8)
+          for i in 0..<32 {
+            bytes[off + 2 + i] = nextByte()
+          }
+        }
+      }
+      return bytes
+    }
+
+    @Test("Phase 35-2: linearSplitLastDim（reduce_splitk_split_f32_vec4）が非融合 GPU ＆ CPU と一致")
+    func linearSplitLastDimFusedSplitKMatchesUnfusedAndCPU() throws {
+      guard ProcessInfo.processInfo.environment["AMATSUBAME_RUN_VULKAN_TESTS"] == "1" else {
+        return
+      }
+      let gpu = try VulkanBackend()
+      let cpu = CPUBackend()
+
+      // (1) Q8_0: HC [64x260] (sk8, 256+4, silu=0.25), BA [128x64] (sk8, 32+32, silu=0),
+      //     HC [128x260] (sk4, 256+4, silu=0.25), 非 4 倍数フォールバック [64x32] (14+18)
+      let q8Cases: [(Int, Int, Int, Int, Float)] = [
+        (64, 2048, 256, 4, 0.25),
+        (128, 2048, 32, 32, 0.0),
+        (128, 4096, 256, 4, 0.25),
+        (64, 2048, 14, 18, 0.25),
+      ]
+      for (idx, (rows, inF, firstCols, secondCols, siluScale)) in q8Cases.enumerated() {
+        let outF = firstCols + secondCols
+        let xVals = makeFloatData(rows * inF, seed: UInt64(8100 + idx * 10))
+        let wBytes = packQ80(outF, inF, seed: UInt64(8200 + idx * 10))
+
+        let gX = try gpu.uploadFloat32(xVals, shape: try TensorShape([rows, inF]))
+        let gWBuf = try gpu.allocate(bytes: wBytes.count, usage: .weights)
+        try wBytes.withUnsafeBytes { try gpu.upload($0, to: gWBuf, offset: 0) }
+        let gW = try MatrixWeightView(
+          buffer: gWBuf, outFeatures: outF, inFeatures: inF, quantFormat: .ggmlQ80)
+        let gFirst = try gpu.allocateTensor(shape: try TensorShape([rows, firstCols]))
+        let gSecond = try gpu.allocateTensor(shape: try TensorShape([rows, secondCols]))
+        let gComb = try gpu.allocateTensor(shape: try TensorShape([rows, outF]))
+        let gRefFirst = try gpu.allocateTensor(shape: try TensorShape([rows, firstCols]))
+        let gRefSecond = try gpu.allocateTensor(shape: try TensorShape([rows, secondCols]))
+        defer {
+          gpu.release(gX.buffer)
+          gpu.release(gWBuf)
+          gpu.release(gFirst.buffer)
+          gpu.release(gSecond.buffer)
+          gpu.release(gComb.buffer)
+          gpu.release(gRefFirst.buffer)
+          gpu.release(gRefSecond.buffer)
+        }
+        try gpu.linearSplitLastDim(
+          input: gX, weight: gW, firstCols: firstCols, firstSiluScale: siluScale,
+          first: gFirst, second: gSecond)
+        try gpu.linear(input: gX, weight: gW, output: gComb)
+        try gpu.splitLastDim(
+          input: gComb, firstCols: firstCols, firstSiluScale: siluScale,
+          first: gRefFirst, second: gRefSecond)
+
+        let fusedA = try gpu.downloadFloat32(gFirst)
+        let fusedB = try gpu.downloadFloat32(gSecond)
+        let refA = try gpu.downloadFloat32(gRefFirst)
+        let refB = try gpu.downloadFloat32(gRefSecond)
+        var maxDiffA: Float = 0
+        var maxDiffB: Float = 0
+        for i in 0..<fusedA.count { maxDiffA = max(maxDiffA, abs(fusedA[i] - refA[i])) }
+        for i in 0..<fusedB.count { maxDiffB = max(maxDiffB, abs(fusedB[i] - refB[i])) }
+        #expect(
+          maxDiffA < 1e-5 && maxDiffB < 1e-5,
+          "Q8_0 linearSplitLastDim case \(idx) vs unfused GPU: diffA=\(maxDiffA) diffB=\(maxDiffB)"
+        )
+
+        let cX = try cpu.uploadFloat32(xVals, shape: try TensorShape([rows, inF]))
+        let cWBuf = try cpu.allocate(bytes: wBytes.count, usage: .weights)
+        try wBytes.withUnsafeBytes { try cpu.upload($0, to: cWBuf, offset: 0) }
+        let cW = try MatrixWeightView(
+          buffer: cWBuf, outFeatures: outF, inFeatures: inF, quantFormat: .ggmlQ80)
+        let cFirst = try cpu.allocateTensor(shape: try TensorShape([rows, firstCols]))
+        let cSecond = try cpu.allocateTensor(shape: try TensorShape([rows, secondCols]))
+        defer {
+          cpu.release(cX.buffer)
+          cpu.release(cWBuf)
+          cpu.release(cFirst.buffer)
+          cpu.release(cSecond.buffer)
+        }
+        try cpu.linearSplitLastDim(
+          input: cX, weight: cW, firstCols: firstCols, firstSiluScale: siluScale,
+          first: cFirst, second: cSecond)
+        let cpuA = try cpu.downloadFloat32(cFirst)
+        let cpuB = try cpu.downloadFloat32(cSecond)
+        #expect(cosineSimilarity(fusedA, cpuA) > 0.9999)
+        #expect(cosineSimilarity(fusedB, cpuB) > 0.9999)
+      }
+
+      // (2) Q4_K マルチ WG グリッドストライド（totalCols4 = 128 > 96, groupCountX = 2）＋
+      //     非ゼロ 16B 整列 byteOffset 検証
+      do {
+        let rows = 64
+        let inF = 2048
+        let firstCols = 384
+        let secondCols = 128
+        let outF = firstCols + secondCols
+        let xVals = makeFloatData(rows * inF, seed: 8500)
+        let wBytes = packQ4K(outF, inF, seed: 8510)
+
+        let gX = try gpu.uploadFloat32(xVals, shape: try TensorShape([rows, inF]))
+        let gWBuf = try gpu.allocate(bytes: wBytes.count, usage: .weights)
+        try wBytes.withUnsafeBytes { try gpu.upload($0, to: gWBuf, offset: 0) }
+        let gW = try MatrixWeightView(
+          buffer: gWBuf, outFeatures: outF, inFeatures: inF, quantFormat: .ggmlQ4K)
+        let padBytes = 64  // 16B 整列の非ゼロオフセット
+        let gABuf = try gpu.allocate(bytes: padBytes + rows * firstCols * 4, usage: .storage)
+        let gBBuf = try gpu.allocate(bytes: padBytes + rows * secondCols * 4, usage: .storage)
+        let gFirst = try TensorView(
+          buffer: gABuf, shape: try TensorShape([rows, firstCols]),
+          dtype: .float32, byteOffset: padBytes)
+        let gSecond = try TensorView(
+          buffer: gBBuf, shape: try TensorShape([rows, secondCols]),
+          dtype: .float32, byteOffset: padBytes)
+        let gComb = try gpu.allocateTensor(shape: try TensorShape([rows, outF]))
+        let gRefFirst = try gpu.allocateTensor(shape: try TensorShape([rows, firstCols]))
+        let gRefSecond = try gpu.allocateTensor(shape: try TensorShape([rows, secondCols]))
+        defer {
+          gpu.release(gX.buffer)
+          gpu.release(gWBuf)
+          gpu.release(gABuf)
+          gpu.release(gBBuf)
+          gpu.release(gComb.buffer)
+          gpu.release(gRefFirst.buffer)
+          gpu.release(gRefSecond.buffer)
+        }
+        try gpu.linearSplitLastDim(
+          input: gX, weight: gW, firstCols: firstCols, firstSiluScale: 0.5,
+          first: gFirst, second: gSecond)
+        try gpu.linear(input: gX, weight: gW, output: gComb)
+        try gpu.splitLastDim(
+          input: gComb, firstCols: firstCols, firstSiluScale: 0.5,
+          first: gRefFirst, second: gRefSecond)
+
+        let fusedA = try gpu.downloadFloat32(gFirst)
+        let fusedB = try gpu.downloadFloat32(gSecond)
+        let refA = try gpu.downloadFloat32(gRefFirst)
+        let refB = try gpu.downloadFloat32(gRefSecond)
+        var maxDiffA: Float = 0
+        var maxDiffB: Float = 0
+        for i in 0..<fusedA.count { maxDiffA = max(maxDiffA, abs(fusedA[i] - refA[i])) }
+        for i in 0..<fusedB.count { maxDiffB = max(maxDiffB, abs(fusedB[i] - refB[i])) }
+        #expect(
+          maxDiffA < 1e-5 && maxDiffB < 1e-5,
+          "Q4_K linearSplitLastDim offset mismatch: diffA=\(maxDiffA) diffB=\(maxDiffB)"
+        )
+      }
+    }
   }
 #endif

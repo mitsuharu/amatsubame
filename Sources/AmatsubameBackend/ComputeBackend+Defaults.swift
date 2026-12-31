@@ -1587,6 +1587,34 @@ extension ComputeBackend {
     try dstB.withUnsafeBytes { try upload($0, to: second.buffer, offset: second.byteOffset) }
   }
 
+  public func linearSplitLastDim(
+    input: TensorView,
+    weight: MatrixWeightView,
+    firstCols: Int,
+    firstSiluScale: Float,
+    first: TensorView,
+    second: TensorView
+  ) throws {
+    guard input.shape.rank == 2 else {
+      throw BackendError.shapeMismatch(
+        operation: "linearSplitLastDim",
+        expected: "rank 2",
+        actual: "\(input.shape)"
+      )
+    }
+    let rows = input.shape.dimensions[0]
+    let combined = try allocateTensor(shape: try TensorShape([rows, weight.outFeatures]))
+    defer { release(combined.buffer) }
+    try linear(input: input, weight: weight, output: combined)
+    try splitLastDim(
+      input: combined,
+      firstCols: firstCols,
+      firstSiluScale: firstSiluScale,
+      first: first,
+      second: second
+    )
+  }
+
   public func splitLastDim4(
     input: TensorView,
     first: TensorView,

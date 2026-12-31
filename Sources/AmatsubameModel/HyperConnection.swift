@@ -215,11 +215,16 @@ public struct HyperConnection: Sendable {
     let ownsSeparateDown: Bool
     var downAlreadyActivated = false
     if let fusedWeight = downInjectFusedWeight {
-      let combined = try backend.allocateTensor(
-        shape: try TensorShape([seqLen, hcLowrank + hcCount])
-      )
-      try backend.linear(input: normed, weight: fusedWeight, output: combined)
       if seqLen == 1 {
+        let combined = try backend.allocateTensor(
+          shape: try TensorShape([seqLen, hcLowrank + hcCount])
+        )
+        do {
+          try backend.linear(input: normed, weight: fusedWeight, output: combined)
+        } catch {
+          backend.release(combined.buffer)
+          throw error
+        }
         fusedOutBuf = combined
         ownsSeparateDown = false
         downRaw = try TensorView(
@@ -235,6 +240,15 @@ public struct HyperConnection: Sendable {
           byteOffset: combined.byteOffset + hcLowrank * 4
         )
       } else if (2...4).contains(seqLen), deferInjectActivation {
+        let combined = try backend.allocateTensor(
+          shape: try TensorShape([seqLen, hcLowrank + hcCount])
+        )
+        do {
+          try backend.linear(input: normed, weight: fusedWeight, output: combined)
+        } catch {
+          backend.release(combined.buffer)
+          throw error
+        }
         // MTP 検証バッチ（seqLen = 2..4）では combined[seqLen, 260] を splitLastDim せず、
         // ストライド付き融合 up カーネルで直接読み出すことで毎ステップ 80 回の
         // split_last_dim ディスパッチ・フルバリア・160 バッファ確保を完全撤廃する。
@@ -315,7 +329,6 @@ public struct HyperConnection: Sendable {
           throw error
         }
       } else {
-        defer { backend.release(combined.buffer) }
         fusedOutBuf = nil
         ownsSeparateDown = true
         let dRaw = try backend.allocateTensor(
@@ -324,10 +337,11 @@ public struct HyperConnection: Sendable {
           let iRaw = try backend.allocateTensor(
             shape: try TensorShape([seqLen, hcCount]))
           do {
-            // 列分割と同時に first 側へ scaledSilu(x / hcCount) を融合適用し、
-            // 後段 hyperConnectionUpSigmoidMulMean での一時バッファ確保と 80 回の単項カーネル発火を省く。
-            try backend.splitLastDim(
-              input: combined,
+            // Prefill（seqLen > 4）では Split-K 集約と列分割＋scaledSilu を単一カーネルへ融合し、
+            // 毎チャンク 80 回の中間 combined 確保・split_columns 発火・フルバリアを撤廃する。
+            try backend.linearSplitLastDim(
+              input: normed,
+              weight: fusedWeight,
               firstCols: hcLowrank,
               firstSiluScale: invHcCount,
               first: dRaw,

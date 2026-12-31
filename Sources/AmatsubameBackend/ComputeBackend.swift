@@ -475,6 +475,18 @@ public protocol ComputeBackend: CoreComputeBackend {
     second: TensorView
   ) throws
 
+  // 結合線形射影（input @ weight^T）と最終次元の 2 分割（＋任意で first 側 scaledSilu）を
+  // 1 ステップで実行する。Vulkan の Split-K CoopMat 経路では reduce_splitk と列分割を融合し、
+  // 中間 combined バッファ・追加ディスパッチ・フルバリアを排除する。
+  func linearSplitLastDim(
+    input: TensorView,
+    weight: MatrixWeightView,
+    firstCols: Int,
+    firstSiluScale: Float,
+    first: TensorView,
+    second: TensorView
+  ) throws
+
   func splitLastDim4(
     input: TensorView,
     first: TensorView,
