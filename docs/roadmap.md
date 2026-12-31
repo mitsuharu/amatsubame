@@ -642,31 +642,55 @@ Milestone 29 完了後の全体再プロファイルで特定した「高頻度 
 
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜29 と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
+完了済み Phase 0〜35（Milestone 1〜30・`v0.1.6`）と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
 
-### X-0. 次世代アーキテクチャ・大規模構造拡張（中〜大テーマ・推奨: Neon）
+> **`v0.1.6` 時点の天井到達状況と今後の高速化方針**:
+> Phase 35 完了時点で、単一カーネル内部のマイクロ最適化余地はほぼ 0.5% 未満のハードウェア実効天井へ到達しています（Decode 主要 GEMV は GDDR7 448 GB/s の **94〜96%**、Prefill は全量子化 CoopMat `uvec2`/ゼロ `sC`＋全補助カーネル 128-bit `vec4` 化済み）。ここからさらに **+3〜30%+** の速度を引き出すには、単一シェーダー内の命令削減ではなく **「ディスパッチ間バリアバブルの解消」「複数カーネル・中間バッファの跨ぎ融合」「マルチ GPU 層分割の動的校正」「MTP ドラフト語彙圧縮」「Continuous Batching」** といった構造的な改善が有効です。
+
+### X-0. Vulkan / 推論コアの構造的高速化バックログ（Phase 35 プロファイル由来・推奨: Neon）
+
+1. **Prefill バリア粒度の細分化（Batch Barrier Coalescing）＆ 短文 Split-K 閾値再校正（`pp64` / `pp256` で `+5〜15%` 余地）**:
+   - **計測根拠**: `1× IQ2 pp64` では `AMATSUBAME_GPU_TIMING` の純カーネル実行時間合計が `~27.8 ms` に対し、`vkWaitForFences`（`waitMs`）が `~36.9 ms` と **約 `9.1 ms`（~25%）のバリア／ディスパッチ間バブル** が残っている。
+   - **施策**: 互いに独立した並列射影・前処理（Attention の `indexQ` / `indexK`、MoE の Shared Expert と Router / Routed 準備など）で現在ディスパッチ毎に発行している `VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT` フルバリアをフェーズ単位へ遅延統合し、小規模 WG を全 SM 上で同時オーバーラップ実行させる。あわせて `pp64` で `baseWGs >= 64` を満たす中規模行列の `sk2` 分割閾値（バリア＋`reduce_splitk` コストとの損益分岐）を再校正する。
+2. **MoE Prefill 時分割 `sB` 融合 `Gate+Up+SiLU` CoopMat（`pp2048` / `pp4096` で `+2〜5%` 余地）**:
+   - **計測根拠**: ハイブリッド分割経路（`useSplitGrouping == true`）の大タイル（`count > smallThresh`）は現在、非融合 Gate CoopMat → Up CoopMat → `silu_mul_tiles_vec4` の 3 ディスパッチに分かれ、`gateOut` + `upOut`（`pp256` で毎層 `8 MiB`）の VRAM 書込・再読込と 2 フルバリアが発生している。
+   - **施策**: 単一の `shared uvec2 sB` を前半 Gate MMA・後半 Up MMA で時分割再利用（SMEM 増加 0 B＝SM 占有率維持）し、エピローグのレジスタ上で `silu(accGate) * accUp` を計算して `act` へ 1 回だけ `STG.E.128` 出力する。入力 `sA` のロードを半減しつつ、毎チャンク **-80 ディスパッチ・-80 フルバリア・8 MiB 中間往復** を撤廃する（レジスタ余裕のある `Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS` から段階適用）。
+3. **マルチ GPU 層分割の Prefill / Decode 非対称コスト自動校正（短文 TTFT 最大 `-15%` 余地）**:
+   - **計測根拠**: Phase 35 実測にて、空き VRAM の微小変動で `2× UD-Q4_K_M` の層配置が `22/18` から `19/21` へ変化した際、**短文 `pp64` が `57.52 → 47.23 ms`（-17.9%）へ大幅短縮**した一方、長文 `pp2048` は `22/18`（`443.70 ms`）が最速と、ワークロードにより最適分割比が逆転することを確認。
+   - **施策**: `lm_head`（`[248320×2048]`）が「Prefill では最終 1 トークンのみ計算（軽量）」「Decode / MTP では毎ステップ全行計算（重量）」である非対称性を `GPUPlacement` のコストモデルへ反映し、短文 TTFT と長文 Prefill・Decode 双方の GPU 待ち時間差（パイプラインバブル）を最小化する分割比（`20/20`〜`21/19` 帯）を自動選択する。
+4. **`attn_qkv_split_norm_rope` の 128-bit `vec4` 2 ワープ化 ＆ KV キャッシュ直接書込融合（Attention 10 層で -10 発火・-10 バリア/chunk）**:
+   - **計測根拠**: Phase 35-3 で Wave32 単一バリア化（2→1）を完了したが、入出力はまだスカラー `float[]`（`local_size_x = 256`）であり、直後に別ディスパッチの `kv_cache_append_vec4` と一時 `kOut`/`vOut` バッファ往復が走っている。
+   - **施策**: `headDim == 256` 向けに `local_size_x = 64`（2 ワープ × `vec4`）化して Q/K/V/Gate 全入出力を `LDG/STG.E.128` 化し、さらに正規化・RoPE 後の K と V を一時バッファを介さず直接 `FP16` / `Q8_0` KV キャッシュへ書き込む融合経路を追加する。
+5. **MTP 投機的デコードのドラフト `lm_head` 短縮語彙高速化 / Tree Draft（MTP スループット `+8〜15%` 余地）**:
+   - **計測根拠**: ドラフト生成ステップ（$K=3$）では毎回フル語彙 `lm_head`（`248,320 × 2,048`、`Q4_K` で `286 MB` ≒ `0.67 ms` × 3 回 = **`2.0 ms/verify`**、MTP 全体の約 10〜15%）を直列読込している。
+   - **施策**: ドラフト層のみ頻出上位サブ語彙（例: Top-32K〜64K 短縮射影または粗密 2 段フィルタ）を用いてドラフト `lm_head` のメモリ帯域を 1/4〜1/8 へ圧縮する。最終出力分布は本体モデルのフル語彙 Verify で 100% 厳密検証されるため、**生成品質・数学的無損失性を一切損なわずに** MTP 検証サイクルを短縮できる。
+6. **長文 Lightning Indexer（`4K〜128K`）の CoopMat スコア計算化（超長文 Prefill / Decode で `+3〜8%` 余地）**:
+   - `full_attention` 10 層でコンテキスト長 $L$ に比例して増大する `indexer_score_groups_vec4` の複数クエリ行バッチ計算を CoopMat（Tensor Core）化し、4K〜32K+ 長文チャンク Prefill の Indexer オーバーヘッドを圧縮する。
+7. **単機ハイブリッドオフロード（12 GB / 16 GB `UD-Q4_K_M`）の次層先読み DMA ＆ `AVX-512 VNNI` 対応**:
+   - 前層隠れ状態からの軽量 Router 先行予測（Speculative Expert Prefetch）による Pinned DMA 転送隠蔽と、CPU フォールバック側の `AVX-512 VNNI`（Zen 4/5・対応 Intel CPU）拡張。
+
+### X-1. 次世代アーキテクチャ・大規模構造拡張（中〜大テーマ・推奨: Neon）
 
 - **Continuous Batching（マルチリクエスト並列スケジューラ / Paged KV）**:
   - 複数同時リクエスト（並列エージェント・同時 API クライアント）を 1 バッチへ束ね、Decode の `Q8_0` / K-Quant / MoE 重み読込を全リクエストで共有して総スループットを `2×〜4×` へ引き上げる（`Qwen4Cache` のスロット別ページ管理＋バッチ対応 GDN/Attention スケジューリングが必要）。
 - **Blackwell ネイティブ `MXFP4` / `NVFP4` 実モデル（GGUF）実機チューニング**:
-  - Phase 19-4 / 20-4 で整備済みの `MXFP4` / `NVFP4`（Decode 4-Wave 融合＋Prefill CoopMat16/32）について、公式 FP4 量子化 `Qwen4` モデル公開後に実モデル E2E 数値一致・帯域プロファイル・`VK_EXT_shader_ocp_microscaling_types` 組み込み命令（FP4 Tensor Core 直接乗算）最適化を実施する。
+  - Phase 19-4 / 20-4 / 34-3 で整備済みの `MXFP4` / `NVFP4`（Decode 4-Wave 融合＋Prefill `uvec2`/ゼロ `sC` CoopMat16/32）について、公式 FP4 量子化 `Qwen4` モデル公開後に実モデル E2E 数値一致・帯域プロファイル・`VK_EXT_shader_ocp_microscaling_types` 組み込み命令（FP4 Tensor Core 直接乗算）最適化を実施する。
 - **NVIDIA 専用 `VK_NV_cooperative_matrix2` / FP8 Tensor Core 実戦導入**:
-  - 汎用 `VK_KHR_cooperative_matrix` で既に全項目 `llama.cpp` Vulkan を完勝（Decode `111.0%`・`pp2048` `158.2%`）しているが、さらに FP8 モデルや大規模バッチ Prefill で Tensor Core 変換・レイアウト融合を行う場合の NVIDIA 固有拡張オプションとして検討する（クロスベンダー経路を常に維持）。
+  - 汎用 `VK_KHR_cooperative_matrix` で既に全項目 `llama.cpp` Vulkan（`NV_coopmat2v`）を大幅超過（Decode `113.4%`・`pp2048` `199.5%`・`pp4096` `214.3%`）しているが、さらに FP8 モデルや超大規模バッチ Prefill で Tensor Core レイアウト変換融合を行う場合の NVIDIA 固有拡張オプションとして検討する（クロスベンダー経路を常に維持）。
 
-### X-1. ベンダー固有 GPU 最適化・研究項目（対象実機検証要 / 優先度低）
+### X-2. ベンダー固有 GPU 最適化・研究項目（対象実機検証要 / 優先度低）
 
 - **Intel Arc（Xe2 / XMX）向け Vulkan 最適化（[docs/performance.md](performance.md) §1.3 実機プロファイル由来・Arc 実機検証が必要・推奨: Neon）**:
   - **CoopMat `8×16×16` タイル対応**: 現状の `supportsCooperativeMatrix16x16x16F16F32` は `16×16×16` 固定のため Intel Xe2（XMX ネイティブ `8×16×16`）で CoopMat が 0 回となり、`pp256` GPU 時間の 52%（`300.5 ms`）を `linear_q8_0_dp4a` が占めている。Specialization Constant 等で `M=8` / `M=16` 双方へ対応し、Prefill 行列積（`Q8_0` / `BF16` / MoE K-Quant）を XMX 化する。
   - **Decode `gqa_attention` のレジスタ削減 / SIMD16 最適化**: Intel Arc B580 で Decode GPU 時間 `20.9 ms` の 22%（`4.63 ms / tok`、10 層）を `gqa_attention` が占めており、SIMD32 時の GRF 半減によるスピルを解消することで Decode `31.3 → 36+ tok/s` 圏を狙う。
   - **MTP `draft=2`（`seq=3` 検証バッチ）の微小丸め分岐調査**: Intel Arc B580 実測で非投機 `64/64` と `MTP draft=3` が完全一致する一方、`draft=2` のみ 15 トークン目で分岐（受諾率 `90.2% → 74.0%`）した要因を確認する。
 - **AMD RDNA 4 固有の追加高速化（優先度低〜中・Phase 18/20 後の残余項目・推奨: Neon）**:
-  - `gated_deltanet_step`（Phase 20-3 でバリア削減済みだが RDNA 4 の 64 CU に対する 32 WG 半数遊休は未解消）の並列度拡張、`VK_EXT_cooperative_matrix_maintenance1`（`KHR_coopmat_m1`）・`shaderFloat8CooperativeMatrix` / `shaderBFloat16CooperativeMatrix` 活用、単 GPU ロード（`9.5 s` ≒ `2.3 GB/s`）の並列ステージング／ReBAR 最適化、および `amatsubame bench` の AMD DPM ブースト立ち上がり安定化（短時間ウォームアップ）。
-- **NVIDIA 専用 `VK_NV_cooperative_matrix2` テンソルレイアウト本格対応 / 実行時特化（優先度低）**: 汎用 `VK_KHR_cooperative_matrix` で既に `pp4096` `140.6%`・`pp2048` `126.3%`・`pp64` `102.4%`（すべて逆転）・`pp256` `94.7%` まで到達済みであり、残り数％の `pp256` 差を詰める場合の NVIDIA 固有候補（クロスベンダー保守性とのトレードオフを要検討）。
+  - `gated_deltanet_step`（Phase 20-3 / 28-4 / 32-3 で `vec4`・Conv1D 融合済みだが RDNA 4 の 64 CU に対する 32 WG 半数遊休は残存）の並列度拡張、`VK_EXT_cooperative_matrix_maintenance1`（`KHR_coopmat_m1`）・`shaderFloat8CooperativeMatrix` / `shaderBFloat16CooperativeMatrix` 活用、単 GPU ロード（`9.5 s` ≒ `2.3 GB/s`）の並列ステージング／ReBAR 最適化、および `amatsubame bench` の AMD DPM ブースト立ち上がり安定化（短時間ウォームアップ）。
 - **保留中（現ハードウェア・WDDM 下では費用対効果が低い）**:
   - **GPU 間 P2P 直接転送（Vulkan External Memory）**: 連続層分割後の Decode で GPU 間を跨ぐデータは 1 トークンあたり 32 KB × 1 回のみ（ホスト Pinned 経由でも 10 µs 未満）のため保留。
   - **Tensor Parallelism（層内分割）**: 1 層あたり AllReduce 2 回（計 80 同期/tok）が PCIe + Windows WDDM で逆効果になりやすいため、大規模バッチ向けとして後回し。
 
-### X-2. 対応プラットフォーム・モデル・配布拡大
+### X-3. 対応プラットフォーム・モデル・配布拡大
 
 1. **macOS 完全対応（Apple Silicon / Metal — 後続フェーズ）**:
    - **`MetalBackend` 実装**: `ComputeBackend` プロトコル準拠の Metal Compute シェーダー（RMSNorm / RoPE / GatedDeltaNet / Sparse Attention / 量子化 GEMV・GEMM / `simdgroup_matrix`）を実装し、Apple Silicon の Unified Memory（GPU/CPU ゼロコピー共有）を活かした高速推論に対応。
