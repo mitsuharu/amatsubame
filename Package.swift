@@ -186,6 +186,8 @@ if enableCVulkan {
 
 let package = Package(
   name: "amatsubame",
+  // macOS は Apple Silicon + Metal 3 / Swift Concurrency (`MainActor.assumeIsolated`) を前提に macOS 14+ とする。
+  platforms: [.macOS(.v14)],
   products: [
     .executable(name: "amatsubame", targets: ["amatsubame"]),
     .library(name: "AmatsubameCore", targets: ["AmatsubameCore"]),
