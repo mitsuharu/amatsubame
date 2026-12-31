@@ -395,9 +395,10 @@ import Foundation
       let m4BM: Int = (seqLen >= 512) ? 32 : 16
       let m4GUNames = useM4 ? Self.moeGemmM4KernelNames(for: gFmt, bm: m4BM) : nil
       let m4DnNames = useM4 ? Self.moeGemmM4KernelNames(for: dFmt, bm: m4BM) : nil
-      let guKernelName = m4GUNames?.gu ?? guNames.gu
-      let dnKernelName = m4DnNames?.dn ?? dnNames.dn
-      let effectiveBM = (m4GUNames != nil && m4DnNames != nil) ? m4BM : 16
+      let runM4MoE = (m4GUNames != nil && m4DnNames != nil)
+      let guKernelName = runM4MoE ? m4GUNames!.gu : guNames.gu
+      let dnKernelName = runM4MoE ? m4DnNames!.dn : dnNames.dn
+      let effectiveBM = runM4MoE ? m4BM : 16
       let tileStructBytes = (2 + effectiveBM * 2) * 4
       let buildKernelName =
         (effectiveBM == 32) ? "moe_build_expert_tiles32_f32" : "moe_build_expert_tiles_f32"
@@ -408,12 +409,9 @@ import Foundation
         "moe_prefill_tiles", minBytes: maxTiles * tileStructBytes)
       let indirectGUBuf = try persistentScratch("moe_prefill_ind_gu", minBytes: 16)
       let indirectDownBuf = try persistentScratch("moe_prefill_ind_dn", minBytes: 16)
-      let actBuf = try persistentScratch("moe_prefill_act", minBytes: totalSlots * interF * 4)
-      let expOutBuf = try persistentScratch("moe_prefill_out", minBytes: totalSlots * hiddenF * 4)
-      let actView = try TensorView(
-        buffer: actBuf, shape: TensorShape([totalSlots, interF]), dtype: .float32)
-      let expOutView = try TensorView(
-        buffer: expOutBuf, shape: TensorShape([totalSlots, hiddenF]), dtype: .float32)
+      let actElemBytes = runM4MoE ? 2 : 4
+      let actBuf = try persistentScratch(
+        "moe_prefill_act", minBytes: totalSlots * interF * actElemBytes)
 
       let tkA = try device.lookupAllocation(topkPacked)
       let tilesA = try device.lookupAllocation(tilesBuf)
@@ -441,7 +439,9 @@ import Foundation
         pipeline: buildPSO,
         gridGroups: MTLSize(width: 1, height: 1, depth: 1),
         threadgroupSize: MTLSize(width: 256, height: 1, depth: 1),
-        touchedIDs: [topkPacked.id, tilesBuf.id, indirectGUBuf.id, indirectDownBuf.id]
+        touchedIDs: [topkPacked.id, tilesBuf.id, indirectGUBuf.id, indirectDownBuf.id],
+        readIDs: [topkPacked.id],
+        writeIDs: [tilesBuf.id, indirectGUBuf.id, indirectDownBuf.id]
       ) { enc in
         enc.setBuffer(tkA.mtlBuffer, offset: 0, index: 0)
         enc.setBuffer(tilesA.mtlBuffer, offset: 0, index: 1)
@@ -450,8 +450,7 @@ import Foundation
         enc.setBytes(&buildPC, length: MemoryLayout<MoETileBuildParams>.stride, index: 4)
       }
 
-      // 2. Grouped Gate + Up + SiLU (Metal 4 matmul2d / Metal 3 simdgroup_half8x8)
-      let xA = try device.lookupAllocation(input.buffer)
+      // 2. Grouped Gate + Up + SiLU (Metal 4: FP16 xHalf/actBuf + hoisted superblock, Metal 3: FP32)
       let gA = try device.lookupAllocation(gate.first.buffer)
       let uA = try device.lookupAllocation(up.first.buffer)
       let actA = try device.lookupAllocation(actBuf)
@@ -471,6 +470,99 @@ import Foundation
         var upByteOffset: UInt32
         var yOffset: UInt32
       }
+      if runM4MoE {
+        let xHalfBuf = try ensureHalfInputBuffer(for: input, elemCount: seqLen * inF)
+        let xHalfA = try device.lookupAllocation(xHalfBuf)
+        var guPC = MoEGroupedGateUpParams(
+          outFeatures: UInt32(interF),
+          inFeatures: UInt32(inF),
+          gateRowByteSize: UInt32(gRowBytes),
+          upRowByteSize: UInt32(uRowBytes),
+          gateExpertStride: UInt32(gate.stride),
+          upExpertStride: UInt32(up.stride),
+          gateFormatCode: gFmt,
+          upFormatCode: uFmt,
+          xOffset: 0,
+          gateByteOffset: UInt32(gate.first.byteOffset),
+          upByteOffset: UInt32(up.first.byteOffset),
+          yOffset: 0
+        )
+        let guPSO = try pipelines.pipeline(named: guKernelName)
+        try device.encodeComputeIndirect(
+          label: "moe_grouped_gu_m4_\(gate.first.quantFormat.displayName)",
+          pipeline: guPSO,
+          indirectBuffer: indGUA.mtlBuffer,
+          indirectBufferOffset: 0,
+          threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
+          touchedIDs: [
+            xHalfBuf.id, gate.first.buffer.id, up.first.buffer.id, tilesBuf.id, actBuf.id,
+          ]
+        ) { enc in
+          enc.setBuffer(xHalfA.mtlBuffer, offset: 0, index: 0)
+          enc.setBuffer(gA.mtlBuffer, offset: 0, index: 1)
+          enc.setBuffer(uA.mtlBuffer, offset: 0, index: 2)
+          enc.setBuffer(tilesA.mtlBuffer, offset: 0, index: 3)
+          enc.setBuffer(actA.mtlBuffer, offset: 0, index: 4)
+          enc.setBuffer(device.iqGridBuffer, offset: 0, index: 5)
+          enc.setBytes(&guPC, length: MemoryLayout<MoEGroupedGateUpParams>.stride, index: 6)
+        }
+
+        // 3. Grouped Down + Fused Hardware atomic_float Weighted Reduce directly into accum
+        //    (expOutBuf [640 MB @ pp256 / 5.1 GB @ pp2048] と moe_reduce_weighted_id を完全排除)
+        let dA = try device.lookupAllocation(down.first.buffer)
+        let accA = try device.lookupAllocation(accum.buffer)
+        let dRowBytes = try down.first.quantFormat.byteCount(forElementCount: interF)
+        struct MoEGroupedDownM4Params {
+          var outFeatures: UInt32
+          var inFeatures: UInt32
+          var rowByteSize: UInt32
+          var expertStride: UInt32
+          var formatCode: UInt32
+          var topK: UInt32
+          var xOffset: UInt32
+          var wByteOffset: UInt32
+          var yOffset: UInt32
+        }
+        var dnPC = MoEGroupedDownM4Params(
+          outFeatures: UInt32(hiddenF),
+          inFeatures: UInt32(interF),
+          rowByteSize: UInt32(dRowBytes),
+          expertStride: UInt32(down.stride),
+          formatCode: dFmt,
+          topK: UInt32(topK),
+          xOffset: 0,
+          wByteOffset: UInt32(down.first.byteOffset),
+          yOffset: UInt32(accum.byteOffset / 4)
+        )
+        let dnPSO = try pipelines.pipeline(named: dnKernelName)
+        try device.encodeComputeIndirect(
+          label: "moe_grouped_dn_m4_\(down.first.quantFormat.displayName)",
+          pipeline: dnPSO,
+          indirectBuffer: indDnA.mtlBuffer,
+          indirectBufferOffset: 0,
+          threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
+          touchedIDs: [
+            actBuf.id, down.first.buffer.id, tilesBuf.id, topkPacked.id, accum.buffer.id,
+          ]
+        ) { enc in
+          enc.setBuffer(actA.mtlBuffer, offset: 0, index: 0)
+          enc.setBuffer(dA.mtlBuffer, offset: 0, index: 1)
+          enc.setBuffer(tilesA.mtlBuffer, offset: 0, index: 2)
+          enc.setBuffer(tkA.mtlBuffer, offset: 0, index: 3)
+          enc.setBuffer(accA.mtlBuffer, offset: 0, index: 4)
+          enc.setBuffer(device.iqGridBuffer, offset: 0, index: 5)
+          enc.setBytes(&dnPC, length: MemoryLayout<MoEGroupedDownM4Params>.stride, index: 6)
+        }
+        return
+      }
+
+      // Metal 3 フォールバック経路（FP32 actBuf / expOutBuf + moeReduceWeightedDevice）
+      let expOutBuf = try persistentScratch("moe_prefill_out", minBytes: totalSlots * hiddenF * 4)
+      let actView = try TensorView(
+        buffer: actBuf, shape: TensorShape([totalSlots, interF]), dtype: .float32)
+      let expOutView = try TensorView(
+        buffer: expOutBuf, shape: TensorShape([totalSlots, hiddenF]), dtype: .float32)
+      let xA = try device.lookupAllocation(input.buffer)
       var guPC = MoEGroupedGateUpParams(
         outFeatures: UInt32(interF),
         inFeatures: UInt32(inF),
@@ -486,9 +578,8 @@ import Foundation
         yOffset: 0
       )
       let guPSO = try pipelines.pipeline(named: guKernelName)
-      let guLabelPrefix = (m4GUNames != nil) ? "moe_grouped_gu_m4" : "moe_grouped_gu_sg"
       try device.encodeComputeIndirect(
-        label: "\(guLabelPrefix)_\(gate.first.quantFormat.displayName)",
+        label: "moe_grouped_gu_sg_\(gate.first.quantFormat.displayName)",
         pipeline: guPSO,
         indirectBuffer: indGUA.mtlBuffer,
         indirectBufferOffset: 0,
@@ -506,7 +597,7 @@ import Foundation
         enc.setBytes(&guPC, length: MemoryLayout<MoEGroupedGateUpParams>.stride, index: 6)
       }
 
-      // 3. Grouped Down Projection (Metal 4 matmul2d / Metal 3 simdgroup_half8x8)
+      // 3. Grouped Down Projection (Metal 3 simdgroup_half8x8)
       let dA = try device.lookupAllocation(down.first.buffer)
       let outA = try device.lookupAllocation(expOutBuf)
       let dRowBytes = try down.first.quantFormat.byteCount(forElementCount: interF)
@@ -531,9 +622,8 @@ import Foundation
         yOffset: 0
       )
       let dnPSO = try pipelines.pipeline(named: dnKernelName)
-      let dnLabelPrefix = (m4DnNames != nil) ? "moe_grouped_dn_m4" : "moe_grouped_dn_sg"
       try device.encodeComputeIndirect(
-        label: "\(dnLabelPrefix)_\(down.first.quantFormat.displayName)",
+        label: "moe_grouped_dn_sg_\(down.first.quantFormat.displayName)",
         pipeline: dnPSO,
         indirectBuffer: indDnA.mtlBuffer,
         indirectBufferOffset: 0,
@@ -657,9 +747,63 @@ import Foundation
       let routedAct = try TensorView(
         buffer: routedActBuf, shape: TensorShape([seqLen * topK, routedInter]), dtype: .float32)
 
-      // 1. Router + Shared Gate + Shared Gate+Up+SiLU
-      try linear(input: hiddenStates, weight: routerGate, output: routerLogits)
-      try linear(input: hiddenStates, weight: sharedExpertGate, output: sharedGateLogits)
+      // 1. Router + Shared Gate (seqLen == 1 かつ双方 F32 のときは単一カーネルで 40 回の 1-TG ディスパッチを排除) + Shared Gate+Up+SiLU
+      if seqLen == 1,
+        Self.formatCode(for: routerGate.quantFormat) == 0,
+        Self.formatCode(for: sharedExpertGate.quantFormat) == 0,
+        sharedExpertGate.outFeatures == 1,
+        hiddenSize.isMultiple(of: 4)
+      {
+        let xA = try device.lookupAllocation(hiddenStates.buffer)
+        let rA = try device.lookupAllocation(routerGate.buffer)
+        let sA = try device.lookupAllocation(sharedExpertGate.buffer)
+        let rlA = try device.lookupAllocation(routerLogitsBuf)
+        let sgA = try device.lookupAllocation(sharedGateBuf)
+        let routerGridX = (numExperts + 3) / 4
+        struct LinearF32DualParams {
+          var outFeatures: UInt32
+          var inFeatures: UInt32
+          var routerGridX: UInt32
+          var xOffset: UInt32
+          var w0ByteOffset: UInt32
+          var w1ByteOffset: UInt32
+          var y0Offset: UInt32
+          var y1Offset: UInt32
+        }
+        var dualPC = LinearF32DualParams(
+          outFeatures: UInt32(numExperts),
+          inFeatures: UInt32(hiddenSize),
+          routerGridX: UInt32(routerGridX),
+          xOffset: UInt32(hiddenStates.byteOffset / 4),
+          w0ByteOffset: UInt32(routerGate.byteOffset),
+          w1ByteOffset: UInt32(sharedExpertGate.byteOffset),
+          y0Offset: 0,
+          y1Offset: 0
+        )
+        let dualPSO = try pipelines.pipeline(named: "linear_f32_decode_router_sgate_f32")
+        try device.encodeCompute(
+          label: "linear_F32_router_sgate",
+          pipeline: dualPSO,
+          gridGroups: MTLSize(width: routerGridX + 1, height: 1, depth: 1),
+          threadgroupSize: MTLSize(width: 64, height: 1, depth: 1),
+          touchedIDs: [
+            hiddenStates.buffer.id, routerGate.buffer.id, sharedExpertGate.buffer.id,
+            routerLogitsBuf.id, sharedGateBuf.id,
+          ],
+          readIDs: [hiddenStates.buffer.id, routerGate.buffer.id, sharedExpertGate.buffer.id],
+          writeIDs: [routerLogitsBuf.id, sharedGateBuf.id]
+        ) { enc in
+          enc.setBuffer(xA.mtlBuffer, offset: 0, index: 0)
+          enc.setBuffer(rA.mtlBuffer, offset: 0, index: 1)
+          enc.setBuffer(sA.mtlBuffer, offset: 0, index: 2)
+          enc.setBuffer(rlA.mtlBuffer, offset: 0, index: 3)
+          enc.setBuffer(sgA.mtlBuffer, offset: 0, index: 4)
+          enc.setBytes(&dualPC, length: MemoryLayout<LinearF32DualParams>.stride, index: 5)
+        }
+      } else {
+        try linear(input: hiddenStates, weight: routerGate, output: routerLogits)
+        try linear(input: hiddenStates, weight: sharedExpertGate, output: sharedGateLogits)
+      }
       try linearGateUpSiLU(
         input: hiddenStates, gateWeight: sharedGateProj, upWeight: sharedUpProj, output: sharedAct)
       // 2. Router Top-K
@@ -721,11 +865,12 @@ import Foundation
         )
         let dnSpec = Self.moeDecodeKernelNames(for: rDownFmt)?.dn
         let dnKernelName = dnSpec ?? "moe_down_reduce_shared_f32"
-        // IQ2/IQ3 (13, 14, 15) は 4-col/SG (16 列/TG)、K-Quant/IQ4_XS (4, 5, 6, 10) は 2-col/SG (8 列/TG) でレジスタスピルを防止
+        // IQ2_S (13) は 4-col/SG (16 列/TG)、K-Quant/IQ4_XS/IQ3_XXS/IQ3_S (4, 5, 6, 10, 14, 15) は
+        // 2-col/SG (8 列/TG) + 並列 Expert 経路でヘッダ復号とレジスタスピルを削減する。
         let colsPerTG: Int =
           if dnSpec == nil {
             4
-          } else if rDownFmt == 13 || rDownFmt == 14 || rDownFmt == 15 {
+          } else if rDownFmt == 13 {
             16
           } else {
             8

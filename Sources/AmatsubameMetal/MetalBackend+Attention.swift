@@ -161,8 +161,8 @@ import Foundation
       let oA = try device.lookupAllocation(output.buffer)
       let validKV = min(pastLen + seqLen, totalKVLen)
 
-      if seqLen <= 4 && validKV >= 128 {
-        let numSplits = min(16, max(4, validKV / 64))
+      if seqLen <= 4 && validKV >= 64 && headDim.isMultiple(of: 4) {
+        let numSplits = min(16, max(4, validKV / 32))
         let partialOutBytes = seqLen * numQHeads * numSplits * headDim * 4
         let partialLSEBytes = seqLen * numQHeads * numSplits * 2 * 4
         let pOutBuf = try persistentScratch("gqa_splitk_out", minBytes: partialOutBytes)
@@ -193,7 +193,7 @@ import Foundation
           label: "gqa_splitk_stage1",
           pipeline: pso1,
           gridGroups: MTLSize(width: numQHeads, height: numSplits, depth: seqLen),
-          threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
+          threadgroupSize: MTLSize(width: 32, height: 1, depth: 1),
           touchedIDs: [q.buffer.id, k.buffer.id, v.buffer.id, pOutBuf.id, pLSEBuf.id]
         ) { enc in
           enc.setBuffer(qA.mtlBuffer, offset: 0, index: 0)
@@ -208,8 +208,8 @@ import Foundation
         try device.encodeCompute(
           label: "gqa_splitk_stage2",
           pipeline: pso2,
-          gridGroups: MTLSize(width: (headDim + 63) / 64, height: numQHeads, depth: seqLen),
-          threadgroupSize: MTLSize(width: 64, height: 1, depth: 1),
+          gridGroups: MTLSize(width: numQHeads, height: seqLen, depth: 1),
+          threadgroupSize: MTLSize(width: 32, height: 1, depth: 1),
           touchedIDs: [pOutBuf.id, pLSEBuf.id, output.buffer.id]
         ) { enc in
           enc.setBuffer(pOutA.mtlBuffer, offset: 0, index: 0)
@@ -238,6 +238,52 @@ import Foundation
         compressRatio: 1,
         selectedStride: 0
       )
+      let gqaGroup = numQHeads / max(1, numKVHeads)
+      if pipelines.hasMetal4TensorKernels,
+        mode == 1,
+        headDim == 256,
+        seqLen >= 8,
+        gqaGroup > 0,
+        gqaGroup <= 16,
+        (16 % gqaGroup) == 0
+      {
+        let bq = 16 / gqaGroup
+        let pso = try pipelines.pipeline(named: "gqa_attention_m4_f16kv_f32")
+        try device.encodeCompute(
+          label: "gqa_attention_m4",
+          pipeline: pso,
+          gridGroups: MTLSize(width: numKVHeads, height: (seqLen + bq - 1) / bq, depth: 1),
+          threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
+          touchedIDs: [q.buffer.id, k.buffer.id, v.buffer.id, output.buffer.id],
+          readIDs: [q.buffer.id, k.buffer.id, v.buffer.id],
+          writeIDs: [output.buffer.id]
+        ) { enc in
+          enc.setBuffer(qA.mtlBuffer, offset: 0, index: 0)
+          enc.setBuffer(kA.mtlBuffer, offset: 0, index: 1)
+          enc.setBuffer(vA.mtlBuffer, offset: 0, index: 2)
+          enc.setBuffer(oA.mtlBuffer, offset: 0, index: 3)
+          enc.setBytes(&pc, length: MemoryLayout<GQAParams>.stride, index: 4)
+        }
+        return
+      }
+
+      if seqLen == 1 {
+        let pso = try pipelines.pipeline(named: "gqa_attention_decode_1sg_f32")
+        try device.encodeCompute(
+          label: "gqa_attention",
+          pipeline: pso,
+          gridGroups: MTLSize(width: numQHeads, height: 1, depth: 1),
+          threadgroupSize: MTLSize(width: 32, height: 1, depth: 1),
+          touchedIDs: [q.buffer.id, k.buffer.id, v.buffer.id, output.buffer.id]
+        ) { enc in
+          enc.setBuffer(qA.mtlBuffer, offset: 0, index: 0)
+          enc.setBuffer(kA.mtlBuffer, offset: 0, index: 1)
+          enc.setBuffer(vA.mtlBuffer, offset: 0, index: 2)
+          enc.setBuffer(oA.mtlBuffer, offset: 0, index: 3)
+          enc.setBytes(&pc, length: MemoryLayout<GQAParams>.stride, index: 4)
+        }
+        return
+      }
       let pso = try pipelines.pipeline(named: "gqa_attention_f32")
       try device.encodeCompute(
         label: "gqa_attention",
@@ -456,8 +502,8 @@ import Foundation
         try device.encodeCompute(
           label: "gqa_splitk_stage2",
           pipeline: pso2,
-          gridGroups: MTLSize(width: (headDim + 63) / 64, height: numQHeads, depth: seqLen),
-          threadgroupSize: MTLSize(width: 64, height: 1, depth: 1),
+          gridGroups: MTLSize(width: numQHeads, height: seqLen, depth: 1),
+          threadgroupSize: MTLSize(width: 32, height: 1, depth: 1),
           touchedIDs: [pOutBuf.id, pLSEBuf.id, output.buffer.id]
         ) { enc in
           enc.setBuffer(pOutA.mtlBuffer, offset: 0, index: 0)

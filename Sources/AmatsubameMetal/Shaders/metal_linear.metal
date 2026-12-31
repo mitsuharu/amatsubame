@@ -97,7 +97,7 @@ kernel void linear_q8_0_f32(
   uint numBlocks = pc.inFeatures >> 5u;
 
   if (pc.rows == 1u) {
-    // Decode 高速経路: 1 Threadgroup (4 simdgroups) = 8 出力列（各 simdgroup が 2 列並列）
+    // Decode 高速経路: 1 Threadgroup (4 simdgroups, 128 threads) = 8 出力列（各 simdgroup が 2 列並列）
     uint col0 = (tgId.x * 4u + simdId) * 2u;
     if (col0 >= pc.outFeatures) return;
     bool hasCol1 = (col0 + 1u) < pc.outFeatures;
@@ -107,60 +107,26 @@ kernel void linear_q8_0_f32(
 
     float a0 = 0.0f;
     float a1 = 0.0f;
-    if (numBlocks >= 32u) {
-      // 大 K (inFeatures >= 1024): 1 block/lane で d ヘッダ読出重複を排除しつつ 2 列で x を共有
-      for (uint b = lane; b < numBlocks; b += 32u) {
-        device const float* xp = x0 + b * 32u;
-        device const uint8_t* blk0 = wRow0 + b * 34u;
-        float d0 = read_f16_le(blk0);
-        device const uint8_t* qs0 = blk0 + 2u;
-        float s0 = 0.0f;
-        if (hasCol1) {
-          device const uint8_t* blk1 = wRow1 + b * 34u;
-          float d1 = read_f16_le(blk1);
-          device const uint8_t* qs1 = blk1 + 2u;
-          float s1 = 0.0f;
-          for (uint i = 0u; i < 32u; i += 4u) {
-            float4 xv = float4(*reinterpret_cast<device const packed_float4*>(xp + i));
-            s0 += dot(float4(char4(*reinterpret_cast<device const packed_char4*>(qs0 + i))), xv);
-            s1 += dot(float4(char4(*reinterpret_cast<device const packed_char4*>(qs1 + i))), xv);
-          }
-          a0 = fma(d0, s0, a0);
-          a1 = fma(d1, s1, a1);
-        } else {
-          for (uint i = 0u; i < 32u; i += 4u) {
-            float4 xv = float4(*reinterpret_cast<device const packed_float4*>(xp + i));
-            s0 += dot(float4(char4(*reinterpret_cast<device const packed_char4*>(qs0 + i))), xv);
-          }
-          a0 = fma(d0, s0, a0);
-        }
-      }
-    } else {
-      // 小 K (inFeatures < 1024): 4 lanes/block で全 32 レーンを稼働
-      uint totalSub = numBlocks * 4u;
-      for (uint s = lane; s < totalSub; s += 32u) {
-        uint b = s >> 2u;
-        uint sub4 = s & 3u;
-        uint off = sub4 << 3u;
-        device const float* xp = x0 + b * 32u + off;
-        float4 xv0 = float4(*reinterpret_cast<device const packed_float4*>(xp));
-        float4 xv1 = float4(*reinterpret_cast<device const packed_float4*>(xp + 4u));
+    // 4 lanes/block（8 contiguous blocks = 272B ≈ 5 cache lines/SG で 1 block/lane 比 3.4× 高コアレス）
+    // + 2B 整列 packed_ushort4 (8B 一括ロード) + float4 内積で 2 列を共有 x 計算。
+    uint totalSub = numBlocks * 4u;
+    for (uint s = lane; s < totalSub; s += 32u) {
+      uint b = s >> 2u;
+      uint off = (s & 3u) << 3u;
+      device const float* xp = x0 + (b << 5u) + off;
+      float4 xv0 = *reinterpret_cast<device const float4*>(xp);
+      float4 xv1 = *reinterpret_cast<device const float4*>(xp + 4u);
 
-        device const uint8_t* blk0 = wRow0 + b * 34u;
-        float d0 = read_f16_le(blk0);
-        device const uint8_t* qs0 = blk0 + 2u + off;
-        float4 q00 = float4(char4(*reinterpret_cast<device const packed_char4*>(qs0)));
-        float4 q01 = float4(char4(*reinterpret_cast<device const packed_char4*>(qs0 + 4u)));
-        a0 = fma(d0, dot(q00, xv0) + dot(q01, xv1), a0);
+      device const uint8_t* blk0 = wRow0 + b * 34u;
+      float d0 = read_f16_le(blk0);
+      ushort4 r0 = *reinterpret_cast<device const packed_ushort4*>(blk0 + 2u + off);
+      a0 = fma(d0, dot(float4(as_type<char4>(r0.xy)), xv0) + dot(float4(as_type<char4>(r0.zw)), xv1), a0);
 
-        if (hasCol1) {
-          device const uint8_t* blk1 = wRow1 + b * 34u;
-          float d1 = read_f16_le(blk1);
-          device const uint8_t* qs1 = blk1 + 2u + off;
-          float4 q10 = float4(char4(*reinterpret_cast<device const packed_char4*>(qs1)));
-          float4 q11 = float4(char4(*reinterpret_cast<device const packed_char4*>(qs1 + 4u)));
-          a1 = fma(d1, dot(q10, xv0) + dot(q11, xv1), a1);
-        }
+      if (hasCol1) {
+        device const uint8_t* blk1 = wRow1 + b * 34u;
+        float d1 = read_f16_le(blk1);
+        ushort4 r1 = *reinterpret_cast<device const packed_ushort4*>(blk1 + 2u + off);
+        a1 = fma(d1, dot(float4(as_type<char4>(r1.xy)), xv0) + dot(float4(as_type<char4>(r1.zw)), xv1), a1);
       }
     }
     a0 = simd_sum(a0);
@@ -403,6 +369,178 @@ kernel void linear_quant_f32(
 // 1 Threadgroup (4 simdgroups) = 16 出力列（大 outFeatures 時）。
 // 入力ベクトル x を 4 列でレジスタ共有し、メモリレベル並列性（MLP）で M5 DRAM 帯域を飽和させる。
 
+// Decode 特化 BF16 2-Col/Simdgroup ベクトル化 GEMV (64 threads = 2 SGs = 4 cols/TG):
+// 8B ushort4 一括ロード + float4 x 共有で PLE / Engram / Attention BF16 射影 (12×/tok) を ~3× 高速化する。
+kernel void linear_bf16_decode_f32(
+    device const float* xData [[buffer(0)]],
+    device const uint8_t* wBytes [[buffer(1)]],
+    device float* yData [[buffer(2)]],
+    constant LinearParams& pc [[buffer(3)]],
+    uint tgX [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simdId [[simdgroup_index_in_threadgroup]]) {
+  uint col0 = (tgX * 2u + simdId) * 2u;
+  if (col0 >= pc.outFeatures) return;
+  bool hasCol1 = (col0 + 1u) < pc.outFeatures;
+  device const uint8_t* w0 = wBytes + pc.wByteOffset + size_t(col0) * size_t(pc.rowByteSize);
+  device const uint8_t* w1 = hasCol1 ? (w0 + pc.rowByteSize) : w0;
+  device const float* x0 = xData + pc.xOffset;
+  float a0 = 0.0f, a1 = 0.0f;
+  uint k4 = pc.inFeatures >> 2u;
+  for (uint i = lane; i < k4; i += 32u) {
+    uint k = i << 2u;
+    float4 xv = *reinterpret_cast<device const float4*>(x0 + k);
+    ushort4 b0 = *reinterpret_cast<device const packed_ushort4*>(w0 + k * 2u);
+    a0 += dot(as_type<float4>(uint4(b0) << 16u), xv);
+    if (hasCol1) {
+      ushort4 b1 = *reinterpret_cast<device const packed_ushort4*>(w1 + k * 2u);
+      a1 += dot(as_type<float4>(uint4(b1) << 16u), xv);
+    }
+  }
+  for (uint k = (k4 << 2u) + lane; k < pc.inFeatures; k += 32u) {
+    float xv = x0[k];
+    a0 = fma(read_bf16_le(w0 + k * 2u), xv, a0);
+    if (hasCol1) a1 = fma(read_bf16_le(w1 + k * 2u), xv, a1);
+  }
+  a0 = simd_sum(a0);
+  if (hasCol1) a1 = simd_sum(a1);
+  if (lane == 0u) {
+    yData[pc.yOffset + col0] = a0;
+    if (hasCol1) yData[pc.yOffset + col0 + 1u] = a1;
+  }
+}
+
+// 細長高 K (outFeatures <= 512, inFeatures >= 4096: hc_down [260x8192] 等) 向け 2 列/SG (1 SG = 32 threads/TG):
+// 130 TG を維持して M5 10 コアのウェーブテールを解消しつつ、x (32 KiB) 読出を半減・2 列 MLP で帯域を飽和させる。
+// Decode 専用 Q8_0 (rows == 1): 64 threads = 2 SGs × 2 cols/SG = 4 cols/TG, 4 lanes/block (8 elems/lane)
+// (linear_q4_k_decode_f32 / linear_q5_k_decode_f32 と同一構成: 2× 多い TG・5 cache lines/SG 高コアレス・ゼロレジスタスピル)。
+kernel void linear_q8_0_decode_f32(
+    device const float* xData [[buffer(0)]],
+    device const uint8_t* wBytes [[buffer(1)]],
+    device float* yData [[buffer(2)]],
+    constant LinearParams& pc [[buffer(3)]],
+    uint tgX [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simdId [[simdgroup_index_in_threadgroup]]) {
+  uint col0 = (tgX * 2u + simdId) * 2u;
+  if (col0 >= pc.outFeatures) return;
+  bool hasCol1 = (col0 + 1u) < pc.outFeatures;
+  device const uint8_t* wRow0 = wBytes + pc.wByteOffset + size_t(col0) * size_t(pc.rowByteSize);
+  device const uint8_t* wRow1 = hasCol1 ? (wRow0 + pc.rowByteSize) : wRow0;
+  device const float* x0 = xData + pc.xOffset;
+  uint totalSub = (pc.inFeatures >> 5u) * 4u;
+  float a0 = 0.0f, a1 = 0.0f;
+  if (hasCol1) {
+    for (uint s = lane; s < totalSub; s += 32u) {
+      uint b = s >> 2u;
+      uint off = (s & 3u) << 3u;
+      device const float* xp = x0 + (b << 5u) + off;
+      float4 xv0 = *reinterpret_cast<device const float4*>(xp);
+      float4 xv1 = *reinterpret_cast<device const float4*>(xp + 4u);
+      uint bo = b * 34u;
+      ushort4 r0 = *reinterpret_cast<device const packed_ushort4*>(wRow0 + bo + 2u + off);
+      a0 = fma(read_f16_le(wRow0 + bo), dot(float4(as_type<char4>(r0.xy)), xv0) + dot(float4(as_type<char4>(r0.zw)), xv1), a0);
+      ushort4 r1 = *reinterpret_cast<device const packed_ushort4*>(wRow1 + bo + 2u + off);
+      a1 = fma(read_f16_le(wRow1 + bo), dot(float4(as_type<char4>(r1.xy)), xv0) + dot(float4(as_type<char4>(r1.zw)), xv1), a1);
+    }
+    a0 = simd_sum(a0);
+    a1 = simd_sum(a1);
+    if (lane == 0u) {
+      yData[pc.yOffset + col0] = a0;
+      yData[pc.yOffset + col0 + 1u] = a1;
+    }
+  } else {
+    for (uint s = lane; s < totalSub; s += 32u) {
+      uint b = s >> 2u;
+      uint off = (s & 3u) << 3u;
+      device const float* xp = x0 + (b << 5u) + off;
+      float4 xv0 = *reinterpret_cast<device const float4*>(xp);
+      float4 xv1 = *reinterpret_cast<device const float4*>(xp + 4u);
+      uint bo = b * 34u;
+      ushort4 r0 = *reinterpret_cast<device const packed_ushort4*>(wRow0 + bo + 2u + off);
+      a0 = fma(read_f16_le(wRow0 + bo), dot(float4(as_type<char4>(r0.xy)), xv0) + dot(float4(as_type<char4>(r0.zw)), xv1), a0);
+    }
+    a0 = simd_sum(a0);
+    if (lane == 0u) yData[pc.yOffset + col0] = a0;
+  }
+}
+
+// 狭幅・長 K Decode 専用 Q8_0 (hc_down [260x8192]):
+// 130 TGs × 128 threads (4 SGs が K 方向を協調分割 = 520 SGs = 52 SGs/core) + 2 lanes/block (16B/lane)。
+kernel void linear_q8_0_decode_1col_f32(
+    device const float* xData [[buffer(0)]],
+    device const uint8_t* wBytes [[buffer(1)]],
+    device float* yData [[buffer(2)]],
+    constant LinearParams& pc [[buffer(3)]],
+    uint tgX [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simdId [[simdgroup_index_in_threadgroup]]) {
+  uint col0 = tgX * 2u;
+  if (col0 >= pc.outFeatures) return;
+  bool hasCol1 = (col0 + 1u) < pc.outFeatures;
+  device const uint8_t* wRow0 = wBytes + pc.wByteOffset + size_t(col0) * size_t(pc.rowByteSize);
+  device const uint8_t* wRow1 = hasCol1 ? (wRow0 + pc.rowByteSize) : wRow0;
+  device const float* x0 = xData + pc.xOffset;
+  uint totalHalf = (pc.inFeatures >> 5u) * 2u;
+  float a0 = 0.0f, a1 = 0.0f;
+  if (hasCol1) {
+    for (uint h = tid; h < totalHalf; h += 128u) {
+      uint b = h >> 1u;
+      uint off = (h & 1u) << 4u;
+      device const float* xp = x0 + (b << 5u) + off;
+      uint blkOff = b * 34u;
+      uint qo = blkOff + 2u + off;
+      float4 xv0 = *reinterpret_cast<device const float4*>(xp);
+      float4 xv1 = *reinterpret_cast<device const float4*>(xp + 4u);
+      ushort4 r0a = *reinterpret_cast<device const packed_ushort4*>(wRow0 + qo);
+      ushort4 r1a = *reinterpret_cast<device const packed_ushort4*>(wRow1 + qo);
+      float s0 = dot(float4(as_type<char4>(r0a.xy)), xv0) + dot(float4(as_type<char4>(r0a.zw)), xv1);
+      float s1 = dot(float4(as_type<char4>(r1a.xy)), xv0) + dot(float4(as_type<char4>(r1a.zw)), xv1);
+      float4 xv2 = *reinterpret_cast<device const float4*>(xp + 8u);
+      float4 xv3 = *reinterpret_cast<device const float4*>(xp + 12u);
+      ushort4 r0b = *reinterpret_cast<device const packed_ushort4*>(wRow0 + qo + 8u);
+      ushort4 r1b = *reinterpret_cast<device const packed_ushort4*>(wRow1 + qo + 8u);
+      s0 += dot(float4(as_type<char4>(r0b.xy)), xv2) + dot(float4(as_type<char4>(r0b.zw)), xv3);
+      s1 += dot(float4(as_type<char4>(r1b.xy)), xv2) + dot(float4(as_type<char4>(r1b.zw)), xv3);
+      a0 = fma(read_f16_le(wRow0 + blkOff), s0, a0);
+      a1 = fma(read_f16_le(wRow1 + blkOff), s1, a1);
+    }
+  } else {
+    for (uint h = tid; h < totalHalf; h += 128u) {
+      uint b = h >> 1u;
+      uint off = (h & 1u) << 4u;
+      device const float* xp = x0 + (b << 5u) + off;
+      uint blkOff = b * 34u;
+      uint qo = blkOff + 2u + off;
+      float4 xv0 = *reinterpret_cast<device const float4*>(xp);
+      float4 xv1 = *reinterpret_cast<device const float4*>(xp + 4u);
+      ushort4 r0a = *reinterpret_cast<device const packed_ushort4*>(wRow0 + qo);
+      float s0 = dot(float4(as_type<char4>(r0a.xy)), xv0) + dot(float4(as_type<char4>(r0a.zw)), xv1);
+      float4 xv2 = *reinterpret_cast<device const float4*>(xp + 8u);
+      float4 xv3 = *reinterpret_cast<device const float4*>(xp + 12u);
+      ushort4 r0b = *reinterpret_cast<device const packed_ushort4*>(wRow0 + qo + 8u);
+      s0 += dot(float4(as_type<char4>(r0b.xy)), xv2) + dot(float4(as_type<char4>(r0b.zw)), xv3);
+      a0 = fma(read_f16_le(wRow0 + blkOff), s0, a0);
+    }
+  }
+  a0 = simd_sum(a0);
+  if (hasCol1) a1 = simd_sum(a1);
+  threadgroup float sPart0[4];
+  threadgroup float sPart1[4];
+  if (lane == 0u) {
+    sPart0[simdId] = a0;
+    if (hasCol1) sPart1[simdId] = a1;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    yData[pc.yOffset + col0] = (sPart0[0] + sPart0[1]) + (sPart0[2] + sPart0[3]);
+    if (hasCol1) {
+      yData[pc.yOffset + col0 + 1u] = (sPart1[0] + sPart1[1]) + (sPart1[2] + sPart1[3]);
+    }
+  }
+}
+
 kernel void linear_f32_decode_f32(
     device const float* xData [[buffer(0)]],
     device const uint8_t* wBytes [[buffer(1)]],
@@ -411,7 +549,7 @@ kernel void linear_f32_decode_f32(
     uint tgX [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint simdId [[simdgroup_index_in_threadgroup]]) {
-  uint col0 = (tgX * 4u + simdId) * 2u;
+  uint col0 = (tgX * 2u + simdId) * 2u;
   if (col0 >= pc.outFeatures) return;
   bool hasCol1 = (col0 + 1u) < pc.outFeatures;
   device const float* w0 = reinterpret_cast<device const float*>(wBytes + pc.wByteOffset + size_t(col0) * size_t(pc.rowByteSize));
@@ -438,6 +576,87 @@ kernel void linear_f32_decode_f32(
   }
 }
 
+// Fused Decode F32 Router ([256x2048]) + Shared Expert Gate ([1x2048]) (64 threads = 2 SGs = 4 cols/TG):
+// 最終 TG (tgX == routerGridX) の simdId == 0 で sharedExpertGate を並列実行し、40 回の 1-TG ディスパッチを完全排除。
+struct LinearF32DualParams {
+  uint outFeatures;
+  uint inFeatures;
+  uint routerGridX;
+  uint xOffset;
+  uint w0ByteOffset;
+  uint w1ByteOffset;
+  uint y0Offset;
+  uint y1Offset;
+};
+
+kernel void linear_f32_decode_router_sgate_f32(
+    device const float* xData [[buffer(0)]],
+    device const uint8_t* w0Bytes [[buffer(1)]],
+    device const uint8_t* w1Bytes [[buffer(2)]],
+    device float* y0Data [[buffer(3)]],
+    device float* y1Data [[buffer(4)]],
+    constant LinearF32DualParams& pc [[buffer(5)]],
+    uint tgX [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simdId [[simdgroup_index_in_threadgroup]]) {
+  device const float* x0 = xData + pc.xOffset;
+  uint k4 = pc.inFeatures >> 2u;
+  if (tgX == pc.routerGridX) {
+    if (simdId != 0u) return;
+    device const float* ws = reinterpret_cast<device const float*>(w1Bytes + pc.w1ByteOffset);
+    float acc = 0.0f;
+    for (uint i = lane; i < k4; i += 32u) {
+      uint k = i << 2u;
+      acc += dot(*reinterpret_cast<device const float4*>(ws + k), *reinterpret_cast<device const float4*>(x0 + k));
+    }
+    for (uint k = (k4 << 2u) + lane; k < pc.inFeatures; k += 32u) {
+      acc = fma(ws[k], x0[k], acc);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) y1Data[pc.y1Offset] = acc;
+    return;
+  }
+  uint col0 = (tgX * 2u + simdId) * 2u;
+  if (col0 >= pc.outFeatures) return;
+  bool hasCol1 = (col0 + 1u) < pc.outFeatures;
+  size_t rowBytes = size_t(pc.inFeatures) * 4u;
+  device const float* w0 = reinterpret_cast<device const float*>(w0Bytes + pc.w0ByteOffset + size_t(col0) * rowBytes);
+  device const float* w1 = hasCol1 ? reinterpret_cast<device const float*>(w0Bytes + pc.w0ByteOffset + size_t(col0 + 1u) * rowBytes) : w0;
+  float a0 = 0.0f, a1 = 0.0f;
+  if (hasCol1 && (k4 & 63u) == 0u) {
+    for (uint i = lane; i < k4; i += 64u) {
+      uint k0 = i << 2u;
+      uint k1 = (i + 32u) << 2u;
+      float4 xv0 = *reinterpret_cast<device const float4*>(x0 + k0);
+      float4 xv1 = *reinterpret_cast<device const float4*>(x0 + k1);
+      float4 w00 = *reinterpret_cast<device const float4*>(w0 + k0);
+      float4 w10 = *reinterpret_cast<device const float4*>(w1 + k0);
+      float4 w01 = *reinterpret_cast<device const float4*>(w0 + k1);
+      float4 w11 = *reinterpret_cast<device const float4*>(w1 + k1);
+      a0 += dot(w00, xv0) + dot(w01, xv1);
+      a1 += dot(w10, xv0) + dot(w11, xv1);
+    }
+  } else {
+    for (uint i = lane; i < k4; i += 32u) {
+      uint k = i << 2u;
+      float4 xv = *reinterpret_cast<device const float4*>(x0 + k);
+      a0 += dot(*reinterpret_cast<device const float4*>(w0 + k), xv);
+      if (hasCol1) a1 += dot(*reinterpret_cast<device const float4*>(w1 + k), xv);
+    }
+  }
+  for (uint k = (k4 << 2u) + lane; k < pc.inFeatures; k += 32u) {
+    float xv = x0[k];
+    a0 = fma(w0[k], xv, a0);
+    if (hasCol1) a1 = fma(w1[k], xv, a1);
+  }
+  a0 = simd_sum(a0);
+  if (hasCol1) a1 = simd_sum(a1);
+  if (lane == 0u) {
+    y0Data[pc.y0Offset + col0] = a0;
+    if (hasCol1) y0Data[pc.y0Offset + col0 + 1u] = a1;
+  }
+}
+
 kernel void linear_q8_0_decode4_f32(
     device const float* xData [[buffer(0)]],
     device const uint8_t* wBytes [[buffer(1)]],
@@ -446,7 +665,7 @@ kernel void linear_q8_0_decode4_f32(
     uint tgX [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint simdId [[simdgroup_index_in_threadgroup]]) {
-  uint col0 = (tgX * 4u + simdId) * 4u;
+  uint col0 = (tgX * 2u + simdId) * 4u;
   if (col0 >= pc.outFeatures) return;
   uint nCols = min(4u, pc.outFeatures - col0);
   device const uint8_t* w0 = wBytes + pc.wByteOffset + size_t(col0) * size_t(pc.rowByteSize);
@@ -618,7 +837,7 @@ kernel void linear_q4_k_decode_f32(
     uint tgX [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint simdId [[simdgroup_index_in_threadgroup]]) {
-  uint col0 = (tgX * 4u + simdId) * 2u;
+  uint col0 = (tgX * 2u + simdId) * 2u;
   if (col0 >= pc.outFeatures) return;
   bool hasCol1 = (col0 + 1u) < pc.outFeatures;
   device const uint8_t* wRow0 = wBytes + pc.wByteOffset + size_t(col0) * size_t(pc.rowByteSize);
@@ -660,7 +879,7 @@ kernel void linear_q5_k_decode_f32(
     uint tgX [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint simdId [[simdgroup_index_in_threadgroup]]) {
-  uint col0 = (tgX * 4u + simdId) * 2u;
+  uint col0 = (tgX * 2u + simdId) * 2u;
   if (col0 >= pc.outFeatures) return;
   bool hasCol1 = (col0 + 1u) < pc.outFeatures;
   device const uint8_t* wRow0 = wBytes + pc.wByteOffset + size_t(col0) * size_t(pc.rowByteSize);
@@ -702,7 +921,7 @@ kernel void linear_q6_k_decode_f32(
     uint tgX [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint simdId [[simdgroup_index_in_threadgroup]]) {
-  uint col0 = (tgX * 4u + simdId) * 2u;
+  uint col0 = (tgX * 2u + simdId) * 2u;
   if (col0 >= pc.outFeatures) return;
   bool hasCol1 = (col0 + 1u) < pc.outFeatures;
   device const uint8_t* wRow0 = wBytes + pc.wByteOffset + size_t(col0) * size_t(pc.rowByteSize);
@@ -710,12 +929,14 @@ kernel void linear_q6_k_decode_f32(
   device const float* x0 = xData + pc.xOffset;
   uint numBlocks = pc.inFeatures >> 8u;
   float a0 = 0.0f, a1 = 0.0f;
-  for (uint b = 0u; b < numBlocks; ++b) {
-    device const float* xp = x0 + b * 256u;
-    if (hasCol1) {
-      dot_q6_k_lane_2col(wRow0 + b * 210u, wRow1 + b * 210u, lane, xp, a0, a1);
-    } else {
-      a0 += dot_q6_k_lane(wRow0 + b * 210u, lane, xp);
+  // 32 lanes/block (1 block = 4 cache lines) + half4 内積で高コアレスかつゼロレジスタスピルを実現。
+  if (hasCol1) {
+    for (uint b = 0u; b < numBlocks; ++b) {
+      dot_q6_k_lane_2col(wRow0 + b * 210u, wRow1 + b * 210u, lane, x0 + b * 256u, a0, a1);
+    }
+  } else {
+    for (uint b = 0u; b < numBlocks; ++b) {
+      a0 += dot_q6_k_lane(wRow0 + b * 210u, lane, x0 + b * 256u);
     }
   }
   a0 = simd_sum(a0);
@@ -854,52 +1075,37 @@ kernel void linear_gate_up_silu_t(
   device const uint8_t* g1 = hasCol1 ? (g0 + pc.gateRowByteSize) : g0;
   device const uint8_t* u1 = hasCol1 ? (u0 + pc.upRowByteSize) : u0;
   float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
-  if (kFmt == 3u) { // Q8_0
-    uint numBlocks = pc.inFeatures >> 5u;
-    if (numBlocks >= 32u) {
-      for (uint b = lane; b < numBlocks; b += 32u) {
-        device const float* xp = xRow + b * 32u;
-        uint bo = b * 34u;
-        float dg0 = read_f16_le(g0 + bo), du0 = read_f16_le(u0 + bo);
-        float dg1 = read_f16_le(g1 + bo), du1 = read_f16_le(u1 + bo);
-        device const uint8_t* qg0 = g0 + bo + 2u, *qu0 = u0 + bo + 2u;
-        device const uint8_t* qg1 = g1 + bo + 2u, *qu1 = u1 + bo + 2u;
-        float sg0 = 0.0f, su0 = 0.0f, sg1 = 0.0f, su1 = 0.0f;
-        for (uint i = 0u; i < 32u; i += 4u) {
-          float4 xv = float4(*reinterpret_cast<device const packed_float4*>(xp + i));
-          sg0 += dot(float4(char4(*reinterpret_cast<device const packed_char4*>(qg0 + i))), xv);
-          su0 += dot(float4(char4(*reinterpret_cast<device const packed_char4*>(qu0 + i))), xv);
-          sg1 += dot(float4(char4(*reinterpret_cast<device const packed_char4*>(qg1 + i))), xv);
-          su1 += dot(float4(char4(*reinterpret_cast<device const packed_char4*>(qu1 + i))), xv);
-        }
-        ag0 = fma(dg0, sg0, ag0); au0 = fma(du0, su0, au0);
-        ag1 = fma(dg1, sg1, ag1); au1 = fma(du1, su1, au1);
-      }
-    } else {
-      uint totalSub = numBlocks * 4u;
-      for (uint s = lane; s < totalSub; s += 32u) {
-        uint b = s >> 2u; uint sub4 = s & 3u;
-        ag0 += dot_q8_0_lane4(g0 + b * 34u, sub4, xRow + b * 32u);
-        au0 += dot_q8_0_lane4(u0 + b * 34u, sub4, xRow + b * 32u);
-        if (hasCol1) {
-          ag1 += dot_q8_0_lane4(g1 + b * 34u, sub4, xRow + b * 32u);
-          au1 += dot_q8_0_lane4(u1 + b * 34u, sub4, xRow + b * 32u);
-        }
+  if (kFmt == 3u) { // Q8_0 (4 lanes/block コアレス + packed_ushort4 + float4)
+    uint totalSub = (pc.inFeatures >> 5u) * 4u;
+    for (uint s = lane; s < totalSub; s += 32u) {
+      uint b = s >> 2u;
+      uint off = (s & 3u) << 3u;
+      device const float* xp = xRow + (b << 5u) + off;
+      float4 xv0 = *reinterpret_cast<device const float4*>(xp);
+      float4 xv1 = *reinterpret_cast<device const float4*>(xp + 4u);
+      uint bo = b * 34u;
+      uint qo = bo + 2u + off;
+      ushort4 rg0 = *reinterpret_cast<device const packed_ushort4*>(g0 + qo);
+      ushort4 ru0 = *reinterpret_cast<device const packed_ushort4*>(u0 + qo);
+      ag0 = fma(read_f16_le(g0 + bo), dot(float4(as_type<char4>(rg0.xy)), xv0) + dot(float4(as_type<char4>(rg0.zw)), xv1), ag0);
+      au0 = fma(read_f16_le(u0 + bo), dot(float4(as_type<char4>(ru0.xy)), xv0) + dot(float4(as_type<char4>(ru0.zw)), xv1), au0);
+      if (hasCol1) {
+        ushort4 rg1 = *reinterpret_cast<device const packed_ushort4*>(g1 + qo);
+        ushort4 ru1 = *reinterpret_cast<device const packed_ushort4*>(u1 + qo);
+        ag1 = fma(read_f16_le(g1 + bo), dot(float4(as_type<char4>(rg1.xy)), xv0) + dot(float4(as_type<char4>(rg1.zw)), xv1), ag1);
+        au1 = fma(read_f16_le(u1 + bo), dot(float4(as_type<char4>(ru1.xy)), xv0) + dot(float4(as_type<char4>(ru1.zw)), xv1), au1);
       }
     }
-  } else if (kFmt == 4u) { // Q4_K
+  } else if (kFmt == 4u) { // Q4_K (SWAR uchar4 + 2-row 共有 x)
     uint numBlocks = pc.inFeatures >> 8u;
     if (numBlocks >= 8u) {
       uint totalSub = numBlocks * 4u;
       for (uint s = lane; s < totalSub; s += 32u) {
         uint b = s >> 2u; uint sp = s & 3u;
         device const float* xp = xRow + b * 256u + sp * 64u;
-        ag0 += dot_q4_k_subpair(g0 + b * 144u, sp, xp);
-        au0 += dot_q4_k_subpair(u0 + b * 144u, sp, xp);
-        if (hasCol1) {
-          ag1 += dot_q4_k_subpair(g1 + b * 144u, sp, xp);
-          au1 += dot_q4_k_subpair(u1 + b * 144u, sp, xp);
-        }
+        uint bo = b * 144u;
+        dot_q4_k_subpair_2col(g0 + bo, u0 + bo, sp, xp, ag0, au0);
+        if (hasCol1) dot_q4_k_subpair_2col(g1 + bo, u1 + bo, sp, xp, ag1, au1);
       }
     } else {
       for (uint b = 0u; b < numBlocks; ++b) {
@@ -912,19 +1118,16 @@ kernel void linear_gate_up_silu_t(
         }
       }
     }
-  } else if (kFmt == 5u) { // Q5_K
+  } else if (kFmt == 5u) { // Q5_K (SWAR uchar4 + 2-row 共有 x)
     uint numBlocks = pc.inFeatures >> 8u;
     if (numBlocks >= 8u) {
       uint totalSub = numBlocks * 4u;
       for (uint s = lane; s < totalSub; s += 32u) {
         uint b = s >> 2u; uint sp = s & 3u;
         device const float* xp = xRow + b * 256u + sp * 64u;
-        ag0 += dot_q5_k_subpair(g0 + b * 176u, sp, xp);
-        au0 += dot_q5_k_subpair(u0 + b * 176u, sp, xp);
-        if (hasCol1) {
-          ag1 += dot_q5_k_subpair(g1 + b * 176u, sp, xp);
-          au1 += dot_q5_k_subpair(u1 + b * 176u, sp, xp);
-        }
+        uint bo = b * 176u;
+        dot_q5_k_subpair_2col(g0 + bo, u0 + bo, sp, xp, ag0, au0);
+        if (hasCol1) dot_q5_k_subpair_2col(g1 + bo, u1 + bo, sp, xp, ag1, au1);
       }
     } else {
       for (uint b = 0u; b < numBlocks; ++b) {
@@ -937,30 +1140,13 @@ kernel void linear_gate_up_silu_t(
         }
       }
     }
-  } else if (kFmt == 6u) { // Q6_K
+  } else if (kFmt == 6u) { // Q6_K (32 lanes/block + half4 + 2-row 共有 x)
     uint numBlocks = pc.inFeatures >> 8u;
-    if (numBlocks >= 8u) {
-      uint totalSub = numBlocks * 8u;
-      for (uint s = lane; s < totalSub; s += 32u) {
-        uint b = s >> 3u; uint sub8 = s & 7u;
-        device const float* xp = xRow + b * 256u;
-        ag0 += dot_q6_k_sub8(g0 + b * 210u, sub8, xp);
-        au0 += dot_q6_k_sub8(u0 + b * 210u, sub8, xp);
-        if (hasCol1) {
-          ag1 += dot_q6_k_sub8(g1 + b * 210u, sub8, xp);
-          au1 += dot_q6_k_sub8(u1 + b * 210u, sub8, xp);
-        }
-      }
-    } else {
-      for (uint b = 0u; b < numBlocks; ++b) {
-        device const float* xp = xRow + b * 256u;
-        ag0 += dot_q6_k_lane(g0 + b * 210u, lane, xp);
-        au0 += dot_q6_k_lane(u0 + b * 210u, lane, xp);
-        if (hasCol1) {
-          ag1 += dot_q6_k_lane(g1 + b * 210u, lane, xp);
-          au1 += dot_q6_k_lane(u1 + b * 210u, lane, xp);
-        }
-      }
+    for (uint b = 0u; b < numBlocks; ++b) {
+      device const float* xp = xRow + b * 256u;
+      uint bo = b * 210u;
+      dot_q6_k_lane_2col(g0 + bo, u0 + bo, lane, xp, ag0, au0);
+      if (hasCol1) dot_q6_k_lane_2col(g1 + bo, u1 + bo, lane, xp, ag1, au1);
     }
   }
   ag0 = simd_sum(ag0); au0 = simd_sum(au0);

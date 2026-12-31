@@ -89,16 +89,8 @@ kernel void hc_up_sigmoid_mul_mean_f32(
         uint32_t ql0 = read_u32_le(ql);
         uint32_t ql32 = read_u32_le(ql + 32u);
         uint32_t qhw = read_u32_le(qh);
-        float4 qA = float4(
-          float(int((((ql0 >> (0u + nibSh)) & 0x0Fu) | (((qhw >> (0u + shA)) & 3u) << 4u))) - 32),
-          float(int((((ql0 >> (8u + nibSh)) & 0x0Fu) | (((qhw >> (8u + shA)) & 3u) << 4u))) - 32),
-          float(int((((ql0 >> (16u + nibSh)) & 0x0Fu) | (((qhw >> (16u + shA)) & 3u) << 4u))) - 32),
-          float(int((((ql0 >> (24u + nibSh)) & 0x0Fu) | (((qhw >> (24u + shA)) & 3u) << 4u))) - 32));
-        float4 qB = float4(
-          float(int((((ql32 >> (0u + nibSh)) & 0x0Fu) | (((qhw >> (0u + shB)) & 3u) << 4u))) - 32),
-          float(int((((ql32 >> (8u + nibSh)) & 0x0Fu) | (((qhw >> (8u + shB)) & 3u) << 4u))) - 32),
-          float(int((((ql32 >> (16u + nibSh)) & 0x0Fu) | (((qhw >> (16u + shB)) & 3u) << 4u))) - 32),
-          float(int((((ql32 >> (24u + nibSh)) & 0x0Fu) | (((qhw >> (24u + shB)) & 3u) << 4u))) - 32));
+        float4 qA = float4(as_type<uchar4>(((ql0 >> nibSh) & 0x0F0F0F0Fu) | (((qhw >> shA) & 0x03030303u) << 4u))) - 32.0f;
+        float4 qB = float4(as_type<uchar4>(((ql32 >> nibSh) & 0x0F0F0F0Fu) | (((qhw >> shB) & 0x03030303u) << 4u))) - 32.0f;
         float scA = float(sc[(isHi ? 4u : 0u) + scOff]);
         float scB = float(sc[(isHi ? 6u : 2u) + scOff]);
         float u = simd_sum(dm * (scA * dot(qA, xA) + scB * dot(qB, xB)));
@@ -191,6 +183,197 @@ kernel void hc_up_sigmoid_mul_mean_f32(
   }
   if (lane == 0u) {
     outData[pc.outOffset + t * pc.hiddenSize + d] = sum / float(pc.hcCount);
+  }
+}
+
+// Decode 特化 (seqLen==1, inFeatures==256, Q8_0 / Q6_K) ゼロ共有メモリ・ゼロバリア 2 列/SG (64 threads = 4 cols/TG):
+// 各レーンが担当する 8 要素の scaled-SiLU 入力をレジスタへ 1 回だけロードし、hcCount=4 ストリーム × 2 列で再利用する。
+kernel void hc_up_decode_256_f32(
+    device const float* downData [[buffer(0)]],
+    device const uint8_t* upBytes [[buffer(1)]],
+    device const float* normedData [[buffer(2)]],
+    device float* outData [[buffer(3)]],
+    constant HCUpSigmoidMulMeanParams& pc [[buffer(4)]],
+    uint tgX [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simdId [[simdgroup_index_in_threadgroup]]) {
+  uint d0 = (tgX * 2u + simdId) * 2u;
+  if (d0 >= pc.hiddenSize) return;
+  bool hasD1 = (d0 + 1u) < pc.hiddenSize;
+  device const float* xIn = downData + pc.downOffset;
+  float sum0 = 0.0f, sum1 = 0.0f;
+
+  if (pc.upFormatCode == 3u) { // Q8_0: 8 blocks = 32 subs -> 1 sub/lane (8 elems)
+    uint b = lane >> 2u;
+    uint off = (lane & 3u) << 3u;
+    device const float* xp = xIn + b * 32u + off;
+    float4 x0 = *reinterpret_cast<device const float4*>(xp);
+    float4 x1 = *reinterpret_cast<device const float4*>(xp + 4u);
+    if (pc.downScale > 0.0f) {
+      float4 xs0 = x0 * pc.downScale;
+      float4 xs1 = x1 * pc.downScale;
+      x0 = xs0 / (1.0f + exp(-xs0));
+      x1 = xs1 / (1.0f + exp(-xs1));
+    }
+    uint blkOff = b * 34u;
+    uint qOff = blkOff + 2u + off;
+    if (pc.hcCount == 4u && hasD1) {
+      size_t sStride = size_t(pc.hiddenSize) * size_t(pc.upRowByteSize);
+      device const uint8_t* w00 = upBytes + size_t(pc.upByteOffset) + size_t(d0) * size_t(pc.upRowByteSize);
+      device const uint8_t* w01 = w00 + pc.upRowByteSize;
+      device const uint8_t* w10 = w00 + sStride;
+      device const uint8_t* w11 = w10 + pc.upRowByteSize;
+      device const uint8_t* w20 = w10 + sStride;
+      device const uint8_t* w21 = w20 + pc.upRowByteSize;
+      device const uint8_t* w30 = w20 + sStride;
+      device const uint8_t* w31 = w30 + pc.upRowByteSize;
+      // 4 ストリーム × 2 列 = 8 行のロードを先行発行して DRAM レイテンシを 4× 隠蔽
+      ushort4 r00 = *reinterpret_cast<device const packed_ushort4*>(w00 + qOff);
+      ushort4 r01 = *reinterpret_cast<device const packed_ushort4*>(w01 + qOff);
+      ushort4 r10 = *reinterpret_cast<device const packed_ushort4*>(w10 + qOff);
+      ushort4 r11 = *reinterpret_cast<device const packed_ushort4*>(w11 + qOff);
+      ushort4 r20 = *reinterpret_cast<device const packed_ushort4*>(w20 + qOff);
+      ushort4 r21 = *reinterpret_cast<device const packed_ushort4*>(w21 + qOff);
+      ushort4 r30 = *reinterpret_cast<device const packed_ushort4*>(w30 + qOff);
+      ushort4 r31 = *reinterpret_cast<device const packed_ushort4*>(w31 + qOff);
+      float u00 = simd_sum(read_f16_le(w00 + blkOff) * (dot(float4(as_type<char4>(r00.xy)), x0) + dot(float4(as_type<char4>(r00.zw)), x1)));
+      float u01 = simd_sum(read_f16_le(w01 + blkOff) * (dot(float4(as_type<char4>(r01.xy)), x0) + dot(float4(as_type<char4>(r01.zw)), x1)));
+      float u10 = simd_sum(read_f16_le(w10 + blkOff) * (dot(float4(as_type<char4>(r10.xy)), x0) + dot(float4(as_type<char4>(r10.zw)), x1)));
+      float u11 = simd_sum(read_f16_le(w11 + blkOff) * (dot(float4(as_type<char4>(r11.xy)), x0) + dot(float4(as_type<char4>(r11.zw)), x1)));
+      float u20 = simd_sum(read_f16_le(w20 + blkOff) * (dot(float4(as_type<char4>(r20.xy)), x0) + dot(float4(as_type<char4>(r20.zw)), x1)));
+      float u21 = simd_sum(read_f16_le(w21 + blkOff) * (dot(float4(as_type<char4>(r21.xy)), x0) + dot(float4(as_type<char4>(r21.zw)), x1)));
+      float u30 = simd_sum(read_f16_le(w30 + blkOff) * (dot(float4(as_type<char4>(r30.xy)), x0) + dot(float4(as_type<char4>(r30.zw)), x1)));
+      float u31 = simd_sum(read_f16_le(w31 + blkOff) * (dot(float4(as_type<char4>(r31.xy)), x0) + dot(float4(as_type<char4>(r31.zw)), x1)));
+      if (lane == 0u) {
+        uint n0 = pc.normedOffset + d0;
+        sum0 = normedData[n0] / (1.0f + exp(-u00))
+             + normedData[n0 + pc.hiddenSize] / (1.0f + exp(-u10))
+             + normedData[n0 + 2u * pc.hiddenSize] / (1.0f + exp(-u20))
+             + normedData[n0 + 3u * pc.hiddenSize] / (1.0f + exp(-u30));
+        sum1 = normedData[n0 + 1u] / (1.0f + exp(-u01))
+             + normedData[n0 + pc.hiddenSize + 1u] / (1.0f + exp(-u11))
+             + normedData[n0 + 2u * pc.hiddenSize + 1u] / (1.0f + exp(-u21))
+             + normedData[n0 + 3u * pc.hiddenSize + 1u] / (1.0f + exp(-u31));
+      }
+    } else {
+      for (uint s = 0u; s < pc.hcCount; ++s) {
+        size_t rowBase = size_t(pc.upByteOffset) + size_t(s * pc.hiddenSize + d0) * size_t(pc.upRowByteSize);
+        device const uint8_t* w0 = upBytes + rowBase;
+        float sc0 = read_f16_le(w0 + blkOff);
+        ushort4 r0 = *reinterpret_cast<device const packed_ushort4*>(w0 + qOff);
+        float a0 = sc0 * (dot(float4(as_type<char4>(r0.xy)), x0) + dot(float4(as_type<char4>(r0.zw)), x1));
+        float a1 = 0.0f;
+        if (hasD1) {
+          device const uint8_t* w1 = w0 + pc.upRowByteSize;
+          float sc1 = read_f16_le(w1 + blkOff);
+          ushort4 r1 = *reinterpret_cast<device const packed_ushort4*>(w1 + qOff);
+          a1 = sc1 * (dot(float4(as_type<char4>(r1.xy)), x0) + dot(float4(as_type<char4>(r1.zw)), x1));
+        }
+        float u0 = simd_sum(a0);
+        float u1 = hasD1 ? simd_sum(a1) : 0.0f;
+        if (lane == 0u) {
+          uint nIdx = pc.normedOffset + s * pc.hiddenSize + d0;
+          sum0 += normedData[nIdx] / (1.0f + exp(-u0));
+          if (hasD1) sum1 += normedData[nIdx + 1u] / (1.0f + exp(-u1));
+        }
+      }
+    }
+  } else { // Q6_K: 1 block = 32 lanes (coalesced 4B load + SWAR uchar4)
+    uint halfIdx = lane >> 4u;
+    uint sub = lane & 15u;
+    uint isHi = sub >> 3u;
+    uint jBase = (sub & 7u) << 2u;
+    uint scOff = jBase >> 4u;
+    uint nibSh = isHi << 2u;
+    uint shA = isHi ? 4u : 0u;
+    uint shB = isHi ? 6u : 2u;
+    uint scIdxA = (isHi ? 4u : 0u) + scOff;
+    uint scIdxB = (isHi ? 6u : 2u) + scOff;
+    device const float* xh = xIn + halfIdx * 128u + (isHi ? 64u : 0u) + jBase;
+    float4 xA = *reinterpret_cast<device const float4*>(xh);
+    float4 xB = *reinterpret_cast<device const float4*>(xh + 32u);
+    if (pc.downScale > 0.0f) {
+      float4 xsA = xA * pc.downScale;
+      float4 xsB = xB * pc.downScale;
+      xA = xsA / (1.0f + exp(-xsA));
+      xB = xsB / (1.0f + exp(-xsB));
+    }
+    uint qlOff = halfIdx * 64u + jBase;
+    uint qhOff = 128u + halfIdx * 32u + jBase;
+    uint scBaseOff = 192u + halfIdx * 8u;
+    if (pc.hcCount == 4u && hasD1) {
+      size_t sStride = size_t(pc.hiddenSize) * size_t(pc.upRowByteSize);
+      device const uint8_t* wBase = upBytes + size_t(pc.upByteOffset) + size_t(d0) * size_t(pc.upRowByteSize);
+      float u0[4], u1[4];
+      for (uint s = 0u; s < 4u; ++s) {
+        device const uint8_t* w0 = wBase + size_t(s) * sStride;
+        device const uint8_t* w1 = w0 + pc.upRowByteSize;
+        uint32_t ql0a = read_u32_le(w0 + qlOff), ql0b = read_u32_le(w0 + qlOff + 32u), qh0 = read_u32_le(w0 + qhOff);
+        uint32_t ql1a = read_u32_le(w1 + qlOff), ql1b = read_u32_le(w1 + qlOff + 32u), qh1 = read_u32_le(w1 + qhOff);
+        float dSc0 = read_f16_le(w0 + 208u);
+        device const int8_t* sc0 = reinterpret_cast<device const int8_t*>(w0 + scBaseOff);
+        float4 qA0 = float4(as_type<uchar4>(((ql0a >> nibSh) & 0x0F0F0F0Fu) | (((qh0 >> shA) & 0x03030303u) << 4u))) - 32.0f;
+        float4 qB0 = float4(as_type<uchar4>(((ql0b >> nibSh) & 0x0F0F0F0Fu) | (((qh0 >> shB) & 0x03030303u) << 4u))) - 32.0f;
+        u0[s] = dSc0 * (float(sc0[scIdxA]) * dot(qA0, xA) + float(sc0[scIdxB]) * dot(qB0, xB));
+        float dSc1 = read_f16_le(w1 + 208u);
+        device const int8_t* sc1 = reinterpret_cast<device const int8_t*>(w1 + scBaseOff);
+        float4 qA1 = float4(as_type<uchar4>(((ql1a >> nibSh) & 0x0F0F0F0Fu) | (((qh1 >> shA) & 0x03030303u) << 4u))) - 32.0f;
+        float4 qB1 = float4(as_type<uchar4>(((ql1b >> nibSh) & 0x0F0F0F0Fu) | (((qh1 >> shB) & 0x03030303u) << 4u))) - 32.0f;
+        u1[s] = dSc1 * (float(sc1[scIdxA]) * dot(qA1, xA) + float(sc1[scIdxB]) * dot(qB1, xB));
+      }
+      u0[0] = simd_sum(u0[0]); u1[0] = simd_sum(u1[0]);
+      u0[1] = simd_sum(u0[1]); u1[1] = simd_sum(u1[1]);
+      u0[2] = simd_sum(u0[2]); u1[2] = simd_sum(u1[2]);
+      u0[3] = simd_sum(u0[3]); u1[3] = simd_sum(u1[3]);
+      if (lane == 0u) {
+        uint n0 = pc.normedOffset + d0;
+        sum0 = normedData[n0] / (1.0f + exp(-u0[0]))
+             + normedData[n0 + pc.hiddenSize] / (1.0f + exp(-u0[1]))
+             + normedData[n0 + 2u * pc.hiddenSize] / (1.0f + exp(-u0[2]))
+             + normedData[n0 + 3u * pc.hiddenSize] / (1.0f + exp(-u0[3]));
+        sum1 = normedData[n0 + 1u] / (1.0f + exp(-u1[0]))
+             + normedData[n0 + pc.hiddenSize + 1u] / (1.0f + exp(-u1[1]))
+             + normedData[n0 + 2u * pc.hiddenSize + 1u] / (1.0f + exp(-u1[2]))
+             + normedData[n0 + 3u * pc.hiddenSize + 1u] / (1.0f + exp(-u1[3]));
+      }
+    } else {
+      for (uint s = 0u; s < pc.hcCount; ++s) {
+        size_t rowBase = size_t(pc.upByteOffset) + size_t(s * pc.hiddenSize + d0) * size_t(pc.upRowByteSize);
+        device const uint8_t* w0 = upBytes + rowBase;
+        float dSc0 = read_f16_le(w0 + 208u);
+        device const int8_t* sc0 = reinterpret_cast<device const int8_t*>(w0 + scBaseOff);
+        uint32_t ql0a = read_u32_le(w0 + qlOff);
+        uint32_t ql0b = read_u32_le(w0 + qlOff + 32u);
+        uint32_t qh0 = read_u32_le(w0 + qhOff);
+        float4 qA0 = float4(as_type<uchar4>(((ql0a >> nibSh) & 0x0F0F0F0Fu) | (((qh0 >> shA) & 0x03030303u) << 4u))) - 32.0f;
+        float4 qB0 = float4(as_type<uchar4>(((ql0b >> nibSh) & 0x0F0F0F0Fu) | (((qh0 >> shB) & 0x03030303u) << 4u))) - 32.0f;
+        float a0 = dSc0 * (float(sc0[scIdxA]) * dot(qA0, xA) + float(sc0[scIdxB]) * dot(qB0, xB));
+        float a1 = 0.0f;
+        if (hasD1) {
+          device const uint8_t* w1 = w0 + pc.upRowByteSize;
+          float dSc1 = read_f16_le(w1 + 208u);
+          device const int8_t* sc1 = reinterpret_cast<device const int8_t*>(w1 + scBaseOff);
+          uint32_t ql1a = read_u32_le(w1 + qlOff);
+          uint32_t ql1b = read_u32_le(w1 + qlOff + 32u);
+          uint32_t qh1 = read_u32_le(w1 + qhOff);
+          float4 qA1 = float4(as_type<uchar4>(((ql1a >> nibSh) & 0x0F0F0F0Fu) | (((qh1 >> shA) & 0x03030303u) << 4u))) - 32.0f;
+          float4 qB1 = float4(as_type<uchar4>(((ql1b >> nibSh) & 0x0F0F0F0Fu) | (((qh1 >> shB) & 0x03030303u) << 4u))) - 32.0f;
+          a1 = dSc1 * (float(sc1[scIdxA]) * dot(qA1, xA) + float(sc1[scIdxB]) * dot(qB1, xB));
+        }
+        float u0 = simd_sum(a0);
+        float u1 = hasD1 ? simd_sum(a1) : 0.0f;
+        if (lane == 0u) {
+          uint nIdx = pc.normedOffset + s * pc.hiddenSize + d0;
+          sum0 += normedData[nIdx] / (1.0f + exp(-u0));
+          if (hasD1) sum1 += normedData[nIdx + 1u] / (1.0f + exp(-u1));
+        }
+      }
+    }
+  }
+  if (lane == 0u) {
+    float invHC = 1.0f / float(pc.hcCount);
+    outData[pc.outOffset + d0] = sum0 * invHC;
+    if (hasD1) outData[pc.outOffset + d0 + 1u] = sum1 * invHC;
   }
 }
 
@@ -355,15 +538,13 @@ kernel void hc_stream_inject_rmsnorm_f32(
       nw0 = float4(*reinterpret_cast<device const packed_float4*>(nwf + wBase0));
       nw1 = float4(*reinterpret_cast<device const packed_float4*>(nwf + wBase1));
     } else if (pc.normWDType == 1u) {
-      nw0 = float4(read_bf16_le(nwPtr + (wBase0 + 0u) * 2u), read_bf16_le(nwPtr + (wBase0 + 1u) * 2u),
-                   read_bf16_le(nwPtr + (wBase0 + 2u) * 2u), read_bf16_le(nwPtr + (wBase0 + 3u) * 2u));
-      nw1 = float4(read_bf16_le(nwPtr + (wBase1 + 0u) * 2u), read_bf16_le(nwPtr + (wBase1 + 1u) * 2u),
-                   read_bf16_le(nwPtr + (wBase1 + 2u) * 2u), read_bf16_le(nwPtr + (wBase1 + 3u) * 2u));
+      ushort4 b0 = *reinterpret_cast<device const packed_ushort4*>(nwPtr + wBase0 * 2u);
+      ushort4 b1 = *reinterpret_cast<device const packed_ushort4*>(nwPtr + wBase1 * 2u);
+      nw0 = as_type<float4>(uint4(b0) << 16u);
+      nw1 = as_type<float4>(uint4(b1) << 16u);
     } else {
-      nw0 = float4(read_f16_le(nwPtr + (wBase0 + 0u) * 2u), read_f16_le(nwPtr + (wBase0 + 1u) * 2u),
-                   read_f16_le(nwPtr + (wBase0 + 2u) * 2u), read_f16_le(nwPtr + (wBase0 + 3u) * 2u));
-      nw1 = float4(read_f16_le(nwPtr + (wBase1 + 0u) * 2u), read_f16_le(nwPtr + (wBase1 + 1u) * 2u),
-                   read_f16_le(nwPtr + (wBase1 + 2u) * 2u), read_f16_le(nwPtr + (wBase1 + 3u) * 2u));
+      nw0 = float4(*reinterpret_cast<device const half4*>(nwPtr + wBase0 * 2u));
+      nw1 = float4(*reinterpret_cast<device const half4*>(nwPtr + wBase1 * 2u));
     }
     *reinterpret_cast<device packed_float4*>(outNorm + pc.outNormOffset + streamBase + d0) =
       packed_float4(v0 * invRms * (pc.weightOffsetVal + nw0));
@@ -401,6 +582,109 @@ kernel void hc_stream_inject_rmsnorm_f32(
     }
     float val = outRes[pc.outResOffset + streamBase + d];
     outNorm[pc.outNormOffset + streamBase + d] = val * invRms * (pc.weightOffsetVal + nw);
+  }
+}
+
+// Metal 4 Prefill 向け HC Inject + RMSNorm + FP16 シャドウ同時書き出し:
+// 後続 hc_down GEMM が gemm_m4_a_half をそのまま参照できるようにし、78 回の cast_f32_to_f16 を完全削減する。
+kernel void hc_stream_inject_rmsnorm_f16shadow_f32(
+    device const float* residual [[buffer(0)]],
+    device const float* blockOut [[buffer(1)]],
+    device const float* injectW [[buffer(2)]],
+    device const uint8_t* normWBytes [[buffer(3)]],
+    device float* outRes [[buffer(4)]],
+    device float* outNorm [[buffer(5)]],
+    device half* outNormHalf [[buffer(6)]],
+    constant HCInjectRMSNormParams& pc [[buffer(7)]],
+    uint2 tgId [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simdLane [[thread_index_in_simdgroup]],
+    uint simdId [[simdgroup_index_in_threadgroup]]) {
+  uint s = tgId.x;
+  uint t = tgId.y;
+  if (s >= pc.hcCount || t >= pc.seqLen) return;
+  uint streamBase = (t * pc.hcCount + s) * pc.hiddenSize;
+  uint blkBase = pc.blockOffset + t * pc.hiddenSize;
+  float raw = injectW[pc.weightOffset + t * pc.injectRowStride + s];
+  float sc = (pc.postScale > 0.0f) ? (pc.postScale / (1.0f + exp(-raw * pc.preScale))) : raw;
+
+  if (pc.hiddenSize == 2048u) {
+    uint d0 = tid * 4u;
+    uint d1 = d0 + 1024u;
+    float4 v0 = fma(
+      float4(*reinterpret_cast<device const packed_float4*>(blockOut + blkBase + d0)),
+      sc,
+      float4(*reinterpret_cast<device const packed_float4*>(residual + pc.resOffset + streamBase + d0)));
+    float4 v1 = fma(
+      float4(*reinterpret_cast<device const packed_float4*>(blockOut + blkBase + d1)),
+      sc,
+      float4(*reinterpret_cast<device const packed_float4*>(residual + pc.resOffset + streamBase + d1)));
+    *reinterpret_cast<device packed_float4*>(outRes + pc.outResOffset + streamBase + d0) = packed_float4(v0);
+    *reinterpret_cast<device packed_float4*>(outRes + pc.outResOffset + streamBase + d1) = packed_float4(v1);
+
+    float sumSq = simd_sum(dot(v0, v0) + dot(v1, v1));
+    threadgroup float warpSums[8];
+    if (simdLane == 0u) warpSums[simdId] = sumSq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = (warpSums[0] + warpSums[1]) + (warpSums[2] + warpSums[3])
+      + (warpSums[4] + warpSums[5]) + (warpSums[6] + warpSums[7]);
+    float invRms = rsqrt(total * (1.0f / 2048.0f) + pc.eps);
+
+    device const uint8_t* nwPtr = normWBytes + pc.normWByteOffset;
+    uint wBase0 = s * 2048u + d0;
+    uint wBase1 = s * 2048u + d1;
+    float4 nw0, nw1;
+    if (pc.normWDType == 0u) {
+      device const float* nwf = reinterpret_cast<device const float*>(nwPtr);
+      nw0 = float4(*reinterpret_cast<device const packed_float4*>(nwf + wBase0));
+      nw1 = float4(*reinterpret_cast<device const packed_float4*>(nwf + wBase1));
+    } else if (pc.normWDType == 1u) {
+      ushort4 b0 = *reinterpret_cast<device const packed_ushort4*>(nwPtr + wBase0 * 2u);
+      ushort4 b1 = *reinterpret_cast<device const packed_ushort4*>(nwPtr + wBase1 * 2u);
+      nw0 = as_type<float4>(uint4(b0) << 16u);
+      nw1 = as_type<float4>(uint4(b1) << 16u);
+    } else {
+      nw0 = float4(*reinterpret_cast<device const half4*>(nwPtr + wBase0 * 2u));
+      nw1 = float4(*reinterpret_cast<device const half4*>(nwPtr + wBase1 * 2u));
+    }
+    float4 o0 = v0 * invRms * (pc.weightOffsetVal + nw0);
+    float4 o1 = v1 * invRms * (pc.weightOffsetVal + nw1);
+    *reinterpret_cast<device packed_float4*>(outNorm + pc.outNormOffset + streamBase + d0) = packed_float4(o0);
+    *reinterpret_cast<device packed_float4*>(outNorm + pc.outNormOffset + streamBase + d1) = packed_float4(o1);
+    *reinterpret_cast<device half4*>(outNormHalf + streamBase + d0) = half4(o0);
+    *reinterpret_cast<device half4*>(outNormHalf + streamBase + d1) = half4(o1);
+    return;
+  }
+
+  float sumSq = 0.0f;
+  for (uint d = tid; d < pc.hiddenSize; d += 256u) {
+    float val = fma(blockOut[blkBase + d], sc, residual[pc.resOffset + streamBase + d]);
+    outRes[pc.outResOffset + streamBase + d] = val;
+    sumSq = fma(val, val, sumSq);
+  }
+  sumSq = simd_sum(sumSq);
+  threadgroup float warpSums[8];
+  if (simdLane == 0u) warpSums[simdId] = sumSq;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = (warpSums[0] + warpSums[1]) + (warpSums[2] + warpSums[3])
+    + (warpSums[4] + warpSums[5]) + (warpSums[6] + warpSums[7]);
+  float invRms = rsqrt(total / float(pc.hiddenSize) + pc.eps);
+
+  device const uint8_t* nwPtr = normWBytes + pc.normWByteOffset;
+  uint wStreamBase = s * pc.hiddenSize;
+  for (uint d = tid; d < pc.hiddenSize; d += 256u) {
+    uint wIdx = wStreamBase + d;
+    float nw;
+    if (pc.normWDType == 0u) {
+      nw = reinterpret_cast<device const float*>(nwPtr)[wIdx];
+    } else if (pc.normWDType == 1u) {
+      nw = read_bf16_le(nwPtr + wIdx * 2u);
+    } else {
+      nw = read_f16_le(nwPtr + wIdx * 2u);
+    }
+    float outVal = outRes[pc.outResOffset + streamBase + d] * invRms * (pc.weightOffsetVal + nw);
+    outNorm[pc.outNormOffset + streamBase + d] = outVal;
+    outNormHalf[streamBase + d] = half(outVal);
   }
 }
 
@@ -541,6 +825,23 @@ kernel void causal_conv1d_silu_f32(
   if (c >= pc.channels) return;
   uint wBase = pc.wOffset + c * pc.kernelSize;
   uint hBase = pc.histOffset + c * pc.histLen;
+  // Decode 最頻出高速経路 (seqLen==1, kernelSize==4, histLen==3, snapCount==0):
+  // float4 一括重みロードで 30×/tok の因果畳み込みを最小命令数で実行する。
+  if (pc.seqLen == 1u && pc.kernelSize == 4u && pc.histLen == 3u && pc.snapCount == 0u) {
+    float4 wv = float4(*reinterpret_cast<device const packed_float4*>(wData + wBase));
+    float h0 = histData[hBase + 0u];
+    float h1 = histData[hBase + 1u];
+    float h2 = histData[hBase + 2u];
+    float cur = xData[pc.xOffset + c];
+    float acc = fma(h0, wv.x, fma(h1, wv.y, fma(h2, wv.z, cur * wv.w)));
+    yData[pc.yOffset + c] = acc / (1.0f + exp(-acc));
+    if (pc.updateHistory != 0u) {
+      histData[hBase + 0u] = h1;
+      histData[hBase + 1u] = h2;
+      histData[hBase + 2u] = cur;
+    }
+    return;
+  }
   float h[8];
   for (uint i = 0u; i < pc.histLen && i < 8u; ++i) {
     h[i] = histData[hBase + i];
@@ -635,49 +936,61 @@ kernel void gated_deltanet_step_f32(
   // s0..s3: sD.x = S[kBase+0, dv0+D], sD.y = S[kBase+1, dv0+D], sD.z = S[kBase+2, dv0+D], sD.w = S[kBase+3, dv0+D]
   float4 s0 = float4(0.0f), s1 = float4(0.0f), s2 = float4(0.0f), s3 = float4(0.0f);
   uint stHeadBase = pc.stateOffset + hv * stateHeadStride + dv0;
-  if (k0v) {
-    uint idx = stHeadBase + (kBase + 0u) * pc.headVDim;
-    s0.x = stateData[idx];
-    if (dvCount > 1u) s1.x = stateData[idx + 1u];
-    if (dvCount > 2u) s2.x = stateData[idx + 2u];
-    if (dvCount > 3u) s3.x = stateData[idx + 3u];
-  }
-  if (k1v) {
-    uint idx = stHeadBase + (kBase + 1u) * pc.headVDim;
-    s0.y = stateData[idx];
-    if (dvCount > 1u) s1.y = stateData[idx + 1u];
-    if (dvCount > 2u) s2.y = stateData[idx + 2u];
-    if (dvCount > 3u) s3.y = stateData[idx + 3u];
-  }
-  if (k2v) {
-    uint idx = stHeadBase + (kBase + 2u) * pc.headVDim;
-    s0.z = stateData[idx];
-    if (dvCount > 1u) s1.z = stateData[idx + 1u];
-    if (dvCount > 2u) s2.z = stateData[idx + 2u];
-    if (dvCount > 3u) s3.z = stateData[idx + 3u];
-  }
-  if (k3v) {
-    uint idx = stHeadBase + (kBase + 3u) * pc.headVDim;
-    s0.w = stateData[idx];
-    if (dvCount > 1u) s1.w = stateData[idx + 1u];
-    if (dvCount > 2u) s2.w = stateData[idx + 2u];
-    if (dvCount > 3u) s3.w = stateData[idx + 3u];
+  bool dvFull4 = (dvCount == 4u);
+  if (dvFull4 && k3v) {
+    float4 r0 = float4(*reinterpret_cast<device const packed_float4*>(stateData + stHeadBase + (kBase + 0u) * pc.headVDim));
+    float4 r1 = float4(*reinterpret_cast<device const packed_float4*>(stateData + stHeadBase + (kBase + 1u) * pc.headVDim));
+    float4 r2 = float4(*reinterpret_cast<device const packed_float4*>(stateData + stHeadBase + (kBase + 2u) * pc.headVDim));
+    float4 r3 = float4(*reinterpret_cast<device const packed_float4*>(stateData + stHeadBase + (kBase + 3u) * pc.headVDim));
+    s0 = float4(r0.x, r1.x, r2.x, r3.x);
+    s1 = float4(r0.y, r1.y, r2.y, r3.y);
+    s2 = float4(r0.z, r1.z, r2.z, r3.z);
+    s3 = float4(r0.w, r1.w, r2.w, r3.w);
+  } else {
+    if (k0v) {
+      uint idx = stHeadBase + (kBase + 0u) * pc.headVDim;
+      s0.x = stateData[idx];
+      if (dvCount > 1u) s1.x = stateData[idx + 1u];
+      if (dvCount > 2u) s2.x = stateData[idx + 2u];
+      if (dvCount > 3u) s3.x = stateData[idx + 3u];
+    }
+    if (k1v) {
+      uint idx = stHeadBase + (kBase + 1u) * pc.headVDim;
+      s0.y = stateData[idx];
+      if (dvCount > 1u) s1.y = stateData[idx + 1u];
+      if (dvCount > 2u) s2.y = stateData[idx + 2u];
+      if (dvCount > 3u) s3.y = stateData[idx + 3u];
+    }
+    if (k2v) {
+      uint idx = stHeadBase + (kBase + 2u) * pc.headVDim;
+      s0.z = stateData[idx];
+      if (dvCount > 1u) s1.z = stateData[idx + 1u];
+      if (dvCount > 2u) s2.z = stateData[idx + 2u];
+      if (dvCount > 3u) s3.z = stateData[idx + 3u];
+    }
+    if (k3v) {
+      uint idx = stHeadBase + (kBase + 3u) * pc.headVDim;
+      s0.w = stateData[idx];
+      if (dvCount > 1u) s1.w = stateData[idx + 1u];
+      if (dvCount > 2u) s2.w = stateData[idx + 2u];
+      if (dvCount > 3u) s3.w = stateData[idx + 3u];
+    }
   }
 
   for (uint t = 0u; t < pc.seqLen; ++t) {
     uint convBase = pc.convOffset + t * convDim;
     uint qOff = convBase + hk * pc.headKDim + kBase;
     uint kOff = convBase + keyDim + hk * pc.headKDim + kBase;
-    float4 qRaw = float4(
+    float4 qRaw = k3v ? float4(*reinterpret_cast<device const packed_float4*>(convData + qOff)) : float4(
       k0v ? convData[qOff + 0u] : 0.0f,
       k1v ? convData[qOff + 1u] : 0.0f,
       k2v ? convData[qOff + 2u] : 0.0f,
-      k3v ? convData[qOff + 3u] : 0.0f);
-    float4 kRaw = float4(
+      0.0f);
+    float4 kRaw = k3v ? float4(*reinterpret_cast<device const packed_float4*>(convData + kOff)) : float4(
       k0v ? convData[kOff + 0u] : 0.0f,
       k1v ? convData[kOff + 1u] : 0.0f,
       k2v ? convData[kOff + 2u] : 0.0f,
-      k3v ? convData[kOff + 3u] : 0.0f);
+      0.0f);
 
     float qNormSum = simd_sum(dot(qRaw, qRaw));
     float kNormSum = simd_sum(dot(kRaw, kRaw));
@@ -691,21 +1004,21 @@ kernel void gated_deltanet_step_f32(
     float beta = 1.0f / (1.0f + exp(-rawBData[pc.rawBOffset + abIdx]));
 
     uint vBase = convBase + keyDim * 2u + hv * pc.headVDim + dv0;
-    float v0 = convData[vBase];
-    float v1 = (dvCount > 1u) ? convData[vBase + 1u] : 0.0f;
-    float v2 = (dvCount > 2u) ? convData[vBase + 2u] : 0.0f;
-    float v3 = (dvCount > 3u) ? convData[vBase + 3u] : 0.0f;
+    float4 vv = dvFull4 ? float4(*reinterpret_cast<device const packed_float4*>(convData + vBase)) : float4(
+      convData[vBase],
+      (dvCount > 1u) ? convData[vBase + 1u] : 0.0f,
+      (dvCount > 2u) ? convData[vBase + 2u] : 0.0f,
+      0.0f);
 
-    s0 *= decay; s1 *= decay; s2 *= decay; s3 *= decay;
-    float kv0 = simd_sum(dot(s0, kVal));
-    float kv1 = simd_sum(dot(s1, kVal));
-    float kv2 = simd_sum(dot(s2, kVal));
-    float kv3 = simd_sum(dot(s3, kVal));
+    float kv0 = simd_sum(dot(s0, kVal)) * decay;
+    float kv1 = simd_sum(dot(s1, kVal)) * decay;
+    float kv2 = simd_sum(dot(s2, kVal)) * decay;
+    float kv3 = simd_sum(dot(s3, kVal)) * decay;
 
-    s0 = fma(kVal, (v0 - kv0) * beta, s0);
-    s1 = fma(kVal, (v1 - kv1) * beta, s1);
-    s2 = fma(kVal, (v2 - kv2) * beta, s2);
-    s3 = fma(kVal, (v3 - kv3) * beta, s3);
+    s0 = fma(kVal, (vv.x - kv0) * beta, s0 * decay);
+    s1 = fma(kVal, (vv.y - kv1) * beta, s1 * decay);
+    s2 = fma(kVal, (vv.z - kv2) * beta, s2 * decay);
+    s3 = fma(kVal, (vv.w - kv3) * beta, s3 * decay);
 
     float o0 = simd_sum(dot(s0, qVal));
     float o1 = simd_sum(dot(s1, qVal));
@@ -714,10 +1027,13 @@ kernel void gated_deltanet_step_f32(
 
     if (lane == 0u) {
       uint oBase = pc.outOffset + t * valueDim + hv * pc.headVDim + dv0;
-      outData[oBase + 0u] = o0;
-      if (dvCount > 1u) outData[oBase + 1u] = o1;
-      if (dvCount > 2u) outData[oBase + 2u] = o2;
-      if (dvCount > 3u) outData[oBase + 3u] = o3;
+      if (dvFull4) {
+        *reinterpret_cast<device packed_float4*>(outData + oBase) = packed_float4(o0, o1, o2, o3);
+      } else {
+        outData[oBase + 0u] = o0;
+        if (dvCount > 1u) outData[oBase + 1u] = o1;
+        if (dvCount > 2u) outData[oBase + 2u] = o2;
+      }
     }
 
     if (t < pc.snapCount) {
@@ -754,33 +1070,40 @@ kernel void gated_deltanet_step_f32(
     }
   }
 
-  if (k0v) {
-    uint idx = stHeadBase + (kBase + 0u) * pc.headVDim;
-    stateData[idx] = s0.x;
-    if (dvCount > 1u) stateData[idx + 1u] = s1.x;
-    if (dvCount > 2u) stateData[idx + 2u] = s2.x;
-    if (dvCount > 3u) stateData[idx + 3u] = s3.x;
-  }
-  if (k1v) {
-    uint idx = stHeadBase + (kBase + 1u) * pc.headVDim;
-    stateData[idx] = s0.y;
-    if (dvCount > 1u) stateData[idx + 1u] = s1.y;
-    if (dvCount > 2u) stateData[idx + 2u] = s2.y;
-    if (dvCount > 3u) stateData[idx + 3u] = s3.y;
-  }
-  if (k2v) {
-    uint idx = stHeadBase + (kBase + 2u) * pc.headVDim;
-    stateData[idx] = s0.z;
-    if (dvCount > 1u) stateData[idx + 1u] = s1.z;
-    if (dvCount > 2u) stateData[idx + 2u] = s2.z;
-    if (dvCount > 3u) stateData[idx + 3u] = s3.z;
-  }
-  if (k3v) {
-    uint idx = stHeadBase + (kBase + 3u) * pc.headVDim;
-    stateData[idx] = s0.w;
-    if (dvCount > 1u) stateData[idx + 1u] = s1.w;
-    if (dvCount > 2u) stateData[idx + 2u] = s2.w;
-    if (dvCount > 3u) stateData[idx + 3u] = s3.w;
+  if (dvFull4 && k3v) {
+    *reinterpret_cast<device packed_float4*>(stateData + stHeadBase + (kBase + 0u) * pc.headVDim) = packed_float4(s0.x, s1.x, s2.x, s3.x);
+    *reinterpret_cast<device packed_float4*>(stateData + stHeadBase + (kBase + 1u) * pc.headVDim) = packed_float4(s0.y, s1.y, s2.y, s3.y);
+    *reinterpret_cast<device packed_float4*>(stateData + stHeadBase + (kBase + 2u) * pc.headVDim) = packed_float4(s0.z, s1.z, s2.z, s3.z);
+    *reinterpret_cast<device packed_float4*>(stateData + stHeadBase + (kBase + 3u) * pc.headVDim) = packed_float4(s0.w, s1.w, s2.w, s3.w);
+  } else {
+    if (k0v) {
+      uint idx = stHeadBase + (kBase + 0u) * pc.headVDim;
+      stateData[idx] = s0.x;
+      if (dvCount > 1u) stateData[idx + 1u] = s1.x;
+      if (dvCount > 2u) stateData[idx + 2u] = s2.x;
+      if (dvCount > 3u) stateData[idx + 3u] = s3.x;
+    }
+    if (k1v) {
+      uint idx = stHeadBase + (kBase + 1u) * pc.headVDim;
+      stateData[idx] = s0.y;
+      if (dvCount > 1u) stateData[idx + 1u] = s1.y;
+      if (dvCount > 2u) stateData[idx + 2u] = s2.y;
+      if (dvCount > 3u) stateData[idx + 3u] = s3.y;
+    }
+    if (k2v) {
+      uint idx = stHeadBase + (kBase + 2u) * pc.headVDim;
+      stateData[idx] = s0.z;
+      if (dvCount > 1u) stateData[idx + 1u] = s1.z;
+      if (dvCount > 2u) stateData[idx + 2u] = s2.z;
+      if (dvCount > 3u) stateData[idx + 3u] = s3.z;
+    }
+    if (k3v) {
+      uint idx = stHeadBase + (kBase + 3u) * pc.headVDim;
+      stateData[idx] = s0.w;
+      if (dvCount > 1u) stateData[idx + 1u] = s1.w;
+      if (dvCount > 2u) stateData[idx + 2u] = s2.w;
+      if (dvCount > 3u) stateData[idx + 3u] = s3.w;
+    }
   }
 }
 
@@ -943,26 +1266,23 @@ kernel void gated_deltanet_prefill_f32(
                    (dvCount > 6u) ? convData[vBase + 6u] : 0.0f, 0.0f);
     }
 
-    s0 *= decay; s1 *= decay; s2 *= decay; s3 *= decay;
-    s4 *= decay; s5 *= decay; s6 *= decay; s7 *= decay;
+    float kv0 = simd_sum(dot(s0, kVal)) * decay;
+    float kv1 = simd_sum(dot(s1, kVal)) * decay;
+    float kv2 = simd_sum(dot(s2, kVal)) * decay;
+    float kv3 = simd_sum(dot(s3, kVal)) * decay;
+    float kv4 = simd_sum(dot(s4, kVal)) * decay;
+    float kv5 = simd_sum(dot(s5, kVal)) * decay;
+    float kv6 = simd_sum(dot(s6, kVal)) * decay;
+    float kv7 = simd_sum(dot(s7, kVal)) * decay;
 
-    float kv0 = simd_sum(dot(s0, kVal));
-    float kv1 = simd_sum(dot(s1, kVal));
-    float kv2 = simd_sum(dot(s2, kVal));
-    float kv3 = simd_sum(dot(s3, kVal));
-    float kv4 = simd_sum(dot(s4, kVal));
-    float kv5 = simd_sum(dot(s5, kVal));
-    float kv6 = simd_sum(dot(s6, kVal));
-    float kv7 = simd_sum(dot(s7, kVal));
-
-    s0 = fma(kVal, (vv0.x - kv0) * beta, s0);
-    s1 = fma(kVal, (vv0.y - kv1) * beta, s1);
-    s2 = fma(kVal, (vv0.z - kv2) * beta, s2);
-    s3 = fma(kVal, (vv0.w - kv3) * beta, s3);
-    s4 = fma(kVal, (vv1.x - kv4) * beta, s4);
-    s5 = fma(kVal, (vv1.y - kv5) * beta, s5);
-    s6 = fma(kVal, (vv1.z - kv6) * beta, s6);
-    s7 = fma(kVal, (vv1.w - kv7) * beta, s7);
+    s0 = fma(kVal, (vv0.x - kv0) * beta, s0 * decay);
+    s1 = fma(kVal, (vv0.y - kv1) * beta, s1 * decay);
+    s2 = fma(kVal, (vv0.z - kv2) * beta, s2 * decay);
+    s3 = fma(kVal, (vv0.w - kv3) * beta, s3 * decay);
+    s4 = fma(kVal, (vv1.x - kv4) * beta, s4 * decay);
+    s5 = fma(kVal, (vv1.y - kv5) * beta, s5 * decay);
+    s6 = fma(kVal, (vv1.z - kv6) * beta, s6 * decay);
+    s7 = fma(kVal, (vv1.w - kv7) * beta, s7 * decay);
 
     float o0 = simd_sum(dot(s0, qVal));
     float o1 = simd_sum(dot(s1, qVal));

@@ -782,12 +782,17 @@ inline void eval_quant_dot_4row_nosum_t(
         uint bo = b * 34u;
         float d0 = read_f16_le(w0 + bo), d1 = read_f16_le(w1 + bo), d2 = read_f16_le(w2 + bo), d3 = read_f16_le(w3 + bo);
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-        for (uint i = 0u; i < 32u; i += 4u) {
-          float4 xv = float4(*reinterpret_cast<device const packed_float4*>(xp + i));
-          s0 += dot(float4(char4(*reinterpret_cast<device const packed_char4*>(w0 + bo + 2u + i))), xv);
-          s1 += dot(float4(char4(*reinterpret_cast<device const packed_char4*>(w1 + bo + 2u + i))), xv);
-          s2 += dot(float4(char4(*reinterpret_cast<device const packed_char4*>(w2 + bo + 2u + i))), xv);
-          s3 += dot(float4(char4(*reinterpret_cast<device const packed_char4*>(w3 + bo + 2u + i))), xv);
+        for (uint i = 0u; i < 32u; i += 8u) {
+          float4 xv0 = *reinterpret_cast<device const float4*>(xp + i);
+          float4 xv1 = *reinterpret_cast<device const float4*>(xp + i + 4u);
+          ushort4 r0 = *reinterpret_cast<device const packed_ushort4*>(w0 + bo + 2u + i);
+          ushort4 r1 = *reinterpret_cast<device const packed_ushort4*>(w1 + bo + 2u + i);
+          ushort4 r2 = *reinterpret_cast<device const packed_ushort4*>(w2 + bo + 2u + i);
+          ushort4 r3 = *reinterpret_cast<device const packed_ushort4*>(w3 + bo + 2u + i);
+          s0 += dot(float4(as_type<char4>(r0.xy)), xv0) + dot(float4(as_type<char4>(r0.zw)), xv1);
+          s1 += dot(float4(as_type<char4>(r1.xy)), xv0) + dot(float4(as_type<char4>(r1.zw)), xv1);
+          s2 += dot(float4(as_type<char4>(r2.xy)), xv0) + dot(float4(as_type<char4>(r2.zw)), xv1);
+          s3 += dot(float4(as_type<char4>(r3.xy)), xv0) + dot(float4(as_type<char4>(r3.zw)), xv1);
         }
         a0 = fma(scale * d0, s0, a0); a1 = fma(scale * d1, s1, a1);
         a2 = fma(scale * d2, s2, a2); a3 = fma(scale * d3, s3, a3);
@@ -801,10 +806,14 @@ inline void eval_quant_dot_4row_nosum_t(
         float4 xv1 = float4(*reinterpret_cast<device const packed_float4*>(xp + 4u));
         uint bo = b * 34u;
         uint qo = bo + 2u + off;
-        a0 = fma(scale * read_f16_le(w0 + bo), dot(float4(char4(*reinterpret_cast<device const packed_char4*>(w0 + qo))), xv0) + dot(float4(char4(*reinterpret_cast<device const packed_char4*>(w0 + qo + 4u))), xv1), a0);
-        a1 = fma(scale * read_f16_le(w1 + bo), dot(float4(char4(*reinterpret_cast<device const packed_char4*>(w1 + qo))), xv0) + dot(float4(char4(*reinterpret_cast<device const packed_char4*>(w1 + qo + 4u))), xv1), a1);
-        a2 = fma(scale * read_f16_le(w2 + bo), dot(float4(char4(*reinterpret_cast<device const packed_char4*>(w2 + qo))), xv0) + dot(float4(char4(*reinterpret_cast<device const packed_char4*>(w2 + qo + 4u))), xv1), a2);
-        a3 = fma(scale * read_f16_le(w3 + bo), dot(float4(char4(*reinterpret_cast<device const packed_char4*>(w3 + qo))), xv0) + dot(float4(char4(*reinterpret_cast<device const packed_char4*>(w3 + qo + 4u))), xv1), a3);
+        ushort4 r0 = *reinterpret_cast<device const packed_ushort4*>(w0 + qo);
+        ushort4 r1 = *reinterpret_cast<device const packed_ushort4*>(w1 + qo);
+        ushort4 r2 = *reinterpret_cast<device const packed_ushort4*>(w2 + qo);
+        ushort4 r3 = *reinterpret_cast<device const packed_ushort4*>(w3 + qo);
+        a0 = fma(scale * read_f16_le(w0 + bo), dot(float4(as_type<char4>(r0.xy)), xv0) + dot(float4(as_type<char4>(r0.zw)), xv1), a0);
+        a1 = fma(scale * read_f16_le(w1 + bo), dot(float4(as_type<char4>(r1.xy)), xv0) + dot(float4(as_type<char4>(r1.zw)), xv1), a1);
+        a2 = fma(scale * read_f16_le(w2 + bo), dot(float4(as_type<char4>(r2.xy)), xv0) + dot(float4(as_type<char4>(r2.zw)), xv1), a2);
+        a3 = fma(scale * read_f16_le(w3 + bo), dot(float4(as_type<char4>(r3.xy)), xv0) + dot(float4(as_type<char4>(r3.zw)), xv1), a3);
       }
     }
     return;
@@ -960,9 +969,9 @@ inline void eval_quant_dot_4row_nosum_t(
   }
 }
 
-// 1 出力列 × (Gate + Up) = 2 重み行同時計算（x 共有＋IQ3_XXS/IQ3_S は threadgroup SRAM へ LUT キャッシュ！）
-// gridX = ceil(outFeatures / 4)
-template <uint kFmt>
+// kGUCols (1 または 2) 出力列 × (Gate + Up) 同時計算（IQ3_XXS/IQ3_S/IQ4_XS は 2 列/SG = 4 行共有 x で
+// sGrid ロード・バリア回数を半減し、Q4_K/Q5_K/Q6_K は 1 列/SG でレジスタスピルを防止）
+template <uint kFmt, uint kGUCols>
 kernel void moe_gate_up_silu_t(
     device const float* xData [[buffer(0)]],
     device const uint8_t* gateBytes [[buffer(1)]],
@@ -975,7 +984,7 @@ kernel void moe_gate_up_silu_t(
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simdId [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint kGridSize = (kFmt == 14u) ? 256u : ((kFmt == 15u) ? 512u : 1u);
+  constexpr uint kGridSize = (kFmt == 14u) ? 256u : ((kFmt == 15u) ? 512u : ((kFmt == 13u) ? 2048u : 1u));
   threadgroup uint32_t sGrid[kGridSize];
   constexpr uint kIQ4Size = (kFmt == 10u) ? 16u : 1u;
   threadgroup float sIQ4[kIQ4Size];
@@ -986,44 +995,78 @@ kernel void moe_gate_up_silu_t(
   } else if (kFmt == 15u) {
     for (uint i = tid; i < 512u; i += 128u) sGrid[i] = iqGrid[3840u + i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else if (kFmt == 13u) {
+    for (uint i = tid; i < 2048u; i += 128u) sGrid[i] = iqGrid[1536u + i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   } else if (kFmt == 10u) {
     if (tid < 16u) sIQ4[tid] = float(kIQ4NLValues[tid]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  uint col = tgId.x * 4u + simdId;
+  uint col0 = (tgId.x * 4u + simdId) * kGUCols;
   uint slot = tgId.y;
   uint totalSlots = pc.seqLen * pc.topK;
-  if (col >= pc.outFeatures || slot >= totalSlots) return;
+  if (col0 >= pc.outFeatures || slot >= totalSlots) return;
 
   uint tok = slot / pc.topK;
   uint kSlot = slot % pc.topK;
   uint expertIdx = topkPacked[tok * (2u * pc.topK) + kSlot];
   device const float* xRow = xData + pc.xOffset + size_t(tok) * size_t(pc.inFeatures);
-  device const uint8_t* gRow = gateBytes + size_t(pc.gateByteOffset)
-    + size_t(expertIdx) * size_t(pc.gateExpertStride) + size_t(col) * size_t(pc.gateRowByteSize);
-  device const uint8_t* uRow = upBytes + size_t(pc.upByteOffset)
-    + size_t(expertIdx) * size_t(pc.upExpertStride) + size_t(col) * size_t(pc.upRowByteSize);
+  device const uint8_t* gRow0 = gateBytes + size_t(pc.gateByteOffset)
+    + size_t(expertIdx) * size_t(pc.gateExpertStride) + size_t(col0) * size_t(pc.gateRowByteSize);
+  device const uint8_t* uRow0 = upBytes + size_t(pc.upByteOffset)
+    + size_t(expertIdx) * size_t(pc.upExpertStride) + size_t(col0) * size_t(pc.upRowByteSize);
+
+  if (kGUCols == 2u) {
+    bool hasCol1 = (col0 + 1u) < pc.outFeatures;
+    device const uint8_t* gRow1 = hasCol1 ? (gRow0 + pc.gateRowByteSize) : gRow0;
+    device const uint8_t* uRow1 = hasCol1 ? (uRow0 + pc.upRowByteSize) : uRow0;
+    float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+    if (kFmt == 14u || kFmt == 15u) {
+      eval_quant_dot_2row_nosum_t<kFmt>(gRow0, uRow0, xRow, sGrid, 0u, pc.inFeatures, lane, ag0, au0);
+      if (hasCol1) eval_quant_dot_2row_nosum_t<kFmt>(gRow1, uRow1, xRow, sGrid, 0u, pc.inFeatures, lane, ag1, au1);
+    } else {
+      eval_quant_dot_2row_nosum_t<kFmt>(gRow0, uRow0, xRow, iqGrid, 0u, pc.inFeatures, lane, ag0, au0);
+      if (hasCol1) eval_quant_dot_2row_nosum_t<kFmt>(gRow1, uRow1, xRow, iqGrid, 0u, pc.inFeatures, lane, ag1, au1);
+    }
+    ag0 = simd_sum(ag0); au0 = simd_sum(au0);
+    if (hasCol1) { ag1 = simd_sum(ag1); au1 = simd_sum(au1); }
+    if (lane == 0u) {
+      size_t yBase = pc.yOffset + size_t(slot) * size_t(pc.outFeatures) + col0;
+      yData[yBase] = (ag0 / (1.0f + exp(-ag0))) * au0;
+      if (hasCol1) yData[yBase + 1u] = (ag1 / (1.0f + exp(-ag1))) * au1;
+    }
+    return;
+  }
 
   float ag = 0.0f, au = 0.0f;
   if (kFmt == 14u || kFmt == 15u) {
-    eval_quant_dot_2row_nosum_t<kFmt>(gRow, uRow, xRow, sGrid, 0u, pc.inFeatures, lane, ag, au);
+    eval_quant_dot_2row_nosum_t<kFmt>(gRow0, uRow0, xRow, sGrid, 0u, pc.inFeatures, lane, ag, au);
   } else if (kFmt == 10u && (pc.inFeatures >> 8u) >= 4u) {
     uint totalSub = (pc.inFeatures >> 8u) * 8u;
     for (uint s = lane; s < totalSub; s += 32u) {
       uint b = s >> 3u; uint ib = s & 7u;
-      dot_iq4_xs_sub_2col_sram(gRow + b * 136u, uRow + b * 136u, ib, xRow + b * 256u + ib * 32u, sIQ4, ag, au);
+      dot_iq4_xs_sub_2col_sram(gRow0 + b * 136u, uRow0 + b * 136u, ib, xRow + b * 256u + ib * 32u, sIQ4, ag, au);
     }
   } else if (kFmt == 13u) {
-    ag = eval_quant_dot_lane_nosum_t<13u>(gRow, xRow, iqGrid, pc.inFeatures, lane);
-    au = eval_quant_dot_lane_nosum_t<13u>(uRow, xRow, iqGrid, pc.inFeatures, lane);
+    uint numBlocks = pc.inFeatures >> 8u;
+    if (numBlocks >= 4u) {
+      uint totalSub = numBlocks * 8u;
+      for (uint s = lane; s < totalSub; s += 32u) {
+        uint b = s >> 3u; uint ib = s & 7u;
+        dot_iq2_s_sub_2col(gRow0 + b * 82u, uRow0 + b * 82u, ib, xRow + b * 256u + ib * 32u, sGrid, 0u, ag, au);
+      }
+    } else {
+      ag = eval_quant_dot_lane_nosum_t<13u>(gRow0, xRow, iqGrid, pc.inFeatures, lane);
+      au = eval_quant_dot_lane_nosum_t<13u>(uRow0, xRow, iqGrid, pc.inFeatures, lane);
+    }
   } else {
-    eval_quant_dot_2row_nosum_t<kFmt>(gRow, uRow, xRow, iqGrid, 0u, pc.inFeatures, lane, ag, au);
+    eval_quant_dot_2row_nosum_t<kFmt>(gRow0, uRow0, xRow, iqGrid, 0u, pc.inFeatures, lane, ag, au);
   }
   ag = simd_sum(ag);
   au = simd_sum(au);
   if (lane == 0u) {
-    yData[pc.yOffset + size_t(slot) * size_t(pc.outFeatures) + col] = (ag / (1.0f + exp(-ag))) * au;
+    yData[pc.yOffset + size_t(slot) * size_t(pc.outFeatures) + col0] = (ag / (1.0f + exp(-ag))) * au;
   }
 }
 
@@ -1062,32 +1105,94 @@ kernel void moe_down_reduce_shared_t(
   uint packedBase = tok * (2u * pc.topK);
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
   size_t colByteOff = size_t(col0) * size_t(pc.routedRowByteSize);
-  for (uint k = 0u; k < pc.topK; ++k) {
-    float w = as_type<float>(topkPacked[packedBase + pc.topK + k]);
-    if (w == 0.0f) continue;
-    uint expertIdx = topkPacked[packedBase + k];
-    uint slot = tok * pc.topK + k;
-    device const float* xRow = routedAct + pc.routedActOffset + size_t(slot) * size_t(pc.routedInterDim);
-    device const uint8_t* w0 = routedWBytes + size_t(pc.routedWByteOffset)
-      + size_t(expertIdx) * size_t(pc.routedExpertStride) + colByteOff;
-    device const uint8_t* w1 = (nCols > 1u) ? (w0 + pc.routedRowByteSize) : w0;
-    if (kCols == 2u) {
-      float d0 = 0.0f, d1 = 0.0f;
-      eval_quant_dot_2row_nosum_t<kRFmt>(w0, w1, xRow, iqGrid, 0u, pc.routedInterDim, lane, d0, d1);
-      a0 = fma(w, d0, a0);
-      a1 = fma(w, d1, a1);
-    } else {
-      device const uint8_t* w2 = (nCols > 2u) ? (w1 + pc.routedRowByteSize) : w0;
-      device const uint8_t* w3 = (nCols > 3u) ? (w2 + pc.routedRowByteSize) : w0;
-      if (kRFmt == 14u || kRFmt == 15u) {
-        eval_quant_dot_4row_nosum_t<kRFmt>(w0, w1, w2, w3, xRow, sGrid, 0u, pc.routedInterDim, lane, w, a0, a1, a2, a3);
-      } else if (kRFmt == 13u) {
-        a0 = fma(w, eval_quant_dot_lane_nosum_t<13u>(w0, xRow, iqGrid, pc.routedInterDim, lane), a0);
-        if (nCols > 1u) a1 = fma(w, eval_quant_dot_lane_nosum_t<13u>(w1, xRow, iqGrid, pc.routedInterDim, lane), a1);
-        if (nCols > 2u) a2 = fma(w, eval_quant_dot_lane_nosum_t<13u>(w2, xRow, iqGrid, pc.routedInterDim, lane), a2);
-        if (nCols > 3u) a3 = fma(w, eval_quant_dot_lane_nosum_t<13u>(w3, xRow, iqGrid, pc.routedInterDim, lane), a3);
+
+  // 高速並列 Expert 経路 (routedInterDim == 512):
+  // - Q5_K / Q4_K (8 subpairs/row): 32 レーンで 4 Expert を同時並列処理（スケール復号 8× 削減 + 4× MLP）
+  // - IQ3_S / IQ3_XXS (16 sub32s/row): 32 レーンで 2 Expert を同時並列処理（ヘッダ復号 4× 削減 + 4 列共有 x）
+  if (pc.routedInterDim == 512u && kCols == 2u && (kRFmt == 5u || kRFmt == 4u)) {
+    uint kIn4 = lane >> 3u;
+    uint spAll = lane & 7u;
+    uint b = spAll >> 2u;
+    uint sp = spAll & 3u;
+    uint blkBytes = (kRFmt == 5u) ? 176u : 144u;
+    for (uint kBase = 0u; kBase < pc.topK; kBase += 4u) {
+      uint k = kBase + kIn4;
+      if (k < pc.topK) {
+        float w = as_type<float>(topkPacked[packedBase + pc.topK + k]);
+        if (w != 0.0f) {
+          uint expertIdx = topkPacked[packedBase + k];
+          uint slot = tok * pc.topK + k;
+          device const float* xp = routedAct + pc.routedActOffset + size_t(slot) * 512u + b * 256u + sp * 64u;
+          device const uint8_t* w0 = routedWBytes + size_t(pc.routedWByteOffset)
+            + size_t(expertIdx) * size_t(pc.routedExpertStride) + colByteOff + b * blkBytes;
+          device const uint8_t* w1 = (nCols > 1u) ? (w0 + pc.routedRowByteSize) : w0;
+          float d0 = 0.0f, d1 = 0.0f;
+          if (kRFmt == 5u) {
+            dot_q5_k_subpair_2col(w0, w1, sp, xp, d0, d1);
+          } else {
+            dot_q4_k_subpair_2col(w0, w1, sp, xp, d0, d1);
+          }
+          a0 = fma(w, d0, a0);
+          a1 = fma(w, d1, a1);
+        }
+      }
+    }
+  } else if (pc.routedInterDim == 512u && kCols == 2u && (kRFmt == 15u || kRFmt == 14u)) {
+    uint kIn2 = lane >> 4u;
+    uint subAll = lane & 15u;
+    uint b = subAll >> 3u;
+    uint ib = subAll & 7u;
+    uint blkBytes = (kRFmt == 15u) ? 110u : 98u;
+    for (uint kBase = 0u; kBase < pc.topK; kBase += 2u) {
+      uint k = kBase + kIn2;
+      if (k < pc.topK) {
+        float w = as_type<float>(topkPacked[packedBase + pc.topK + k]);
+        if (w != 0.0f) {
+          uint expertIdx = topkPacked[packedBase + k];
+          uint slot = tok * pc.topK + k;
+          device const float* xp = routedAct + pc.routedActOffset + size_t(slot) * 512u + b * 256u + ib * 32u;
+          device const uint8_t* w0 = routedWBytes + size_t(pc.routedWByteOffset)
+            + size_t(expertIdx) * size_t(pc.routedExpertStride) + colByteOff + b * blkBytes;
+          device const uint8_t* w1 = (nCols > 1u) ? (w0 + pc.routedRowByteSize) : w0;
+          float d0 = 0.0f, d1 = 0.0f;
+          if (kRFmt == 15u) {
+            dot_iq3_s_sub_2col(w0, w1, ib, xp, sGrid, 0u, d0, d1);
+          } else {
+            dot_iq3_xxs_sub_2col(w0, w1, ib, xp, sGrid, 0u, d0, d1);
+          }
+          a0 = fma(w, d0, a0);
+          a1 = fma(w, d1, a1);
+        }
+      }
+    }
+  } else {
+    for (uint k = 0u; k < pc.topK; ++k) {
+      float w = as_type<float>(topkPacked[packedBase + pc.topK + k]);
+      if (w == 0.0f) continue;
+      uint expertIdx = topkPacked[packedBase + k];
+      uint slot = tok * pc.topK + k;
+      device const float* xRow = routedAct + pc.routedActOffset + size_t(slot) * size_t(pc.routedInterDim);
+      device const uint8_t* w0 = routedWBytes + size_t(pc.routedWByteOffset)
+        + size_t(expertIdx) * size_t(pc.routedExpertStride) + colByteOff;
+      device const uint8_t* w1 = (nCols > 1u) ? (w0 + pc.routedRowByteSize) : w0;
+      if (kCols == 2u) {
+        float d0 = 0.0f, d1 = 0.0f;
+        eval_quant_dot_2row_nosum_t<kRFmt>(w0, w1, xRow, iqGrid, 0u, pc.routedInterDim, lane, d0, d1);
+        a0 = fma(w, d0, a0);
+        a1 = fma(w, d1, a1);
       } else {
-        eval_quant_dot_4row_nosum_t<kRFmt>(w0, w1, w2, w3, xRow, iqGrid, 0u, pc.routedInterDim, lane, w, a0, a1, a2, a3);
+        device const uint8_t* w2 = (nCols > 2u) ? (w1 + pc.routedRowByteSize) : w0;
+        device const uint8_t* w3 = (nCols > 3u) ? (w2 + pc.routedRowByteSize) : w0;
+        if (kRFmt == 14u || kRFmt == 15u) {
+          eval_quant_dot_4row_nosum_t<kRFmt>(w0, w1, w2, w3, xRow, sGrid, 0u, pc.routedInterDim, lane, w, a0, a1, a2, a3);
+        } else if (kRFmt == 13u) {
+          a0 = fma(w, eval_quant_dot_lane_nosum_t<13u>(w0, xRow, iqGrid, pc.routedInterDim, lane), a0);
+          if (nCols > 1u) a1 = fma(w, eval_quant_dot_lane_nosum_t<13u>(w1, xRow, iqGrid, pc.routedInterDim, lane), a1);
+          if (nCols > 2u) a2 = fma(w, eval_quant_dot_lane_nosum_t<13u>(w2, xRow, iqGrid, pc.routedInterDim, lane), a2);
+          if (nCols > 3u) a3 = fma(w, eval_quant_dot_lane_nosum_t<13u>(w3, xRow, iqGrid, pc.routedInterDim, lane), a3);
+        } else {
+          eval_quant_dot_4row_nosum_t<kRFmt>(w0, w1, w2, w3, xRow, iqGrid, 0u, pc.routedInterDim, lane, w, a0, a1, a2, a3);
+        }
       }
     }
   }
@@ -1098,8 +1203,22 @@ kernel void moe_down_reduce_shared_t(
   device const uint8_t* sw1 = (nCols > 1u) ? (sw0 + pc.sharedRowByteSize) : sw0;
   if (kCols == 2u) {
     if (pc.sharedFormatCode == 3u) {
-      a0 = fma(sGate, eval_quant_dot_lane_nosum_t<3u>(sw0, sxRow, iqGrid, pc.sharedInterDim, lane), a0);
-      if (nCols > 1u) a1 = fma(sGate, eval_quant_dot_lane_nosum_t<3u>(sw1, sxRow, iqGrid, pc.sharedInterDim, lane), a1);
+      uint totalSub = (pc.sharedInterDim >> 5u) * 4u;
+      for (uint s = lane; s < totalSub; s += 32u) {
+        uint b = s >> 2u;
+        uint off = (s & 3u) << 3u;
+        device const float* xp = sxRow + b * 32u + off;
+        float4 xv0 = *reinterpret_cast<device const float4*>(xp);
+        float4 xv1 = *reinterpret_cast<device const float4*>(xp + 4u);
+        uint bo = b * 34u;
+        uint qo = bo + 2u + off;
+        ushort4 r0 = *reinterpret_cast<device const packed_ushort4*>(sw0 + qo);
+        a0 = fma(sGate * read_f16_le(sw0 + bo), dot(float4(as_type<char4>(r0.xy)), xv0) + dot(float4(as_type<char4>(r0.zw)), xv1), a0);
+        if (nCols > 1u) {
+          ushort4 r1 = *reinterpret_cast<device const packed_ushort4*>(sw1 + qo);
+          a1 = fma(sGate * read_f16_le(sw1 + bo), dot(float4(as_type<char4>(r1.xy)), xv0) + dot(float4(as_type<char4>(r1.zw)), xv1), a1);
+        }
+      }
     } else if (pc.sharedFormatCode == 5u) {
       float d0 = 0.0f, d1 = 0.0f;
       eval_quant_dot_2row_nosum_t<5u>(sw0, sw1, sxRow, iqGrid, 0u, pc.sharedInterDim, lane, d0, d1);
@@ -1155,8 +1274,8 @@ kernel void moe_down_reduce_shared_t(
   }
 }
 
-#define INSTANTIATE_MOE_DEC(FMT_ID, DN_COLS, GU_NAME, DN_NAME) \
-  template [[host_name(GU_NAME)]] kernel void moe_gate_up_silu_t<FMT_ID>( \
+#define INSTANTIATE_MOE_DEC(FMT_ID, GU_COLS, DN_COLS, GU_NAME, DN_NAME) \
+  template [[host_name(GU_NAME)]] kernel void moe_gate_up_silu_t<FMT_ID, GU_COLS>( \
     device const float*, device const uint8_t*, device const uint8_t*, \
     device const uint32_t*, device float*, device const uint32_t*, \
     constant IndirectGateUpParams&, uint2, uint, uint, uint); \
@@ -1165,10 +1284,10 @@ kernel void moe_down_reduce_shared_t(
     device const float*, device const uint8_t*, device const float*, \
     device float*, device const uint32_t*, constant MoEDownReduceSharedParams&, uint2, uint, uint, uint);
 
-INSTANTIATE_MOE_DEC(4u, 2u, "moe_gu_dec_q4_k", "moe_dn_dec_q4_k")
-INSTANTIATE_MOE_DEC(5u, 2u, "moe_gu_dec_q5_k", "moe_dn_dec_q5_k")
-INSTANTIATE_MOE_DEC(6u, 2u, "moe_gu_dec_q6_k", "moe_dn_dec_q6_k")
-INSTANTIATE_MOE_DEC(10u, 2u, "moe_gu_dec_iq4_xs", "moe_dn_dec_iq4_xs")
-INSTANTIATE_MOE_DEC(13u, 4u, "moe_gu_dec_iq2_s", "moe_dn_dec_iq2_s")
-INSTANTIATE_MOE_DEC(14u, 4u, "moe_gu_dec_iq3_xxs", "moe_dn_dec_iq3_xxs")
-INSTANTIATE_MOE_DEC(15u, 4u, "moe_gu_dec_iq3_s", "moe_dn_dec_iq3_s")
+INSTANTIATE_MOE_DEC(4u, 1u, 2u, "moe_gu_dec_q4_k", "moe_dn_dec_q4_k")
+INSTANTIATE_MOE_DEC(5u, 1u, 2u, "moe_gu_dec_q5_k", "moe_dn_dec_q5_k")
+INSTANTIATE_MOE_DEC(6u, 1u, 2u, "moe_gu_dec_q6_k", "moe_dn_dec_q6_k")
+INSTANTIATE_MOE_DEC(10u, 1u, 2u, "moe_gu_dec_iq4_xs", "moe_dn_dec_iq4_xs")
+INSTANTIATE_MOE_DEC(13u, 1u, 4u, "moe_gu_dec_iq2_s", "moe_dn_dec_iq2_s")
+INSTANTIATE_MOE_DEC(14u, 1u, 2u, "moe_gu_dec_iq3_xxs", "moe_dn_dec_iq3_xxs")
+INSTANTIATE_MOE_DEC(15u, 1u, 2u, "moe_gu_dec_iq3_s", "moe_dn_dec_iq3_s")

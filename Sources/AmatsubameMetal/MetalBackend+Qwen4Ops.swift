@@ -187,7 +187,7 @@ import Foundation
         return false
       }
       let seqLen = output.shape.dimensions[0]
-      let bm = (seqLen > 64) ? 64 : 32
+      let bm = (seqLen >= 64) ? 64 : 32
       let bmTag = (bm == 64) ? "64" : "32"
       let kName: String
       switch fmtCode {
@@ -270,24 +270,32 @@ import Foundation
         normedOffset: UInt32(normed.byteOffset / 4),
         outOffset: UInt32(output.byteOffset / 4)
       )
+      let outElemCount = seqLen * hiddenSize
+      let outHalfBuf = try persistentScratch("gemm_m4_a_half", minBytes: outElemCount * 2)
+      let ohA = try device.lookupAllocation(outHalfBuf)
       let pso = try pipelines.pipeline(named: kName)
       try device.encodeCompute(
         label: "hc_up_m4_\(upWeight.quantFormat.displayName)",
         pipeline: pso,
         gridGroups: MTLSize(
-          width: (hiddenSize + 63) / 64, height: (seqLen + bm - 1) / bm, depth: 1),
+          width: (hiddenSize + 31) / 32, height: (seqLen + bm - 1) / bm, depth: 1),
         threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
-        touchedIDs: [halfBuf.id, upWeight.buffer.id, normed.buffer.id, output.buffer.id],
+        touchedIDs: [
+          halfBuf.id, upWeight.buffer.id, normed.buffer.id, output.buffer.id, outHalfBuf.id,
+        ],
         readIDs: [halfBuf.id, upWeight.buffer.id, normed.buffer.id],
-        writeIDs: [output.buffer.id]
+        writeIDs: [output.buffer.id, outHalfBuf.id]
       ) { enc in
         enc.setBuffer(hA.mtlBuffer, offset: 0, index: 0)
         enc.setBuffer(uA.mtlBuffer, offset: 0, index: 1)
         enc.setBuffer(nA.mtlBuffer, offset: 0, index: 2)
         enc.setBuffer(oA.mtlBuffer, offset: 0, index: 3)
-        enc.setBuffer(device.iqGridBuffer, offset: 0, index: 4)
-        enc.setBytes(&pc, length: MemoryLayout<HCUpM4Params>.stride, index: 5)
+        enc.setBuffer(ohA.mtlBuffer, offset: 0, index: 4)
+        enc.setBuffer(device.iqGridBuffer, offset: 0, index: 5)
+        enc.setBytes(&pc, length: MemoryLayout<HCUpM4Params>.stride, index: 6)
       }
+      device.recordHalfCastCache(
+        bufId: output.buffer.id, byteOffset: output.byteOffset, elemCount: outElemCount)
       return true
     }
 
@@ -345,6 +353,23 @@ import Foundation
         normedOffset: UInt32(normed.byteOffset / 4),
         outOffset: UInt32(output.byteOffset / 4)
       )
+      if seqLen == 1 && inFeatures == 256 && (fmtCode == 3 || fmtCode == 6) {
+        let pso = try pipelines.pipeline(named: "hc_up_decode_256_f32")
+        try device.encodeCompute(
+          label: "hc_up_fused_\(upWeight.quantFormat.displayName)",
+          pipeline: pso,
+          gridGroups: MTLSize(width: (hiddenSize + 3) / 4, height: 1, depth: 1),
+          threadgroupSize: MTLSize(width: 64, height: 1, depth: 1),
+          touchedIDs: [downInput.buffer.id, upWeight.buffer.id, normed.buffer.id, output.buffer.id]
+        ) { enc in
+          enc.setBuffer(dA.mtlBuffer, offset: 0, index: 0)
+          enc.setBuffer(uA.mtlBuffer, offset: 0, index: 1)
+          enc.setBuffer(nA.mtlBuffer, offset: 0, index: 2)
+          enc.setBuffer(oA.mtlBuffer, offset: 0, index: 3)
+          enc.setBytes(&pc, length: MemoryLayout<HCUpSigmoidMulMeanParams>.stride, index: 4)
+        }
+        return true
+      }
       let pso = try pipelines.pipeline(named: "hc_up_sigmoid_mul_mean_f32")
       try device.encodeCompute(
         label: "hc_up_fused_\(upWeight.quantFormat.displayName)",
@@ -652,24 +677,57 @@ import Foundation
         weightOffsetVal: weightOffset,
         injectRowStride: UInt32(injectionWeightRowStride)
       )
-      let pso = try pipelines.pipeline(named: "hc_stream_inject_rmsnorm_f32")
-      try device.encodeCompute(
-        label: "hc_stream_inject_rmsnorm",
-        pipeline: pso,
-        gridGroups: MTLSize(width: hcCount, height: seqLen, depth: 1),
-        threadgroupSize: MTLSize(width: 256, height: 1, depth: 1),
-        touchedIDs: [
-          residual.buffer.id, blockOutput.buffer.id, injectionWeights.buffer.id,
-          normWeight.buffer.id, outResidual.buffer.id, outNormed.buffer.id,
-        ]
-      ) { enc in
-        enc.setBuffer(rAlloc.mtlBuffer, offset: 0, index: 0)
-        enc.setBuffer(bAlloc.mtlBuffer, offset: 0, index: 1)
-        enc.setBuffer(wAlloc.mtlBuffer, offset: 0, index: 2)
-        enc.setBuffer(nwAlloc.mtlBuffer, offset: 0, index: 3)
-        enc.setBuffer(orAlloc.mtlBuffer, offset: 0, index: 4)
-        enc.setBuffer(onAlloc.mtlBuffer, offset: 0, index: 5)
-        enc.setBytes(&pc, length: MemoryLayout<HCInjectRMSNormParams>.stride, index: 6)
+      if seqLen >= 8 && pipelines.hasMetal4TensorKernels {
+        let outElemCount = seqLen * hcWidth
+        let halfBuf = try persistentScratch("gemm_m4_a_half", minBytes: outElemCount * 2)
+        let halfAlloc = try device.lookupAllocation(halfBuf)
+        let pso = try pipelines.pipeline(named: "hc_stream_inject_rmsnorm_f16shadow_f32")
+        try device.encodeCompute(
+          label: "hc_stream_inject_rmsnorm_f16",
+          pipeline: pso,
+          gridGroups: MTLSize(width: hcCount, height: seqLen, depth: 1),
+          threadgroupSize: MTLSize(width: 256, height: 1, depth: 1),
+          touchedIDs: [
+            residual.buffer.id, blockOutput.buffer.id, injectionWeights.buffer.id,
+            normWeight.buffer.id, outResidual.buffer.id, outNormed.buffer.id, halfBuf.id,
+          ],
+          readIDs: [
+            residual.buffer.id, blockOutput.buffer.id, injectionWeights.buffer.id,
+            normWeight.buffer.id,
+          ],
+          writeIDs: [outResidual.buffer.id, outNormed.buffer.id, halfBuf.id]
+        ) { enc in
+          enc.setBuffer(rAlloc.mtlBuffer, offset: 0, index: 0)
+          enc.setBuffer(bAlloc.mtlBuffer, offset: 0, index: 1)
+          enc.setBuffer(wAlloc.mtlBuffer, offset: 0, index: 2)
+          enc.setBuffer(nwAlloc.mtlBuffer, offset: 0, index: 3)
+          enc.setBuffer(orAlloc.mtlBuffer, offset: 0, index: 4)
+          enc.setBuffer(onAlloc.mtlBuffer, offset: 0, index: 5)
+          enc.setBuffer(halfAlloc.mtlBuffer, offset: 0, index: 6)
+          enc.setBytes(&pc, length: MemoryLayout<HCInjectRMSNormParams>.stride, index: 7)
+        }
+        device.recordHalfCastCache(
+          bufId: outNormed.buffer.id, byteOffset: outNormed.byteOffset, elemCount: outElemCount)
+      } else {
+        let pso = try pipelines.pipeline(named: "hc_stream_inject_rmsnorm_f32")
+        try device.encodeCompute(
+          label: "hc_stream_inject_rmsnorm",
+          pipeline: pso,
+          gridGroups: MTLSize(width: hcCount, height: seqLen, depth: 1),
+          threadgroupSize: MTLSize(width: 256, height: 1, depth: 1),
+          touchedIDs: [
+            residual.buffer.id, blockOutput.buffer.id, injectionWeights.buffer.id,
+            normWeight.buffer.id, outResidual.buffer.id, outNormed.buffer.id,
+          ]
+        ) { enc in
+          enc.setBuffer(rAlloc.mtlBuffer, offset: 0, index: 0)
+          enc.setBuffer(bAlloc.mtlBuffer, offset: 0, index: 1)
+          enc.setBuffer(wAlloc.mtlBuffer, offset: 0, index: 2)
+          enc.setBuffer(nwAlloc.mtlBuffer, offset: 0, index: 3)
+          enc.setBuffer(orAlloc.mtlBuffer, offset: 0, index: 4)
+          enc.setBuffer(onAlloc.mtlBuffer, offset: 0, index: 5)
+          enc.setBytes(&pc, length: MemoryLayout<HCInjectRMSNormParams>.stride, index: 6)
+        }
       }
     }
 

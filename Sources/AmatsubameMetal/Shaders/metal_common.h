@@ -17,11 +17,11 @@ constant int8_t kFP4Values[16] = {
 };
 
 inline uint16_t read_u16_le(device const uint8_t* p) {
-  return as_type<uint16_t>(*reinterpret_cast<device const packed_uchar2*>(p));
+  return *reinterpret_cast<device const uint16_t*>(p);
 }
 
 inline uint32_t read_u32_le(device const uint8_t* p) {
-  return as_type<uint32_t>(*reinterpret_cast<device const packed_uchar4*>(p));
+  return as_type<uint32_t>(*reinterpret_cast<device const packed_ushort2*>(p));
 }
 
 inline float read_f16_le(device const uint8_t* p) {
@@ -70,32 +70,18 @@ inline uint iq_expand_ksign7(uint s7) {
   return v | ((popcount(v) & 1u) << 7u);
 }
 
-// 1 要素の符号付きグリッド値と入力 x の積和（4 バイトパック gWord + 4-bit signs）。
+// 1 要素の符号付きグリッド値と入力 x の積和（4 バイトパック gWord + 4-bit signs, SWAR uchar4 ベクトル変換）。
 inline float iq_dot4(uint gWord, uint s4, device const float* x) {
   float4 xv = float4(*reinterpret_cast<device const packed_float4*>(x));
-  float a0 = float(gWord & 0xFFu);
-  float a1 = float((gWord >> 8u) & 0xFFu);
-  float a2 = float((gWord >> 16u) & 0xFFu);
-  float a3 = float((gWord >> 24u) & 0xFFu);
-  float4 vv = float4(
-    ((s4 & 1u) != 0u) ? -a0 : a0,
-    ((s4 & 2u) != 0u) ? -a1 : a1,
-    ((s4 & 4u) != 0u) ? -a2 : a2,
-    ((s4 & 8u) != 0u) ? -a3 : a3);
+  float4 av = float4(as_type<uchar4>(gWord));
+  float4 vv = select(av, -av, bool4((s4 & 1u) != 0u, (s4 & 2u) != 0u, (s4 & 4u) != 0u, (s4 & 8u) != 0u));
   return dot(vv, xv);
 }
 
 inline float iq_dot4_vec(uint gWord, uint s4, float4 xv) {
-  float a0 = float(gWord & 0xFFu);
-  float a1 = float((gWord >> 8u) & 0xFFu);
-  float a2 = float((gWord >> 16u) & 0xFFu);
-  float a3 = float((gWord >> 24u) & 0xFFu);
-  float4 vv = float4(
-    ((s4 & 1u) != 0u) ? -a0 : a0,
-    ((s4 & 2u) != 0u) ? -a1 : a1,
-    ((s4 & 4u) != 0u) ? -a2 : a2,
-    ((s4 & 8u) != 0u) ? -a3 : a3);
-  return dot(vv, xv);
+  half4 av = half4(as_type<uchar4>(gWord));
+  half4 vv = select(av, -av, bool4((s4 & 1u) != 0u, (s4 & 2u) != 0u, (s4 & 4u) != 0u, (s4 & 8u) != 0u));
+  return float(dot(vv, half4(xv)));
 }
 
 // フォーマットコード定義（MetalBackend.swift の MetalFormatCode と一致させる）:
@@ -523,31 +509,24 @@ inline float dot_nvfp4_block(device const uint8_t* blk, device const float* x) {
 
 template <typename XPtr>
 inline float iq_dot4_ptr(uint gWord, uint s4, XPtr x) {
-  float a0 = float(gWord & 0xFFu);
-  float a1 = float((gWord >> 8u) & 0xFFu);
-  float a2 = float((gWord >> 16u) & 0xFFu);
-  float a3 = float((gWord >> 24u) & 0xFFu);
-  float v0 = ((s4 & 1u) != 0u) ? -a0 : a0;
-  float v1 = ((s4 & 2u) != 0u) ? -a1 : a1;
-  float v2 = ((s4 & 4u) != 0u) ? -a2 : a2;
-  float v3 = ((s4 & 8u) != 0u) ? -a3 : a3;
-  return fma(v0, x[0], fma(v1, x[1], fma(v2, x[2], v3 * x[3])));
+  float4 av = float4(as_type<uchar4>(gWord));
+  float4 vv = select(av, -av, bool4((s4 & 1u) != 0u, (s4 & 2u) != 0u, (s4 & 4u) != 0u, (s4 & 8u) != 0u));
+  float4 xv = float4(x[0], x[1], x[2], x[3]);
+  return dot(vv, xv);
 }
 
-// Q8_0 (32 elems/blk): 4 lanes/blk × 8 elems/lane
+// Q8_0 (32 elems/blk): 4 lanes/blk × 8 elems/lane (2B 整列 packed_ushort4 8B 一括ロード)
 template <typename XPtr>
 inline float dot_q8_0_lane4(device const uint8_t* blk, uint sub4, XPtr x) {
   float d = read_f16_le(blk);
   uint off = sub4 << 3u;
-  device const uint8_t* qs = blk + 2u + off;
-  float4 q0 = float4(char4(*reinterpret_cast<device const packed_char4*>(qs)));
-  float4 q1 = float4(char4(*reinterpret_cast<device const packed_char4*>(qs + 4u)));
+  ushort4 raw = *reinterpret_cast<device const packed_ushort4*>(blk + 2u + off);
   float4 x0 = float4(x[off + 0u], x[off + 1u], x[off + 2u], x[off + 3u]);
   float4 x1 = float4(x[off + 4u], x[off + 5u], x[off + 6u], x[off + 7u]);
-  return d * (dot(q0, x0) + dot(q1, x1));
+  return d * (dot(float4(as_type<char4>(raw.xy)), x0) + dot(float4(as_type<char4>(raw.zw)), x1));
 }
 
-// Q4_K (256 elems/blk): 32 lanes/blk × 8 elems/lane
+// Q4_K (256 elems/blk): 32 lanes/blk × 8 elems/lane (SWAR uchar4)
 template <typename XPtr>
 inline float dot_q4_k_lane(device const uint8_t* blk, uint lane, XPtr x) {
   float d = read_f16_le(blk);
@@ -558,21 +537,17 @@ inline float dot_q4_k_lane(device const uint8_t* blk, uint lane, XPtr x) {
   get_scale_min_k4(sp * 2u, blk + 4u, sc1, m1);
   get_scale_min_k4(sp * 2u + 1u, blk + 4u, sc2, m2);
   uint32_t qw = read_u32_le(blk + 16u + sp * 32u + j);
-  float4 qLo = float4(
-    float(qw & 0x0Fu), float((qw >> 8u) & 0x0Fu),
-    float((qw >> 16u) & 0x0Fu), float((qw >> 24u) & 0x0Fu));
-  float4 qHi = float4(
-    float((qw >> 4u) & 0x0Fu), float((qw >> 12u) & 0x0Fu),
-    float((qw >> 20u) & 0x0Fu), float((qw >> 28u) & 0x0Fu));
+  float4 qLo = float4(as_type<uchar4>(qw & 0x0F0F0F0Fu));
+  float4 qHi = float4(as_type<uchar4>((qw >> 4u) & 0x0F0F0F0Fu));
   XPtr xp = x + sp * 64u + j;
   float4 xLo = float4(xp[0], xp[1], xp[2], xp[3]);
   float4 xHi = float4(xp[32], xp[33], xp[34], xp[35]);
-  float s1 = fma(d * float(sc1), dot(qLo, xLo), -(dmin * float(m1)) * (xLo.x + xLo.y + xLo.z + xLo.w));
-  float s2 = fma(d * float(sc2), dot(qHi, xHi), -(dmin * float(m2)) * (xHi.x + xHi.y + xHi.z + xHi.w));
+  float s1 = fma(d * float(sc1), dot(qLo, xLo), -(dmin * float(m1)) * ((xLo.x + xLo.y) + (xLo.z + xLo.w)));
+  float s2 = fma(d * float(sc2), dot(qHi, xHi), -(dmin * float(m2)) * ((xHi.x + xHi.y) + (xHi.z + xHi.w)));
   return s1 + s2;
 }
 
-// Q5_K (256 elems/blk): 32 lanes/blk × 8 elems/lane
+// Q5_K (256 elems/blk): 32 lanes/blk × 8 elems/lane (SWAR uchar4)
 template <typename XPtr>
 inline float dot_q5_k_lane(device const uint8_t* blk, uint lane, XPtr x) {
   float d = read_f16_le(blk);
@@ -586,25 +561,13 @@ inline float dot_q5_k_lane(device const uint8_t* blk, uint lane, XPtr x) {
   uint32_t qhw = read_u32_le(blk + 16u + j);
   uint sh1 = sp * 2u;
   uint sh2 = sh1 + 1u;
-  uint h0 = (qhw >> 0u) & 0xFFu;
-  uint h1 = (qhw >> 8u) & 0xFFu;
-  uint h2 = (qhw >> 16u) & 0xFFu;
-  uint h3 = (qhw >> 24u) & 0xFFu;
-  float4 qLo = float4(
-    float(((qlw >> 0u) & 0x0Fu) + (((h0 >> sh1) & 1u) << 4u)),
-    float(((qlw >> 8u) & 0x0Fu) + (((h1 >> sh1) & 1u) << 4u)),
-    float(((qlw >> 16u) & 0x0Fu) + (((h2 >> sh1) & 1u) << 4u)),
-    float(((qlw >> 24u) & 0x0Fu) + (((h3 >> sh1) & 1u) << 4u)));
-  float4 qHi = float4(
-    float(((qlw >> 4u) & 0x0Fu) + (((h0 >> sh2) & 1u) << 4u)),
-    float(((qlw >> 12u) & 0x0Fu) + (((h1 >> sh2) & 1u) << 4u)),
-    float(((qlw >> 20u) & 0x0Fu) + (((h2 >> sh2) & 1u) << 4u)),
-    float(((qlw >> 28u) & 0x0Fu) + (((h3 >> sh2) & 1u) << 4u)));
+  float4 qLo = float4(as_type<uchar4>((qlw & 0x0F0F0F0Fu) | (((qhw >> sh1) & 0x01010101u) << 4u)));
+  float4 qHi = float4(as_type<uchar4>(((qlw >> 4u) & 0x0F0F0F0Fu) | (((qhw >> sh2) & 0x01010101u) << 4u)));
   XPtr xp = x + sp * 64u + j;
   float4 xLo = float4(xp[0], xp[1], xp[2], xp[3]);
   float4 xHi = float4(xp[32], xp[33], xp[34], xp[35]);
-  float s1 = fma(d * float(sc1), dot(qLo, xLo), -(dmin * float(m1)) * (xLo.x + xLo.y + xLo.z + xLo.w));
-  float s2 = fma(d * float(sc2), dot(qHi, xHi), -(dmin * float(m2)) * (xHi.x + xHi.y + xHi.z + xHi.w));
+  float s1 = fma(d * float(sc1), dot(qLo, xLo), -(dmin * float(m1)) * ((xLo.x + xLo.y) + (xLo.z + xLo.w)));
+  float s2 = fma(d * float(sc2), dot(qHi, xHi), -(dmin * float(m2)) * ((xHi.x + xHi.y) + (xHi.z + xHi.w)));
   return s1 + s2;
 }
 
@@ -753,7 +716,7 @@ inline float dot_iq3_s_lane(
   return scale * (iq_dot4_ptr(gLo, signs & 0x0Fu, xp) + iq_dot4_ptr(gHi, signs >> 4u, xp + 4u));
 }
 
-// 4-列共有入力向け (float4 x0, x1 レジスタ再利用) 32-lane ヘルパ
+// 4-列共有入力向け (float4 x0, x1 レジスタ再利用) 32-lane ヘルパ (SWAR uchar4)
 inline float dot_q5_k_lane_vec(device const uint8_t* blk, uint lane, float4 xLo, float4 xHi) {
   float d = read_f16_le(blk);
   float dmin = read_f16_le(blk + 2u);
@@ -766,19 +729,10 @@ inline float dot_q5_k_lane_vec(device const uint8_t* blk, uint lane, float4 xLo,
   uint32_t qhw = read_u32_le(blk + 16u + j);
   uint sh1 = sp * 2u;
   uint sh2 = sh1 + 1u;
-  uint h0 = (qhw >> 0u) & 0xFFu, h1 = (qhw >> 8u) & 0xFFu, h2 = (qhw >> 16u) & 0xFFu, h3 = (qhw >> 24u) & 0xFFu;
-  float4 qLo = float4(
-    float(((qlw >> 0u) & 0x0Fu) + (((h0 >> sh1) & 1u) << 4u)),
-    float(((qlw >> 8u) & 0x0Fu) + (((h1 >> sh1) & 1u) << 4u)),
-    float(((qlw >> 16u) & 0x0Fu) + (((h2 >> sh1) & 1u) << 4u)),
-    float(((qlw >> 24u) & 0x0Fu) + (((h3 >> sh1) & 1u) << 4u)));
-  float4 qHi = float4(
-    float(((qlw >> 4u) & 0x0Fu) + (((h0 >> sh2) & 1u) << 4u)),
-    float(((qlw >> 12u) & 0x0Fu) + (((h1 >> sh2) & 1u) << 4u)),
-    float(((qlw >> 20u) & 0x0Fu) + (((h2 >> sh2) & 1u) << 4u)),
-    float(((qlw >> 28u) & 0x0Fu) + (((h3 >> sh2) & 1u) << 4u)));
-  float s1 = fma(d * float(sc1), dot(qLo, xLo), -(dmin * float(m1)) * ((xLo.x + xLo.y) + (xLo.z + xLo.w)));
-  float s2 = fma(d * float(sc2), dot(qHi, xHi), -(dmin * float(m2)) * ((xHi.x + xHi.y) + (xHi.z + xHi.w)));
+  half4 qLo = half4(as_type<uchar4>((qlw & 0x0F0F0F0Fu) | (((qhw >> sh1) & 0x01010101u) << 4u)));
+  half4 qHi = half4(as_type<uchar4>(((qlw >> 4u) & 0x0F0F0F0Fu) | (((qhw >> sh2) & 0x01010101u) << 4u)));
+  float s1 = fma(d * float(sc1), float(dot(qLo, half4(xLo))), -(dmin * float(m1)) * ((xLo.x + xLo.y) + (xLo.z + xLo.w)));
+  float s2 = fma(d * float(sc2), float(dot(qHi, half4(xHi))), -(dmin * float(m2)) * ((xHi.x + xHi.y) + (xHi.z + xHi.w)));
   return s1 + s2;
 }
 
@@ -791,10 +745,10 @@ inline float dot_q4_k_lane_vec(device const uint8_t* blk, uint lane, float4 xLo,
   get_scale_min_k4(sp * 2u, blk + 4u, sc1, m1);
   get_scale_min_k4(sp * 2u + 1u, blk + 4u, sc2, m2);
   uint32_t qw = read_u32_le(blk + 16u + sp * 32u + j);
-  float4 qLo = float4(float(qw & 0x0Fu), float((qw >> 8u) & 0x0Fu), float((qw >> 16u) & 0x0Fu), float((qw >> 24u) & 0x0Fu));
-  float4 qHi = float4(float((qw >> 4u) & 0x0Fu), float((qw >> 12u) & 0x0Fu), float((qw >> 20u) & 0x0Fu), float((qw >> 28u) & 0x0Fu));
-  float s1 = fma(d * float(sc1), dot(qLo, xLo), -(dmin * float(m1)) * ((xLo.x + xLo.y) + (xLo.z + xLo.w)));
-  float s2 = fma(d * float(sc2), dot(qHi, xHi), -(dmin * float(m2)) * ((xHi.x + xHi.y) + (xHi.z + xHi.w)));
+  half4 qLo = half4(as_type<uchar4>(qw & 0x0F0F0F0Fu));
+  half4 qHi = half4(as_type<uchar4>((qw >> 4u) & 0x0F0F0F0Fu));
+  float s1 = fma(d * float(sc1), float(dot(qLo, half4(xLo))), -(dmin * float(m1)) * ((xLo.x + xLo.y) + (xLo.z + xLo.w)));
+  float s2 = fma(d * float(sc2), float(dot(qHi, half4(xHi))), -(dmin * float(m2)) * ((xHi.x + xHi.y) + (xHi.z + xHi.w)));
   return s1 + s2;
 }
 
@@ -877,21 +831,29 @@ inline void dot_q4_k_subpair_2col(
   get_scale_min_k4(subPair * 2u + 1u, b0 + 4u, sc20, m20);
   get_scale_min_k4(subPair * 2u, b1 + 4u, sc11, m11);
   get_scale_min_k4(subPair * 2u + 1u, b1 + 4u, sc21, m21);
-  device const uint32_t* q0 = reinterpret_cast<device const uint32_t*>(b0 + 16u + subPair * 32u);
-  device const uint32_t* q1 = reinterpret_cast<device const uint32_t*>(b1 + 16u + subPair * 32u);
+  device const uint4* q0v = reinterpret_cast<device const uint4*>(b0 + 16u + subPair * 32u);
+  device const uint4* q1v = reinterpret_cast<device const uint4*>(b1 + 16u + subPair * 32u);
   float sq10 = 0.0f, sq20 = 0.0f, sq11 = 0.0f, sq21 = 0.0f;
   float sx1 = 0.0f, sx2 = 0.0f;
-  for (uint i = 0u; i < 8u; ++i) {
-    uint l = i << 2u;
-    float4 x1 = float4(*reinterpret_cast<device const packed_float4*>(x + l));
-    float4 x2 = float4(*reinterpret_cast<device const packed_float4*>(x + 32u + l));
-    sx1 += (x1.x + x1.y) + (x1.z + x1.w);
-    sx2 += (x2.x + x2.y) + (x2.z + x2.w);
-    uint32_t w0 = q0[i], w1 = q1[i];
-    sq10 += dot(float4(float(w0 & 0x0Fu), float((w0 >> 8u) & 0x0Fu), float((w0 >> 16u) & 0x0Fu), float((w0 >> 24u) & 0x0Fu)), x1);
-    sq20 += dot(float4(float((w0 >> 4u) & 0x0Fu), float((w0 >> 12u) & 0x0Fu), float((w0 >> 20u) & 0x0Fu), float((w0 >> 28u) & 0x0Fu)), x2);
-    sq11 += dot(float4(float(w1 & 0x0Fu), float((w1 >> 8u) & 0x0Fu), float((w1 >> 16u) & 0x0Fu), float((w1 >> 24u) & 0x0Fu)), x1);
-    sq21 += dot(float4(float((w1 >> 4u) & 0x0Fu), float((w1 >> 12u) & 0x0Fu), float((w1 >> 20u) & 0x0Fu), float((w1 >> 28u) & 0x0Fu)), x2);
+  for (uint g = 0u; g < 2u; ++g) {
+    uint4 w0v = q0v[g];
+    uint4 w1v = q1v[g];
+    uint32_t w0a[4] = { w0v.x, w0v.y, w0v.z, w0v.w };
+    uint32_t w1a[4] = { w1v.x, w1v.y, w1v.z, w1v.w };
+    for (uint j = 0u; j < 4u; ++j) {
+      uint l = (g * 4u + j) << 2u;
+      float4 x1 = *reinterpret_cast<device const float4*>(x + l);
+      float4 x2 = *reinterpret_cast<device const float4*>(x + 32u + l);
+      sx1 += (x1.x + x1.y) + (x1.z + x1.w);
+      sx2 += (x2.x + x2.y) + (x2.z + x2.w);
+      half4 xh1 = half4(x1);
+      half4 xh2 = half4(x2);
+      uint32_t w0 = w0a[j], w1 = w1a[j];
+      sq10 += float(dot(half4(as_type<uchar4>(w0 & 0x0F0F0F0Fu)), xh1));
+      sq20 += float(dot(half4(as_type<uchar4>((w0 >> 4u) & 0x0F0F0F0Fu)), xh2));
+      sq11 += float(dot(half4(as_type<uchar4>(w1 & 0x0F0F0F0Fu)), xh1));
+      sq21 += float(dot(half4(as_type<uchar4>((w1 >> 4u) & 0x0F0F0F0Fu)), xh2));
+    }
   }
   out0 += fma(d0 * float(sc10), sq10, -(dm0 * float(m10)) * sx1) + fma(d0 * float(sc20), sq20, -(dm0 * float(m20)) * sx2);
   out1 += fma(d1 * float(sc11), sq11, -(dm1 * float(m11)) * sx1) + fma(d1 * float(sc21), sq21, -(dm1 * float(m21)) * sx2);
@@ -907,47 +869,40 @@ inline void dot_q5_k_subpair_2col(
   get_scale_min_k4(subPair * 2u + 1u, b0 + 4u, sc20, m20);
   get_scale_min_k4(subPair * 2u, b1 + 4u, sc11, m11);
   get_scale_min_k4(subPair * 2u + 1u, b1 + 4u, sc21, m21);
-  device const uint32_t* qh0 = reinterpret_cast<device const uint32_t*>(b0 + 16u);
-  device const uint32_t* ql0 = reinterpret_cast<device const uint32_t*>(b0 + 48u + subPair * 32u);
-  device const uint32_t* qh1 = reinterpret_cast<device const uint32_t*>(b1 + 16u);
-  device const uint32_t* ql1 = reinterpret_cast<device const uint32_t*>(b1 + 48u + subPair * 32u);
+  device const uint4* qh0v = reinterpret_cast<device const uint4*>(b0 + 16u);
+  device const uint4* ql0v = reinterpret_cast<device const uint4*>(b0 + 48u + subPair * 32u);
+  device const uint4* qh1v = reinterpret_cast<device const uint4*>(b1 + 16u);
+  device const uint4* ql1v = reinterpret_cast<device const uint4*>(b1 + 48u + subPair * 32u);
   uint sh1 = subPair * 2u, sh2 = sh1 + 1u;
   float sq10 = 0.0f, sq20 = 0.0f, sq11 = 0.0f, sq21 = 0.0f;
   float sx1 = 0.0f, sx2 = 0.0f;
-  for (uint i = 0u; i < 8u; ++i) {
-    uint l = i << 2u;
-    float4 x1 = float4(*reinterpret_cast<device const packed_float4*>(x + l));
-    float4 x2 = float4(*reinterpret_cast<device const packed_float4*>(x + 32u + l));
-    sx1 += (x1.x + x1.y) + (x1.z + x1.w);
-    sx2 += (x2.x + x2.y) + (x2.z + x2.w);
-    uint32_t lw0 = ql0[i], hw0 = qh0[i];
-    sq10 += dot(float4(
-      float(((lw0 >> 0u) & 0x0Fu) + ((((hw0 >> 0u) >> sh1) & 1u) << 4u)),
-      float(((lw0 >> 8u) & 0x0Fu) + ((((hw0 >> 8u) >> sh1) & 1u) << 4u)),
-      float(((lw0 >> 16u) & 0x0Fu) + ((((hw0 >> 16u) >> sh1) & 1u) << 4u)),
-      float(((lw0 >> 24u) & 0x0Fu) + ((((hw0 >> 24u) >> sh1) & 1u) << 4u))), x1);
-    sq20 += dot(float4(
-      float(((lw0 >> 4u) & 0x0Fu) + ((((hw0 >> 0u) >> sh2) & 1u) << 4u)),
-      float(((lw0 >> 12u) & 0x0Fu) + ((((hw0 >> 8u) >> sh2) & 1u) << 4u)),
-      float(((lw0 >> 20u) & 0x0Fu) + ((((hw0 >> 16u) >> sh2) & 1u) << 4u)),
-      float(((lw0 >> 28u) & 0x0Fu) + ((((hw0 >> 24u) >> sh2) & 1u) << 4u))), x2);
-    uint32_t lw1 = ql1[i], hw1 = qh1[i];
-    sq11 += dot(float4(
-      float(((lw1 >> 0u) & 0x0Fu) + ((((hw1 >> 0u) >> sh1) & 1u) << 4u)),
-      float(((lw1 >> 8u) & 0x0Fu) + ((((hw1 >> 8u) >> sh1) & 1u) << 4u)),
-      float(((lw1 >> 16u) & 0x0Fu) + ((((hw1 >> 16u) >> sh1) & 1u) << 4u)),
-      float(((lw1 >> 24u) & 0x0Fu) + ((((hw1 >> 24u) >> sh1) & 1u) << 4u))), x1);
-    sq21 += dot(float4(
-      float(((lw1 >> 4u) & 0x0Fu) + ((((hw1 >> 0u) >> sh2) & 1u) << 4u)),
-      float(((lw1 >> 12u) & 0x0Fu) + ((((hw1 >> 8u) >> sh2) & 1u) << 4u)),
-      float(((lw1 >> 20u) & 0x0Fu) + ((((hw1 >> 16u) >> sh2) & 1u) << 4u)),
-      float(((lw1 >> 28u) & 0x0Fu) + ((((hw1 >> 24u) >> sh2) & 1u) << 4u))), x2);
+  for (uint g = 0u; g < 2u; ++g) {
+    uint4 lw0v = ql0v[g], hw0v = qh0v[g], lw1v = ql1v[g], hw1v = qh1v[g];
+    uint32_t lw0a[4] = { lw0v.x, lw0v.y, lw0v.z, lw0v.w };
+    uint32_t hw0a[4] = { hw0v.x, hw0v.y, hw0v.z, hw0v.w };
+    uint32_t lw1a[4] = { lw1v.x, lw1v.y, lw1v.z, lw1v.w };
+    uint32_t hw1a[4] = { hw1v.x, hw1v.y, hw1v.z, hw1v.w };
+    for (uint j = 0u; j < 4u; ++j) {
+      uint l = (g * 4u + j) << 2u;
+      float4 x1 = *reinterpret_cast<device const float4*>(x + l);
+      float4 x2 = *reinterpret_cast<device const float4*>(x + 32u + l);
+      sx1 += (x1.x + x1.y) + (x1.z + x1.w);
+      sx2 += (x2.x + x2.y) + (x2.z + x2.w);
+      half4 xh1 = half4(x1);
+      half4 xh2 = half4(x2);
+      uint32_t lw0 = lw0a[j], hw0 = hw0a[j];
+      sq10 += float(dot(half4(as_type<uchar4>((lw0 & 0x0F0F0F0Fu) | (((hw0 >> sh1) & 0x01010101u) << 4u))), xh1));
+      sq20 += float(dot(half4(as_type<uchar4>(((lw0 >> 4u) & 0x0F0F0F0Fu) | (((hw0 >> sh2) & 0x01010101u) << 4u))), xh2));
+      uint32_t lw1 = lw1a[j], hw1 = hw1a[j];
+      sq11 += float(dot(half4(as_type<uchar4>((lw1 & 0x0F0F0F0Fu) | (((hw1 >> sh1) & 0x01010101u) << 4u))), xh1));
+      sq21 += float(dot(half4(as_type<uchar4>(((lw1 >> 4u) & 0x0F0F0F0Fu) | (((hw1 >> sh2) & 0x01010101u) << 4u))), xh2));
+    }
   }
   out0 += fma(d0 * float(sc10), sq10, -(dm0 * float(m10)) * sx1) + fma(d0 * float(sc20), sq20, -(dm0 * float(m20)) * sx2);
   out1 += fma(d1 * float(sc11), sq11, -(dm1 * float(m11)) * sx1) + fma(d1 * float(sc21), sq21, -(dm1 * float(m21)) * sx2);
 }
 
-// ベクトル化 Q6_K 2 列共有入力 (uint32 ql/qh + packed_float4 x: ロード命令を 4 分の 1 に圧縮)
+// ベクトル化 Q6_K 2 列共有入力 (32 lanes/block = 1 ブロック 4 キャッシュライン高コアレス + half4 内積 + ゼロスピル)
 inline void dot_q6_k_lane_2col(
     device const uint8_t* b0, device const uint8_t* b1, uint lane, device const float* x,
     thread float& out0, thread float& out1) {
@@ -956,54 +911,35 @@ inline void dot_q6_k_lane_2col(
   uint j4 = (lane & 7u) << 2u;
   uint scOff = j4 >> 4u;
   device const float* xh = x + halfIdx * 128u + isHi * 64u + j4;
-  float4 xA = float4(*reinterpret_cast<device const packed_float4*>(xh));
-  float4 xB = float4(*reinterpret_cast<device const packed_float4*>(xh + 32u));
+  half4 xA = half4(*reinterpret_cast<device const float4*>(xh));
+  half4 xB = half4(*reinterpret_cast<device const float4*>(xh + 32u));
   uint shA = isHi * 4u;
   uint shB = shA + 2u;
   uint nibSh = isHi * 4u;
+  uint qlOff = halfIdx * 64u + j4;
+  uint qhOff = 128u + halfIdx * 32u + j4;
+  uint scBase = 192u + halfIdx * 8u;
+  uint scIdxA = (isHi ? 4u : 0u) + scOff;
+  uint scIdxB = (isHi ? 6u : 2u) + scOff;
   {
     float d = read_f16_le(b0 + 208u);
-    device const uint8_t* ql = b0 + halfIdx * 64u + j4;
-    device const uint8_t* qh = b0 + 128u + halfIdx * 32u + j4;
-    device const int8_t* sc = reinterpret_cast<device const int8_t*>(b0 + 192u + halfIdx * 8u);
-    uint32_t ql0 = read_u32_le(ql);
-    uint32_t ql32 = read_u32_le(ql + 32u);
-    uint32_t qhw = read_u32_le(qh);
-    float4 qA = float4(
-      float(int((((ql0 >> (0u + nibSh)) & 0x0Fu) | (((qhw >> (0u + shA)) & 3u) << 4u))) - 32),
-      float(int((((ql0 >> (8u + nibSh)) & 0x0Fu) | (((qhw >> (8u + shA)) & 3u) << 4u))) - 32),
-      float(int((((ql0 >> (16u + nibSh)) & 0x0Fu) | (((qhw >> (16u + shA)) & 3u) << 4u))) - 32),
-      float(int((((ql0 >> (24u + nibSh)) & 0x0Fu) | (((qhw >> (24u + shA)) & 3u) << 4u))) - 32));
-    float4 qB = float4(
-      float(int((((ql32 >> (0u + nibSh)) & 0x0Fu) | (((qhw >> (0u + shB)) & 3u) << 4u))) - 32),
-      float(int((((ql32 >> (8u + nibSh)) & 0x0Fu) | (((qhw >> (8u + shB)) & 3u) << 4u))) - 32),
-      float(int((((ql32 >> (16u + nibSh)) & 0x0Fu) | (((qhw >> (16u + shB)) & 3u) << 4u))) - 32),
-      float(int((((ql32 >> (24u + nibSh)) & 0x0Fu) | (((qhw >> (24u + shB)) & 3u) << 4u))) - 32));
-    float scA = float(sc[(isHi ? 4u : 0u) + scOff]);
-    float scB = float(sc[(isHi ? 6u : 2u) + scOff]);
-    out0 += d * (scA * dot(qA, xA) + scB * dot(qB, xB));
+    device const int8_t* sc = reinterpret_cast<device const int8_t*>(b0 + scBase);
+    uint32_t ql0 = read_u32_le(b0 + qlOff);
+    uint32_t ql32 = read_u32_le(b0 + qlOff + 32u);
+    uint32_t qhw = read_u32_le(b0 + qhOff);
+    half4 qA = half4(as_type<uchar4>(((ql0 >> nibSh) & 0x0F0F0F0Fu) | (((qhw >> shA) & 0x03030303u) << 4u))) - 32.0h;
+    half4 qB = half4(as_type<uchar4>(((ql32 >> nibSh) & 0x0F0F0F0Fu) | (((qhw >> shB) & 0x03030303u) << 4u))) - 32.0h;
+    out0 += d * (float(sc[scIdxA]) * float(dot(qA, xA)) + float(sc[scIdxB]) * float(dot(qB, xB)));
   }
   {
     float d = read_f16_le(b1 + 208u);
-    device const uint8_t* ql = b1 + halfIdx * 64u + j4;
-    device const uint8_t* qh = b1 + 128u + halfIdx * 32u + j4;
-    device const int8_t* sc = reinterpret_cast<device const int8_t*>(b1 + 192u + halfIdx * 8u);
-    uint32_t ql0 = read_u32_le(ql);
-    uint32_t ql32 = read_u32_le(ql + 32u);
-    uint32_t qhw = read_u32_le(qh);
-    float4 qA = float4(
-      float(int((((ql0 >> (0u + nibSh)) & 0x0Fu) | (((qhw >> (0u + shA)) & 3u) << 4u))) - 32),
-      float(int((((ql0 >> (8u + nibSh)) & 0x0Fu) | (((qhw >> (8u + shA)) & 3u) << 4u))) - 32),
-      float(int((((ql0 >> (16u + nibSh)) & 0x0Fu) | (((qhw >> (16u + shA)) & 3u) << 4u))) - 32),
-      float(int((((ql0 >> (24u + nibSh)) & 0x0Fu) | (((qhw >> (24u + shA)) & 3u) << 4u))) - 32));
-    float4 qB = float4(
-      float(int((((ql32 >> (0u + nibSh)) & 0x0Fu) | (((qhw >> (0u + shB)) & 3u) << 4u))) - 32),
-      float(int((((ql32 >> (8u + nibSh)) & 0x0Fu) | (((qhw >> (8u + shB)) & 3u) << 4u))) - 32),
-      float(int((((ql32 >> (16u + nibSh)) & 0x0Fu) | (((qhw >> (16u + shB)) & 3u) << 4u))) - 32),
-      float(int((((ql32 >> (24u + nibSh)) & 0x0Fu) | (((qhw >> (24u + shB)) & 3u) << 4u))) - 32));
-    float scA = float(sc[(isHi ? 4u : 0u) + scOff]);
-    float scB = float(sc[(isHi ? 6u : 2u) + scOff]);
-    out1 += d * (scA * dot(qA, xA) + scB * dot(qB, xB));
+    device const int8_t* sc = reinterpret_cast<device const int8_t*>(b1 + scBase);
+    uint32_t ql0 = read_u32_le(b1 + qlOff);
+    uint32_t ql32 = read_u32_le(b1 + qlOff + 32u);
+    uint32_t qhw = read_u32_le(b1 + qhOff);
+    half4 qA = half4(as_type<uchar4>(((ql0 >> nibSh) & 0x0F0F0F0Fu) | (((qhw >> shA) & 0x03030303u) << 4u))) - 32.0h;
+    half4 qB = half4(as_type<uchar4>(((ql32 >> nibSh) & 0x0F0F0F0Fu) | (((qhw >> shB) & 0x03030303u) << 4u))) - 32.0h;
+    out1 += d * (float(sc[scIdxA]) * float(dot(qA, xA)) + float(sc[scIdxB]) * float(dot(qB, xB)));
   }
 }
 
@@ -1017,21 +953,65 @@ inline void dot_iq3_xxs_sub_2col(
   float d1 = read_f16_le(b1);
   uint32_t aux1 = read_u32_le(b1 + 66u + ib32 * 4u);
   float s1 = d1 * (0.5f + float(aux1 >> 28u)) * 0.5f;
+  ushort4 q0v = *reinterpret_cast<device const packed_ushort4*>(b0 + 2u + ib32 * 8u);
+  ushort4 q1v = *reinterpret_cast<device const packed_ushort4*>(b1 + 2u + ib32 * 8u);
+  uint q0a[4] = { q0v.x, q0v.y, q0v.z, q0v.w };
+  uint q1a[4] = { q1v.x, q1v.y, q1v.z, q1v.w };
   float acc0 = 0.0f, acc1 = 0.0f;
   for (uint l = 0u; l < 4u; ++l) {
-    float4 x0 = float4(*reinterpret_cast<device const packed_float4*>(x + l * 8u));
-    float4 x1 = float4(*reinterpret_cast<device const packed_float4*>(x + l * 8u + 4u));
-    uint q0 = read_u16_le(b0 + 2u + ib32 * 8u + (l << 1u));
+    float4 x0 = *reinterpret_cast<device const float4*>(x + l * 8u);
+    float4 x1 = *reinterpret_cast<device const float4*>(x + l * 8u + 4u);
+    uint q0 = q0a[l];
     uint sg0 = iq_expand_ksign7(aux0 >> (7u * l));
     acc0 += iq_dot4_vec(iqGrid[gridBase + (q0 & 0xFFu)], sg0 & 0x0Fu, x0)
           + iq_dot4_vec(iqGrid[gridBase + (q0 >> 8u)], sg0 >> 4u, x1);
-    uint q1 = read_u16_le(b1 + 2u + ib32 * 8u + (l << 1u));
+    uint q1 = q1a[l];
     uint sg1 = iq_expand_ksign7(aux1 >> (7u * l));
     acc1 += iq_dot4_vec(iqGrid[gridBase + (q1 & 0xFFu)], sg1 & 0x0Fu, x0)
           + iq_dot4_vec(iqGrid[gridBase + (q1 >> 8u)], sg1 >> 4u, x1);
   }
   out0 += s0 * acc0;
   out1 += s1 * acc1;
+}
+
+// 2 重み行共有入力 IQ2_S sub32 (x0, x1 を 1 回ロードして 2 行で再利用＋sGrid SRAM)
+template <typename GridPtr>
+inline void dot_iq2_s_sub_2col(
+    device const uint8_t* b0, device const uint8_t* b1, uint ib32, device const float* x,
+    GridPtr iqGrid, uint gridBase, thread float& out0, thread float& out1) {
+  float d0 = read_f16_le(b0);
+  uint8_t scB0 = b0[74u + ib32];
+  float sc00 = d0 * (0.5f + float(scB0 & 0x0Fu)) * 0.25f;
+  float sc01 = d0 * (0.5f + float(scB0 >> 4u)) * 0.25f;
+  uint qh0 = b0[66u + ib32];
+  uint32_t ql0w = read_u32_le(b0 + 2u + ib32 * 4u);
+  uint32_t sg0w = read_u32_le(b0 + 34u + ib32 * 4u);
+
+  float d1 = read_f16_le(b1);
+  uint8_t scB1 = b1[74u + ib32];
+  float sc10 = d1 * (0.5f + float(scB1 & 0x0Fu)) * 0.25f;
+  float sc11 = d1 * (0.5f + float(scB1 >> 4u)) * 0.25f;
+  uint qh1 = b1[66u + ib32];
+  uint32_t ql1w = read_u32_le(b1 + 2u + ib32 * 4u);
+  uint32_t sg1w = read_u32_le(b1 + 34u + ib32 * 4u);
+
+  float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+  for (uint l = 0u; l < 4u; ++l) {
+    float4 x0 = *reinterpret_cast<device const float4*>(x + l * 8u);
+    float4 x1 = *reinterpret_cast<device const float4*>(x + l * 8u + 4u);
+    uint sh = l << 3u;
+    uint gIdx0 = ((ql0w >> sh) & 0xFFu) | ((qh0 << (8u - 2u * l)) & 0x300u);
+    uint sg0 = (sg0w >> sh) & 0xFFu;
+    float p0 = iq_dot4_vec(iqGrid[gridBase + (gIdx0 << 1u)], sg0 & 0x0Fu, x0)
+             + iq_dot4_vec(iqGrid[gridBase + (gIdx0 << 1u) + 1u], sg0 >> 4u, x1);
+    uint gIdx1 = ((ql1w >> sh) & 0xFFu) | ((qh1 << (8u - 2u * l)) & 0x300u);
+    uint sg1 = (sg1w >> sh) & 0xFFu;
+    float p1 = iq_dot4_vec(iqGrid[gridBase + (gIdx1 << 1u)], sg1 & 0x0Fu, x0)
+             + iq_dot4_vec(iqGrid[gridBase + (gIdx1 << 1u) + 1u], sg1 >> 4u, x1);
+    if (l < 2u) { a00 += p0; a10 += p1; } else { a01 += p0; a11 += p1; }
+  }
+  out0 += sc00 * a00 + sc01 * a01;
+  out1 += sc10 * a10 + sc11 * a11;
 }
 
 inline void dot_iq4_xs_sub_2col_sram(
@@ -1043,20 +1023,111 @@ inline void dot_iq4_xs_sub_2col_sram(
   float d1 = read_f16_le(b1);
   uint sh1 = read_u16_le(b1 + 2u);
   float dl1 = d1 * float(int(((b1[4u + (ib >> 1u)] >> (4u * (ib & 1u))) & 0x0Fu) | (((sh1 >> (2u * ib)) & 0x03u) << 4u)) - 32);
-  device const uint32_t* q0 = reinterpret_cast<device const uint32_t*>(b0 + 8u + ib * 16u);
-  device const uint32_t* q1 = reinterpret_cast<device const uint32_t*>(b1 + 8u + ib * 16u);
+  device const uint2* q0v = reinterpret_cast<device const uint2*>(b0 + 8u + ib * 16u);
+  device const uint2* q1v = reinterpret_cast<device const uint2*>(b1 + 8u + ib * 16u);
+  uint2 q00 = q0v[0], q01 = q0v[1];
+  uint2 q10 = q1v[0], q11 = q1v[1];
+  uint32_t q0a[4] = { q00.x, q00.y, q01.x, q01.y };
+  uint32_t q1a[4] = { q10.x, q10.y, q11.x, q11.y };
   float acc0 = 0.0f, acc1 = 0.0f;
   for (uint i = 0u; i < 4u; ++i) {
     uint l = i << 2u;
-    float4 xLo = float4(*reinterpret_cast<device const packed_float4*>(x + l));
-    float4 xHi = float4(*reinterpret_cast<device const packed_float4*>(x + 16u + l));
-    uint32_t w0 = q0[i];
+    float4 xLo = *reinterpret_cast<device const float4*>(x + l);
+    float4 xHi = *reinterpret_cast<device const float4*>(x + 16u + l);
+    uint32_t w0 = q0a[i];
     acc0 += dot(float4(sIQ4[(w0 >> 0u) & 0x0Fu], sIQ4[(w0 >> 8u) & 0x0Fu], sIQ4[(w0 >> 16u) & 0x0Fu], sIQ4[(w0 >> 24u) & 0x0Fu]), xLo)
           + dot(float4(sIQ4[(w0 >> 4u) & 0x0Fu], sIQ4[(w0 >> 12u) & 0x0Fu], sIQ4[(w0 >> 20u) & 0x0Fu], sIQ4[(w0 >> 28u) & 0x0Fu]), xHi);
-    uint32_t w1 = q1[i];
+    uint32_t w1 = q1a[i];
     acc1 += dot(float4(sIQ4[(w1 >> 0u) & 0x0Fu], sIQ4[(w1 >> 8u) & 0x0Fu], sIQ4[(w1 >> 16u) & 0x0Fu], sIQ4[(w1 >> 24u) & 0x0Fu]), xLo)
           + dot(float4(sIQ4[(w1 >> 4u) & 0x0Fu], sIQ4[(w1 >> 12u) & 0x0Fu], sIQ4[(w1 >> 20u) & 0x0Fu], sIQ4[(w1 >> 28u) & 0x0Fu]), xHi);
   }
   out0 += dl0 * acc0;
   out1 += dl1 * acc1;
+}
+
+// ベクトル化 Q6_K sub8 2 列共有入力 (8 レーン/ブロック = 32 要素/レーン、d/sc 読出 4× 削減 + SWAR uchar4)
+inline void dot_q6_k_sub8_2col(
+    device const uint8_t* b0, device const uint8_t* b1, uint sub8, device const float* x,
+    thread float& out0, thread float& out1) {
+  uint halfIdx = sub8 >> 2u;
+  uint jBase = (sub8 & 3u) << 3u;
+  uint isIdx = jBase >> 4u;
+  device const float* xh = x + halfIdx * 128u + jBase;
+  uint qlOff = halfIdx * 64u + jBase;
+  uint qhOff = 128u + halfIdx * 32u + jBase;
+  uint scOff = 192u + halfIdx * 8u;
+
+  float d0 = read_f16_le(b0 + 208u);
+  device const int8_t* sc0 = reinterpret_cast<device const int8_t*>(b0 + scOff);
+  float s00 = float(sc0[isIdx + 0u]), s02 = float(sc0[isIdx + 2u]);
+  float s04 = float(sc0[isIdx + 4u]), s06 = float(sc0[isIdx + 6u]);
+
+  float d1 = read_f16_le(b1 + 208u);
+  device const int8_t* sc1 = reinterpret_cast<device const int8_t*>(b1 + scOff);
+  float s10 = float(sc1[isIdx + 0u]), s12 = float(sc1[isIdx + 2u]);
+  float s14 = float(sc1[isIdx + 4u]), s16 = float(sc1[isIdx + 6u]);
+
+  float a00 = 0.0f, a02 = 0.0f, a04 = 0.0f, a06 = 0.0f;
+  float a10 = 0.0f, a12 = 0.0f, a14 = 0.0f, a16 = 0.0f;
+  for (uint i = 0u; i < 8u; i += 4u) {
+    half4 x0 = half4(*reinterpret_cast<device const float4*>(xh + i + 0u));
+    half4 x2 = half4(*reinterpret_cast<device const float4*>(xh + i + 32u));
+    half4 x4 = half4(*reinterpret_cast<device const float4*>(xh + i + 64u));
+    half4 x6 = half4(*reinterpret_cast<device const float4*>(xh + i + 96u));
+    {
+      uint32_t ql0w = read_u32_le(b0 + qlOff + i);
+      uint32_t ql32w = read_u32_le(b0 + qlOff + 32u + i);
+      uint32_t qhw = read_u32_le(b0 + qhOff + i);
+      a00 += float(dot(half4(as_type<uchar4>((ql0w & 0x0F0F0F0Fu) | ((qhw & 0x03030303u) << 4u))) - 32.0h, x0));
+      a02 += float(dot(half4(as_type<uchar4>((ql32w & 0x0F0F0F0Fu) | (((qhw >> 2u) & 0x03030303u) << 4u))) - 32.0h, x2));
+      a04 += float(dot(half4(as_type<uchar4>(((ql0w >> 4u) & 0x0F0F0F0Fu) | (((qhw >> 4u) & 0x03030303u) << 4u))) - 32.0h, x4));
+      a06 += float(dot(half4(as_type<uchar4>(((ql32w >> 4u) & 0x0F0F0F0Fu) | (((qhw >> 6u) & 0x03030303u) << 4u))) - 32.0h, x6));
+    }
+    {
+      uint32_t ql0w = read_u32_le(b1 + qlOff + i);
+      uint32_t ql32w = read_u32_le(b1 + qlOff + 32u + i);
+      uint32_t qhw = read_u32_le(b1 + qhOff + i);
+      a10 += float(dot(half4(as_type<uchar4>((ql0w & 0x0F0F0F0Fu) | ((qhw & 0x03030303u) << 4u))) - 32.0h, x0));
+      a12 += float(dot(half4(as_type<uchar4>((ql32w & 0x0F0F0F0Fu) | (((qhw >> 2u) & 0x03030303u) << 4u))) - 32.0h, x2));
+      a14 += float(dot(half4(as_type<uchar4>(((ql0w >> 4u) & 0x0F0F0F0Fu) | (((qhw >> 4u) & 0x03030303u) << 4u))) - 32.0h, x4));
+      a16 += float(dot(half4(as_type<uchar4>(((ql32w >> 4u) & 0x0F0F0F0Fu) | (((qhw >> 6u) & 0x03030303u) << 4u))) - 32.0h, x6));
+    }
+  }
+  out0 += d0 * (s00 * a00 + s02 * a02 + s04 * a04 + s06 * a06);
+  out1 += d1 * (s10 * a10 + s12 * a12 + s14 * a14 + s16 * a16);
+}
+
+// 2 重み行共有入力 IQ3_S sub32 (packed_ushort4 8B 一括 + read_u32_le signs + sGrid SRAM)
+template <typename GridPtr>
+inline void dot_iq3_s_sub_2col(
+    device const uint8_t* b0, device const uint8_t* b1, uint ib32, device const float* x,
+    GridPtr iqGrid, uint gridBase, thread float& out0, thread float& out1) {
+  uint scOff = 106u + (ib32 >> 1u);
+  bool odd = (ib32 & 1u) != 0u;
+  float s0 = read_f16_le(b0) * float(1u + 2u * (odd ? (b0[scOff] >> 4u) : (b0[scOff] & 0x0Fu)));
+  float s1 = read_f16_le(b1) * float(1u + 2u * (odd ? (b1[scOff] >> 4u) : (b1[scOff] & 0x0Fu)));
+  uint qh0 = b0[66u + ib32], qh1 = b1[66u + ib32];
+  uint qOff = 2u + ib32 * 8u;
+  uint sgOff = 74u + ib32 * 4u;
+  ushort4 q0v = *reinterpret_cast<device const packed_ushort4*>(b0 + qOff);
+  ushort4 q1v = *reinterpret_cast<device const packed_ushort4*>(b1 + qOff);
+  uint32_t sg0w = read_u32_le(b0 + sgOff);
+  uint32_t sg1w = read_u32_le(b1 + sgOff);
+  uint q0a[4] = { q0v.x, q0v.y, q0v.z, q0v.w };
+  uint q1a[4] = { q1v.x, q1v.y, q1v.z, q1v.w };
+  float a0 = 0.0f, a1 = 0.0f;
+  for (uint l = 0u; l < 4u; ++l) {
+    float4 x0 = *reinterpret_cast<device const float4*>(x + l * 8u);
+    float4 x1 = *reinterpret_cast<device const float4*>(x + l * 8u + 4u);
+    uint sh0 = 8u - 2u * l, sh1 = 7u - 2u * l;
+    uint sSh = l << 3u;
+    uint q0 = q0a[l], sg0 = (sg0w >> sSh) & 0xFFu;
+    a0 += iq_dot4_vec(iqGrid[gridBase + ((q0 & 0xFFu) | ((qh0 << sh0) & 256u))], sg0 & 0x0Fu, x0)
+        + iq_dot4_vec(iqGrid[gridBase + ((q0 >> 8u) | ((qh0 << sh1) & 256u))], sg0 >> 4u, x1);
+    uint q1 = q1a[l], sg1 = (sg1w >> sSh) & 0xFFu;
+    a1 += iq_dot4_vec(iqGrid[gridBase + ((q1 & 0xFFu) | ((qh1 << sh0) & 256u))], sg1 & 0x0Fu, x0)
+        + iq_dot4_vec(iqGrid[gridBase + ((q1 >> 8u) | ((qh1 << sh1) & 256u))], sg1 >> 4u, x1);
+  }
+  out0 += s0 * a0;
+  out1 += s1 * a1;
 }
