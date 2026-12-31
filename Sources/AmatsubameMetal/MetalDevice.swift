@@ -15,6 +15,7 @@ import Foundation
     public let capabilities: DeviceCapabilities
     public let iqGridBuffer: MTLBuffer
     public let gpuTimingEnabled: Bool
+    public let supportsMetal4TensorOps: Bool
 
     internal final class Allocation {
       let id: UInt64
@@ -55,15 +56,28 @@ import Foundation
     )
 
     // バッチコマンドバッファ・単一コンピュートエンコーダ管理。
+    // コマンドバッファ単位で未解放バッファを紐付けて完了済み CB から順次即座にプール返却する。
+    // Prefill 中に未解放バッファが 256 MiB を超えたら非ブロッキングで早期コミット（パイプライン化）し、
+    // 合計滞留が 1 GiB を超えた場合もパイプライン全体を止めず最古の CB のみ完了待ちしてメモリを回収する。
+    // コンピュートエンコーダは `.serial` を使用（Apple Silicon の Metal ドライバはバッファ単位の
+    // 自動ハザード追跡で独立ディスパッチをオーバーラップ実行するため、`.concurrent` + 明示バリアより高速）。
+    private static let deferredKickThresholdBytes = 256 * 1024 * 1024
+    private static let maxDeferredReleaseBytes = 1024 * 1024 * 1024
     private var activeCommandBuffer: MTLCommandBuffer?
     private var activeEncoder: MTLComputeCommandEncoder?
+    private var activeDispatchCount: Int = 0
     private var touchedBufferIDs: Set<UInt64> = []
-    private var deferredReleases: [Allocation] = []
-    private var inFlightCommandBuffers: [MTLCommandBuffer] = []
+    private var activeDeferredReleases: [Allocation] = []
+    private var activeDeferredBytes: Int = 0
+    private var inFlightCommandBuffers:
+      [(cb: MTLCommandBuffer, releases: [Allocation], bytes: Int)] =
+        []
+    private var totalDeferredReleaseBytes: Int = 0
 
-    // プロファイル・GPU タイミング計測。
+    // プロファイル・GPU タイミング計測・FP16 入力キャッシュ。
     private var counters = BackendProfileCounters()
     private var gpuTimingByName: [String: (calls: UInt64, ms: Double)] = [:]
+    private var cachedHalfCastKey: (bufId: UInt64, byteOffset: Int, elemCount: Int)? = nil
 
     public static var isAvailable: Bool {
       MTLCreateSystemDefaultDevice() != nil
@@ -95,7 +109,20 @@ import Foundation
 
       let supportsSimdgroupMatrix = mtl.supportsFamily(.apple7) || mtl.supportsFamily(.metal3)
       let supportsBF16 = mtl.supportsFamily(.apple9) || mtl.supportsFamily(.metal3)
+      let supportsM4Tensor: Bool
+      if #available(macOS 26.0, *) {
+        supportsM4Tensor =
+          mtl.supportsFamily(.metal4)
+          && ProcessInfo.processInfo.environment["AMATSUBAME_DISABLE_METAL4_TENSOR"] != "1"
+      } else {
+        supportsM4Tensor = false
+      }
+      self.supportsMetal4TensorOps = supportsM4Tensor
       let workingSet = UInt64(mtl.recommendedMaxWorkingSetSize)
+      let tiles: [String] =
+        supportsM4Tensor
+        ? ["metal4_matmul2d", "8x8x8_simdgroup"]
+        : (supportsSimdgroupMatrix ? ["8x8x8_simdgroup"] : [])
       self.capabilities = DeviceCapabilities(
         deviceName: mtl.name,
         vramBytes: workingSet,
@@ -105,7 +132,7 @@ import Foundation
         supportsBFloat16: supportsBF16,
         supportsCooperativeMatrix: supportsSimdgroupMatrix,
         cooperativeMatrixTile16Enabled: supportsSimdgroupMatrix,
-        cooperativeMatrixTiles: supportsSimdgroupMatrix ? ["8x8x8_simdgroup"] : [],
+        cooperativeMatrixTiles: tiles,
         supportsIntDotProduct: true,
         supportsFloat8: false,
         supportsFloat4: false
@@ -148,6 +175,22 @@ import Foundation
       }
       let allocBytes = max(256, bytes)
       lock.lock()
+      reapCompletedInFlightLocked()
+      if activeDeferredBytes >= Self.deferredKickThresholdBytes, activeCommandBuffer != nil {
+        kickPendingWorkLocked()
+        reapCompletedInFlightLocked()
+      }
+      // 滞留バッファ合計が上限超過時はパイプライン全体を止めず最古の飛行中 CB だけ完了待ちして回収する。
+      while totalDeferredReleaseBytes > Self.maxDeferredReleaseBytes,
+        !inFlightCommandBuffers.isEmpty
+      {
+        do {
+          try waitOldestInFlightLocked()
+        } catch {
+          lock.unlock()
+          throw error
+        }
+      }
       var reused: MTLBuffer?
       if usage == .storage, let bucket = Self.poolBucketIndex(for: allocBytes) {
         if let buf = freeStoragePools[bucket].popLast() {
@@ -250,14 +293,17 @@ import Foundation
     public func releaseBuffer(_ buffer: DeviceBuffer) {
       guard buffer.backendTag == Self.backendTag else { return }
       lock.lock()
-      guard let alloc = allocations.removeValue(forKey: buffer.id) else {
-        lock.unlock()
-        return
-      }
-      if activeCommandBuffer != nil || !inFlightCommandBuffers.isEmpty {
-        deferredReleases.append(alloc)
-      } else {
-        recycleAllocationLocked(alloc)
+      if let alloc = allocations.removeValue(forKey: buffer.id) {
+        if cachedHalfCastKey?.bufId == buffer.id {
+          cachedHalfCastKey = nil
+        }
+        if activeCommandBuffer != nil || !inFlightCommandBuffers.isEmpty {
+          activeDeferredReleases.append(alloc)
+          activeDeferredBytes += alloc.mtlBuffer.length
+          totalDeferredReleaseBytes += alloc.mtlBuffer.length
+        } else {
+          recycleAllocationLocked(alloc)
+        }
       }
       lock.unlock()
     }
@@ -303,8 +349,13 @@ import Foundation
       guard data.count > 0, let src = data.baseAddress else { return }
       let t0 = BackendProfileCounters.seconds
       lock.lock()
-      if touchedBufferIDs.contains(buffer.id) || !inFlightCommandBuffers.isEmpty {
+      // 飛行中のコマンドバッファが触れていない新規バッファ（PLE 埋め込みアップロード等）への書き込みは
+      // 同期フラッシュ不要（releaseBuffer は飛行中バッファを deferredReleases へ退避するため競合しない）。
+      if touchedBufferIDs.contains(buffer.id) {
         try flushAndWaitLocked()
+      }
+      if cachedHalfCastKey?.bufId == buffer.id {
+        cachedHalfCastKey = nil
       }
       memcpy(alloc.mtlBuffer.contents().advanced(by: offset), src, data.count)
       counters.hostUploadBytes &+= UInt64(data.count)
@@ -379,16 +430,16 @@ import Foundation
       }
       guard byteCount > 0 else { return }
       lock.lock()
-      if !touchedBufferIDs.contains(buffer.id) && inFlightCommandBuffers.isEmpty {
+      if cachedHalfCastKey?.bufId == buffer.id {
+        cachedHalfCastKey = nil
+      }
+      if !touchedBufferIDs.contains(buffer.id) {
         memset(alloc.mtlBuffer.contents().advanced(by: offset), 0, byteCount)
         lock.unlock()
         return
       }
       // 飛行中のコマンドバッファと順序を保つため同一コマンドバッファ上で Blit fill を行う。
-      if let enc = activeEncoder {
-        enc.endEncoding()
-        activeEncoder = nil
-      }
+      endActiveComputeEncoderLocked()
       let cmdBuf: MTLCommandBuffer
       if let existing = activeCommandBuffer {
         cmdBuf = existing
@@ -428,10 +479,10 @@ import Foundation
         )
       }
       lock.lock()
-      if let enc = activeEncoder {
-        enc.endEncoding()
-        activeEncoder = nil
+      if cachedHalfCastKey?.bufId == dst.id {
+        cachedHalfCastKey = nil
       }
+      endActiveComputeEncoderLocked()
       let cmdBuf: MTLCommandBuffer
       if let existing = activeCommandBuffer {
         cmdBuf = existing
@@ -468,6 +519,8 @@ import Foundation
       gridGroups: MTLSize,
       threadgroupSize: MTLSize,
       touchedIDs: [UInt64],
+      readIDs: [UInt64]? = nil,
+      writeIDs: [UInt64]? = nil,
       configure: (MTLComputeCommandEncoder) -> Void
     ) throws {
       guard gridGroups.width > 0, gridGroups.height > 0, gridGroups.depth > 0 else { return }
@@ -498,29 +551,15 @@ import Foundation
         entry.calls &+= 1
         entry.ms += elapsedMs
         gpuTimingByName[label] = entry
+        if !label.hasPrefix("gemm_m4_") && label != "cast_f32_to_f16" {
+          cachedHalfCastKey = nil
+        } else if let key = cachedHalfCastKey, let outId = touchedIDs.last, outId == key.bufId {
+          cachedHalfCastKey = nil
+        }
         return
       }
 
-      let enc: MTLComputeCommandEncoder
-      if let existing = activeEncoder {
-        enc = existing
-      } else {
-        let cmdBuf: MTLCommandBuffer
-        if let existingCB = activeCommandBuffer {
-          cmdBuf = existingCB
-        } else {
-          guard let created = commandQueue.makeCommandBufferWithUnretainedReferences() else {
-            throw MetalError.commandBufferFailed(reason: "makeCommandBuffer returned nil")
-          }
-          activeCommandBuffer = created
-          cmdBuf = created
-        }
-        guard let createdEnc = cmdBuf.makeComputeCommandEncoder() else {
-          throw MetalError.commandBufferFailed(reason: "makeComputeCommandEncoder returned nil")
-        }
-        activeEncoder = createdEnc
-        enc = createdEnc
-      }
+      let enc = try ensureComputeEncoderLocked()
 
       enc.setComputePipelineState(pipeline)
       configure(enc)
@@ -528,6 +567,66 @@ import Foundation
       for id in touchedIDs {
         touchedBufferIDs.insert(id)
       }
+      activeDispatchCount &+= 1
+      // 先頭 96 ディスパッチ（Layer 0 PLE kick 後の約 4 層分）を早期コミットして GPU を即座に起動し、
+      // 残り 35 層の CPU コマンドエンコード（~1.5 ms）を GPU 実行と完全並列重複させる。
+      if inFlightCommandBuffers.count <= 1 && activeDispatchCount == 96 {
+        kickPendingWorkLocked()
+      }
+      // キャッシュ対象バッファへ書き込むディスパッチのみ FP16 入力キャッシュを無効化する。
+      // `writeIDs` が明示され `key.bufId` を含まない演算（`moe_router_topk` や連続射影）では維持する。
+      if let key = cachedHalfCastKey {
+        if let writeIDs {
+          if writeIDs.contains(key.bufId) {
+            cachedHalfCastKey = nil
+          }
+        } else if !label.hasPrefix("gemm_m4_") && label != "cast_f32_to_f16" {
+          cachedHalfCastKey = nil
+        } else if let outId = touchedIDs.last, outId == key.bufId {
+          cachedHalfCastKey = nil
+        }
+      }
+    }
+
+    private func ensureComputeEncoderLocked() throws -> MTLComputeCommandEncoder {
+      if let existing = activeEncoder {
+        return existing
+      }
+      let cmdBuf: MTLCommandBuffer
+      if let existingCB = activeCommandBuffer {
+        cmdBuf = existingCB
+      } else {
+        guard let created = commandQueue.makeCommandBufferWithUnretainedReferences() else {
+          throw MetalError.commandBufferFailed(reason: "makeCommandBuffer returned nil")
+        }
+        activeCommandBuffer = created
+        cmdBuf = created
+      }
+      guard let createdEnc = cmdBuf.makeComputeCommandEncoder() else {
+        throw MetalError.commandBufferFailed(reason: "makeComputeCommandEncoder returned nil")
+      }
+      activeEncoder = createdEnc
+      return createdEnc
+    }
+
+    private func endActiveComputeEncoderLocked() {
+      if let enc = activeEncoder {
+        enc.endEncoding()
+        activeEncoder = nil
+      }
+    }
+
+    internal func isHalfCastCacheHit(bufId: UInt64, byteOffset: Int, elemCount: Int) -> Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      guard let key = cachedHalfCastKey else { return false }
+      return key.bufId == bufId && key.byteOffset == byteOffset && key.elemCount == elemCount
+    }
+
+    internal func recordHalfCastCache(bufId: UInt64, byteOffset: Int, elemCount: Int) {
+      lock.lock()
+      cachedHalfCastKey = (bufId, byteOffset, elemCount)
+      lock.unlock()
     }
 
     internal func encodeComputeIndirect(
@@ -569,29 +668,11 @@ import Foundation
         entry.calls &+= 1
         entry.ms += elapsedMs
         gpuTimingByName[label] = entry
+        cachedHalfCastKey = nil
         return
       }
 
-      let enc: MTLComputeCommandEncoder
-      if let existing = activeEncoder {
-        enc = existing
-      } else {
-        let cmdBuf: MTLCommandBuffer
-        if let existingCB = activeCommandBuffer {
-          cmdBuf = existingCB
-        } else {
-          guard let created = commandQueue.makeCommandBufferWithUnretainedReferences() else {
-            throw MetalError.commandBufferFailed(reason: "makeCommandBuffer returned nil")
-          }
-          activeCommandBuffer = created
-          cmdBuf = created
-        }
-        guard let createdEnc = cmdBuf.makeComputeCommandEncoder() else {
-          throw MetalError.commandBufferFailed(reason: "makeComputeCommandEncoder returned nil")
-        }
-        activeEncoder = createdEnc
-        enc = createdEnc
-      }
+      let enc = try ensureComputeEncoderLocked()
 
       enc.setComputePipelineState(pipeline)
       configure(enc)
@@ -603,20 +684,61 @@ import Foundation
       for id in touchedIDs {
         touchedBufferIDs.insert(id)
       }
+      cachedHalfCastKey = nil
     }
 
     public func kickPendingWork() throws {
       lock.lock()
       defer { lock.unlock() }
+      kickPendingWorkLocked()
+    }
+
+    private func kickPendingWorkLocked() {
       guard let cmdBuf = activeCommandBuffer else { return }
-      if let enc = activeEncoder {
-        enc.endEncoding()
-        activeEncoder = nil
-      }
+      endActiveComputeEncoderLocked()
       activeCommandBuffer = nil
+      activeDispatchCount = 0
+      let attachedReleases = activeDeferredReleases
+      let attachedBytes = activeDeferredBytes
+      activeDeferredReleases.removeAll(keepingCapacity: true)
+      activeDeferredBytes = 0
       cmdBuf.commit()
       counters.queueSubmits &+= 1
-      inFlightCommandBuffers.append(cmdBuf)
+      inFlightCommandBuffers.append((cb: cmdBuf, releases: attachedReleases, bytes: attachedBytes))
+    }
+
+    private func reapCompletedInFlightLocked() {
+      while let first = inFlightCommandBuffers.first, first.cb.status == .completed {
+        inFlightCommandBuffers.removeFirst()
+        totalDeferredReleaseBytes = max(0, totalDeferredReleaseBytes - first.bytes)
+        for alloc in first.releases {
+          recycleAllocationLocked(alloc)
+        }
+      }
+      if inFlightCommandBuffers.isEmpty && activeCommandBuffer == nil {
+        touchedBufferIDs.removeAll(keepingCapacity: true)
+        drainActiveDeferredReleasesLocked()
+      }
+    }
+
+    private func waitOldestInFlightLocked() throws {
+      guard !inFlightCommandBuffers.isEmpty else { return }
+      let oldest = inFlightCommandBuffers.removeFirst()
+      let t0 = BackendProfileCounters.seconds
+      oldest.cb.waitUntilCompleted()
+      counters.fenceWaits &+= 1
+      counters.fenceWaitMs += (BackendProfileCounters.seconds - t0) * 1000.0
+      totalDeferredReleaseBytes = max(0, totalDeferredReleaseBytes - oldest.bytes)
+      for alloc in oldest.releases {
+        recycleAllocationLocked(alloc)
+      }
+      if let err = oldest.cb.error {
+        throw MetalError.commandBufferFailed(reason: err.localizedDescription)
+      }
+      if inFlightCommandBuffers.isEmpty && activeCommandBuffer == nil {
+        touchedBufferIDs.removeAll(keepingCapacity: true)
+        drainActiveDeferredReleasesLocked()
+      }
     }
 
     public func flushAndWait() throws {
@@ -626,33 +748,46 @@ import Foundation
     }
 
     private func flushAndWaitLocked() throws {
-      if let enc = activeEncoder {
-        enc.endEncoding()
-        activeEncoder = nil
-      }
+      endActiveComputeEncoderLocked()
+      cachedHalfCastKey = nil
       if let cmdBuf = activeCommandBuffer {
         activeCommandBuffer = nil
+        activeDispatchCount = 0
+        let attachedReleases = activeDeferredReleases
+        let attachedBytes = activeDeferredBytes
+        activeDeferredReleases.removeAll(keepingCapacity: true)
+        activeDeferredBytes = 0
         cmdBuf.commit()
         counters.queueSubmits &+= 1
-        inFlightCommandBuffers.append(cmdBuf)
+        inFlightCommandBuffers.append(
+          (cb: cmdBuf, releases: attachedReleases, bytes: attachedBytes))
       }
       if !inFlightCommandBuffers.isEmpty {
         let t0 = BackendProfileCounters.seconds
         let pending = inFlightCommandBuffers
         inFlightCommandBuffers.removeAll(keepingCapacity: true)
-        for cb in pending {
-          cb.waitUntilCompleted()
+        var firstError: Error?
+        for entry in pending {
+          entry.cb.waitUntilCompleted()
           counters.fenceWaits &+= 1
-          if let err = cb.error {
-            touchedBufferIDs.removeAll(keepingCapacity: true)
-            drainDeferredReleasesLocked()
-            throw MetalError.commandBufferFailed(reason: err.localizedDescription)
+          if firstError == nil, let err = entry.cb.error {
+            firstError = MetalError.commandBufferFailed(reason: err.localizedDescription)
+          }
+          for alloc in entry.releases {
+            recycleAllocationLocked(alloc)
           }
         }
         counters.fenceWaitMs += (BackendProfileCounters.seconds - t0) * 1000.0
+        if let firstError {
+          touchedBufferIDs.removeAll(keepingCapacity: true)
+          drainActiveDeferredReleasesLocked()
+          totalDeferredReleaseBytes = 0
+          throw firstError
+        }
       }
       touchedBufferIDs.removeAll(keepingCapacity: true)
-      drainDeferredReleasesLocked()
+      drainActiveDeferredReleasesLocked()
+      totalDeferredReleaseBytes = 0
     }
 
     private func flushAndWaitLockedNoThrow() {
@@ -661,10 +796,12 @@ import Foundation
       try? flushAndWaitLocked()
     }
 
-    private func drainDeferredReleasesLocked() {
-      guard !deferredReleases.isEmpty else { return }
-      let toRecycle = deferredReleases
-      deferredReleases.removeAll(keepingCapacity: true)
+    private func drainActiveDeferredReleasesLocked() {
+      totalDeferredReleaseBytes = max(0, totalDeferredReleaseBytes - activeDeferredBytes)
+      activeDeferredBytes = 0
+      guard !activeDeferredReleases.isEmpty else { return }
+      let toRecycle = activeDeferredReleases
+      activeDeferredReleases.removeAll(keepingCapacity: true)
       for alloc in toRecycle {
         recycleAllocationLocked(alloc)
       }

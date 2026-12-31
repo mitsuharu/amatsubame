@@ -11,7 +11,7 @@
 
 ### 1.0b macOS Apple Silicon（Apple M5 32 GiB Unified Memory・Metal 同士の実機比較：`amatsubame` Metal vs Unsloth 同梱 `llama.cpp` Metal）
 
-Apple Silicon Unified Memory 上で `AmatsubameMetal`（ゼロコピー `mmap -> MTLBuffer(bytesNoCopy:)`＋適応 SIMD GEMV＋融合 HC / MoE＋テンプレート特殊化 `simdgroup_half8x8` Dense / Grouped MoE Prefill GEMM＋ゼロバリア GatedDeltaNet / FlashAttention）と、Unsloth Desktop App 同梱の `llama.cpp`（Metal）を同一マシン・同一モデル・同一 KV 精度（`f16`）で比較した実測結果です（2026-12-31・Release ビルド・診断環境変数すべて解除）。
+Apple Silicon Unified Memory 上で `AmatsubameMetal`（ゼロコピー `mmap -> MTLBuffer(bytesNoCopy:)`＋Apple M5+ Metal 4 ハードウェア Neural Accelerator `mpp::tensor_ops::matmul2d` [`devHalfA` FP16 入力キャッシュ・`BK=64` Dense GEMM・`hc_up_m4` 融合 HC-Up・`BM=16/32` `bsPair` Grouped MoE・`sIQ4`/`sGrid` threadgroup SRAM LUT]＋Metal 3 `simdgroup_half8x8` 自動フォールバック＋2 列共有 SIMD GEMV・ゼロバリア HC-Up / Router Top-K / GDN `dv8` Prefill / FlashAttention＋CB 単位パイプライン遅延解放回収）と、Unsloth Desktop App 同梱の `llama.cpp`（Metal, `has tensor = true`）を同一マシン・同一モデル・同一 KV 精度（`f16`）で比較した実測結果です（2026-12-31・Release ビルド・診断環境変数すべて解除）。
 
 - **ハードウェア**: Apple M5（32 GiB Unified Memory、`MTLGPUFamilyApple10` / `MTLGPUFamilyMetal4`、Metal working set 上限 `25,559 MiB`、`maxBufferLength = 19,169 MiB`、Xcode 26.5 / Swift 6.3.2）
 - **対象モデル**:
@@ -22,40 +22,37 @@ Apple Silicon Unified Memory 上で `AmatsubameMetal`（ゼロコピー `mmap ->
 
 #### (M1) `Qwen4-35B-A3B-UD-IQ2_M`（Apple M5 32 GiB・`f16` KV・全 40 層＋MTP ゼロコピー常駐）
 
-| 指標（`f16` KV） | `amatsubame` Metal (**PR C: 最適化後**) | `amatsubame` Metal (PR B: 初期ベースライン) | `amatsubame` CPU (Apple M5) | Unsloth `llama.cpp b13729` Metal | **PR C / `llama.cpp` 比** |
+| 指標（`f16` KV） | `amatsubame` Metal (**Metal 4 最適化 v2**) | `amatsubame` Metal (PR #233: Metal 3) | `amatsubame` CPU (Apple M5) | Unsloth `llama.cpp b13729` Metal | **v2 / `llama.cpp` 比** |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **モデルロード時間** | **`273–302 ms`** *(ゼロコピー `bytesNoCopy`)* | `292–399 ms` | `14,576 ms` | — | **CPU 比 ~50× 高速** |
-| **Prefill `pp64`** | **`164.94–213.44 tok/s`** *(BM=32時 `213.44`, BM=64時 `164.94`)* | `11.81` *(cold)* / `34.37 tok/s` *(warm)* | `6.43 tok/s` | `428.38 ± 1.29 tok/s` | **38.5–49.8%（PR B 比 6.2×）** |
-| **Prefill `pp256`** | **`343.02 tok/s`** (`746.31 ms`) | — | — | `723.41 ± 16.32 tok/s` | **47.4%（Pass 2 比 +26.6%）** |
-| **Prefill `pp2048`** | **`350.88 tok/s`** (`5,836.78 ms`) | — | — | `707.71 ± 1.71 tok/s` | **49.6%（長文 100% 安定）** |
-| **Decode `tg64 @ d=64`** | **`37.82 tok/s`** (`26.44 ms/tok`, CPU Golden 8/8 一致) | `22.08 tok/s` (`45.30 ms/tok`) | `3.00 tok/s` (`333.0 ms/tok`) | `44.67 ± 0.31 tok/s` *(`d=0`: `42.84`)* | **84.7%（PR B 比 +71.3%・CPU 比 12.6×）** |
-| **Decode `tg64 @ d=256`** | **`38.14 tok/s`** (`26.22 ms/tok`) | — | — | ~`44 tok/s` | **85.4%** |
-| **長文 Decode `tg64 @ d=2048`** | **`33.37 tok/s`** (`29.97 ms/tok`) | — | — | `40.81 ± 2.89 tok/s` | **81.8%** |
-| **Decode MTP `draft=3` (`pp64`)** | **`31.50 tok/s`** *(受諾 63.1%・`2.78 tok/step`・64/64 非投機完全一致)* | `12.32 tok/s` | — | — *(MTP 未有効)* | **PR B 比 2.56×（64/64 完全一致）** |
+| **モデルロード時間** | **`273–282 ms`** *(ゼロコピー `bytesNoCopy`)* | `273–302 ms` | `14,576 ms` | — | **CPU 比 ~52× 高速** |
+| **Prefill `pp64`** | **`386.75 tok/s`** (`165.48 ms`・PR #233 比 **2.34×!!**) | `164.94 tok/s` | `6.43 tok/s` | `428.38 ± 1.29 tok/s` | **90.3%（PR #233 比 +134.5%!!）** |
+| **Prefill `pp256`** | **`637.55 tok/s`** (`401.54 ms`・PR #233 比 **1.86×!!**) | `343.02 tok/s` | — | `723.41 ± 16.32 tok/s` | **88.1%（PR #233 比 +85.9%!!）** |
+| **Prefill `pp2048`** | **`653.69 tok/s`** (`3,133.00 ms`・PR #233 比 **1.86×!!**) | `350.88 tok/s` | — | `707.71 ± 1.71 tok/s` | **92.4%（長文 2K で 92%+ 到達!!）** |
+| **Decode `tg64 @ d=64`** | **`40.28–40.88 tok/s`** (`24.46–24.83 ms/tok`, CPU Golden 64/64 一致) | `37.82 tok/s` (`26.44 ms/tok`) | `3.00 tok/s` | `44.67 ± 0.31 tok/s` *(`d=0`: `42.84`)* | **90.2–91.5%（40 tok/s 突破・CPU 比 13.6×!!）** |
+| **Decode `tg64 @ d=256`** | **`39.06–40.16 tok/s`** (`24.90–25.60 ms/tok`, 64/64 一致) | `38.14 tok/s` (`26.22 ms/tok`) | — | ~`44.5 tok/s` | **87.8–90.2%** |
+| **長文 Decode `tg16 @ d=2048`** | **`35.44 tok/s`** (`28.22 ms/tok`) | `33.37 tok/s` (`29.97 ms/tok`) | — | `40.81 ± 2.89 tok/s` | **86.8%** |
 
 #### (M2) `Qwen4-35B-A3B-UD-Q4_K_M`（Apple M5 32 GiB・`f16` KV・21.2 GiB GPU 本体ゼロコピー常駐）
 
-| 指標（`f16` KV） | `amatsubame` Metal (**PR C: 最適化後**) | `amatsubame` Metal (PR B: 初期ベースライン) | Unsloth `llama.cpp b13729` Metal | **PR C / `llama.cpp` 比** |
+| 指標（`f16` KV） | `amatsubame` Metal (**Metal 4 最適化 v2**) | `amatsubame` Metal (PR #233: Metal 3) | Unsloth `llama.cpp b13729` Metal | **v2 / `llama.cpp` 比** |
 | --- | ---: | ---: | ---: | ---: |
-| **モデルロード時間** | **`542–567 ms`** *(34.5 GiB GGUF ゼロコピー常駐)* | `540.36 ms` | — | **0.55 秒ロード** |
-| **Prefill `pp64`** | **`192.66 tok/s`** (`332.18 ms`) | `50.15 tok/s` (`1,276.1 ms`) | `351.14 ± 3.05 tok/s` | **54.9%（PR B 比 3.84×）** |
-| **Prefill `pp256`** | **`307.46 tok/s`** (`832.62 ms`) | — | `652.73 ± 7.76 tok/s` | **47.1%** |
-| **Prefill `pp2048`** *(注 M1)* | **`171.20 tok/s`** (`11,962.8 ms`；プール上限調整前 `59.36`) | — | `648.16 ± 17.66 tok/s` | **26.4%（32 GiB 物理 RAM 境界）** |
-| **Decode `tg64 @ d=64`** | **`30.91 tok/s`** (`32.36 ms/tok`) | `24.92 tok/s` (`40.13 ms/tok`) | `33.95 ± 0.08 tok/s` *(`d=0`: `33.95`)* | **91.0%（PR B 比 +24.0%!!）** |
-| **Decode `tg64 @ d=256`** | **`30.47 tok/s`** (`32.82 ms/tok`) | — | ~`33.9 tok/s` | **89.9%** |
-| **Decode MTP `draft=3` (`pp64`)** | **`42.33 tok/s`** (`23.63 ms/tok`, 受諾 `90.2%`, `3.56 tok/step`, 64/64 一致) | — | — *(MTP 未有効)* | **`llama.cpp` 非 MTP 比 124.7% 超過!!** |
+| **モデルロード時間** | **`535–565 ms`** *(34.5 GiB GGUF ゼロコピー常駐)* | `542–567 ms` | — | **0.55 秒ロード** |
+| **Prefill `pp64`** | **`300.67–327.01 tok/s`** (`195.7–212.9 ms`・PR #233 比 **1.56–1.70×!!**) | `192.66 tok/s` | `351.14 ± 3.05 tok/s` | **85.6–93.1%!!** |
+| **Prefill `pp256`** | **`553.73 tok/s`** (`462.32 ms`・PR #233 比 **1.80×!!**) | `307.46 tok/s` | `652.73 ± 7.76 tok/s` | **84.8%（PR #233 比 +80.1%!!）** |
+| **Prefill `pp2048`** *(注 M1)* | **`615.53 tok/s`** (`3,327.21 ms`・PR #233 比 **3.60×!!**) | `171.20 tok/s` | `648.16 ± 17.66 tok/s` | **95.0%（2K 長文でほぼ同等到達!!）** |
+| **Decode `tg64 @ d=64`** | **`31.12–31.75 tok/s`** (`31.50–32.13 ms/tok`, 64/64 一致) | `30.91 tok/s` | `33.95 ± 0.08 tok/s` *(`d=0`: `33.95`)* | **91.7–93.5%!!** |
+| **Decode `tg64 @ d=256`** | **`31.09–31.75 tok/s`** (`31.50–32.16 ms/tok`, 64/64 一致) | `30.47 tok/s` | ~`33.9 tok/s` | **91.7–93.7%!!** |
+| **Decode MTP `draft=3` (`pp64`)** | **`46.80 tok/s`** (`21.37 ms/tok`, 受諾 `95.83%`, `3.56 tok/step`, 64/64 完全一致) | `42.33 tok/s` | — *(MTP 未有効)* | **`llama.cpp` 非 MTP 比 137.8% 圧勝!!** |
 
-*(注 M1: `UD-Q4_K_M` は GPU 本体 21.2 GiB に加えて Engram 11.5 GiB を持つため、32 GiB 物理 RAM の macOS 環境で `pp2048` 時に多数の Engram N-gram ページへ同時アクセスすると macOS VM ページ回収が介入します。`MetalDevice` のスクラッチ再利用プール上限を 16 MiB × 4 へ抑えることで `59.36 → 171.20 tok/s`（2.88×）まで改善しましたが、32 GiB 環境で長文 2K+ を快適かつ安定稼働させる用途には `UD-IQ2_M`（GPU 本体 13.3 GiB、`pp2048 = 350.88 tok/s`・`tg64 @ d=2048 = 33.37 tok/s`）が最適です。)*
+*(注 M1: Metal 4 最適化 v2 で `MetalDevice` に CB 単位の遅延解放紐付け・`256 MiB` 非ブロッキング早期コミット・`1 GiB` 最古 CB のみのパイプライン背圧を導入したことで、長文 `pp2048`（4×512 チャンク）時のスクラッチ滞留による macOS VM スワップを完全解消し、`UD-Q4_K_M pp2048` が `171.20 → 615.53 tok/s`（**3.60×・`llama.cpp` 比 95.0%**）、`UD-IQ2_M pp2048` が `350.88 → 653.69 tok/s`（**1.86×・`llama.cpp` 比 92.4%**）へ飛躍しました。)*
 
-#### (M3) PR C 段階別最適化推移（Apple M5・`f16` KV・クリーン Release）
+#### (M3) Apple M5 段階別最適化推移（`f16` KV・クリーン Release）
 
-| 段階 | 主な最適化内容 | `UD-IQ2_M` `tg64` | `UD-IQ2_M` `pp256` | `UD-Q4_K_M` `tg64` | `UD-Q4_K_M` `pp256` |
+| 段階 | 主な最適化内容 | `UD-IQ2_M` `tg64` | `UD-IQ2_M` `pp256` / `pp2048` | `UD-Q4_K_M` `tg64` | `UD-Q4_K_M` `pp256` / `pp2048` |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **PR B（Pass 0）** | 初期 `MetalBackend` コア実装＋ゼロコピー `bytesNoCopy` | `22.08 tok/s` | `~34 tok/s` *(pp64)* | `24.92 tok/s` | `~50 tok/s` *(pp64)* |
-| **Pass 1** | 32-lane スーパーブロック GEMV・融合 HC Up・融合 Decode/Batch4 MoE・Vec4 GDN・Unretained CB | `31.82 tok/s` (+44%) | `59.70 tok/s` *(pp64)* | `28.96 tok/s` (+16%) | `71.70 tok/s` *(pp64)* |
-| **Pass 2** | 適応レーン分割・ネイティブ 16/32bit ロード・`simdgroup_half8x8` Dense & Grouped MoE GEMM | `35.59 tok/s` (+61%) | `270.94 tok/s` | `30.38 tok/s` (+22%) | `255.86 tok/s` |
-| **Pass 3** | 全 12 形式テンプレート特殊化・`BM=16` Grouped MoE・ゼロバリア 1-SG GDN・2 列共有 Q4/Q5/Q6K | `36.28 tok/s` (+64%) | `328.28 tok/s` | `31.00 tok/s` (+24%) | `307.42 tok/s` |
-| **Pass 4（最終）** | `BM=64×64` 256T 並列ロード＋直接 `simdgroup_store`・ゼロバリア FlashAttention・特殊化 Decode MoE・Blit KV リサイズ・プール上限調整 | **`37.82–38.14 tok/s`** (+73%) | **`343.02 tok/s`** *(pp2048: `350.88`)* | **`30.91 tok/s`** *(MTP: **`42.33`**)* | **`307.46 tok/s`** |
+| **PR #232（Pass 0）** | 初期 `MetalBackend` コア実装＋ゼロコピー `bytesNoCopy` | `22.08 tok/s` | `~34` *(pp64)* / — | `24.92 tok/s` | `~50` *(pp64)* / — |
+| **PR #233（Pass 1–4）** | 適応 SIMD GEMV・融合 HC/MoE・Metal 3 `simdgroup_half8x8` Dense & Grouped MoE・ゼロバリア GDN / FA | `38.14 tok/s` (+73%) | `343.02` / `350.88 tok/s` | `30.91 tok/s` *(MTP `42.33`)* | `307.46` / `171.20 tok/s` |
+| **Metal 4 最適化 v2** | Metal 4 `mpp::tensor_ops::matmul2d`（`devHalfA` FP16 キャッシュ・`BK=64` Dense・`hc_up_m4` 融合 HC-Up・`BM=16/32` `bsPair` MoE・`sIQ4`/`sGrid` SRAM）・GDN `dv8` Prefill・32T Router Top-K・ゼロバリア Decode HC-Up・2 列共有 Q4K/Q5K/Q6K/IQ3_XXS/IQ4_XS/F32・CB 単位パイプライン解放 | **`40.88 tok/s`** (+85%, **91.5%** of `llama.cpp`) | **`637.55`** / **`653.69 tok/s`** (**88–92%** of `llama.cpp`) | **`31.75 tok/s`** *(MTP **`46.80`** = **138%**!!)* | **`553.73`** / **`615.53 tok/s`** (**85–95%** of `llama.cpp`) |
 
 ---
 
