@@ -82,11 +82,12 @@ import Foundation
     ) throws {
       let seqLen = output.shape.dimensions[0]
       let inF = upWeight.inFeatures
+      let rowStride = downInput.shape.dimensions.last ?? inF
       if seqLen <= 8, inF <= 512,
         try dispatchFusedHCUpSigmoidMulMean(
           downInput: downInput,
           inFeatures: inF,
-          downRowStride: downInput.shape.dimensions.last ?? inF,
+          downRowStride: rowStride,
           downScale: downScale,
           upWeight: upWeight,
           normed: normed,
@@ -96,7 +97,21 @@ import Foundation
       {
         return
       }
-      // フォールバック（長文 Prefill 等: GEMM 経路 + hc_sigmoid_mul_mean）
+      if seqLen > 8,
+        try dispatchFusedHCUpM4SigmoidMulMean(
+          downInput: downInput,
+          inFeatures: inF,
+          downRowStride: rowStride,
+          downScale: downScale,
+          upWeight: upWeight,
+          normed: normed,
+          hcCount: hcCount,
+          output: output
+        )
+      {
+        return
+      }
+      // フォールバック（Metal 3 環境等: GEMM 経路 + hc_sigmoid_mul_mean）
       let downAct: TensorView
       let ownsDownAct: Bool
       if downScale > 0.0 {
@@ -127,17 +142,153 @@ import Foundation
       output: TensorView
     ) throws -> Bool {
       let seqLen = output.shape.dimensions[0]
-      guard seqLen <= 8, inFeatures <= 512 else { return false }
-      return try dispatchFusedHCUpSigmoidMulMean(
-        downInput: combinedInput,
-        inFeatures: inFeatures,
-        downRowStride: combinedInput.shape.dimensions.last ?? inFeatures,
-        downScale: downScale,
-        upWeight: upWeight,
-        normed: normed,
-        hcCount: hcCount,
-        output: output
+      let rowStride = combinedInput.shape.dimensions.last ?? inFeatures
+      if seqLen <= 8, inFeatures <= 512 {
+        return try dispatchFusedHCUpSigmoidMulMean(
+          downInput: combinedInput,
+          inFeatures: inFeatures,
+          downRowStride: rowStride,
+          downScale: downScale,
+          upWeight: upWeight,
+          normed: normed,
+          hcCount: hcCount,
+          output: output
+        )
+      }
+      if seqLen > 8 {
+        return try dispatchFusedHCUpM4SigmoidMulMean(
+          downInput: combinedInput,
+          inFeatures: inFeatures,
+          downRowStride: rowStride,
+          downScale: downScale,
+          upWeight: upWeight,
+          normed: normed,
+          hcCount: hcCount,
+          output: output
+        )
+      }
+      return false
+    }
+
+    private func dispatchFusedHCUpM4SigmoidMulMean(
+      downInput: TensorView,
+      inFeatures: Int,
+      downRowStride: Int,
+      downScale: Float,
+      upWeight: MatrixWeightView,
+      normed: TensorView,
+      hcCount: Int,
+      output: TensorView
+    ) throws -> Bool {
+      guard pipelines.hasMetal4TensorKernels,
+        inFeatures.isMultiple(of: 64),
+        let fmtCode = Self.formatCode(for: upWeight.quantFormat)
+      else {
+        return false
+      }
+      let seqLen = output.shape.dimensions[0]
+      let bm = (seqLen > 64) ? 64 : 32
+      let bmTag = (bm == 64) ? "64" : "32"
+      let kName: String
+      switch fmtCode {
+      case 0: kName = "hc_up_m4_\(bmTag)_f32"
+      case 1: kName = "hc_up_m4_\(bmTag)_f16"
+      case 2: kName = "hc_up_m4_\(bmTag)_bf16"
+      case 3: kName = "hc_up_m4_\(bmTag)_q8_0"
+      case 4: kName = "hc_up_m4_\(bmTag)_q4_k"
+      case 5: kName = "hc_up_m4_\(bmTag)_q5_k"
+      case 6: kName = "hc_up_m4_\(bmTag)_q6_k"
+      default: return false
+      }
+      try requireFloat32(downInput, operation: "hcUpM4.down")
+      try requireFloat32(normed, operation: "hcUpM4.normed")
+      try requireFloat32(output, operation: "hcUpM4.output")
+      let hiddenSize = output.shape.dimensions[1]
+      if seqLen == 0 || hiddenSize == 0 || hcCount == 0 { return true }
+      let rowBytes = try upWeight.quantFormat.byteCount(forElementCount: inFeatures)
+      let dA = try device.lookupAllocation(downInput.buffer)
+      let uA = try device.lookupAllocation(upWeight.buffer)
+      let nA = try device.lookupAllocation(normed.buffer)
+      let oA = try device.lookupAllocation(output.buffer)
+
+      // 1. scaledSilu + FP16 変換を 1 回だけ実行して device half バッファへ常駐
+      let halfBuf = try persistentScratch("hc_up_m4_half", minBytes: seqLen * inFeatures * 2)
+      let hA = try device.lookupAllocation(halfBuf)
+      struct ScaledSiLUToF16Params {
+        var seqLen: UInt32
+        var inFeatures: UInt32
+        var downRowStride: UInt32
+        var downOffset: UInt32
+        var downScale: Float
+      }
+      var castPC = ScaledSiLUToF16Params(
+        seqLen: UInt32(seqLen),
+        inFeatures: UInt32(inFeatures),
+        downRowStride: UInt32(downRowStride),
+        downOffset: UInt32(downInput.byteOffset / 4),
+        downScale: downScale
       )
+      let castPSO = try pipelines.pipeline(named: "scaled_silu_to_f16_strided")
+      try device.encodeCompute(
+        label: "hc_up_cast_silu_f16",
+        pipeline: castPSO,
+        gridGroups: MTLSize(width: ((inFeatures + 3) / 4 + 63) / 64, height: seqLen, depth: 1),
+        threadgroupSize: MTLSize(width: 64, height: 1, depth: 1),
+        touchedIDs: [downInput.buffer.id, halfBuf.id],
+        readIDs: [downInput.buffer.id],
+        writeIDs: [halfBuf.id]
+      ) { enc in
+        enc.setBuffer(dA.mtlBuffer, offset: 0, index: 0)
+        enc.setBuffer(hA.mtlBuffer, offset: 0, index: 1)
+        enc.setBytes(&castPC, length: MemoryLayout<ScaledSiLUToF16Params>.stride, index: 2)
+      }
+
+      // 2. Metal 4 devHalfA 融合 Up + Sigmoid*Normed + Mean (BM=32, BK=64, 8 KiB smem)
+      struct HCUpM4Params {
+        var seqLen: UInt32
+        var hcCount: UInt32
+        var hiddenSize: UInt32
+        var inFeatures: UInt32
+        var downRowStride: UInt32
+        var upRowByteSize: UInt32
+        var downScale: Float
+        var downOffset: UInt32
+        var upByteOffset: UInt32
+        var normedOffset: UInt32
+        var outOffset: UInt32
+      }
+      var pc = HCUpM4Params(
+        seqLen: UInt32(seqLen),
+        hcCount: UInt32(hcCount),
+        hiddenSize: UInt32(hiddenSize),
+        inFeatures: UInt32(inFeatures),
+        downRowStride: UInt32(downRowStride),
+        upRowByteSize: UInt32(rowBytes),
+        downScale: downScale,
+        downOffset: UInt32(downInput.byteOffset / 4),
+        upByteOffset: UInt32(upWeight.byteOffset),
+        normedOffset: UInt32(normed.byteOffset / 4),
+        outOffset: UInt32(output.byteOffset / 4)
+      )
+      let pso = try pipelines.pipeline(named: kName)
+      try device.encodeCompute(
+        label: "hc_up_m4_\(upWeight.quantFormat.displayName)",
+        pipeline: pso,
+        gridGroups: MTLSize(
+          width: (hiddenSize + 63) / 64, height: (seqLen + bm - 1) / bm, depth: 1),
+        threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
+        touchedIDs: [halfBuf.id, upWeight.buffer.id, normed.buffer.id, output.buffer.id],
+        readIDs: [halfBuf.id, upWeight.buffer.id, normed.buffer.id],
+        writeIDs: [output.buffer.id]
+      ) { enc in
+        enc.setBuffer(hA.mtlBuffer, offset: 0, index: 0)
+        enc.setBuffer(uA.mtlBuffer, offset: 0, index: 1)
+        enc.setBuffer(nA.mtlBuffer, offset: 0, index: 2)
+        enc.setBuffer(oA.mtlBuffer, offset: 0, index: 3)
+        enc.setBuffer(device.iqGridBuffer, offset: 0, index: 4)
+        enc.setBytes(&pc, length: MemoryLayout<HCUpM4Params>.stride, index: 5)
+      }
+      return true
     }
 
     private func dispatchFusedHCUpSigmoidMulMean(
@@ -868,6 +1019,87 @@ import Foundation
         stateOffset: UInt32(state.byteOffset / 4),
         outOffset: UInt32(output.byteOffset / 4)
       )
+      // Prefill (seqLen >= 16, スナップショット無し): Q/K L2 正規化と decay/beta を前処理カーネルで
+      // (t, head) ごとに 1 回だけ計算し、再帰ループ内の 32× 重複超越関数・正規化リダクションを排除する。
+      if seqLen >= 16 && snapshotStates.isEmpty {
+        let qkBytes = seqLen * numKHeads * headKDim * 4
+        let dbBytes = seqLen * numVHeads * 8
+        let qNormBuf = try persistentScratch("gdn_q_norm", minBytes: qkBytes)
+        let kNormBuf = try persistentScratch("gdn_k_norm", minBytes: qkBytes)
+        let dbBuf = try persistentScratch("gdn_decay_beta", minBytes: dbBytes)
+        let qnA = try device.lookupAllocation(qNormBuf)
+        let knA = try device.lookupAllocation(kNormBuf)
+        let dbA = try device.lookupAllocation(dbBuf)
+        struct GDNPrepParams {
+          var seqLen: UInt32
+          var numKHeads: UInt32
+          var numVHeads: UInt32
+          var headKDim: UInt32
+          var headVDim: UInt32
+          var convOffset: UInt32
+          var rawAOffset: UInt32
+          var rawBOffset: UInt32
+          var aLogOffset: UInt32
+          var dtBiasOffset: UInt32
+          var qScale: Float
+        }
+        var prepPC = GDNPrepParams(
+          seqLen: UInt32(seqLen),
+          numKHeads: UInt32(numKHeads),
+          numVHeads: UInt32(numVHeads),
+          headKDim: UInt32(headKDim),
+          headVDim: UInt32(headVDim),
+          convOffset: UInt32(convOut.byteOffset / 4),
+          rawAOffset: UInt32(rawA.byteOffset / 4),
+          rawBOffset: UInt32(rawB.byteOffset / 4),
+          aLogOffset: UInt32(aLog.byteOffset / 4),
+          dtBiasOffset: UInt32(dtBias.byteOffset / 4),
+          qScale: 1.0 / sqrtf(Float(headKDim))
+        )
+        let prepPSO = try pipelines.pipeline(named: "gdn_prep_qk_ab_f32")
+        try device.encodeCompute(
+          label: "gdn_prep_qk_ab",
+          pipeline: prepPSO,
+          gridGroups: MTLSize(width: max(numKHeads, numVHeads), height: seqLen, depth: 1),
+          threadgroupSize: MTLSize(width: 32, height: 1, depth: 1),
+          touchedIDs: [
+            convOut.buffer.id, rawA.buffer.id, rawB.buffer.id, aLog.buffer.id, dtBias.buffer.id,
+            qNormBuf.id, kNormBuf.id, dbBuf.id,
+          ]
+        ) { enc in
+          enc.setBuffer(cAlloc.mtlBuffer, offset: 0, index: 0)
+          enc.setBuffer(aAlloc.mtlBuffer, offset: 0, index: 1)
+          enc.setBuffer(bAlloc.mtlBuffer, offset: 0, index: 2)
+          enc.setBuffer(alAlloc.mtlBuffer, offset: 0, index: 3)
+          enc.setBuffer(dtAlloc.mtlBuffer, offset: 0, index: 4)
+          enc.setBuffer(qnA.mtlBuffer, offset: 0, index: 5)
+          enc.setBuffer(knA.mtlBuffer, offset: 0, index: 6)
+          enc.setBuffer(dbA.mtlBuffer, offset: 0, index: 7)
+          enc.setBytes(&prepPC, length: MemoryLayout<GDNPrepParams>.stride, index: 8)
+        }
+
+        let prefillPSO = try pipelines.pipeline(named: "gated_deltanet_prefill_f32")
+        try device.encodeCompute(
+          label: "gated_deltanet_prefill",
+          pipeline: prefillPSO,
+          gridGroups: MTLSize(width: numVHeads, height: (headVDim + 31) / 32, depth: 1),
+          threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
+          touchedIDs: [
+            convOut.buffer.id, qNormBuf.id, kNormBuf.id, dbBuf.id, state.buffer.id,
+            output.buffer.id,
+          ]
+        ) { enc in
+          enc.setBuffer(cAlloc.mtlBuffer, offset: 0, index: 0)
+          enc.setBuffer(qnA.mtlBuffer, offset: 0, index: 1)
+          enc.setBuffer(knA.mtlBuffer, offset: 0, index: 2)
+          enc.setBuffer(dbA.mtlBuffer, offset: 0, index: 3)
+          enc.setBuffer(stAlloc.mtlBuffer, offset: 0, index: 4)
+          enc.setBuffer(outAlloc.mtlBuffer, offset: 0, index: 5)
+          enc.setBytes(&pc, length: MemoryLayout<GDNStepParams>.stride, index: 6)
+        }
+        return
+      }
+
       var touched = [
         convOut.buffer.id, rawA.buffer.id, rawB.buffer.id, aLog.buffer.id, dtBias.buffer.id,
         state.buffer.id, output.buffer.id,

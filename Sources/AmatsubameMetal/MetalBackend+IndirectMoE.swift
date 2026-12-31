@@ -38,13 +38,17 @@ import Foundation
         normalizeWeights: normalizeWeights ? 1 : 0,
         logitsOffset: UInt32(logits.byteOffset / 4)
       )
-      let pso = try pipelines.pipeline(named: "moe_router_topk_f32")
+      let useFast32 = numExperts <= 256 && topK <= 16
+      let pso = try pipelines.pipeline(
+        named: useFast32 ? "moe_router_topk_32_f32" : "moe_router_topk_f32")
       try device.encodeCompute(
         label: "moe_router_topk",
         pipeline: pso,
         gridGroups: MTLSize(width: seqLen, height: 1, depth: 1),
-        threadgroupSize: MTLSize(width: 256, height: 1, depth: 1),
-        touchedIDs: [logits.buffer.id, outPacked.id]
+        threadgroupSize: MTLSize(width: useFast32 ? 32 : 256, height: 1, depth: 1),
+        touchedIDs: [logits.buffer.id, outPacked.id],
+        readIDs: [logits.buffer.id],
+        writeIDs: [outPacked.id]
       ) { enc in
         enc.setBuffer(lA.mtlBuffer, offset: 0, index: 0)
         enc.setBuffer(oA.mtlBuffer, offset: 0, index: 1)
@@ -386,9 +390,22 @@ import Foundation
         return
       }
 
-      // タイル配列: BM=16 なので MoEExpertTile16 = (2 + 16 + 16) * 4 = 136 bytes
+      let useM4 =
+        pipelines.hasMetal4TensorKernels && inF.isMultiple(of: 32) && interF.isMultiple(of: 32)
+      let m4BM: Int = (seqLen >= 512) ? 32 : 16
+      let m4GUNames = useM4 ? Self.moeGemmM4KernelNames(for: gFmt, bm: m4BM) : nil
+      let m4DnNames = useM4 ? Self.moeGemmM4KernelNames(for: dFmt, bm: m4BM) : nil
+      let guKernelName = m4GUNames?.gu ?? guNames.gu
+      let dnKernelName = m4DnNames?.dn ?? dnNames.dn
+      let effectiveBM = (m4GUNames != nil && m4DnNames != nil) ? m4BM : 16
+      let tileStructBytes = (2 + effectiveBM * 2) * 4
+      let buildKernelName =
+        (effectiveBM == 32) ? "moe_build_expert_tiles32_f32" : "moe_build_expert_tiles_f32"
+
+      // タイル配列: BM=16 は 136 bytes/tile、BM=32 は 264 bytes/tile
       let maxTiles = max(1, totalSlots)
-      let tilesBuf = try persistentScratch("moe_prefill_tiles", minBytes: maxTiles * 136)
+      let tilesBuf = try persistentScratch(
+        "moe_prefill_tiles", minBytes: maxTiles * tileStructBytes)
       let indirectGUBuf = try persistentScratch("moe_prefill_ind_gu", minBytes: 16)
       let indirectDownBuf = try persistentScratch("moe_prefill_ind_dn", minBytes: 16)
       let actBuf = try persistentScratch("moe_prefill_act", minBytes: totalSlots * interF * 4)
@@ -418,7 +435,7 @@ import Foundation
         gateUpGridX: UInt32((interF + 63) / 64),
         downGridX: UInt32((hiddenF + 63) / 64)
       )
-      let buildPSO = try pipelines.pipeline(named: "moe_build_expert_tiles_f32")
+      let buildPSO = try pipelines.pipeline(named: buildKernelName)
       try device.encodeCompute(
         label: "moe_build_tiles",
         pipeline: buildPSO,
@@ -433,7 +450,7 @@ import Foundation
         enc.setBytes(&buildPC, length: MemoryLayout<MoETileBuildParams>.stride, index: 4)
       }
 
-      // 2. Grouped Gate + Up + SiLU (simdgroup_half8x8)
+      // 2. Grouped Gate + Up + SiLU (Metal 4 matmul2d / Metal 3 simdgroup_half8x8)
       let xA = try device.lookupAllocation(input.buffer)
       let gA = try device.lookupAllocation(gate.first.buffer)
       let uA = try device.lookupAllocation(up.first.buffer)
@@ -468,9 +485,10 @@ import Foundation
         upByteOffset: UInt32(up.first.byteOffset),
         yOffset: 0
       )
-      let guPSO = try pipelines.pipeline(named: guNames.gu)
+      let guPSO = try pipelines.pipeline(named: guKernelName)
+      let guLabelPrefix = (m4GUNames != nil) ? "moe_grouped_gu_m4" : "moe_grouped_gu_sg"
       try device.encodeComputeIndirect(
-        label: "moe_grouped_gu_sg_\(gate.first.quantFormat.displayName)",
+        label: "\(guLabelPrefix)_\(gate.first.quantFormat.displayName)",
         pipeline: guPSO,
         indirectBuffer: indGUA.mtlBuffer,
         indirectBufferOffset: 0,
@@ -488,7 +506,7 @@ import Foundation
         enc.setBytes(&guPC, length: MemoryLayout<MoEGroupedGateUpParams>.stride, index: 6)
       }
 
-      // 3. Grouped Down Projection (simdgroup_half8x8)
+      // 3. Grouped Down Projection (Metal 4 matmul2d / Metal 3 simdgroup_half8x8)
       let dA = try device.lookupAllocation(down.first.buffer)
       let outA = try device.lookupAllocation(expOutBuf)
       let dRowBytes = try down.first.quantFormat.byteCount(forElementCount: interF)
@@ -512,9 +530,10 @@ import Foundation
         wByteOffset: UInt32(down.first.byteOffset),
         yOffset: 0
       )
-      let dnPSO = try pipelines.pipeline(named: dnNames.dn)
+      let dnPSO = try pipelines.pipeline(named: dnKernelName)
+      let dnLabelPrefix = (m4DnNames != nil) ? "moe_grouped_dn_m4" : "moe_grouped_dn_sg"
       try device.encodeComputeIndirect(
-        label: "moe_grouped_dn_sg_\(down.first.quantFormat.displayName)",
+        label: "\(dnLabelPrefix)_\(down.first.quantFormat.displayName)",
         pipeline: dnPSO,
         indirectBuffer: indDnA.mtlBuffer,
         indirectBufferOffset: 0,
@@ -700,13 +719,23 @@ import Foundation
           sharedGateLogitOffset: UInt32(sharedGateLogits.byteOffset / 4),
           outOffset: UInt32(output.byteOffset / 4)
         )
-        let dnKernelName =
-          Self.moeDecodeKernelNames(for: rDownFmt)?.dn ?? "moe_down_reduce_shared_f32"
+        let dnSpec = Self.moeDecodeKernelNames(for: rDownFmt)?.dn
+        let dnKernelName = dnSpec ?? "moe_down_reduce_shared_f32"
+        // IQ2/IQ3 (13, 14, 15) は 4-col/SG (16 列/TG)、K-Quant/IQ4_XS (4, 5, 6, 10) は 2-col/SG (8 列/TG) でレジスタスピルを防止
+        let colsPerTG: Int =
+          if dnSpec == nil {
+            4
+          } else if rDownFmt == 13 || rDownFmt == 14 || rDownFmt == 15 {
+            16
+          } else {
+            8
+          }
+        let dnGridX = (hiddenSize + colsPerTG - 1) / colsPerTG
         let pso = try pipelines.pipeline(named: dnKernelName)
         try device.encodeCompute(
           label: "moe_down_reduce_shared_\(routedDown.first.quantFormat.displayName)",
           pipeline: pso,
-          gridGroups: MTLSize(width: (hiddenSize + 3) / 4, height: seqLen, depth: 1),
+          gridGroups: MTLSize(width: dnGridX, height: seqLen, depth: 1),
           threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
           touchedIDs: [
             routedAct.buffer.id, routedDown.first.buffer.id, topkPackedBuf.id,

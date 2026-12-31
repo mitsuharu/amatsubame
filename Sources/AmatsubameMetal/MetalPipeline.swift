@@ -8,6 +8,7 @@ import Foundation
     private let lock = NSLock()
     private var libraries: [MTLLibrary] = []
     private var pipelines: [String: MTLComputePipelineState] = [:]
+    internal let hasMetal4TensorKernels: Bool
 
     private static let shaderFiles: [String] = [
       "metal_core.metal",
@@ -43,6 +44,28 @@ import Foundation
           )
         }
       }
+
+      // Apple M5+ (Metal 4) ハードウェア Neural Accelerator (`mpp::tensor_ops::matmul2d`) シェーダを
+      // 実行時 Capability 判定で追加コンパイルする。未対応環境や失敗時は Metal 3 経路へ自動フォールバック。
+      var m4Ready = false
+      if #available(macOS 26.0, *), device.supportsMetal4TensorOps {
+        let m4Options = MTLCompileOptions()
+        m4Options.languageVersion = .version4_0
+        m4Options.mathMode = .fast
+        let m4Body = try Self.loadShaderSource(named: "metal_gemm_m4.metal")
+        let m4Full = commonSource + "\n// --- metal_gemm_m4.metal ---\n" + m4Body
+        do {
+          let m4Lib = try device.mtlDevice.makeLibrary(source: m4Full, options: m4Options)
+          compiled.append(m4Lib)
+          m4Ready = true
+        } catch {
+          throw MetalError.shaderCompilationFailed(
+            name: "metal_gemm_m4.metal",
+            reason: error.localizedDescription
+          )
+        }
+      }
+      self.hasMetal4TensorKernels = m4Ready
       self.libraries = compiled
     }
 

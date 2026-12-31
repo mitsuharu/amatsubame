@@ -311,9 +311,72 @@ import Foundation
         yOffset: UInt32(output.byteOffset / 4)
       )
 
-      // Apple Silicon simdgroup_half8x8 ハードウェア行列エンジン経路（Prefill rows >= 8）:
-      // BM=64, BN=64, BK=32 (256 threads = 8 simdgroups) + フォーマット特殊化により
-      // 重み DRAM 帯域を最大 64 分の 1 に圧縮する。
+      // Apple M5+ Metal 4 ハードウェア Neural Accelerator (`mpp::tensor_ops::matmul2d`, BK=64 + devHalfA) 経路:
+      // 入力 A を 1 回だけ FP16 変換してキャッシュ再利用し、連続する同入力射影（Q/K/V, QKV/Z/A/B,
+      // Router/SharedGate/SharedUp 等）の冗長な FP16 変換を削減する。
+      if rows >= 8, inF.isMultiple(of: 64), pipelines.hasMetal4TensorKernels,
+        let m4Names = Self.denseGemmM4KernelNames(for: fmtCode)
+      {
+        let elemCount = rows * inF
+        let aHalfBuf = try persistentScratch("gemm_m4_a_half", minBytes: elemCount * 2)
+        let aHalfAlloc = try device.lookupAllocation(aHalfBuf)
+        if !device.isHalfCastCacheHit(
+          bufId: input.buffer.id, byteOffset: input.byteOffset, elemCount: elemCount)
+        {
+          struct CastF16Params {
+            var count: UInt32
+            var srcOffset: UInt32
+          }
+          var castPC = CastF16Params(
+            count: UInt32(elemCount), srcOffset: UInt32(input.byteOffset / 4))
+          let castPSO = try pipelines.pipeline(named: "cast_f32_to_f16_vec4")
+          let vec4Groups = ((elemCount + 3) / 4 + 255) / 256
+          try device.encodeCompute(
+            label: "cast_f32_to_f16",
+            pipeline: castPSO,
+            gridGroups: MTLSize(width: vec4Groups, height: 1, depth: 1),
+            threadgroupSize: MTLSize(width: 256, height: 1, depth: 1),
+            touchedIDs: [input.buffer.id, aHalfBuf.id],
+            readIDs: [input.buffer.id],
+            writeIDs: [aHalfBuf.id]
+          ) { enc in
+            enc.setBuffer(xAlloc.mtlBuffer, offset: 0, index: 0)
+            enc.setBuffer(aHalfAlloc.mtlBuffer, offset: 0, index: 1)
+            enc.setBytes(&castPC, length: MemoryLayout<CastF16Params>.stride, index: 2)
+          }
+          device.recordHalfCastCache(
+            bufId: input.buffer.id, byteOffset: input.byteOffset, elemCount: elemCount)
+        }
+
+        let m64GridCount = ((weight.outFeatures + 63) / 64) * ((rows + 63) / 64)
+        let useBM32 = (rows <= 64) || (m64GridCount < 36)
+        let kName = useBM32 ? m4Names.bm32 : m4Names.bm64
+        let bm = useBM32 ? 32 : 64
+        let pso = try pipelines.pipeline(named: kName)
+        let m4Grid = MTLSize(
+          width: (weight.outFeatures + 63) / 64,
+          height: (rows + bm - 1) / bm,
+          depth: 1
+        )
+        try device.encodeCompute(
+          label: "gemm_m4_\(weight.quantFormat.displayName)[\(weight.outFeatures)x\(inF)]",
+          pipeline: pso,
+          gridGroups: m4Grid,
+          threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
+          touchedIDs: [aHalfBuf.id, weight.buffer.id, output.buffer.id],
+          readIDs: [aHalfBuf.id, weight.buffer.id],
+          writeIDs: [output.buffer.id]
+        ) { enc in
+          enc.setBuffer(aHalfAlloc.mtlBuffer, offset: 0, index: 0)
+          enc.setBuffer(wAlloc.mtlBuffer, offset: 0, index: 1)
+          enc.setBuffer(yAlloc.mtlBuffer, offset: 0, index: 2)
+          enc.setBuffer(device.iqGridBuffer, offset: 0, index: 3)
+          enc.setBytes(&pc, length: MemoryLayout<LinearParams>.stride, index: 4)
+        }
+        return
+      }
+
+      // Apple Silicon Metal 3 simdgroup_half8x8 フォールバック経路（M1〜M4 / macOS 14〜15）:
       if rows >= 8, inF.isMultiple(of: 32), let sgName = Self.denseGemmKernelName(for: fmtCode) {
         let pso = try pipelines.pipeline(named: sgName)
         let sgGrid = MTLSize(
@@ -338,6 +401,7 @@ import Foundation
       }
 
       // Decode (rows == 1) 向け Q4_K / Q5_K / Q6_K 特殊化 2-Col/Simdgroup 高速経路
+      // （Apple M5 実測では 2-Col/Simdgroup がレジスタ占有率最適点。4-Col はスピルで退行）
       if rows == 1, fmtCode == 4 || fmtCode == 5 || fmtCode == 6 {
         let decName =
           (fmtCode == 4)
@@ -349,7 +413,9 @@ import Foundation
           pipeline: pso,
           gridGroups: MTLSize(width: (weight.outFeatures + 7) / 8, height: 1, depth: 1),
           threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
-          touchedIDs: [input.buffer.id, weight.buffer.id, output.buffer.id]
+          touchedIDs: [input.buffer.id, weight.buffer.id, output.buffer.id],
+          readIDs: [input.buffer.id, weight.buffer.id],
+          writeIDs: [output.buffer.id]
         ) { enc in
           enc.setBuffer(xAlloc.mtlBuffer, offset: 0, index: 0)
           enc.setBuffer(wAlloc.mtlBuffer, offset: 0, index: 1)
@@ -364,14 +430,32 @@ import Foundation
       let grid = MTLSize(width: gridX, height: gridY, depth: 1)
       let tg = MTLSize(width: 128, height: 1, depth: 1)
 
-      if fmtCode <= 2 {
+      if fmtCode == 0, rows == 1 {
+        let pso = try pipelines.pipeline(named: "linear_f32_decode_f32")
+        try device.encodeCompute(
+          label: "linear_F32",
+          pipeline: pso,
+          gridGroups: MTLSize(width: (weight.outFeatures + 7) / 8, height: 1, depth: 1),
+          threadgroupSize: tg,
+          touchedIDs: [input.buffer.id, weight.buffer.id, output.buffer.id],
+          readIDs: [input.buffer.id, weight.buffer.id],
+          writeIDs: [output.buffer.id]
+        ) { enc in
+          enc.setBuffer(xAlloc.mtlBuffer, offset: 0, index: 0)
+          enc.setBuffer(wAlloc.mtlBuffer, offset: 0, index: 1)
+          enc.setBuffer(yAlloc.mtlBuffer, offset: 0, index: 2)
+          enc.setBytes(&pc, length: MemoryLayout<LinearParams>.stride, index: 3)
+        }
+      } else if fmtCode <= 2 {
         let pso = try pipelines.pipeline(named: "linear_float_f32")
         try device.encodeCompute(
           label: "linear_\(weight.quantFormat.displayName)",
           pipeline: pso,
           gridGroups: grid,
           threadgroupSize: tg,
-          touchedIDs: [input.buffer.id, weight.buffer.id, output.buffer.id]
+          touchedIDs: [input.buffer.id, weight.buffer.id, output.buffer.id],
+          readIDs: [input.buffer.id, weight.buffer.id],
+          writeIDs: [output.buffer.id]
         ) { enc in
           enc.setBuffer(xAlloc.mtlBuffer, offset: 0, index: 0)
           enc.setBuffer(wAlloc.mtlBuffer, offset: 0, index: 1)
@@ -389,7 +473,9 @@ import Foundation
           pipeline: pso,
           gridGroups: q8Grid,
           threadgroupSize: tg,
-          touchedIDs: [input.buffer.id, weight.buffer.id, output.buffer.id]
+          touchedIDs: [input.buffer.id, weight.buffer.id, output.buffer.id],
+          readIDs: [input.buffer.id, weight.buffer.id],
+          writeIDs: [output.buffer.id]
         ) { enc in
           enc.setBuffer(xAlloc.mtlBuffer, offset: 0, index: 0)
           enc.setBuffer(wAlloc.mtlBuffer, offset: 0, index: 1)
@@ -403,7 +489,9 @@ import Foundation
           pipeline: pso,
           gridGroups: grid,
           threadgroupSize: tg,
-          touchedIDs: [input.buffer.id, weight.buffer.id, output.buffer.id]
+          touchedIDs: [input.buffer.id, weight.buffer.id, output.buffer.id],
+          readIDs: [input.buffer.id, weight.buffer.id],
+          writeIDs: [output.buffer.id]
         ) { enc in
           enc.setBuffer(xAlloc.mtlBuffer, offset: 0, index: 0)
           enc.setBuffer(wAlloc.mtlBuffer, offset: 0, index: 1)
@@ -411,6 +499,47 @@ import Foundation
           enc.setBuffer(device.iqGridBuffer, offset: 0, index: 3)
           enc.setBytes(&pc, length: MemoryLayout<LinearParams>.stride, index: 4)
         }
+      }
+    }
+
+    internal static func denseGemmM4KernelNames(for fmtCode: UInt32) -> (
+      bm64: String, bm32: String
+    )? {
+      switch fmtCode {
+      case 0: return ("gemm_m4_64_f32", "gemm_m4_32_f32")
+      case 1: return ("gemm_m4_64_f16", "gemm_m4_32_f16")
+      case 2: return ("gemm_m4_64_bf16", "gemm_m4_32_bf16")
+      case 3: return ("gemm_m4_64_q8_0", "gemm_m4_32_q8_0")
+      case 4: return ("gemm_m4_64_q4_k", "gemm_m4_32_q4_k")
+      case 5: return ("gemm_m4_64_q5_k", "gemm_m4_32_q5_k")
+      case 6: return ("gemm_m4_64_q6_k", "gemm_m4_32_q6_k")
+      case 9: return ("gemm_m4_64_iq4_nl", "gemm_m4_32_iq4_nl")
+      case 10: return ("gemm_m4_64_iq4_xs", "gemm_m4_32_iq4_xs")
+      case 13: return ("gemm_m4_64_iq2_s", "gemm_m4_32_iq2_s")
+      case 14: return ("gemm_m4_64_iq3_xxs", "gemm_m4_32_iq3_xxs")
+      case 15: return ("gemm_m4_64_iq3_s", "gemm_m4_32_iq3_s")
+      default: return nil
+      }
+    }
+
+    internal static func moeGemmM4KernelNames(for fmtCode: UInt32, bm: Int) -> (
+      gu: String, dn: String
+    )? {
+      let sz = "\(bm)"
+      switch fmtCode {
+      case 0: return ("moe_gu_m4_\(sz)_f32", "moe_dn_m4_\(sz)_f32")
+      case 1: return ("moe_gu_m4_\(sz)_f16", "moe_dn_m4_\(sz)_f16")
+      case 2: return ("moe_gu_m4_\(sz)_bf16", "moe_dn_m4_\(sz)_bf16")
+      case 3: return ("moe_gu_m4_\(sz)_q8_0", "moe_dn_m4_\(sz)_q8_0")
+      case 4: return ("moe_gu_m4_\(sz)_q4_k", "moe_dn_m4_\(sz)_q4_k")
+      case 5: return ("moe_gu_m4_\(sz)_q5_k", "moe_dn_m4_\(sz)_q5_k")
+      case 6: return ("moe_gu_m4_\(sz)_q6_k", "moe_dn_m4_\(sz)_q6_k")
+      case 9: return ("moe_gu_m4_\(sz)_iq4_nl", "moe_dn_m4_\(sz)_iq4_nl")
+      case 10: return ("moe_gu_m4_\(sz)_iq4_xs", "moe_dn_m4_\(sz)_iq4_xs")
+      case 13: return ("moe_gu_m4_\(sz)_iq2_s", "moe_dn_m4_\(sz)_iq2_s")
+      case 14: return ("moe_gu_m4_\(sz)_iq3_xxs", "moe_dn_m4_\(sz)_iq3_xxs")
+      case 15: return ("moe_gu_m4_\(sz)_iq3_s", "moe_dn_m4_\(sz)_iq3_s")
+      default: return nil
       }
     }
 
@@ -508,6 +637,37 @@ import Foundation
         upByteOffset: UInt32(upWeight.byteOffset),
         yOffset: UInt32(output.byteOffset / 4)
       )
+      if gFmt == uFmt {
+        let specName: String? =
+          switch gFmt {
+          case 3: "linear_gu_silu_q8_0"
+          case 4: "linear_gu_silu_q4_k"
+          case 5: "linear_gu_silu_q5_k"
+          case 6: "linear_gu_silu_q6_k"
+          default: nil
+          }
+        if let specName {
+          let pso = try pipelines.pipeline(named: specName)
+          try device.encodeCompute(
+            label: "linear_gate_up_silu",
+            pipeline: pso,
+            gridGroups: MTLSize(width: (outF + 7) / 8, height: rows, depth: 1),
+            threadgroupSize: MTLSize(width: 128, height: 1, depth: 1),
+            touchedIDs: [
+              input.buffer.id, gateWeight.buffer.id, upWeight.buffer.id, output.buffer.id,
+            ],
+            readIDs: [input.buffer.id, gateWeight.buffer.id, upWeight.buffer.id],
+            writeIDs: [output.buffer.id]
+          ) { enc in
+            enc.setBuffer(xA.mtlBuffer, offset: 0, index: 0)
+            enc.setBuffer(gA.mtlBuffer, offset: 0, index: 1)
+            enc.setBuffer(uA.mtlBuffer, offset: 0, index: 2)
+            enc.setBuffer(yA.mtlBuffer, offset: 0, index: 3)
+            enc.setBytes(&pc, length: MemoryLayout<DenseGateUpParams>.stride, index: 4)
+          }
+          return
+        }
+      }
       let pso = try pipelines.pipeline(named: "linear_gate_up_silu_f32")
       try device.encodeCompute(
         label: "linear_gate_up_silu",
