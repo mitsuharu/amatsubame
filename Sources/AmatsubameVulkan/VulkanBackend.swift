@@ -1026,7 +1026,12 @@ import Foundation
             && (((dp4aName == "linear_q4_k_dp4a" || dp4aName == "linear_q5_k_dp4a")
               && weight.byteOffset.isMultiple(of: 16))
               || dp4aName == "linear_q6_k_dp4a")
-          let resolvedName = useKQuant2Col ? "\(dp4aName)_2col" : dp4aName
+          let resolvedName: String
+          if useKQuant2Col {
+            resolvedName = rows == 1 ? "\(dp4aName)_2col" : "\(dp4aName)_2col_r4"
+          } else {
+            resolvedName = dp4aName
+          }
           let colGroups = useKQuant2Col ? (outFeatures + 7) / 8 : (outFeatures + 3) / 4
           let tiledColStride = min(colGroups, 32768)
           let tiledGroupsX = UInt32(tiledColStride)
