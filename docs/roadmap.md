@@ -654,9 +654,21 @@ Milestone 29 完了後の全体再プロファイルで特定した「高頻度 
 
 ---
 
+## Phase 37: `v1.0.0` マルチプラットフォーム署名配布・ストア API 自動化（完了・Milestone 32）
+
+`v1.0.0` の正式配布に向けて、macOS（Direct 公証 `.dmg`＋CLI `.tar.gz`＋Homebrew と Mac App Store `.pkg` の 2 系統）、Windows（Microsoft Store 無料再署名 Full-Trust `.msix`＋`AppExecutionAlias` と Portable `.zip`＋`winget` の 2 系統）、Linux（Ubuntu `.deb`＋`.tar.gz`＋GPG 任意署名＋Homebrew）、および全成果物共通の GitHub Artifact Attestations（Sigstore）を整備したフェーズです（専用統合ブランチ `feature/phase37-v1-distribution-and-store-automation` で進行）。
+
+| 順序 | 状態 | 項目 | 内容・狙い | 関連ドキュメント | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
+| **37-1** | 完了（PR #239） | **配布チャネル自動判定・App Sandbox パス切替・ストア版自己更新抑止・macOS プリビルド更新対応** | `AmatsubameDistribution`（`standalone` / `mac_app_store` / `microsoft_store`）を新設し、`-DMAC_APP_STORE`・`_MASReceipt`・`APP_SANDBOX_CONTAINER_ID`・Windows `GetCurrentPackageFullName` / `WindowsApps` を自動判定。ストア版ではアプリ内自己更新・CLI `update`/`uninstall` を安全に抑止し Studio UI でストア更新案内へ切替。macOS App Sandbox では `Application Support/amatsubame` を既定データパスとし、`PrebuiltReleaseUpdater` へ macOS `arm64` を追加 | — | **標準 / Neon** |
+| **37-2** | 完了（PR #240） | **macOS Direct/MAS・Windows MSIX・Dual-OS Homebrew パッケージ基盤** | `.app` 起動時の Studio 自動起動対応、`Packaging/macos/`（`Info.plist.template`・Direct/MAS エンタイトルメント）・`Scripts/package-macos-release.sh`（`.tar.gz` / `.dmg` / MAS `.pkg`・署名・公証・Staple）、`Packaging/msix/AppxManifest.xml.template`・`Scripts/build-msix.ps1`（`runFullTrust`・`AppExecutionAlias`・`uap10:Parameters="app"`・`makeappx.exe`）、および macOS/Linux 両対応 Homebrew Formula 生成を実装 | `Packaging/README.md` | **標準 / Neon** |
+| **37-3** | 完了（本 PR） | **リリースワークフロー全プラットフォーム自動化・Store API 連携・証明書セットアップ手順書（Milestone 32 完了）** | `.github/workflows/release.yml` へ `build-macos`（Developer ID 署名・公証・Staple・`-DMAC_APP_STORE` `.pkg`）、`build-windows`（MSIX・`winget`）、`build-linux`（`.deb`）、`publish`（GPG 任意署名・`actions/attest-build-provenance` Sigstore 証明・Dual-OS Homebrew Formula）、`publish-microsoft-store`（`microsoft/microsoft-store-apppublisher` `msstore publish`）、`publish-mac-app-store`（`xcrun altool --upload-app`）を統合。作者向け設定手順書 `docs/release-signing-and-stores.md` を新設 | `docs/release-signing-and-stores.md`<br>`docs/release.md` | **Neon** |
+
+---
+
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜36（Milestone 1〜31）と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
+完了済み Phase 0〜37（Milestone 1〜32）と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
 
 > **`v0.1.6` 時点の天井到達状況と今後の高速化方針**:
 > Phase 35 完了時点で、単一カーネル内部のマイクロ最適化余地はほぼ 0.5% 未満のハードウェア実効天井へ到達しています（Decode 主要 GEMV は GDDR7 448 GB/s の **94〜96%**、Prefill は全量子化 CoopMat `uvec2`/ゼロ `sC`＋全補助カーネル 128-bit `vec4` 化済み）。ここからさらに **+3〜30%+** の速度を引き出すには、単一シェーダー内の命令削減ではなく **「ディスパッチ間バリアバブルの解消」「複数カーネル・中間バッファの跨ぎ融合」「マルチ GPU 層分割の動的校正」「MTP ドラフト語彙圧縮」「Continuous Batching」** といった構造的な改善が有効です。
@@ -732,13 +744,9 @@ Phase 36（Milestone 31）完了時点で、Apple M5（32 GiB）の `UD-IQ2_M` /
 
 ### X-3. 対応プラットフォーム・モデル・配布拡大
 
-1. **macOS ネイティブ配布体験（Metal コア・Metal 4 v1〜v3 最適化は Phase 36 で完了、追加高速化は `X-0b` を参照）**:
-   - macOS `.app` バンドル（添付済みの `amatsubame-macOS-1024.png` / `AppIcon.icns` 適用）、独立ウィンドウ起動、公証（Notarization）対応 `.dmg` / Homebrew Tap 配布。
-2. **他モデルアーキテクチャ対応（例: `deepseek41` / DeepSeek v4.1 Flash、Qwen3 等）**: `AmatsubameModel` にモデルグラフ抽象化を導入し、`ModelManager` で自動切替できるように拡張。
-3. **パッケージマネージャ・バイナリ本配布（`v1.0.0` リリース時実施・生成基盤は Phase 17-5 で準備完了）**:
-   - 商用アプリストア（Microsoft Store / Mac App Store）ではなく、**GitHub Releases のプリビルドバイナリ配布を軸に、主要パッケージマネージャ経由での導入・更新を目標**とする。
-   - **Ubuntu `.deb` パッケージ / APT リポジトリ（PPA）**: `dpkg` / `apt install amatsubame` で依存解決・デスクトップランチャー登録・更新を完結。
-   - **Windows `winget` 配布**: `v1.0.0` で `microsoft/winget-pkgs` へ登録。
-   - **macOS / Linux `Homebrew` 配布**: `v1.0.0` で自前 Tap（`brew install mitsuharu/tap/amatsubame`）を公開（将来の macOS `MetalBackend` 対応時に macOS バイナリを追加）。
+1. **他モデルアーキテクチャ対応（例: `deepseek41` / DeepSeek v4.1 Flash、Qwen3 等）**: `AmatsubameModel` にモデルグラフ抽象化を導入し、`ModelManager` で自動切替できるように拡張。
+2. **`v1.0.0` 初回ストア審査・公開パッケージマネージャ登録（自動化基盤は Phase 37 で完了済み）**:
+   - **Mac App Store / Microsoft Store 初回審査提出**: [docs/release-signing-and-stores.md](release-signing-and-stores.md) に沿って証明書・Partner Center / App Store Connect 初回登録を完了し、2 回目以降を `release.yml` から完全自動提出へ移行。
+   - **Homebrew Tap / `winget-pkgs` / Ubuntu APT**: `v1.0.0` リリース生成物をもとに `mitsuharu/homebrew-tap`・`microsoft/winget-pkgs`・APT リポジトリ（PPA）へ公開。
 
 > **継続的な保守メモ**: 残存モデル層への `OwnedTensor` / `ScratchScope` 展開などのリファクタリングは、今後の機能追加・最適化 PR のついでに随時段階適用します。
