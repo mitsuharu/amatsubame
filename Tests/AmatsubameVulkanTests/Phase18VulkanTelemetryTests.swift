@@ -131,7 +131,9 @@ struct Phase18VulkanTelemetryTests {
     #expect(dozenOnly.isEmpty)
   }
 
-  @Test("VulkanPhysicalDeviceInfo.selectAutomaticIndex が Direct3D12 (Dozen) を自動選択から除外し Lavapipe は維持する")
+  @Test(
+    "VulkanPhysicalDeviceInfo.selectAutomaticIndex が Direct3D12 (Dozen) を除外し Lavapipe は維持する"
+  )
   func automaticDeviceSelectionExcludesDozen() {
     let gib: UInt64 = 1024 * 1024 * 1024
     func makeInfo(

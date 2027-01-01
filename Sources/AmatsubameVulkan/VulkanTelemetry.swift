@@ -162,7 +162,9 @@ public struct VulkanPhysicalDeviceTelemetry: Sendable, Equatable {
     if !discrete.isEmpty {
       return discrete
     }
-    return deduplicated.filter { $0.deviceType == "integrated_gpu" || $0.deviceType == "virtual_gpu" }
+    return deduplicated.filter {
+      $0.deviceType == "integrated_gpu" || $0.deviceType == "virtual_gpu"
+    }
   }
 }
 
