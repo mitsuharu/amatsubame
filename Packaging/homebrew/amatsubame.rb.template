@@ -1,18 +1,16 @@
-# Homebrew Formula テンプレート（v1.0.0 本配布向け準備・mitsuharu/homebrew-tap 用）
+# Homebrew Formula テンプレート（v1.0.0 本配布向け・mitsuharu/homebrew-tap 用）
 class Amatsubame < Formula
-  desc "Local LLM inference engine written from scratch in Swift 6 (Vulkan / CPU)"
+  desc "Local LLM inference engine written from scratch in Swift 6 (Metal / Vulkan / CPU)"
   homepage "https://github.com/{{REPOSITORY}}"
   version "{{VERSION}}"
   license "MIT"
 
-  on_linux do
+{{MACOS_BLOCK}}  on_linux do
     on_intel do
       url "https://github.com/{{REPOSITORY}}/releases/download/v{{VERSION}}/amatsubame-v{{VERSION}}-linux-x86_64.tar.gz"
       sha256 "{{LINUX_X86_64_SHA256}}"
     end
   end
-
-  # macOS (Apple Silicon / MetalBackend) プリビルドは将来の macOS 完全対応フェーズで追加予定。
 
   def install
     libexec.install Dir["*"]
