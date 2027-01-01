@@ -654,7 +654,7 @@ Milestone 29 完了後の全体再プロファイルで特定した「高頻度 
 
 ---
 
-## Phase 37: `v1.0.0` マルチプラットフォーム署名配布・ストア API 自動化（完了・Milestone 32）
+## Phase 37: `v1.0.0` マルチプラットフォーム署名配布・ストア API 自動化（完了・Milestone 32・`v1.0.0`）
 
 `v1.0.0` の正式配布に向けて、macOS（Direct 公証 `.dmg`＋CLI `.tar.gz`＋Homebrew と Mac App Store `.pkg` の 2 系統）、Windows（Microsoft Store 無料再署名 Full-Trust `.msix`＋`AppExecutionAlias` と Portable `.zip`＋`winget` の 2 系統）、Linux（Ubuntu `.deb`＋`.tar.gz`＋GPG 任意署名＋Homebrew）、および全成果物共通の GitHub Artifact Attestations（Sigstore）を整備したフェーズです（専用統合ブランチ `feature/phase37-v1-distribution-and-store-automation` で進行）。
 
