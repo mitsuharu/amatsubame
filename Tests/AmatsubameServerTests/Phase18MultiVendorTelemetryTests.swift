@@ -135,4 +135,38 @@ struct Phase18MultiVendorTelemetryTests {
     let snapshot = collector.sample(minIntervalSec: 0)
     #expect(snapshot.gpus.contains(where: { $0.uuid == syntheticUUID }))
   }
+
+  @Test("mergeGPUDevices が別 UUID を持つ Microsoft Direct3D12 互換レイヤー重複 GPU を除外する")
+  func mergeGPUDevicesSkipsDirect3D12Wrapper() {
+    let gib: UInt64 = 1024 * 1024 * 1024
+    let rtx5070Ti = GPUHardwareMetrics(
+      name: "NVIDIA GeForce RTX 5070 Ti",
+      index: 0,
+      uuid: "11111111-2222-3333-4444-555555555070",
+      vramUsedBytes: 1 * gib,
+      vramTotalBytes: 16 * gib
+    )
+    let dozenDup = GPUHardwareMetrics(
+      name: "Microsoft Direct3D12 (NVIDIA GeForce RTX 5070 Ti)",
+      index: 1,
+      uuid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeee5070",
+      vramUsedBytes: 0,
+      vramTotalBytes: 15 * gib
+    )
+    let warp = GPUHardwareMetrics(
+      name: "Microsoft Basic Render Driver",
+      index: 2,
+      uuid: "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb",
+      vramUsedBytes: 0,
+      vramTotalBytes: 8 * gib
+    )
+
+    let merged = SystemTelemetryCollector.mergeGPUDevices(
+      nvidia: [rtx5070Ti],
+      fallback: [dozenDup, warp]
+    )
+    #expect(merged.count == 1)
+    #expect(merged[0].name == "NVIDIA GeForce RTX 5070 Ti")
+    #expect(merged[0].uuid == rtx5070Ti.uuid)
+  }
 }

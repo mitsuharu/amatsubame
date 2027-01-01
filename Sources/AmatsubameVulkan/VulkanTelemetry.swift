@@ -19,6 +19,15 @@ public struct VulkanPhysicalDeviceTelemetry: Sendable, Equatable {
   public let vramUsedBytes: UInt64?
   public let vramBudgetBytes: UInt64?
   public let supportsMemoryBudget: Bool
+  /// Windows WDDM 等で同一物理アダプタを識別する LUID（16 桁小文字 16 進、未取得時は `nil`）。
+  public let luid: String?
+  /// `VkPhysicalDeviceDriverProperties.driverID` の生値（Vulkan 1.2 未満・モック時は `nil`）。
+  public let driverID: UInt32?
+  /// `VkPhysicalDeviceDriverProperties.driverName`（例: `"NVIDIA"`, `"Dozen"`）。
+  public let driverName: String?
+
+  /// Vulkan 仕様上の `VK_DRIVER_ID_MESA_DOZEN`（Windows 互換パックの Direct3D12 変換レイヤー）。
+  public static let mesaDozenDriverID: UInt32 = 23
 
   public init(
     index: Int,
@@ -29,7 +38,10 @@ public struct VulkanPhysicalDeviceTelemetry: Sendable, Equatable {
     vramTotalBytes: UInt64,
     vramUsedBytes: UInt64? = nil,
     vramBudgetBytes: UInt64? = nil,
-    supportsMemoryBudget: Bool = false
+    supportsMemoryBudget: Bool = false,
+    luid: String? = nil,
+    driverID: UInt32? = nil,
+    driverName: String? = nil
   ) {
     self.index = index
     self.uuid = uuid
@@ -40,10 +52,72 @@ public struct VulkanPhysicalDeviceTelemetry: Sendable, Equatable {
     self.vramUsedBytes = vramUsedBytes
     self.vramBudgetBytes = vramBudgetBytes
     self.supportsMemoryBudget = supportsMemoryBudget
+    self.luid = luid
+    self.driverID = driverID
+    self.driverName = driverName
+  }
+
+  /// Direct3D12 変換レイヤー（Mesa Dozen 等）由来の仮想・重複 Vulkan デバイスかを判定する。
+  /// Windows の OpenCL/OpenGL/Vulkan 互換パック導入環境では同一物理 GPU が
+  /// `"Microsoft Direct3D12 (<GPU名>)"` として別 UUID で二重列挙され、
+  /// マルチ GPU 誤配置による VRAM 二重確保や Compute Shader 異常（NaN / 空 Top-K）を起こすため除外する。
+  public static func isTranslationLayerDriver(
+    driverID: UInt32?,
+    driverName: String?,
+    deviceName: String
+  ) -> Bool {
+    if driverID == mesaDozenDriverID {
+      return true
+    }
+    if let driverName {
+      let loweredDriver = driverName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if loweredDriver == "dozen" || loweredDriver.contains("mesa dozen") {
+        return true
+      }
+    }
+    let loweredName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if loweredName.hasPrefix("microsoft direct3d12")
+      || loweredName.hasPrefix("microsoft basic render driver")
+    {
+      return true
+    }
+    return false
+  }
+
+  /// 本デバイスが Direct3D12 互換変換レイヤー（Mesa Dozen 等）由来であるか。
+  public var isTranslationLayer: Bool {
+    Self.isTranslationLayerDriver(driverID: driverID, driverName: driverName, deviceName: name)
+  }
+
+  private static func deviceTypePriority(_ deviceType: String) -> Int {
+    switch deviceType {
+    case "discrete_gpu": return 3
+    case "integrated_gpu": return 2
+    case "virtual_gpu": return 1
+    default: return 0
+    }
+  }
+
+  private static func isPreferredDuplicate(
+    _ candidate: VulkanPhysicalDeviceTelemetry,
+    over existing: VulkanPhysicalDeviceTelemetry
+  ) -> Bool {
+    let candPrio = deviceTypePriority(candidate.deviceType)
+    let existPrio = deviceTypePriority(existing.deviceType)
+    if candPrio != existPrio {
+      return candPrio > existPrio
+    }
+    if candidate.vramTotalBytes != existing.vramTotalBytes {
+      return candidate.vramTotalBytes > existing.vramTotalBytes
+    }
+    return candidate.index < existing.index
   }
 
   /// テレメトリ・マルチ GPU 配置対象となるハードウェア GPU を抽出する純粋フィルタ。
-  /// - ソフトウェアレンダラ（`"cpu"`, Lavapipe 等）および VRAM 0 の不明デバイスは除外する。
+  /// - ソフトウェアレンダラ（`"cpu"`, Lavapipe 等）、Direct3D12 変換レイヤー（Mesa Dozen 等）、
+  ///   および VRAM 0 の不明デバイスは除外する。
+  /// - 同一の物理アダプタ（一致する LUID または非ゼロ UUID）が複数 ICD から列挙された場合は
+  ///   最も優先度の高いネイティブデバイス 1 件へ重複排除する。
   /// - `"discrete_gpu"` が 1 台以上存在する場合は `"integrated_gpu"`（Intel UHD / AMD iGPU 等）を除外し、
   ///   単体 GPU 群のみを返す（2× R9700 + Intel UHD 730 等の混在環境で誤配置を防ぐ）。
   /// - `"discrete_gpu"` が存在しない環境（APU / ノート iGPU 専用機）では `"integrated_gpu"` / `"virtual_gpu"` を返す。
@@ -51,13 +125,44 @@ public struct VulkanPhysicalDeviceTelemetry: Sendable, Equatable {
     _ devices: [VulkanPhysicalDeviceTelemetry]
   ) -> [VulkanPhysicalDeviceTelemetry] {
     let hardware = devices.filter { dev in
-      dev.deviceType != "cpu" && dev.vramTotalBytes > 0
+      dev.deviceType != "cpu" && dev.vramTotalBytes > 0 && !dev.isTranslationLayer
     }
-    let discrete = hardware.filter { $0.deviceType == "discrete_gpu" }
+
+    // 同一 LUID / 同一 UUID を持つ重複 ICD エントリを優先度順に 1 件へ集約する。
+    let zeroUUID = "00000000-0000-0000-0000-000000000000"
+    var deduplicated: [VulkanPhysicalDeviceTelemetry] = []
+    deduplicated.reserveCapacity(hardware.count)
+    var indexByLUID: [String: Int] = [:]
+    var indexByUUID: [String: Int] = [:]
+
+    for dev in hardware {
+      let normLUID = dev.luid?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let validLUID = (normLUID?.isEmpty == false) ? normLUID : nil
+      let normUUID = dev.uuid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let validUUID = (!normUUID.isEmpty && normUUID != zeroUUID) ? normUUID : nil
+
+      let existingSlot =
+        validLUID.flatMap { indexByLUID[$0] } ?? validUUID.flatMap { indexByUUID[$0] }
+      if let slot = existingSlot {
+        if isPreferredDuplicate(dev, over: deduplicated[slot]) {
+          deduplicated[slot] = dev
+          if let validLUID { indexByLUID[validLUID] = slot }
+          if let validUUID { indexByUUID[validUUID] = slot }
+        }
+        continue
+      }
+
+      let slot = deduplicated.count
+      deduplicated.append(dev)
+      if let validLUID { indexByLUID[validLUID] = slot }
+      if let validUUID { indexByUUID[validUUID] = slot }
+    }
+
+    let discrete = deduplicated.filter { $0.deviceType == "discrete_gpu" }
     if !discrete.isEmpty {
       return discrete
     }
-    return hardware.filter { $0.deviceType == "integrated_gpu" || $0.deviceType == "virtual_gpu" }
+    return deduplicated.filter { $0.deviceType == "integrated_gpu" || $0.deviceType == "virtual_gpu" }
   }
 }
 
@@ -147,6 +252,11 @@ public struct VulkanPhysicalDeviceTelemetry: Sendable, Equatable {
       let baseProps = props2.properties
       let name = VulkanDevice.cString(from: baseProps.deviceName)
       let uuid = UUID(uuid: identity.deviceUUID).uuidString.lowercased()
+      let luid = VulkanDevice.formatLUID(from: identity.deviceLUID, valid: identity.deviceLUIDValid)
+      let (driverID, driverName) = VulkanDevice.queryDriverProperties(
+        phys,
+        apiVersion: baseProps.apiVersion
+      )
       let deviceType: String
       switch baseProps.deviceType {
       case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
@@ -240,7 +350,10 @@ public struct VulkanPhysicalDeviceTelemetry: Sendable, Equatable {
         vramTotalBytes: vramTotal,
         vramUsedBytes: vramUsed,
         vramBudgetBytes: vramBudget,
-        supportsMemoryBudget: supportsMemoryBudget
+        supportsMemoryBudget: supportsMemoryBudget,
+        luid: luid,
+        driverID: driverID,
+        driverName: driverName
       )
     }
   }

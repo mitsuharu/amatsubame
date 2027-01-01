@@ -37,6 +37,9 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
   public let supportedExtensions: Set<String>
   public let computeQueueFamilyIndex: UInt32
   public let transferQueueFamilyIndex: UInt32?
+  public let luid: String?
+  public let driverID: UInt32?
+  public let driverName: String?
 
   public init(
     index: Int,
@@ -51,7 +54,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     capabilities: DeviceCapabilities,
     supportedExtensions: Set<String>,
     computeQueueFamilyIndex: UInt32,
-    transferQueueFamilyIndex: UInt32?
+    transferQueueFamilyIndex: UInt32?,
+    luid: String? = nil,
+    driverID: UInt32? = nil,
+    driverName: String? = nil
   ) {
     self.index = index
     self.uuid = uuid
@@ -66,6 +72,43 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
     self.supportedExtensions = supportedExtensions
     self.computeQueueFamilyIndex = computeQueueFamilyIndex
     self.transferQueueFamilyIndex = transferQueueFamilyIndex
+    self.luid = luid
+    self.driverID = driverID
+    self.driverName = driverName
+  }
+
+  /// Direct3D12 変換レイヤー（Mesa Dozen 等）由来のデバイスかを判定する。
+  public var isTranslationLayer: Bool {
+    VulkanPhysicalDeviceTelemetry.isTranslationLayerDriver(
+      driverID: driverID,
+      driverName: driverName,
+      deviceName: deviceName
+    )
+  }
+
+  /// `.automatic` ポリシーで最適なデバイスを選ぶ純粋判定ヘルパ。
+  /// Direct3D12 変換レイヤー（Mesa Dozen 等）は Compute Shader 互換性不足による推論破損を防ぐため除外し、
+  /// 種別スコア（Discrete > Integrated > Virtual > CPU）→ VRAM 容量の順で選択する。
+  public static func selectAutomaticIndex(from devices: [VulkanPhysicalDeviceInfo]) -> Int? {
+    func baseScore(for deviceType: String) -> Int {
+      switch deviceType {
+      case "discrete_gpu": return 1000
+      case "integrated_gpu": return 500
+      case "virtual_gpu": return 200
+      case "cpu": return 100
+      default: return 10
+      }
+    }
+    return devices.enumerated()
+      .filter { !$0.element.isTranslationLayer }
+      .max { lhs, rhs in
+        let lScore = baseScore(for: lhs.element.deviceType)
+        let rScore = baseScore(for: rhs.element.deviceType)
+        if lScore != rScore {
+          return lScore < rScore
+        }
+        return lhs.element.capabilities.vramBytes < rhs.element.capabilities.vramBytes
+      }?.offset
   }
 }
 #if canImport(CVulkan)

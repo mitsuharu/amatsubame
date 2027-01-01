@@ -238,6 +238,9 @@ import Foundation
         supportsFloat4: supportsFloat4
       )
 
+      let luid = formatLUID(from: identity.deviceLUID, valid: identity.deviceLUIDValid)
+      let (driverID, driverName) = queryDriverProperties(phys, apiVersion: baseProps.apiVersion)
+
       let info = VulkanPhysicalDeviceInfo(
         index: index,
         uuid: UUID(uuid: identity.deviceUUID).uuidString.lowercased(),
@@ -251,7 +254,10 @@ import Foundation
         capabilities: caps,
         supportedExtensions: extensions,
         computeQueueFamilyIndex: computeIdx,
-        transferQueueFamilyIndex: dedicatedTransferFamily
+        transferQueueFamilyIndex: dedicatedTransferFamily,
+        luid: luid,
+        driverID: driverID,
+        driverName: driverName
       )
 
       return (phys, info, baseScore)
@@ -263,12 +269,14 @@ import Foundation
     ) -> DeviceCandidate? {
       switch preference {
       case .automatic:
-        return candidates.max { lhs, rhs in
-          if lhs.score != rhs.score {
-            return lhs.score < rhs.score
-          }
-          return lhs.info.capabilities.vramBytes < rhs.info.capabilities.vramBytes
+        guard
+          let selectedOffset = VulkanPhysicalDeviceInfo.selectAutomaticIndex(
+            from: candidates.map(\.info)
+          )
+        else {
+          return nil
         }
+        return candidates[selectedOffset]
       case .deviceIndex(let targetIdx):
         return candidates.first { $0.info.index == targetIdx }
       case .deviceUUID(let uuid):
@@ -519,6 +527,46 @@ import Foundation
         let bytes = raw.prefix { $0 != 0 }
         return String(decoding: bytes, as: UTF8.self)
       }
+    }
+
+    internal static func formatLUID<T>(from tuple: T, valid: VkBool32) -> String? {
+      guard valid == VkBool32(VK_TRUE) else { return nil }
+      return withUnsafeBytes(of: tuple) { raw in
+        guard !raw.isEmpty, raw.contains(where: { $0 != 0 }) else { return nil }
+        let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+        var chars: [UInt8] = []
+        chars.reserveCapacity(raw.count * 2)
+        for byte in raw {
+          chars.append(hexDigits[Int(byte >> 4)])
+          chars.append(hexDigits[Int(byte & 0x0F)])
+        }
+        return String(decoding: chars, as: UTF8.self)
+      }
+    }
+
+    internal static func queryDriverProperties(
+      _ phys: VkPhysicalDevice,
+      apiVersion: UInt32
+    ) -> (driverID: UInt32?, driverName: String?) {
+      let apiMajor = amatsubame_vk_api_version_major(apiVersion)
+      let apiMinor = amatsubame_vk_api_version_minor(apiVersion)
+      guard apiMajor > 1 || (apiMajor == 1 && apiMinor >= 2) else {
+        return (nil, nil)
+      }
+      var driverProps = VkPhysicalDeviceDriverProperties()
+      driverProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES
+      var props2 = VkPhysicalDeviceProperties2()
+      props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
+      withUnsafeMutablePointer(to: &driverProps) { drvPtr in
+        props2.pNext = UnsafeMutableRawPointer(drvPtr)
+        vkGetPhysicalDeviceProperties2(phys, &props2)
+      }
+      let rawDriverID = UInt32(truncatingIfNeeded: driverProps.driverID.rawValue)
+      let driverName = cString(from: driverProps.driverName)
+      return (
+        rawDriverID == 0 ? nil : rawDriverID,
+        driverName.isEmpty ? nil : driverName
+      )
     }
   }
 #endif
