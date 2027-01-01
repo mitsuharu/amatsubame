@@ -107,7 +107,8 @@ try {
     if (-not (Test-Path $Archive)) {
       throw "Archive not found: $Archive"
     }
-    Expand-Archive -LiteralPath $Archive -DestinationPath $StageDir -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($Archive, $StageDir)
   } else {
     if (-not (Test-Path $SourceDir)) {
       throw "SourceDir not found: $SourceDir"
@@ -176,9 +177,21 @@ try {
     throw "makeappx.exe failed with exit code $LASTEXITCODE"
   }
 
-  $Hash = (Get-FileHash -Path $MsixPath -Algorithm SHA256).Hash.ToLowerInvariant()
+  # Use .NET SHA256 directly instead of Get-FileHash so PowerShell 5.1 spawned from pwsh
+  # works even when PSModulePath points to PowerShell 7 modules.
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $stream = [System.IO.File]::OpenRead($MsixPath)
+    try {
+      $Hash = ([System.BitConverter]::ToString($sha.ComputeHash($stream)) -replace "-", "").ToLowerInvariant()
+    } finally {
+      $stream.Dispose()
+    }
+  } finally {
+    $sha.Dispose()
+  }
   $ShaLine = "$Hash  $MsixName"
-  Set-Content -LiteralPath (Join-Path $OutDir "$MsixName.sha256") -Value $ShaLine -Encoding Ascii
+  [System.IO.File]::WriteAllText((Join-Path $OutDir "$MsixName.sha256"), "$ShaLine`n", (New-Object System.Text.UTF8Encoding($false)))
 
   Write-Host "Built Windows MSIX package: $MsixPath"
   Write-Host $ShaLine
