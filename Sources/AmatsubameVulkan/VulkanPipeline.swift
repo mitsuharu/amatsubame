@@ -1,3 +1,4 @@
+import AmatsubameCore
 import Foundation
 
 #if canImport(CVulkan)
@@ -1061,10 +1062,8 @@ import Foundation
       } else if let customDir = environment["AMATSUBAME_PIPELINE_CACHE_DIR"], !customDir.isEmpty {
         baseDir = URL(fileURLWithPath: customDir, isDirectory: true)
       } else {
-        let home = FileManager.default.homeDirectoryForCurrentUser
         baseDir =
-          home
-          .appendingPathComponent(".amatsubame", isDirectory: true)
+          AmatsubameDistribution.defaultDataDirectoryURL(environment: environment)
           .appendingPathComponent("pipeline-cache", isDirectory: true)
       }
       let vHex = String(format: "%04x", deviceInfo.vendorID)

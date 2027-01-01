@@ -318,8 +318,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
     {
       return URL(fileURLWithPath: envPath)
     }
-    let home = FileManager.default.homeDirectoryForCurrentUser
-    return home.appendingPathComponent(".amatsubame").appendingPathComponent("config.json")
+    return AmatsubameDistribution.defaultDataDirectoryURL().appendingPathComponent("config.json")
   }
 
   public static func defaultUserModelsDir() -> String {
@@ -328,8 +327,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
     {
       return envDir
     }
-    let home = FileManager.default.homeDirectoryForCurrentUser
-    return home.appendingPathComponent(".amatsubame").appendingPathComponent("models").path
+    return AmatsubameDistribution.defaultDataDirectoryURL().appendingPathComponent("models").path
   }
 
   public static func defaultModelsDirs(extraDirs: [String] = []) -> [String] {
