@@ -249,7 +249,10 @@ public struct VulkanPhysicalDeviceTelemetry: Sendable, Equatable {
     /// システム上の全 Vulkan Compute 対応物理デバイスを軽量列挙し、UUID と VRAM（`VK_EXT_memory_budget`）を返す。
     /// `nvidia-smi` 非依存のため AMD（Radeon AI PRO R9700 × 2 等）や Intel Arc でもマルチ GPU 認識・監視に利用できる。
     public static func enumerateTelemetryDevices() -> [VulkanPhysicalDeviceTelemetry] {
-      VulkanTelemetrySession.shared.enumerate()
+      guard VulkanDevice.isRuntimeLibraryAvailable() else {
+        return []
+      }
+      return VulkanTelemetrySession.shared.enumerate()
     }
   }
 #else
