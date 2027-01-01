@@ -57,8 +57,7 @@ public final class PromptCacheDiskStore: @unchecked Sendable {
   }
 
   public static func defaultCacheDirectory() -> URL {
-    FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent(".amatsubame", isDirectory: true)
+    AmatsubameDistribution.defaultDataDirectoryURL()
       .appendingPathComponent("prompt-cache", isDirectory: true)
   }
 

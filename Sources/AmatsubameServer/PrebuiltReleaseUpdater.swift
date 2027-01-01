@@ -154,8 +154,12 @@ public enum PrebuiltReleasePlatform: String, Sendable, Equatable {
     self == .windows ? "zip" : "tar.gz"
   }
 
+  public var defaultArchitecture: String {
+    self == .macos ? "arm64" : "x86_64"
+  }
+
   public var supportsPrebuiltAsset: Bool {
-    self == .linux || self == .windows
+    true
   }
 }
 
@@ -281,18 +285,19 @@ public enum PrebuiltReleaseUpdater {
   public static func assetFileName(
     tag: String,
     platform: PrebuiltReleasePlatform = .current,
-    arch: String = "x86_64"
+    arch: String? = nil
   ) -> String? {
     guard DefaultAppUpdateTransport.isValidReleaseTag(tag) else { return nil }
     guard platform.supportsPrebuiltAsset else { return nil }
-    return "amatsubame-\(tag)-\(platform.rawValue)-\(arch).\(platform.archiveExtension)"
+    let resolvedArch = arch ?? platform.defaultArchitecture
+    return "amatsubame-\(tag)-\(platform.rawValue)-\(resolvedArch).\(platform.archiveExtension)"
   }
 
   public static func downloadURLs(
     repository: String = defaultRepository,
     tag: String,
     platform: PrebuiltReleasePlatform = .current,
-    arch: String = "x86_64"
+    arch: String? = nil
   ) -> (archiveURL: URL, checksumsURL: URL, assetName: String)? {
     guard let assetName = assetFileName(tag: tag, platform: platform, arch: arch) else {
       return nil
@@ -331,7 +336,7 @@ public enum PrebuiltReleaseUpdater {
     tag requestedTag: String? = nil,
     installDirectory: URL,
     platform: PrebuiltReleasePlatform = .current,
-    arch: String = "x86_64",
+    arch: String? = nil,
     repository: String = defaultRepository,
     fetcher: any PrebuiltAssetFetcher = URLSessionPrebuiltAssetFetcher()
   ) throws -> PrebuiltUpdateResult {
@@ -349,9 +354,12 @@ public enum PrebuiltReleaseUpdater {
       tag = try fetcher.fetchLatestReleaseTag(repository: repository)
     }
 
-    guard let urls = downloadURLs(repository: repository, tag: tag, platform: platform, arch: arch)
+    let resolvedArch = arch ?? platform.defaultArchitecture
+    guard
+      let urls = downloadURLs(
+        repository: repository, tag: tag, platform: platform, arch: resolvedArch)
     else {
-      throw PrebuiltUpdateError.unsupportedPlatform("\(platform.rawValue)-\(arch)")
+      throw PrebuiltUpdateError.unsupportedPlatform("\(platform.rawValue)-\(resolvedArch)")
     }
 
     let sumsData = try fetcher.fetchData(from: urls.checksumsURL)

@@ -59,13 +59,20 @@
 
 `gh run list --workflow release.yml --limit 3` および `gh release view vX.Y.Z` で以下がすべて完了していることを確認します。
 
-- `Build Linux x86_64 (Ubuntu 26.04)` 合格
-- `Build Windows x86_64 (Vulkan)` 合格
-- `Publish GitHub Release` 合格
-- Release ページに以下 3 ファイルが添付されていること：
+- `Build Linux x86_64 (Ubuntu 26.04)` 合格（`.tar.gz` + `.deb`）
+- `Build Windows x86_64 (Vulkan + MSIX)` 合格（`.zip` + `.msix` + `winget` マニフェスト）
+- `Build macOS arm64 (Direct DMG + CLI + MAS PKG)` 合格（`.dmg` + `.tar.gz` + 証明書設定時は署名・公証・MAS `.pkg`）
+- `Publish GitHub Release & Provenance` 合格（Sigstore Artifact Attestations 付与・Homebrew Formula 生成）
+- Release ページに以下アセットが添付されていること：
   - `amatsubame-vX.Y.Z-linux-x86_64.tar.gz`
+  - `amatsubame_X.Y.Z_amd64.deb`
   - `amatsubame-vX.Y.Z-windows-x86_64.zip`
-  - `SHA256SUMS.txt`
+  - `amatsubame-vX.Y.Z-macos-arm64.tar.gz`
+  - `amatsubame-vX.Y.Z-macos-arm64.dmg`
+  - `SHA256SUMS.txt`（GPG 設定時は `SHA256SUMS.txt.asc` も添付）
+- ストア自動提出（`ENABLE_STORE_AUTO_PUBLISH=true` または手動 `publish_stores=true`）を有効化している場合は、`Publish to Microsoft Store (MSIX)` および `Upload to Mac App Store (App Store Connect)` の結果を確認します。
+
+> 証明書・Apple 公証・Mac App Store / Microsoft Store API 自動化のセットアップ手順は [docs/release-signing-and-stores.md](release-signing-and-stores.md) を参照してください。
 
 ---
 
@@ -80,13 +87,16 @@
 
 ### 4.1 プリビルド直接置換（`amatsubame update --channel stable`）
 
-- `amatsubame update --channel stable`（または `--prebuilt`）は、GitHub Releases の `SHA256SUMS.txt` と OS 向けアーカイブ（`amatsubame-vX.Y.Z-{linux-x86_64.tar.gz,windows-x86_64.zip}`）を取得し、純 Swift SHA-256 検証後にバイナリとリソースを直接置換します（ソースリポジトリ未導入環境でも動作）。
+- `amatsubame update --channel stable`（または `--prebuilt`）は、GitHub Releases の `SHA256SUMS.txt` と OS 向けアーカイブ（`amatsubame-vX.Y.Z-{linux-x86_64.tar.gz,windows-x86_64.zip,macos-arm64.tar.gz}`）を取得し、純 Swift SHA-256 検証後にバイナリとリソースを直接置換します（ソースリポジトリ未導入環境でも動作）。
+- **ストア配信版（Mac App Store / Microsoft Store）** では、実行時に配布チャネルを自動判定してアプリ内自己更新を無効化し、各ストアアプリからの更新案内を表示します。
 - ソースビルド更新を明示したい場合は `--source` または `--repo <dir>`、`--channel nightly` を指定します。
 
-### 4.2 `v1.0.0` 時のパッケージマネージャ配布手順（準備済み・`v1.0.0` で実施）
+### 4.2 `v1.0.0` 時のパッケージマネージャ・ストア配布手順
 
-テンプレートと生成スクリプトは [Packaging/README.md](../Packaging/README.md) に整備済みです。`v1.0.0` リリースで `SHA256SUMS.txt` とアーカイブが公開された後、以下を実行して各チャネルへ配布します。
+テンプレートと生成スクリプトは [Packaging/README.md](../Packaging/README.md)、証明書・ストア API 自動化手順は [docs/release-signing-and-stores.md](release-signing-and-stores.md) に整備済みです。
 
-1. **Ubuntu `.deb`**: `bash Scripts/build-deb.sh --tag v1.0.0 --archive dist/amatsubame-v1.0.0-linux-x86_64.tar.gz --out-dir dist/deb` で `.deb` を生成し、`dpkg -i` で動作確認のうえ GitHub Release / APT リポジトリへ公開。
-2. **Windows `winget`**: `.\Scripts\generate-winget-manifest.ps1 -Version 1.0.0 -Sha256File dist\SHA256SUMS.txt -OutDir dist\winget` で 4 ファイルを生成し、`winget validate` 通過後に `microsoft/winget-pkgs` へ PR 提出。
-3. **Homebrew Tap**: `bash Scripts/generate-homebrew-formula.sh --version 1.0.0 --sha256-file dist/SHA256SUMS.txt --out-file Formula/amatsubame.rb` で Formula を生成し、`mitsuharu/homebrew-tap` へ公開。
+1. **macOS Direct（`.dmg` / CLI `.tar.gz`）＆ Mac App Store（`.pkg`）**: `release.yml` の `build-macos` / `publish-mac-app-store` が Developer ID 署名・Apple 公証・Staple および App Store Connect への自動アップロードを実行。
+2. **Windows Microsoft Store（`.msix`）**: `release.yml` の `build-windows` / `publish-microsoft-store` が Full-Trust MSIX（`AppExecutionAlias` 付）を生成し、`msstore publish` で Partner Center へ自動提出（Microsoft 無料再署名・`winget` 自動連携）。
+3. **Ubuntu `.deb`**: `release.yml` の `build-linux` で `amatsubame_X.Y.Z_amd64.deb` を自動ビルドし GitHub Release へ添付。
+4. **Windows `winget`（Portable）**: `release.yml` が生成する `package-manifests-winget` アーティファクトを `winget validate` 確認のうえ `microsoft/winget-pkgs` へ提出。
+5. **Homebrew Tap（macOS arm64 + Linux x86_64）**: `release.yml` が生成する `package-manifests-homebrew` アーティファクト（`Formula/amatsubame.rb`）を `mitsuharu/homebrew-tap` へ反映。

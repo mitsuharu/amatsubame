@@ -19,8 +19,29 @@ import Foundation
 @main
 struct AmatsubameCLI {
   static func main() {
-    let args = Array(CommandLine.arguments.dropFirst())
-    if args.isEmpty || args.contains("--help") || args.contains("-h") {
+    let rawArgs = Array(CommandLine.arguments.dropFirst())
+    // macOS Finder / LaunchServices 起動時に付与される `-psn_*` 引数を無視する。
+    let args = rawArgs.filter { !$0.hasPrefix("-psn_") }
+    if args.isEmpty {
+      #if os(macOS)
+        let isAppBundle = Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+      #else
+        let isAppBundle = false
+      #endif
+      if isAppBundle || ProcessInfo.processInfo.environment["AMATSUBAME_LAUNCH_APP"] == "1" {
+        registerVulkanTelemetryProvider()
+        do {
+          try runServe(arguments: [], defaultLaunchMode: .window)
+        } catch {
+          FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+          exit(1)
+        }
+        return
+      }
+      printUsage()
+      return
+    }
+    if args.contains("--help") || args.contains("-h") {
       printUsage()
       return
     }
@@ -1184,6 +1205,14 @@ struct AmatsubameCLI {
   }
 
   private static func runSelfUpdate(arguments: [String]) throws {
+    let distChannel = AmatsubameDistribution.currentChannel
+    if distChannel.isStoreManaged {
+      let msg =
+        distChannel.updateGuidance
+        ?? "This build is managed by an app store and cannot self-update."
+      throw ModelError.invalidSamplingParameter(msg)
+    }
+
     var repoOverride: String?
     var channelOverride: UpdateChannel?
     var targetRef: String?
@@ -1296,6 +1325,15 @@ struct AmatsubameCLI {
   }
 
   private static func runUninstall(arguments: [String]) throws {
+    let distChannel = AmatsubameDistribution.currentChannel
+    if distChannel.isStoreManaged {
+      print(
+        distChannel.uninstallGuidance
+          ?? "This build is managed by an app store. Please uninstall it through your OS settings."
+      )
+      return
+    }
+
     var repoOverride: String?
     var assumeYes = false
     var idx = 0

@@ -1,29 +1,38 @@
-# Packaging Preparation (`v1.0.0` 本配布に向けたパッケージ基盤)
+# Packaging (`v1.0.0` マルチプラットフォーム配布パッケージ基盤)
 
-このディレクトリと対応する `Scripts/` 配下の生成スクリプトは、`amatsubame` の主要パッケージマネージャ配布に向けた**テンプレート・生成スクリプト・ローカル検証基盤（準備）**です。
+このディレクトリと対応する `Scripts/` 配下の生成スクリプトは、`amatsubame` の全プラットフォーム配布（macOS Direct DMG / Mac App Store / Windows Microsoft Store MSIX / Windows winget / Ubuntu `.deb` / Homebrew Tap）向けのテンプレートと自動パッケージ化基盤です。
 
-> [!IMPORTANT]
-> 実際の外部公開・登録（`microsoft/winget-pkgs` への PR 提出、Homebrew Tap 公開、Ubuntu `.deb` / APT 配布）は **`v1.0.0` リリース時**に実施します。開発中（`v0.x`）は GitHub Releases プリビルドアーカイブと `amatsubame update --channel stable` を主配布経路とします。
+署名・証明書・ストア API 自動化のセットアップ手順は [docs/release-signing-and-stores.md](../docs/release-signing-and-stores.md)（および [docs/release.md](../docs/release.md)）を参照してください。
 
 ## 同梱ファイル一覧
 
 | 対象 | テンプレート / 静的素材 | 生成スクリプト | 主な出力物 |
 | --- | --- | --- | --- |
-| **Ubuntu `.deb`** | `Packaging/deb/control.template`<br>`Packaging/deb/amatsubame.desktop` | `Scripts/build-deb.sh` | `dist/amatsubame_<ver>_amd64.deb`（`/opt/amatsubame/`, `/usr/bin/amatsubame`, `.desktop`, アイコン） |
-| **Windows `winget`** | `Packaging/winget/*.yaml.template` | `Scripts/generate-winget-manifest.ps1` | `dist/winget/manifests/m/mitsuharu/amatsubame/<ver>/`（version / installer / en-US / ja-JP YAML 4 ファイル） |
-| **Homebrew Formula** | `Packaging/homebrew/amatsubame.rb.template` | `Scripts/generate-homebrew-formula.sh` | `dist/homebrew/Formula/amatsubame.rb` |
+| **macOS Direct（`.dmg` + CLI `.tar.gz`）** | `Packaging/macos/Info.plist.template`<br>`Packaging/macos/Amatsubame-Direct.entitlements` | `Scripts/package-macos-release.sh --mode direct` | `dist/amatsubame-v<ver>-macos-arm64.dmg`<br>`dist/amatsubame-v<ver>-macos-arm64.tar.gz` |
+| **Mac App Store（`.pkg`）** | `Packaging/macos/Info.plist.template`<br>`Packaging/macos/Amatsubame-MAS.entitlements` | `Scripts/package-macos-release.sh --mode mas` | `dist/amatsubame-v<ver>-macos-arm64-mas.pkg` |
+| **Windows Microsoft Store（`.msix`）** | `Packaging/msix/AppxManifest.xml.template` | `Scripts/build-msix.ps1` | `dist/amatsubame-v<ver>-windows-x86_64.msix` |
+| **Windows `winget`** | `Packaging/winget/*.yaml.template` | `Scripts/generate-winget-manifest.ps1` | `dist/winget/manifests/m/mitsuharu/amatsubame/<ver>/` |
+| **Ubuntu `.deb`** | `Packaging/deb/control.template`<br>`Packaging/deb/amatsubame.desktop` | `Scripts/build-deb.sh` | `dist/amatsubame_<ver>_amd64.deb` |
+| **Homebrew Formula（macOS + Linux）** | `Packaging/homebrew/amatsubame.rb.template` | `Scripts/generate-homebrew-formula.sh` | `dist/homebrew/Formula/amatsubame.rb` |
 
-## ローカル検証コマンド例（配布せず生成のみ検証）
+## ローカル検証コマンド例
 
 ```bash
-# 1. Ubuntu .deb 生成（事前パッケージ済みの Linux tar.gz から生成、--stage-only で非 Debian 環境でも検証可能）
+# 1. macOS Direct (.tar.gz + .dmg) / MAS (.pkg)（非 macOS 環境では --stage-only で構造検証可能）
+bash Scripts/package-macos-release.sh --tag v1.0.0 --bin-dir .build/release --mode direct --out-dir dist
+bash Scripts/package-macos-release.sh --tag v1.0.0 --bin-dir .build/release --mode mas --out-dir dist
+
+# 2. Ubuntu .deb 生成（--stage-only で非 Debian 環境でも検証可能）
 bash Scripts/build-deb.sh --tag v1.0.0 --archive dist/amatsubame-v1.0.0-linux-x86_64.tar.gz --out-dir dist/deb
 
-# 2. Homebrew Formula 生成
+# 3. Homebrew Formula 生成（SHA256SUMS.txt から macOS arm64 と Linux x86_64 の両ハッシュを自動抽出）
 bash Scripts/generate-homebrew-formula.sh --version 1.0.0 --sha256-file dist/SHA256SUMS.txt --out-file dist/homebrew/Formula/amatsubame.rb
 ```
 
 ```powershell
-# 3. Windows winget マニフェスト生成（v1.0.0 時に winget validate 確認後 winget-pkgs へ提出）
+# 4. Windows MSIX 生成（Windows SDK の makeappx.exe を自動検出、-StageOnly でドライラン可能）
+.\Scripts\build-msix.ps1 -Tag "v1.0.0" -Archive "dist\amatsubame-v1.0.0-windows-x86_64.zip" -OutDir "dist"
+
+# 5. Windows winget マニフェスト生成
 .\Scripts\generate-winget-manifest.ps1 -Version "1.0.0" -Sha256File "dist\SHA256SUMS.txt" -OutDir "dist\winget"
 ```

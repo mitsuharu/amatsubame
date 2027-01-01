@@ -91,8 +91,12 @@ struct Phase17PrebuiltUpdateAndPackagingTests {
       PrebuiltReleaseUpdater.downloadURLs(tag: "v1.0.0", platform: .windows)
     )
     #expect(winURLs.assetName == "amatsubame-v1.0.0-windows-x86_64.zip")
+
+    let macURLs = try #require(
+      PrebuiltReleaseUpdater.downloadURLs(tag: "v1.0.0", platform: .macos)
+    )
+    #expect(macURLs.assetName == "amatsubame-v1.0.0-macos-arm64.tar.gz")
     #expect(PrebuiltReleaseUpdater.downloadURLs(tag: "invalid", platform: .linux) == nil)
-    #expect(PrebuiltReleaseUpdater.downloadURLs(tag: "v1.0.0", platform: .macos) == nil)
   }
 
   private func nativePath(_ url: URL) -> String {
