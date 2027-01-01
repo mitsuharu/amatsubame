@@ -17,7 +17,11 @@ function Get-ReleaseBuildOptions {
   '-c', 'release'
   if ($env:VULKAN_SDK) {
     # Swift Build では MSVC の INCLUDE と LIB だけでは SDK を解決できない。
-    '-Xcc', "-I$env:VULKAN_SDK\Include", '-Xlinker', "/LIBPATH:$env:VULKAN_SDK\Lib"
+    # vulkan-1.dll は遅延ロードにして、Vulkan 未導入環境でも CPU バックエンドで起動可能にする。
+    '-Xcc', "-I$env:VULKAN_SDK\Include",
+    '-Xlinker', "/LIBPATH:$env:VULKAN_SDK\Lib",
+    '-Xlinker', '/DELAYLOAD:vulkan-1.dll',
+    '-Xlinker', 'delayimp.lib'
   }
 }
 

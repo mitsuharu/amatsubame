@@ -663,13 +663,27 @@ Milestone 29 完了後の全体再プロファイルで特定した「高頻度 
 | **37-1** | 完了（PR #239） | **配布チャネル自動判定・App Sandbox パス切替・ストア版自己更新抑止・macOS プリビルド更新対応** | `AmatsubameDistribution`（`standalone` / `mac_app_store` / `microsoft_store`）を新設し、`-DMAC_APP_STORE`・`_MASReceipt`・`APP_SANDBOX_CONTAINER_ID`・Windows `GetCurrentPackageFullName` / `WindowsApps` を自動判定。ストア版ではアプリ内自己更新・CLI `update`/`uninstall` を安全に抑止し Studio UI でストア更新案内へ切替。macOS App Sandbox では `Application Support/amatsubame` を既定データパスとし、`PrebuiltReleaseUpdater` へ macOS `arm64` を追加 | — | **標準 / Neon** |
 | **37-2** | 完了（PR #240） | **macOS Direct/MAS・Windows MSIX・Dual-OS Homebrew パッケージ基盤** | `.app` 起動時の Studio 自動起動対応、`Packaging/macos/`（`Info.plist.template`・Direct/MAS エンタイトルメント）・`Scripts/package-macos-release.sh`（`.tar.gz` / `.dmg` / MAS `.pkg`・署名・公証・Staple）、`Packaging/msix/AppxManifest.xml.template`・`Scripts/build-msix.ps1`（`runFullTrust`・`AppExecutionAlias`・`uap10:Parameters="app"`・`makeappx.exe`）、および macOS/Linux 両対応 Homebrew Formula 生成を実装 | `Packaging/README.md` | **標準 / Neon** |
 | **37-3** | 完了（PR #241） | **リリースワークフロー全プラットフォーム自動化・Store API 連携・証明書セットアップ手順書** | `.github/workflows/release.yml` へ `build-macos`（Developer ID 署名・公証・Staple・`-DMAC_APP_STORE` `.pkg`）、`build-windows`（MSIX・`winget`）、`build-linux`（`.deb`）、`publish`（GPG 任意署名・`actions/attest-build-provenance` Sigstore 証明・Dual-OS Homebrew Formula）、`publish-microsoft-store`（`microsoft/microsoft-store-apppublisher` `msstore publish`）、`publish-mac-app-store`（`xcrun altool --upload-app`）を統合。作者向け設定手順書 `docs/release-signing-and-stores.md` を新設 | `docs/release-signing-and-stores.md`<br>`docs/release.md` | **Neon** |
-| **37-4** | 完了（本 PR） | **Bundle ID 刷新（`app.amatsubame.studio`）＆ 日英公式サイト（GitHub Pages）構築（Milestone 32 完了）** | macOS Bundle ID を `app.amatsubame.studio` へ統一。日本語/英語切替対応の公式サイト（`site/index.html`：製品紹介・macOS/Windows/Linux OS 別インストール手順・署名検証・サポート、`site/privacy.html`：Mac App Store / Microsoft Store 審査対応プライバシーポリシー）と `.github/workflows/pages.yml` 自動デプロイを追加 | `site/index.html`<br>`site/privacy.html` | **標準 / Neon** |
+| **37-4** | 完了（PR #243） | **Bundle ID 刷新（`app.amatsubame.studio`）＆ 日英公式サイト（GitHub Pages）構築（Milestone 32 完了）** | macOS Bundle ID を `app.amatsubame.studio` へ統一。日本語/英語切替対応の公式サイト（`site/index.html`：製品紹介・macOS/Windows/Linux OS 別インストール手順・署名検証・サポート、`site/privacy.html`：Mac App Store / Microsoft Store 審査対応プライバシーポリシー）と `.github/workflows/pages.yml` 自動デプロイを追加 | `site/index.html`<br>`site/privacy.html` | **標準 / Neon** |
+
+---
+
+## Phase 38: `v1.0.1` マルチプラットフォーム導入・起動体験改善（完了・`v1.0.1`）
+
+`v1.0.0` 初回公開後の実機フィードバックを受け、macOS `.app`・Windows・Ubuntu の初回導入およびダブルクリック起動・アンインストール体験を全面的に改善したパッチリリースです（専用統合ブランチ `chore/release-1.0.1` で進行）。
+
+| 順序 | 状態 | 項目 | 内容・狙い | 関連ドキュメント | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
+| **38-1** | 完了（PR #246） | **macOS `.app` バンドル内 Metal シェーダー探索修正 ＆ `1.0.1` バージョン更新** | `MetalPipeline.swift` で `Bundle.main.resourceURL`（`Contents/Resources/`）優先探索を追加し、macOS `.app` 起動時の `Bundle.module` `fatalError` を解消。`AmatsubameInfo.version` を `1.0.1` へ更新 | — | **Neon** |
+| **38-2** | 完了（PR #247） | **Windows ダブルクリック自動 Studio 起動・Vulkan 遅延ロード安全化・SPIR-V バンドル探索堅牢化** | `StudioAutoLaunchPolicy` を新設し、Windows の独立コンソール起動（`GetConsoleProcessList <= 1`）で引数なしでも Studio ウィンドウを自動起動（既存ターミナルからの引数なし実行は従来どおりヘルプ表示・エラー時は `MessageBoxW` で表示）。`VulkanDevice` / `VulkanTelemetry` に `vulkan-1.dll` 存在確認を追加し、未導入環境でも CPU バックエンドへ安全フォールバック。`VulkanShaderBundleLocator` で実行ファイル実体隣接の SPIR-V を優先探索 | — | **Neon** |
+| **38-3** | 完了（PR #248） | **Windows Inno Setup GUI インストーラー・`.exe` アイコン埋め込み・`/DELAYLOAD:vulkan-1.dll`** | `Packaging/windows/amatsubame.iss.template` と `Scripts/build-windows-installer.ps1` を追加し、管理者権限不要（`%LOCALAPPDATA%\amatsubame\bin`）でスタートメニュー（アプリ一覧）・Windows「インストールされているアプリ」・ユーザー `PATH`・完了時 Studio 起動を自動登録する `amatsubame-vX.Y.Z-windows-x86_64-setup.exe` を生成・公開。`amatsubame.rc` による `.exe` アイコン埋め込みと `/DELAYLOAD:vulkan-1.dll` を `release.yml` へ統合 | `Packaging/README.md`<br>`docs/release.md` | **標準 / Neon** |
+| **38-4** | 完了（PR #249・#250） | **Ubuntu `.deb` 独立ウィンドウ起動化・`postinst`/`postrm`・Ubuntu 24.04 / 26.04 matrix 分岐** | `Packaging/deb/amatsubame.desktop` を `Exec=/usr/bin/amatsubame app` へ変更してウィンドウ閉鎖時のサーバー終了を保証し、`Scripts/build-deb.sh` に `DEBIAN/postinst`・`postrm` および `--distro` を追加。`release.yml` の `build-linux` を `ubuntu-24.04`（Swift 6.4.3 / glibc 2.39）と `ubuntu-26.04`（Swift 6.4.4 / glibc 2.43）の matrix へ分岐し、各 LTS 向け `.deb` と両 LTS 互換 `.tar.gz`（`publish` での 26.04 実機スモークテスト付き）を公開 | `docs/release.md`<br>`site/index.html` | **標準 / Neon** |
+| **38-5** | 完了（PR #251・#252） | **Windows CLI `amatsubame uninstall` 連携・公式サイト / README / リリースルール最終整備** | Windows インストーラー単独導入環境で `amatsubame uninstall` から `unins000.exe` を起動できるよう対応（`--yes` でサイレント実行）。公式サイト（`site/`）・`README.md` の全 OS 導入・アンインストール手順を `v1.0.1` へ同期し、`AGENTS.md` / `docs/release.md` にリリース時のロードマップ更新ルールを明文化 | `README.md`<br>`docs/release.md`<br>`AGENTS.md` | **標準 / 軽量** |
 
 ---
 
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜37（Milestone 1〜32）と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
+完了済み Phase 0〜38（Milestone 1〜32・`v1.0.1`）と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
 
 > **`v0.1.6` 時点の天井到達状況と今後の高速化方針**:
 > Phase 35 完了時点で、単一カーネル内部のマイクロ最適化余地はほぼ 0.5% 未満のハードウェア実効天井へ到達しています（Decode 主要 GEMV は GDDR7 448 GB/s の **94〜96%**、Prefill は全量子化 CoopMat `uvec2`/ゼロ `sC`＋全補助カーネル 128-bit `vec4` 化済み）。ここからさらに **+3〜30%+** の速度を引き出すには、単一シェーダー内の命令削減ではなく **「ディスパッチ間バリアバブルの解消」「複数カーネル・中間バッファの跨ぎ融合」「マルチ GPU 層分割の動的校正」「MTP ドラフト語彙圧縮」「Continuous Batching」** といった構造的な改善が有効です。

@@ -143,7 +143,7 @@ $ErrorActionPreference = 'Stop'
     $env:VULKAN_SDK = 'C:\Vulkan SDK'
     Initialize-WindowsBuildEnvironment
     if (-not $script:initialized) { throw '開発環境が未設定です' }
-    if (((Get-ReleaseBuildOptions) -join '|') -ne '-c|release|-Xcc|-IC:\Vulkan SDK\Include|-Xlinker|/LIBPATH:C:\Vulkan SDK\Lib') {
+    if (((Get-ReleaseBuildOptions) -join '|') -ne '-c|release|-Xcc|-IC:\Vulkan SDK\Include|-Xlinker|/LIBPATH:C:\Vulkan SDK\Lib|-Xlinker|/DELAYLOAD:vulkan-1.dll|-Xlinker|delayimp.lib') {
       throw 'Vulkan SDK の検索パスが不正です'
     }
   } finally {

@@ -13,7 +13,7 @@
   - `/api/about` API レスポンス
   - Studio WebUI（`Sources/AmatsubameServer/WebUI.swift` の `__AMATSUBAME_VERSION__` プレースホルダ）
   - ユニットテスト（`Tests/AmatsubameServerTests/OpenAIServerTests.swift`）
-- 必要に応じて [docs/roadmap.md](roadmap.md) の完了フェーズ見出しに `vX.Y.Z` を追記します。
+- **リリース時は必ず [docs/roadmap.md](roadmap.md) を更新**し、完了した Phase / パッチリリースの内容・PR 番号・バージョンタグ（`vX.Y.Z`）を記録します。あわせて [README.md](../README.md) と公式サイト（`site/index.html`・`site/app.js`）の導入手順・フォールバックバージョン表記を同期します。
 
 ---
 
@@ -27,14 +27,17 @@
    git pull origin main
    git checkout -b chore/release-X.Y.Z
    ```
-2. `Sources/AmatsubameCore/AmatsubameCore.swift` の `AmatsubameInfo.version` を `"X.Y.Z"` へ更新します（必要に応じ `docs/roadmap.md` も更新）。
-3. テストと差分チェックを実行します。
+2. `Sources/AmatsubameCore/AmatsubameCore.swift` の `AmatsubameInfo.version` を `"X.Y.Z"` へ更新します。
+3. **必須ドキュメント・公式サイトの同期**:
+   - [docs/roadmap.md](roadmap.md) に本リリースで完了した Phase / 変更内容・PR 番号・`vX.Y.Z` を追記します。
+   - [README.md](../README.md) および `site/index.html` / `site/app.js` の導入手順・アセット名・フォールバックバージョン表記（`vX.Y.Z`）に漏れがないことを確認・更新します。
+4. テストと差分チェックを実行します。
    ```sh
    git diff --check
    swift test
    ```
    > Windows で Vulkan SDK 導入環境の場合は `swift test -Xlinker "/LIBPATH:$env:VULKAN_SDK\Lib" --no-parallel` を使用します。
-4. コミット（`Co-authored-by` 付与）→ push → PR 作成し、Ubuntu / Windows CI がすべて合格したことを確認してから `--merge`（merge commit）で `main` へマージします。
+5. コミット（`Co-authored-by` 付与）→ push → PR 作成し、Ubuntu / Windows / macOS 全 3 OS の CI がすべて合格したことを確認してから `--merge`（merge commit）で `main` へマージします。
 
 ### Step 2: タグ付けと GitHub Release 公開
 
@@ -59,13 +62,15 @@
 
 `gh run list --workflow release.yml --limit 3` および `gh release view vX.Y.Z` で以下がすべて完了していることを確認します。
 
-- `Build Linux x86_64 (Ubuntu 26.04)` 合格（`.tar.gz` + `.deb`）
-- `Build Windows x86_64 (Vulkan + MSIX)` 合格（`.zip` + `.msix` + `winget` マニフェスト）
+- `Build Linux x86_64 (Ubuntu 24.04)` / `Build Linux x86_64 (Ubuntu 26.04)` 合格（汎用 `.tar.gz` + Ubuntu 24.04 / 26.04 各 `.deb`）
+- `Build Windows x86_64 (Vulkan + MSIX)` 合格（`.zip` + `-setup.exe` + `.msix` + `winget` マニフェスト）
 - `Build macOS arm64 (Direct DMG + CLI + MAS PKG)` 合格（`.dmg` + `.tar.gz` + 証明書設定時は署名・公証・MAS `.pkg`）
-- `Publish GitHub Release & Provenance` 合格（Sigstore Artifact Attestations 付与・Homebrew Formula 生成）
+- `Publish GitHub Release & Provenance` 合格（24.04 汎用 `.tar.gz` の 26.04 実機互換スモークテスト・Sigstore Artifact Attestations 付与・Homebrew Formula 生成）
 - Release ページに以下アセットが添付されていること：
   - `amatsubame-vX.Y.Z-linux-x86_64.tar.gz`
-  - `amatsubame_X.Y.Z_amd64.deb`
+  - `amatsubame_X.Y.Z_ubuntu24.04_amd64.deb`
+  - `amatsubame_X.Y.Z_ubuntu26.04_amd64.deb`
+  - `amatsubame-vX.Y.Z-windows-x86_64-setup.exe`
   - `amatsubame-vX.Y.Z-windows-x86_64.zip`
   - `amatsubame-vX.Y.Z-macos-arm64.tar.gz`
   - `amatsubame-vX.Y.Z-macos-arm64.dmg`

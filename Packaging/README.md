@@ -10,9 +10,10 @@
 | --- | --- | --- | --- |
 | **macOS Direct（`.dmg` + CLI `.tar.gz`）** | `Packaging/macos/Info.plist.template`<br>`Packaging/macos/Amatsubame-Direct.entitlements` | `Scripts/package-macos-release.sh --mode direct` | `dist/amatsubame-v<ver>-macos-arm64.dmg`<br>`dist/amatsubame-v<ver>-macos-arm64.tar.gz` |
 | **Mac App Store（`.pkg`）** | `Packaging/macos/Info.plist.template`<br>`Packaging/macos/Amatsubame-MAS.entitlements` | `Scripts/package-macos-release.sh --mode mas` | `dist/amatsubame-v<ver>-macos-arm64-mas.pkg` |
+| **Windows インストーラー（`.exe` / Inno Setup）** | `Packaging/windows/amatsubame.iss.template`<br>`Packaging/windows/amatsubame.rc` | `Scripts/build-windows-installer.ps1` | `dist/amatsubame-v<ver>-windows-x86_64-setup.exe` |
 | **Windows Microsoft Store（`.msix`）** | `Packaging/msix/AppxManifest.xml.template` | `Scripts/build-msix.ps1` | `dist/amatsubame-v<ver>-windows-x86_64.msix` |
 | **Windows `winget`** | `Packaging/winget/*.yaml.template` | `Scripts/generate-winget-manifest.ps1` | `dist/winget/manifests/m/mitsuharu/amatsubame/<ver>/` |
-| **Ubuntu `.deb`** | `Packaging/deb/control.template`<br>`Packaging/deb/amatsubame.desktop` | `Scripts/build-deb.sh` | `dist/amatsubame_<ver>_amd64.deb` |
+| **Ubuntu `.deb`（24.04 / 26.04）** | `Packaging/deb/control.template`<br>`Packaging/deb/amatsubame.desktop` | `Scripts/build-deb.sh` | `dist/amatsubame_<ver>_ubuntu24.04_amd64.deb`<br>`dist/amatsubame_<ver>_ubuntu26.04_amd64.deb` |
 | **Homebrew Formula（macOS + Linux）** | `Packaging/homebrew/amatsubame.rb.template` | `Scripts/generate-homebrew-formula.sh` | `dist/homebrew/Formula/amatsubame.rb` |
 
 ## ローカル検証コマンド例
@@ -30,9 +31,12 @@ bash Scripts/generate-homebrew-formula.sh --version 1.0.0 --sha256-file dist/SHA
 ```
 
 ```powershell
-# 4. Windows MSIX 生成（Windows SDK の makeappx.exe を自動検出、-StageOnly でドライラン可能）
+# 4. Windows インストーラー生成（Inno Setup 6 の ISCC.exe を自動検出、-StageOnly でドライラン可能）
+.\Scripts\build-windows-installer.ps1 -Tag "v1.0.0" -Archive "dist\amatsubame-v1.0.0-windows-x86_64.zip" -OutDir "dist"
+
+# 5. Windows MSIX 生成（Windows SDK の makeappx.exe を自動検出、-StageOnly でドライラン可能）
 .\Scripts\build-msix.ps1 -Tag "v1.0.0" -Archive "dist\amatsubame-v1.0.0-windows-x86_64.zip" -OutDir "dist"
 
-# 5. Windows winget マニフェスト生成
+# 6. Windows winget マニフェスト生成
 .\Scripts\generate-winget-manifest.ps1 -Version "1.0.0" -Sha256File "dist\SHA256SUMS.txt" -OutDir "dist\winget"
 ```

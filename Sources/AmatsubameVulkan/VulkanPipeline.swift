@@ -1180,13 +1180,7 @@ import Foundation
       }
       lock.unlock()
 
-      guard
-        let url = Bundle.module.url(
-          forResource: name,
-          withExtension: "spv",
-          subdirectory: "Shaders"
-        )
-      else {
+      guard let url = VulkanShaderBundleLocator.shaderFileURL(named: name) else {
         throw VulkanError.invalidShaderModule(
           name: name,
           reason: "Bundled SPIR-V resource 'Shaders/\(name).spv' not found."
@@ -1227,3 +1221,121 @@ import Foundation
     }
   }
 #endif
+
+// 実行形態（Windows ZIP / インストーラー / Ubuntu .deb シンボリックリンク / Homebrew / swift test）
+// に応じて SPIR-V シェーダーディレクトリを安全に解決する。
+// SwiftPM 自動生成の `Bundle.module` は環境によって未配置のビルド時絶対パスしか見つけられず
+// `fatalError` で終了する場合があるため、実行ファイル実体隣接のバンドルを優先探索する。
+public enum VulkanShaderBundleLocator {
+  private static let resourceBundleNames: [String] = [
+    "amatsubame_AmatsubameVulkan.bundle",
+    "amatsubame_AmatsubameVulkan.resources",
+  ]
+
+  private static let cachedShaderDirectoryURL: URL? = resolveShaderDirectoryURL()
+
+  public static func shaderFileURL(
+    named name: String,
+    searchRoots: [URL]? = nil,
+    allowModuleBundleFallback: Bool = true
+  ) -> URL? {
+    let dir: URL?
+    if searchRoots == nil && allowModuleBundleFallback {
+      dir = cachedShaderDirectoryURL ?? resolveShaderDirectoryURL()
+    } else {
+      dir = resolveShaderDirectoryURL(
+        searchRoots: searchRoots,
+        allowModuleBundleFallback: allowModuleBundleFallback
+      )
+    }
+    if let dir {
+      let candidate = dir.appendingPathComponent("\(name).spv")
+      if FileManager.default.fileExists(atPath: candidate.path) {
+        return candidate
+      }
+    }
+    #if canImport(CVulkan)
+      if allowModuleBundleFallback {
+        return Bundle.module.url(
+          forResource: name,
+          withExtension: "spv",
+          subdirectory: "Shaders"
+        )
+      }
+    #endif
+    return nil
+  }
+
+  public static func resolveShaderDirectoryURL(
+    searchRoots: [URL]? = nil,
+    allowModuleBundleFallback: Bool = true
+  ) -> URL? {
+    let fm = FileManager.default
+    let roots = searchRoots ?? defaultShaderSearchRoots()
+
+    for root in roots {
+      for bundleName in resourceBundleNames {
+        let bundleDir = root.appendingPathComponent(bundleName, isDirectory: true)
+        let candidates = [
+          bundleDir.appendingPathComponent("Shaders", isDirectory: true),
+          bundleDir
+            .appendingPathComponent("Contents", isDirectory: true)
+            .appendingPathComponent("Resources", isDirectory: true)
+            .appendingPathComponent("Shaders", isDirectory: true),
+        ]
+        for shadersDir in candidates where containsSPIRVShader(at: shadersDir, fm: fm) {
+          return shadersDir
+        }
+      }
+      let directShaders = root.appendingPathComponent("Shaders", isDirectory: true)
+      if containsSPIRVShader(at: directShaders, fm: fm) {
+        return directShaders
+      }
+    }
+
+    #if canImport(CVulkan)
+      if allowModuleBundleFallback {
+        return Bundle.module.url(forResource: "Shaders", withExtension: nil)
+      }
+    #endif
+    return nil
+  }
+
+  private static func defaultShaderSearchRoots() -> [URL] {
+    var candidates: [URL] = []
+    var seen: Set<String> = []
+    func appendUnique(_ url: URL) {
+      let standardized = url.standardizedFileURL
+      if seen.insert(standardized.path).inserted {
+        candidates.append(standardized)
+      }
+    }
+
+    if let execURL = Bundle.main.executableURL {
+      let resolvedExec = execURL.resolvingSymlinksInPath()
+      if resolvedExec != execURL {
+        appendUnique(resolvedExec.deletingLastPathComponent())
+      }
+      appendUnique(execURL.deletingLastPathComponent())
+    }
+    if let resourceURL = Bundle.main.resourceURL {
+      appendUnique(resourceURL)
+    }
+    appendUnique(Bundle.main.bundleURL)
+    return candidates
+  }
+
+  private static func containsSPIRVShader(at shadersDir: URL, fm: FileManager) -> Bool {
+    var isDir: ObjCBool = false
+    guard fm.fileExists(atPath: shadersDir.path, isDirectory: &isDir), isDir.boolValue else {
+      return false
+    }
+    if fm.fileExists(atPath: shadersDir.appendingPathComponent("rmsnorm.spv").path) {
+      return true
+    }
+    guard let entries = try? fm.contentsOfDirectory(atPath: shadersDir.path) else {
+      return false
+    }
+    return entries.contains { $0.hasSuffix(".spv") }
+  }
+}

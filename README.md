@@ -55,20 +55,32 @@ Studio の「エンジン・API」で計算バックエンドを `auto` また�
 - **Studio Web アプリ & ワンコマンド導入**:
   - `amatsubame app` で待機起動＋ブラウザ自動起動。`Scripts/install.sh`（Linux/macOS）および `Scripts/install.ps1`（Windows）で CLI とデスクトップランチャーを一括導入可能。
 
-## かんたん導入（ワンコマンドインストール）
+## かんたん導入（インストーラー / パッケージ / ワンコマンド）
 
-リポジトリ直下で実行します。Ubuntu と Windows では不足したビルド環境をインストール時に導入できます。その他の Linux と macOS では下記「開発環境の構築」を参照し、Swift 6.4 と、Linux では Vulkan 開発パッケージを先に用意してください。
+公式サイト（[https://mitsuharu.github.io/amatsubame/](https://mitsuharu.github.io/amatsubame/)）および [GitHub Releases](https://github.com/mitsuharu/amatsubame/releases/latest) から、Swift 環境不要の配布パッケージ（macOS `.dmg`・Windows `-setup.exe`・Ubuntu 24.04 / 26.04 `.deb`）をそのまま導入できます。
 
-### Linux（Ubuntu 26.04 LTS 推奨） / macOS（Apple Silicon Metal 対応）
+### macOS（Apple Silicon Metal 対応）
 
-Ubuntu では通常ユーザーで `./Scripts/install.sh --update-path` を実行します。不足分を確認して `y` と答えると、次の順で準備してビルドを続けます。
-
-1. C/C++、Vulkan 開発ヘッダ、シェーダーツールなどの未導入パッケージを `dpkg-query` で判定し、必要な場合だけ `sudo apt-get update` と `sudo apt-get install` を実行します。
-2. `swift --version` が成功すれば既存の Swift を使います。失敗した場合は [Swift 公式の手順](https://www.swift.org/install/linux/) に沿って、必要なら `swiftly` を取得・初期化し、ユーザー領域に Swift 6.4.4 を導入して選択します。
-
-確認を省略するには `./Scripts/install.sh --install-dependencies --update-path` を使います。sudo の認証は別途必要です。`--skip-build` でも配置元を調べるため Swift は必要です。`--uninstall` は依存環境を変更しません。GPU ドライバーや検証用ツールは必要に応じて下記の手動手順で導入してください。
+- **Direct `.dmg` インストーラー（おすすめ）**: GitHub Releases から `amatsubame-vX.Y.Z-macos-arm64.dmg`（Developer ID 署名・Apple 公証済み）をダウンロードし、`Amatsubame.app` を `Applications` へドラッグして起動します。
+- **Homebrew（CLI / サーバー）**: `brew install mitsuharu/tap/amatsubame`
 
 > **macOS（Apple Silicon）についての補足**: macOS 14+（Xcode 26 / Swift 6）では **`MetalBackend` が既定（`--backend auto` で自動選択、`--backend metal` で明示指定可）** として動作し、Unified Memory のゼロコピー `mmap` マッピングにより `Qwen4-35B-A3B` を 0.3〜0.5 秒で GPU 常駐推論できます。macOS 向けの開発・テスト手順は [docs/macos-development.md](docs/macos-development.md) と [docs/setup.md](docs/setup.md) を参照してください。
+
+### Linux（Ubuntu 24.04 LTS / 26.04 LTS）
+
+- **Ubuntu `.deb` パッケージ（おすすめ）**: GitHub Releases からお使いの LTS に合う `.deb` を取得して導入します（`/usr/bin/amatsubame` とアプリ一覧の「amatsubame Studio」ランチャーを自動登録）。
+
+```sh
+# Ubuntu 26.04 LTS
+curl -fsSLO https://github.com/mitsuharu/amatsubame/releases/download/v1.0.1/amatsubame_1.0.1_ubuntu26.04_amd64.deb
+sudo apt install ./amatsubame_1.0.1_ubuntu26.04_amd64.deb
+
+# Ubuntu 24.04 LTS
+curl -fsSLO https://github.com/mitsuharu/amatsubame/releases/download/v1.0.1/amatsubame_1.0.1_ubuntu24.04_amd64.deb
+sudo apt install ./amatsubame_1.0.1_ubuntu24.04_amd64.deb
+```
+
+- **リポジトリのワンコマンドスクリプト（`./Scripts/install.sh`）**: リポジトリ直下で通常ユーザーで実行します。Ubuntu では不足したビルド環境を確認のうえ `y` で自動導入（`dpkg-query` + `apt-get` + `swiftly` で Swift 6.4.4 導入）できます。確認省略は `--install-dependencies`、`--skip-build` でも配置元確認のため Swift が必要です。
 
 ```sh
 # プリビルド安定版を導入（Swift ビルド環境不要・SHA-256 検証付き・x86_64 Linux）
@@ -91,9 +103,11 @@ amatsubame serve --host 0.0.0.0 --port 8080     # 他 PC からも接続可能�
 amatsubame dsh-config --host 127.0.0.1 --port 8080  # DeepSeek ハーネス (~/.dsh/settings.yaml) 設定を出力
 ```
 
-### Windows (PowerShell)
+### Windows
 
-初回は通常どおり次のコマンドを実行します。C++ ビルドツールと Windows SDK、Swift、Vulkan SDK の不足分が表示されたら、`y` を入力すると [winget](https://learn.microsoft.com/ja-jp/windows/package-manager/winget/) で順に導入します。管理者権限や使用許諾の確認が表示される場合があります。導入後は環境変数を読み直し、再検出に成功するとビルドに進みます。
+GitHub Releases から **Windows インストーラー（`amatsubame-vX.Y.Z-windows-x86_64-setup.exe`）** をダウンロードして実行すると、管理者権限不要でスタートメニュー（「amatsubame Studio」）・アンインストーラー・ユーザー `PATH` が自動登録され、そのまま Studio を起動できます。Portable 版（`amatsubame-vX.Y.Z-windows-x86_64.zip`）を展開して `amatsubame.exe` をダブルクリックしても起動します。
+
+リポジトリから PowerShell スクリプトで導入する場合は次のコマンドを実行します。C++ ビルドツールと Windows SDK、Swift、Vulkan SDK の不足分が表示されたら、`y` を入力すると [winget](https://learn.microsoft.com/ja-jp/windows/package-manager/winget/) で順に導入します。管理者権限や使用許諾の確認が表示される場合があります。導入後は環境変数を読み直し、再検出に成功するとビルドに進みます。
 
 ```powershell
 # プリビルド安定版を導入（Swift / Visual Studio Build Tools 不要・SHA-256 検証付き・x86_64 Windows）
@@ -106,13 +120,18 @@ amatsubame dsh-config --host 127.0.0.1 --port 8080  # DeepSeek ハーネス (~/.
 .\Scripts\install.ps1 -ModelsDir "D:\llm-models" -Lan
 ```
 
-> プリビルドバイナリは安定版タグ（`vX.Y.Z`）のリリース時に GitHub Releases へ公開されます（`SHA256SUMS.txt` で検証）。ミラー先や別ストレージを利用する場合は環境変数 `AMATSUBAME_RELEASE_BASE_URL` でダウンロードベース URL を差し替えられます。
+> プリビルドバイナリおよびインストーラーは安定版タグ（`vX.Y.Z`）のリリース時に GitHub Releases へ公開されます（`SHA256SUMS.txt` で検証）。ミラー先や別ストレージを利用する場合は環境変数 `AMATSUBAME_RELEASE_BASE_URL` でダウンロードベース URL を差し替えられます。
 
 スタートメニューに **「amatsubame Studio」** ショートカットが作成され、新しいターミナルから `amatsubame` コマンドが利用可能になります。
 
 ### アンインストール
 
-インストール済みの `amatsubame` バイナリ・Vulkan シェーダーバンドル・デスクトップショートカット（/ スタートメニュー）を削除するには、次のいずれかを実行します。`~/.amatsubame/` 配下の設定・保存済みチャット履歴・ダウンロード済みモデルファイルや、導入済みの開発ツール（Swift / Vulkan SDK 等）は削除されません。
+`~/.amatsubame/` 配下の設定・保存済みチャット履歴・ダウンロード済みモデルファイルや、導入済みの開発ツール（Swift / Vulkan SDK 等）は削除されません。
+
+- **Windows インストーラー版**: Windows の **「設定 → アプリ → インストールされているアプリ」** から **amatsubame Studio** をアンインストールするか、ターミナルから `amatsubame uninstall`（`--yes` でサイレント実行）を実行します。
+- **Ubuntu `.deb` 版**: `sudo apt remove amatsubame`
+- **macOS `.app` 版**: `Applications` フォルダから `Amatsubame.app` をゴミ箱へ移動します（Homebrew 版は `brew uninstall amatsubame`）。
+- **スクリプト導入版**:
 
 ```sh
 amatsubame uninstall                  # 確認プロンプト付きでアンインストール（--yes で確認省略）

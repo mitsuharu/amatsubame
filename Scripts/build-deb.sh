@@ -13,6 +13,7 @@ ARCHIVE=""
 SOURCE_DIR=""
 OUT_DIR="${REPO_ROOT}/dist"
 ARCH="amd64"
+DISTRO=""
 STAGE_ONLY=0
 
 usage() {
@@ -25,6 +26,7 @@ Options:
   --source-dir <dir>    既に展開済みのバイナリ配置ディレクトリ
   --out-dir <dir>       .deb（または --stage-only 時のステージ）出力先（既定: ./dist）
   --arch <deb-arch>     Debian アーキテクチャ名（既定: amd64）
+  --distro <label>      ディストリビューション識別子（任意、例: ubuntu24.04 / ubuntu26.04）
   --stage-only          dpkg-deb を実行せずパッケージツリー生成・control 検証のみ実施
 EOF
 }
@@ -36,11 +38,17 @@ while [[ $# -gt 0 ]]; do
     --source-dir) SOURCE_DIR="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --arch) ARCH="$2"; shift 2 ;;
+    --distro) DISTRO="$2"; shift 2 ;;
     --stage-only) STAGE_ONLY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "error: unknown option '$1'" >&2; exit 1 ;;
   esac
 done
+
+if [[ -n "${DISTRO}" && ! "${DISTRO}" =~ ^[a-z0-9._-]+$ ]]; then
+  echo "error: --distro に使用できない文字が含まれています: '${DISTRO}'" >&2
+  exit 1
+fi
 
 if [[ ! "${TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
   echo "error: --tag は vX.Y.Z 形式で指定してください（指定値: '${TAG}'）" >&2
@@ -62,6 +70,7 @@ mkdir -p "${PKG_ROOT}/DEBIAN" \
          "${OPT_DIR}" \
          "${PKG_ROOT}/usr/bin" \
          "${PKG_ROOT}/usr/share/applications" \
+         "${PKG_ROOT}/usr/share/icons/hicolor/256x256/apps" \
          "${PKG_ROOT}/usr/share/icons/hicolor/512x512/apps"
 
 if [[ -n "${ARCHIVE}" ]]; then
@@ -90,6 +99,10 @@ ln -s /opt/amatsubame/amatsubame "${PKG_ROOT}/usr/bin/amatsubame"
 install -m 644 "${REPO_ROOT}/Packaging/deb/amatsubame.desktop" \
   "${PKG_ROOT}/usr/share/applications/amatsubame.desktop"
 
+if [[ -f "${REPO_ROOT}/Assets/Icons/amatsubame-256.png" ]]; then
+  install -m 644 "${REPO_ROOT}/Assets/Icons/amatsubame-256.png" \
+    "${PKG_ROOT}/usr/share/icons/hicolor/256x256/apps/amatsubame.png"
+fi
 if [[ -f "${REPO_ROOT}/Assets/Icons/amatsubame-512.png" ]]; then
   install -m 644 "${REPO_ROOT}/Assets/Icons/amatsubame-512.png" \
     "${PKG_ROOT}/usr/share/icons/hicolor/512x512/apps/amatsubame.png"
@@ -105,10 +118,32 @@ sed -e "s/{{VERSION}}/${VERSION}/g" \
     > "${PKG_ROOT}/DEBIAN/control"
 chmod 644 "${PKG_ROOT}/DEBIAN/control"
 
+# インストール・削除直後にアプリ一覧とアイコンキャッシュへ即時反映させる。
+for hook in postinst postrm; do
+  cat > "${PKG_ROOT}/DEBIAN/${hook}" <<'EOF'
+#!/bin/sh
+set -e
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor || true
+fi
+exit 0
+EOF
+  chmod 755 "${PKG_ROOT}/DEBIAN/${hook}"
+done
+
 mkdir -p "${OUT_DIR}"
 
+if [[ -n "${DISTRO}" ]]; then
+  PACKAGE_BASENAME="amatsubame_${VERSION}_${DISTRO}_${ARCH}"
+else
+  PACKAGE_BASENAME="amatsubame_${VERSION}_${ARCH}"
+fi
+
 if [[ "${STAGE_ONLY}" -eq 1 ]]; then
-  STAGE_OUT="${OUT_DIR}/amatsubame_${VERSION}_${ARCH}_stage"
+  STAGE_OUT="${OUT_DIR}/${PACKAGE_BASENAME}_stage"
   rm -rf "${STAGE_OUT}"
   cp -a "${PKG_ROOT}" "${STAGE_OUT}"
   echo "Staged Debian package tree: ${STAGE_OUT}"
@@ -120,7 +155,7 @@ if ! command -v dpkg-deb >/dev/null 2>&1; then
   exit 1
 fi
 
-DEB_PATH="${OUT_DIR}/amatsubame_${VERSION}_${ARCH}.deb"
+DEB_PATH="${OUT_DIR}/${PACKAGE_BASENAME}.deb"
 dpkg-deb --build --root-owner-group "${PKG_ROOT}" "${DEB_PATH}"
 dpkg-deb --info "${DEB_PATH}" >/dev/null
 echo "Built Debian package: ${DEB_PATH}"

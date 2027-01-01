@@ -52,13 +52,13 @@
       "macos.dmg.btn": "macOS 向け最新リリースを開く",
       "macos.brew.title": "Homebrew / CLI プリビルド（.tar.gz）",
       "macos.brew.desc": "ターミナルから amatsubame コマンド（CLI・OpenAI API サーバー・Studio）を直接利用したい方向けです。",
-      "win.zip.title": "Portable プリビルド（.zip）＆ クイック導入",
-      "win.zip.desc": "Windows 10 / 11（x86_64・Vulkan GPU 対応）向け。Swift ランタイム DLL と SPIR-V シェーダーを同梱済みです。",
-      "win.zip.step1": "GitHub Releases から amatsubame-vX.Y.Z-windows-x86_64.zip をダウンロードして展開するか、下の PowerShell コマンドを実行します。",
-      "win.zip.step2": "展開先の amatsubame.exe app を実行すると Studio が開きます（amatsubame update で最新版へ更新可能）。",
+      "win.setup.title": "Windows インストーラー（.exe）",
+      "win.setup.desc": "Windows 10 / 11（x86_64・Vulkan GPU / CPU 自動対応）向け。管理者権限不要で導入でき、スタートメニュー（アプリ一覧）・アンインストーラー・ユーザー PATH を自動登録します。",
+      "win.setup.step1": "GitHub Releases から amatsubame-vX.Y.Z-windows-x86_64-setup.exe をダウンロードして実行します。",
+      "win.setup.step2": "ウィザード完了後、スタートメニューの「amatsubame Studio」をクリックすると Studio が開きます（amatsubame update で最新版へ更新可能）。",
+      "win.zip.title": "Portable プリビルド（.zip）＆ CLI / winget",
+      "win.zip.desc": "展開して amatsubame.exe をダブルクリックするだけで Studio が起動します。winget やリポジトリの自動導入スクリプトも利用できます。",
       "win.zip.btn": "Windows 向け最新リリースを開く",
-      "win.winget.title": "winget / ソースからの導入",
-      "win.winget.desc": "winget パッケージ（登録後）またはリポジトリからの自動導入スクリプトを利用できます。",
       "linux.deb.title": "Ubuntu / Debian パッケージ（.deb）",
       "linux.deb.desc": "Ubuntu 24.04 / 26.04（x86_64）向け。/usr/bin/amatsubame とデスクトップランチャーを自動登録します。",
       "linux.tar.title": "スタンドアロン .tar.gz / Homebrew",
@@ -167,13 +167,13 @@
       "macos.dmg.btn": "Open Latest macOS Release",
       "macos.brew.title": "Homebrew / CLI Prebuilt (.tar.gz)",
       "macos.brew.desc": "Ideal if you want the amatsubame CLI, OpenAI-compatible server, and Studio from Terminal.",
-      "win.zip.title": "Portable Prebuilt (.zip) & Quick Install",
-      "win.zip.desc": "For Windows 10 / 11 (x86_64 with Vulkan GPU support). Bundles Swift runtime DLLs and SPIR-V shaders.",
-      "win.zip.step1": "Download and extract amatsubame-vX.Y.Z-windows-x86_64.zip from GitHub Releases, or run the PowerShell installer below.",
-      "win.zip.step2": "Run amatsubame.exe app to open Studio (update anytime via amatsubame update).",
+      "win.setup.title": "Windows Installer (.exe)",
+      "win.setup.desc": "For Windows 10 / 11 (x86_64, Vulkan GPU / automatic CPU fallback). Installs per-user with no admin prompt, registering the Start Menu app shortcut, Uninstaller, and user PATH.",
+      "win.setup.step1": "Download and run amatsubame-vX.Y.Z-windows-x86_64-setup.exe from GitHub Releases.",
+      "win.setup.step2": "After finishing the wizard, open amatsubame Studio from the Start Menu (update anytime via amatsubame update).",
+      "win.zip.title": "Portable Prebuilt (.zip) & CLI / winget",
+      "win.zip.desc": "Extract and double-click amatsubame.exe to launch Studio directly. winget and the repository install script are also supported.",
       "win.zip.btn": "Open Latest Windows Release",
-      "win.winget.title": "winget / Source Installer",
-      "win.winget.desc": "Install via winget (once published) or directly from the repository script.",
       "linux.deb.title": "Ubuntu / Debian Package (.deb)",
       "linux.deb.desc": "For Ubuntu 24.04 / 26.04 (x86_64). Registers /usr/bin/amatsubame and the desktop launcher automatically.",
       "linux.tar.title": "Standalone .tar.gz / Homebrew",
@@ -342,7 +342,7 @@
         return;
       }
     } catch (_) {}
-    updateVersionBadge("v1.0.0");
+    updateVersionBadge("v1.0.1");
   }
 
   document.addEventListener("DOMContentLoaded", () => {

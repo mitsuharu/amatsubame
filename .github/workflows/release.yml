@@ -30,9 +30,25 @@ permissions:
   contents: read
 
 jobs:
+  # Ubuntu 24.04 LTS（glibc 2.39 / Swift 6.4.3）と Ubuntu 26.04 LTS（glibc 2.43 / Swift 6.4.4）の
+  # 両方に対応するため、matrix でネイティブ .deb をそれぞれ生成する。
+  # 汎用 .tar.gz（Homebrew / install.sh --prebuilt / amatsubame update 共通）は glibc の前方互換性を
+  # 活かすため Ubuntu 24.04 ビルドを採用し、publish ジョブ（ubuntu-26.04）で 26.04 実機動作も検証する。
   build-linux:
-    name: Build Linux x86_64 (Ubuntu 26.04)
-    runs-on: ubuntu-26.04
+    name: Build Linux x86_64 (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            distro: ubuntu24.04
+            label: Ubuntu 24.04
+            is_generic: true
+          - runner: ubuntu-26.04
+            distro: ubuntu26.04
+            label: Ubuntu 26.04
+            is_generic: false
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Resolve release tag
         id: meta
@@ -55,10 +71,18 @@ jobs:
       - name: Install Vulkan build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libvulkan-dev glslc spirv-tools
+          if [[ "${{ matrix.distro }}" == "ubuntu26.04" ]]; then
+            sudo apt-get install -y --no-install-recommends \
+              libvulkan-dev pkg-config glslc spirv-tools
+          else
+            # Ubuntu 24.04 の glslc (2023.8) は SPIR-V 再生成チェックと版が異なるため、
+            # 24.04 ビルドでは libvulkan-dev と pkg-config のみ導入し、SPIR-V 検証は 26.04 側で担保する。
+            sudo apt-get install -y --no-install-recommends \
+              libvulkan-dev pkg-config
+          fi
 
       - name: Verify SPIR-V shaders
+        if: matrix.distro == 'ubuntu26.04'
         run: ./Shaders/compile.sh --check
 
       # ターゲット環境に Swift が未導入でも動作するよう、同梱の amatsubame.lib/ を
@@ -77,6 +101,7 @@ jobs:
           bash Scripts/build-deb.sh \
             --tag "${{ steps.meta.outputs.tag }}" \
             --archive "dist/amatsubame-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz" \
+            --distro "${{ matrix.distro }}" \
             --out-dir dist
 
       # 成果物の起動確認とあわせ、タグ名 vX.Y.Z と AmatsubameInfo.version の食い違いを公開前に検知する。
@@ -93,11 +118,16 @@ jobs:
             echo "error: バイナリのバージョン (${ACTUAL_VER}) がリリースタグ (${TAG}) と一致しません。AmatsubameCore.swift を確認してください。" >&2
             exit 1
           fi
+          # 汎用 .tar.gz は ubuntu-24.04（is_generic: true）側のみ残し、publish 時の同名衝突を防ぐ。
+          if [[ "${{ matrix.is_generic }}" != "true" ]]; then
+            rm -f "dist/amatsubame-${TAG}-linux-x86_64.tar.gz" \
+                  "dist/amatsubame-${TAG}-linux-x86_64.tar.gz.sha256"
+          fi
 
       - name: Upload Linux release artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-linux-x86_64
+          name: release-linux-x86_64-${{ matrix.distro }}
           path: dist/*
           if-no-files-found: error
 
@@ -145,12 +175,43 @@ jobs:
           "VULKAN_SDK=$vk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           (Join-Path $vk "Bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
-      - name: Build release binary (Vulkan enabled)
+      - name: Build release binary (Vulkan enabled + delay-load + app icon)
         shell: pwsh
         run: |
-          swift build -c release -Xcc "-I$env:VULKAN_SDK\Include" -Xlinker "/LIBPATH:$env:VULKAN_SDK\Lib"
+          $buildArgs = @(
+            "-c", "release",
+            "-Xcc", "-I$env:VULKAN_SDK\Include",
+            "-Xlinker", "/LIBPATH:$env:VULKAN_SDK\Lib",
+            "-Xlinker", "/DELAYLOAD:vulkan-1.dll",
+            "-Xlinker", "delayimp.lib"
+          )
 
-      - name: Package Windows ZIP, MSIX, and winget manifests
+          # エクスプローラー・タスクバー上で amatsubame.exe 自体にアプリアイコンを表示するため .res を埋め込む。
+          $rcExe = (Get-Command "rc.exe" -ErrorAction SilentlyContinue)?.Source
+          if (-not $rcExe -and (Test-Path "C:\Program Files (x86)\Windows Kits\10\bin")) {
+            $rcExe = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Directory -ErrorAction SilentlyContinue |
+              Sort-Object Name -Descending |
+              ForEach-Object { Join-Path $_.FullName "x64\rc.exe" } |
+              Where-Object { Test-Path $_ } |
+              Select-Object -First 1
+          }
+          if ($rcExe) {
+            $resPath = Join-Path $env:RUNNER_TEMP "amatsubame-icon.res"
+            & $rcExe /nologo /i "Assets\Icons" /fo $resPath "Packaging\windows\amatsubame.rc"
+            if ($LASTEXITCODE -ne 0) {
+              throw "rc.exe failed with exit code $LASTEXITCODE"
+            }
+            $buildArgs += @("-Xlinker", $resPath)
+          } else {
+            Write-Host "::warning::rc.exe が見つからないため amatsubame.exe へのアイコンリソース埋め込みをスキップします。"
+          }
+
+          swift build @buildArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "swift build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Package Windows ZIP, Setup EXE, MSIX, and winget manifests
         shell: pwsh
         env:
           MSSTORE_PACKAGE_NAME: ${{ vars.MSSTORE_PACKAGE_NAME }}
@@ -159,7 +220,7 @@ jobs:
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
           $cleanVer = $tag -replace '^v', ''
-          $binDir = (swift build -c release -Xcc "-I$env:VULKAN_SDK\Include" -Xlinker "/LIBPATH:$env:VULKAN_SDK\Lib" --show-bin-path).Trim()
+          $binDir = (swift build -c release -Xcc "-I$env:VULKAN_SDK\Include" -Xlinker "/LIBPATH:$env:VULKAN_SDK\Lib" -Xlinker "/DELAYLOAD:vulkan-1.dll" -Xlinker "delayimp.lib" --show-bin-path).Trim()
           $commit = (git rev-parse HEAD).Trim()
 
           .\Scripts\package-release.ps1 `
@@ -167,6 +228,21 @@ jobs:
             -BinDir $binDir `
             -OutDir "dist" `
             -Commit $commit
+
+          # 一般ユーザー向けの GUI インストーラー（スタートメニュー登録・アプリ一覧・PATH 追加・完了時 Studio 起動）。
+          $isccExists = (Get-Command "ISCC.exe" -ErrorAction SilentlyContinue) -or
+            (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -or
+            (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")
+          if (-not $isccExists) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco install innosetup failed with exit code $LASTEXITCODE"
+            }
+          }
+          .\Scripts\build-windows-installer.ps1 `
+            -Tag $tag `
+            -Archive "dist\amatsubame-$tag-windows-x86_64.zip" `
+            -OutDir "dist"
 
           # Microsoft Store 用 MSIX パッケージ（Partner Center 提出時に Microsoft が無料で再署名する）。
           $pkgName = if ($env:MSSTORE_PACKAGE_NAME) { $env:MSSTORE_PACKAGE_NAME } else { "mitsuharu.amatsubame" }
@@ -499,11 +575,33 @@ jobs:
         with:
           ref: ${{ steps.meta.outputs.tag }}
 
-      - name: Download Linux artifact
+      - name: Download Linux artifact (Ubuntu 24.04 + generic tar.gz)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-linux-x86_64
+          name: release-linux-x86_64-ubuntu24.04
           path: release-assets
+
+      - name: Download Linux artifact (Ubuntu 26.04 .deb)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux-x86_64-ubuntu26.04
+          path: release-assets
+
+      # Ubuntu 24.04 ビルドの汎用 .tar.gz（Homebrew / install.sh --prebuilt 用）が
+      # Ubuntu 26.04 実環境でも問題なく起動することを公開前に検証する。
+      - name: Smoke test Ubuntu 24.04 generic archive on Ubuntu 26.04
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          EXPECTED_VER="amatsubame ${TAG#v}"
+          TMP_CROSS="$(mktemp -d)"
+          trap 'rm -rf "${TMP_CROSS}"' EXIT
+          tar -xzf "release-assets/amatsubame-${TAG}-linux-x86_64.tar.gz" -C "${TMP_CROSS}"
+          ACTUAL_VER="$("${TMP_CROSS}/amatsubame" --version)"
+          echo "Cross-version check (Ubuntu 24.04 binary on 26.04): ${ACTUAL_VER}"
+          if [[ "${ACTUAL_VER}" != "${EXPECTED_VER}" ]]; then
+            echo "error: 汎用 Linux アーカイブの 26.04 互換検証に失敗しました (${ACTUAL_VER} != ${EXPECTED_VER})" >&2
+            exit 1
+          fi
 
       - name: Download Windows artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -525,7 +623,9 @@ jobs:
             cd release-assets
             sha256sum \
               "amatsubame-${TAG}-linux-x86_64.tar.gz" \
-              "amatsubame_${VER}_amd64.deb" \
+              "amatsubame_${VER}_ubuntu24.04_amd64.deb" \
+              "amatsubame_${VER}_ubuntu26.04_amd64.deb" \
+              "amatsubame-${TAG}-windows-x86_64-setup.exe" \
               "amatsubame-${TAG}-windows-x86_64.zip" \
               "amatsubame-${TAG}-macos-arm64.tar.gz" \
               "amatsubame-${TAG}-macos-arm64.dmg" \
@@ -571,7 +671,9 @@ jobs:
         with:
           subject-path: |
             release-assets/amatsubame-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz
-            release-assets/amatsubame_${{ steps.meta.outputs.clean_version }}_amd64.deb
+            release-assets/amatsubame_${{ steps.meta.outputs.clean_version }}_ubuntu24.04_amd64.deb
+            release-assets/amatsubame_${{ steps.meta.outputs.clean_version }}_ubuntu26.04_amd64.deb
+            release-assets/amatsubame-${{ steps.meta.outputs.tag }}-windows-x86_64-setup.exe
             release-assets/amatsubame-${{ steps.meta.outputs.tag }}-windows-x86_64.zip
             release-assets/amatsubame-${{ steps.meta.outputs.tag }}-macos-arm64.tar.gz
             release-assets/amatsubame-${{ steps.meta.outputs.tag }}-macos-arm64.dmg
@@ -585,7 +687,9 @@ jobs:
           VER="${{ steps.meta.outputs.clean_version }}"
           ASSETS=(
             "release-assets/amatsubame-${TAG}-linux-x86_64.tar.gz"
-            "release-assets/amatsubame_${VER}_amd64.deb"
+            "release-assets/amatsubame_${VER}_ubuntu24.04_amd64.deb"
+            "release-assets/amatsubame_${VER}_ubuntu26.04_amd64.deb"
+            "release-assets/amatsubame-${TAG}-windows-x86_64-setup.exe"
             "release-assets/amatsubame-${TAG}-windows-x86_64.zip"
             "release-assets/amatsubame-${TAG}-macos-arm64.tar.gz"
             "release-assets/amatsubame-${TAG}-macos-arm64.dmg"
