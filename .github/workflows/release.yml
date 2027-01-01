@@ -1,8 +1,10 @@
 name: Release Prebuilt Binaries
 
-# 安定版リリースタグ（vX.Y.Z）の push 時および手動 dispatch 時のみプリビルドバイナリを配布する。
-# nightly / main の高頻度 push でリリースを連打しない設計とし、配布物は最小限の実行ファイル・
-# シェーダーバンドル・Swift ランタイムのみ（モデル重みは一切含めない）とする。
+# 安定版リリースタグ（vX.Y.Z）の push 時および手動 dispatch 時に全プラットフォームの
+# 配布物をビルド・署名・公証・Attestation 付与・GitHub Release 公開し、
+# 有効化されている場合は Microsoft Store / Mac App Store への API 自動提出まで実行する。
+# 署名証明書やストア API キーは GitHub Environment `release` の Secrets に格納し、
+# 未設定のチャネルは安全にスキップする（設定済みのチャネルから段階的に有効化できる）。
 on:
   push:
     tags:
@@ -10,9 +12,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "配布する安定版タグ（例: v0.1.3）"
+        description: "配布する安定版タグ（例: v1.0.0）"
         required: true
         type: string
+      publish_stores:
+        description: "Microsoft Store / Mac App Store へ API 自動提出を実行する"
+        required: false
+        default: false
+        type: boolean
 
 # 同一タグのリリース公開が競合しないよう直列化し、実行中の公開処理は中断しない。
 concurrency:
@@ -59,7 +66,7 @@ jobs:
       - name: Build release binary
         run: swift build -c release -Xlinker -rpath -Xlinker '$ORIGIN/amatsubame.lib'
 
-      - name: Package Linux archive & SHA-256
+      - name: Package Linux archive & Ubuntu .deb
         run: |
           BIN_DIR="$(swift build -c release --show-bin-path)"
           bash Scripts/package-release.sh \
@@ -67,10 +74,12 @@ jobs:
             --bin-dir "${BIN_DIR}" \
             --out-dir dist \
             --commit "$(git rev-parse HEAD)"
+          bash Scripts/build-deb.sh \
+            --tag "${{ steps.meta.outputs.tag }}" \
+            --archive "dist/amatsubame-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz" \
+            --out-dir dist
 
       # 成果物の起動確認とあわせ、タグ名 vX.Y.Z と AmatsubameInfo.version の食い違いを公開前に検知する。
-      # 外部ツールでソースをパースする代わりに実バイナリの --version 出力を検証することで、
-      # 実際に配布されるバイナリ自身のバージョン表記を直接保証する。
       - name: Smoke test standalone archive
         run: |
           TMP_SMOKE="$(mktemp -d)"
@@ -93,8 +102,9 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Build Windows x86_64 (Vulkan)
+    name: Build Windows x86_64 (Vulkan + MSIX)
     runs-on: windows-2025
+    environment: release
     steps:
       - name: Resolve release tag
         id: meta
@@ -140,16 +150,41 @@ jobs:
         run: |
           swift build -c release -Xcc "-I$env:VULKAN_SDK\Include" -Xlinker "/LIBPATH:$env:VULKAN_SDK\Lib"
 
-      - name: Package Windows archive & SHA-256
+      - name: Package Windows ZIP, MSIX, and winget manifests
         shell: pwsh
+        env:
+          MSSTORE_PACKAGE_NAME: ${{ vars.MSSTORE_PACKAGE_NAME }}
+          MSSTORE_PUBLISHER: ${{ vars.MSSTORE_PUBLISHER }}
+          MSSTORE_PUBLISHER_DISPLAY_NAME: ${{ vars.MSSTORE_PUBLISHER_DISPLAY_NAME }}
         run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $cleanVer = $tag -replace '^v', ''
           $binDir = (swift build -c release -Xcc "-I$env:VULKAN_SDK\Include" -Xlinker "/LIBPATH:$env:VULKAN_SDK\Lib" --show-bin-path).Trim()
           $commit = (git rev-parse HEAD).Trim()
+
           .\Scripts\package-release.ps1 `
-            -Tag "${{ steps.meta.outputs.tag }}" `
+            -Tag $tag `
             -BinDir $binDir `
             -OutDir "dist" `
             -Commit $commit
+
+          # Microsoft Store 用 MSIX パッケージ（Partner Center 提出時に Microsoft が無料で再署名する）。
+          $pkgName = if ($env:MSSTORE_PACKAGE_NAME) { $env:MSSTORE_PACKAGE_NAME } else { "mitsuharu.amatsubame" }
+          $publisher = if ($env:MSSTORE_PUBLISHER) { $env:MSSTORE_PUBLISHER } else { "CN=00000000-0000-0000-0000-000000000000" }
+          $pubDisplay = if ($env:MSSTORE_PUBLISHER_DISPLAY_NAME) { $env:MSSTORE_PUBLISHER_DISPLAY_NAME } else { "Mitsuharu Emoto" }
+
+          .\Scripts\build-msix.ps1 `
+            -Tag $tag `
+            -Archive "dist\amatsubame-$tag-windows-x86_64.zip" `
+            -OutDir "dist-msix" `
+            -PackageName $pkgName `
+            -Publisher $publisher `
+            -PublisherDisplayName $pubDisplay
+
+          .\Scripts\generate-winget-manifest.ps1 `
+            -Version $cleanVer `
+            -Sha256File "dist\amatsubame-$tag-windows-x86_64.zip.sha256" `
+            -OutDir "dist-winget"
 
       # Linux 版と同様、実バイナリの --version 出力とリリースタグの一致を配布前に検証する。
       - name: Smoke test standalone archive
@@ -173,13 +208,26 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  publish:
-    name: Publish GitHub Release
-    runs-on: ubuntu-26.04
-    needs: [build-linux, build-windows]
-    # GitHub Release への成果物アップロード権限は公開ジョブのみに限定する。
-    permissions:
-      contents: write
+      - name: Upload Windows MSIX artifact (Microsoft Store)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: store-windows-msix
+          path: dist-msix/*
+          if-no-files-found: error
+
+      - name: Upload winget manifests artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-manifests-winget
+          path: dist-winget/**/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS arm64 (Direct DMG + CLI + MAS PKG)
+    runs-on: macos-26
+    environment: release
+    outputs:
+      mas_pkg_built: ${{ steps.mas.outputs.mas_pkg_built }}
     steps:
       - name: Resolve release tag
         id: meta
@@ -189,7 +237,253 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "error: 不正なリリースタグです: ${TAG}（vX.Y.Z 形式で指定してください）" >&2
+            exit 1
+          fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Show Swift version
+        run: swift --version
+
+      # 署名用の一時 Keychain をランナー上に作成し、設定済みの Apple 証明書（.p12）と
+      # App Store Connect API Key（.p8）を展開する。未設定の場合は署名なしで継続する。
+      - name: Configure ephemeral Apple signing keychain
+        id: signing
+        env:
+          MACOS_DIRECT_CERT_P12_BASE64: ${{ secrets.MACOS_DIRECT_CERT_P12_BASE64 }}
+          MACOS_DIRECT_CERT_PASSWORD: ${{ secrets.MACOS_DIRECT_CERT_PASSWORD }}
+          MACOS_MAS_APP_CERT_P12_BASE64: ${{ secrets.MACOS_MAS_APP_CERT_P12_BASE64 }}
+          MACOS_MAS_APP_CERT_PASSWORD: ${{ secrets.MACOS_MAS_APP_CERT_PASSWORD }}
+          MACOS_MAS_INSTALLER_CERT_P12_BASE64: ${{ secrets.MACOS_MAS_INSTALLER_CERT_P12_BASE64 }}
+          MACOS_MAS_INSTALLER_CERT_PASSWORD: ${{ secrets.MACOS_MAS_INSTALLER_CERT_PASSWORD }}
+          MACOS_MAS_PROVISIONING_PROFILE_BASE64: ${{ secrets.MACOS_MAS_PROVISIONING_PROFILE_BASE64 }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          OVERRIDE_DIRECT_ID: ${{ vars.MACOS_DIRECT_SIGN_IDENTITY }}
+          OVERRIDE_MAS_APP_ID: ${{ vars.MACOS_MAS_APP_SIGN_IDENTITY }}
+          OVERRIDE_MAS_INST_ID: ${{ vars.MACOS_MAS_INSTALLER_SIGN_IDENTITY }}
+        run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/amatsubame-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          HAS_ANY_CERT=0
+
+          if [[ -n "${MACOS_DIRECT_CERT_P12_BASE64}" || -n "${MACOS_MAS_APP_CERT_P12_BASE64}" || -n "${MACOS_MAS_INSTALLER_CERT_P12_BASE64}" ]]; then
+            HAS_ANY_CERT=1
+            security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security list-keychains -d user -s "${KEYCHAIN_PATH}" $(security list-keychains -d user | sed 's/"//g')
+            security default-keychain -s "${KEYCHAIN_PATH}"
+          fi
+
+          import_p12() {
+            local b64="$1"
+            local pass="$2"
+            local name="$3"
+            if [[ -z "${b64}" ]]; then return 0; fi
+            local p12_path="${RUNNER_TEMP}/${name}.p12"
+            printf '%s' "${b64}" | base64 --decode > "${p12_path}"
+            security import "${p12_path}" -P "${pass}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+            rm -f "${p12_path}"
+          }
+
+          import_p12 "${MACOS_DIRECT_CERT_P12_BASE64}" "${MACOS_DIRECT_CERT_PASSWORD}" "direct"
+          import_p12 "${MACOS_MAS_APP_CERT_P12_BASE64}" "${MACOS_MAS_APP_CERT_PASSWORD}" "mas-app"
+          import_p12 "${MACOS_MAS_INSTALLER_CERT_P12_BASE64}" "${MACOS_MAS_INSTALLER_CERT_PASSWORD}" "mas-installer"
+
+          if [[ "${HAS_ANY_CERT}" -eq 1 ]]; then
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          fi
+
+          DIRECT_ID="${OVERRIDE_DIRECT_ID}"
+          if [[ -z "${DIRECT_ID}" && -n "${MACOS_DIRECT_CERT_P12_BASE64}" ]]; then
+            DIRECT_ID="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | sed -En 's/.*"(Developer ID Application:[^"]*)".*/\1/p' | head -n 1)"
+          fi
+
+          MAS_APP_ID="${OVERRIDE_MAS_APP_ID}"
+          if [[ -z "${MAS_APP_ID}" && -n "${MACOS_MAS_APP_CERT_P12_BASE64}" ]]; then
+            MAS_APP_ID="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | sed -En 's/.*"((Apple Distribution|3rd Party Mac Developer Application):[^"]*)".*/\1/p' | head -n 1)"
+          fi
+
+          MAS_INST_ID="${OVERRIDE_MAS_INST_ID}"
+          if [[ -z "${MAS_INST_ID}" && -n "${MACOS_MAS_INSTALLER_CERT_P12_BASE64}" ]]; then
+            MAS_INST_ID="$(security find-identity -v "${KEYCHAIN_PATH}" | sed -En 's/.*"((3rd Party Mac Developer Installer|Mac Installer Distribution):[^"]*)".*/\1/p' | head -n 1)"
+          fi
+
+          NOTARIZE_READY=0
+          if [[ -n "${APPLE_API_KEY_P8_BASE64}" && -n "${APPLE_API_KEY_ID}" && -n "${APPLE_API_ISSUER_ID}" ]]; then
+            KEY_PATH="${RUNNER_TEMP}/AuthKey_${APPLE_API_KEY_ID}.p8"
+            printf '%s' "${APPLE_API_KEY_P8_BASE64}" | base64 --decode > "${KEY_PATH}"
+            chmod 600 "${KEY_PATH}"
+            echo "APPLE_API_KEY_PATH=${KEY_PATH}" >> "${GITHUB_ENV}"
+            NOTARIZE_READY=1
+          fi
+
+          if [[ -n "${MACOS_MAS_PROVISIONING_PROFILE_BASE64}" ]]; then
+            PROF_PATH="${RUNNER_TEMP}/amatsubame-mas.provisionprofile"
+            printf '%s' "${MACOS_MAS_PROVISIONING_PROFILE_BASE64}" | base64 --decode > "${PROF_PATH}"
+            echo "MAS_PROFILE_PATH=${PROF_PATH}" >> "${GITHUB_ENV}"
+          fi
+
+          echo "direct_id=${DIRECT_ID}" >> "${GITHUB_OUTPUT}"
+          echo "mas_app_id=${MAS_APP_ID}" >> "${GITHUB_OUTPUT}"
+          echo "mas_inst_id=${MAS_INST_ID}" >> "${GITHUB_OUTPUT}"
+          echo "notarize_ready=${NOTARIZE_READY}" >> "${GITHUB_OUTPUT}"
+          echo "keychain_path=${KEYCHAIN_PATH}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build Direct release binary (Metal enabled)
+        run: swift build -c release
+
+      - name: Package macOS Direct CLI (.tar.gz) & Studio (.dmg)
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          MACOS_BUNDLE_ID: ${{ vars.MACOS_BUNDLE_ID }}
+          DIRECT_SIGN_ID: ${{ steps.signing.outputs.direct_id }}
+          NOTARIZE_READY: ${{ steps.signing.outputs.notarize_ready }}
+        run: |
+          BIN_DIR="$(swift build -c release --show-bin-path)"
+          ARGS=(
+            --tag "${{ steps.meta.outputs.tag }}"
+            --bin-dir "${BIN_DIR}"
+            --out-dir dist-macos
+            --mode direct
+            --arch arm64
+            --commit "$(git rev-parse HEAD)"
+          )
+          if [[ -n "${MACOS_BUNDLE_ID}" ]]; then
+            ARGS+=(--bundle-id "${MACOS_BUNDLE_ID}")
+          fi
+          if [[ -n "${DIRECT_SIGN_ID}" ]]; then
+            ARGS+=(--sign-identity "${DIRECT_SIGN_ID}")
+            if [[ "${NOTARIZE_READY}" == "1" ]]; then
+              ARGS+=(--notarize)
+            fi
+          else
+            echo "::notice::MACOS_DIRECT_CERT_P12_BASE64 未設定のため未署名ビルドとしてパッケージ化します。"
+          fi
+          bash Scripts/package-macos-release.sh "${ARGS[@]}"
+
+      - name: Smoke test standalone macOS CLI archive
+        run: |
+          TMP_SMOKE="$(mktemp -d)"
+          tar -xzf "dist-macos/amatsubame-${{ steps.meta.outputs.tag }}-macos-arm64.tar.gz" -C "${TMP_SMOKE}"
+          ACTUAL_VER="$("${TMP_SMOKE}/amatsubame" --version)"
+          TAG="${{ steps.meta.outputs.tag }}"
+          EXPECTED_VER="amatsubame ${TAG#v}"
+          echo "${ACTUAL_VER}"
+          rm -rf "${TMP_SMOKE}"
+          if [[ "${ACTUAL_VER}" != "${EXPECTED_VER}" ]]; then
+            echo "error: バイナリのバージョン (${ACTUAL_VER}) がリリースタグ (${TAG}) と一致しません。" >&2
+            exit 1
+          fi
+
+      # Mac App Store 用証明書が設定されている場合のみ -DMAC_APP_STORE でサンドボックス版をビルドし .pkg を生成する。
+      - name: Build & Package Mac App Store (.pkg)
+        id: mas
+        env:
+          MACOS_BUNDLE_ID: ${{ vars.MACOS_BUNDLE_ID }}
+          MAS_APP_ID: ${{ steps.signing.outputs.mas_app_id }}
+          MAS_INST_ID: ${{ steps.signing.outputs.mas_inst_id }}
+        run: |
+          if [[ -z "${MAS_APP_ID}" || -z "${MAS_INST_ID}" ]]; then
+            echo "::notice::Mac App Store 用証明書（MACOS_MAS_APP_CERT_P12_BASE64 / MACOS_MAS_INSTALLER_CERT_P12_BASE64）が未設定のため MAS .pkg ビルドをスキップします。"
+            echo "mas_pkg_built=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          swift build -c release --scratch-path .build-mas -Xswiftc -DMAC_APP_STORE
+          MAS_BIN_DIR="$(swift build -c release --scratch-path .build-mas -Xswiftc -DMAC_APP_STORE --show-bin-path)"
+          ARGS=(
+            --tag "${{ steps.meta.outputs.tag }}"
+            --bin-dir "${MAS_BIN_DIR}"
+            --out-dir dist-mas
+            --mode mas
+            --arch arm64
+            --build-number "${{ github.run_number }}"
+            --sign-identity "${MAS_APP_ID}"
+            --installer-identity "${MAS_INST_ID}"
+            --commit "$(git rev-parse HEAD)"
+          )
+          if [[ -n "${MACOS_BUNDLE_ID}" ]]; then
+            ARGS+=(--bundle-id "${MACOS_BUNDLE_ID}")
+          fi
+          if [[ -n "${MAS_PROFILE_PATH:-}" ]]; then
+            ARGS+=(--provisioning-profile "${MAS_PROFILE_PATH}")
+          fi
+          bash Scripts/package-macos-release.sh "${ARGS[@]}"
+          echo "mas_pkg_built=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Cleanup ephemeral Apple signing credentials
+        if: always()
+        run: |
+          if [[ -n "${{ steps.signing.outputs.keychain_path }}" && -f "${{ steps.signing.outputs.keychain_path }}" ]]; then
+            security delete-keychain "${{ steps.signing.outputs.keychain_path }}" || true
+          fi
+          rm -f "${APPLE_API_KEY_PATH:-}" "${MAS_PROFILE_PATH:-}"
+
+      - name: Upload macOS Direct release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-arm64
+          path: dist-macos/*
+          if-no-files-found: error
+
+      - name: Upload Mac App Store PKG artifact
+        if: steps.mas.outputs.mas_pkg_built == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: store-macos-mas
+          path: dist-mas/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release & Provenance
+    runs-on: ubuntu-26.04
+    needs: [build-linux, build-windows, build-macos]
+    environment: release
+    outputs:
+      should_publish_stores: ${{ steps.store_gate.outputs.enabled }}
+    # リリース公開・Sigstore Build Provenance Attestation 生成権限はこのジョブのみに限定する。
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Resolve release tag & store publish gate
+        id: meta
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "clean_version=${TAG#v}" >> "${GITHUB_OUTPUT}"
+
+      # ジョブ単位の if では Environment `release` の vars を参照できないため、
+      # environment: release 内で評価して後続ストア提出ジョブへのゲート出力を生成する。
+      - name: Evaluate store auto-publish gate
+        id: store_gate
+        env:
+          ENABLE_STORE_AUTO_PUBLISH: ${{ vars.ENABLE_STORE_AUTO_PUBLISH }}
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${{ inputs.publish_stores }}" == "true" ]]; then
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${ENABLE_STORE_AUTO_PUBLISH}" == "true" ]]; then
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
 
       - name: Download Linux artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -203,13 +497,70 @@ jobs:
           name: release-windows-x86_64
           path: release-assets
 
-      - name: Combine SHA256SUMS.txt
+      - name: Download macOS artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos-arm64
+          path: release-assets
+
+      - name: Combine SHA256SUMS.txt & Generate Homebrew Formula
         run: |
-          cd release-assets
-          sha256sum "amatsubame-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz" \
-                    "amatsubame-${{ steps.meta.outputs.tag }}-windows-x86_64.zip" \
-                    > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${{ steps.meta.outputs.clean_version }}"
+          (
+            cd release-assets
+            sha256sum \
+              "amatsubame-${TAG}-linux-x86_64.tar.gz" \
+              "amatsubame_${VER}_amd64.deb" \
+              "amatsubame-${TAG}-windows-x86_64.zip" \
+              "amatsubame-${TAG}-macos-arm64.tar.gz" \
+              "amatsubame-${TAG}-macos-arm64.dmg" \
+              > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+          bash Scripts/generate-homebrew-formula.sh \
+            --version "${VER}" \
+            --sha256-file release-assets/SHA256SUMS.txt \
+            --out-file dist-homebrew/Formula/amatsubame.rb
+
+      - name: Upload Homebrew Formula artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-manifests-homebrew
+          path: dist-homebrew/**/*
+          if-no-files-found: error
+
+      # GPG 秘密鍵が設定されている場合のみ SHA256SUMS.txt へ分離署名 (.asc) を付与する。
+      - name: Optional GPG detach-sign SHA256SUMS.txt
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          if [[ -z "${GPG_PRIVATE_KEY}" ]]; then
+            echo "::notice::GPG_PRIVATE_KEY 未設定のため SHA256SUMS.txt.asc の生成をスキップします。"
+            exit 0
+          fi
+          export GNUPGHOME="$(mktemp -d)"
+          chmod 700 "${GNUPGHOME}"
+          trap 'rm -rf "${GNUPGHOME}"' EXIT
+          printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --import
+          if [[ -n "${GPG_PASSPHRASE}" ]]; then
+            printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+              --armor --detach-sign --output release-assets/SHA256SUMS.txt.asc release-assets/SHA256SUMS.txt
+          else
+            gpg --batch --yes --armor --detach-sign --output release-assets/SHA256SUMS.txt.asc release-assets/SHA256SUMS.txt
+          fi
+
+      # すべての公開成果物に GitHub Artifact Attestations（Sigstore Build Provenance）を無料付与する。
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release-assets/amatsubame-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz
+            release-assets/amatsubame_${{ steps.meta.outputs.clean_version }}_amd64.deb
+            release-assets/amatsubame-${{ steps.meta.outputs.tag }}-windows-x86_64.zip
+            release-assets/amatsubame-${{ steps.meta.outputs.tag }}-macos-arm64.tar.gz
+            release-assets/amatsubame-${{ steps.meta.outputs.tag }}-macos-arm64.dmg
 
       # サードパーティ製リリースアクションを増やさず、ランナー標準の gh CLI で安全に公開する。
       - name: Upload assets to GitHub Release
@@ -217,11 +568,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
+          VER="${{ steps.meta.outputs.clean_version }}"
           ASSETS=(
             "release-assets/amatsubame-${TAG}-linux-x86_64.tar.gz"
+            "release-assets/amatsubame_${VER}_amd64.deb"
             "release-assets/amatsubame-${TAG}-windows-x86_64.zip"
+            "release-assets/amatsubame-${TAG}-macos-arm64.tar.gz"
+            "release-assets/amatsubame-${TAG}-macos-arm64.dmg"
             "release-assets/SHA256SUMS.txt"
           )
+          if [[ -f "release-assets/SHA256SUMS.txt.asc" ]]; then
+            ASSETS+=("release-assets/SHA256SUMS.txt.asc")
+          fi
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${ASSETS[@]}" --clobber --repo "${GITHUB_REPOSITORY}"
           else
@@ -230,3 +588,123 @@ jobs:
               --title "amatsubame ${TAG}" \
               --generate-notes
           fi
+
+  publish-microsoft-store:
+    name: Publish to Microsoft Store (MSIX)
+    runs-on: windows-2025
+    needs: [build-windows, publish]
+    environment: release
+    if: needs.publish.outputs.should_publish_stores == 'true'
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Check Microsoft Store credentials
+        id: creds
+        shell: pwsh
+        env:
+          MSSTORE_TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
+          MSSTORE_SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
+          MSSTORE_CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
+          MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
+          MSSTORE_PRODUCT_ID: ${{ vars.MSSTORE_PRODUCT_ID }}
+        run: |
+          if ($env:MSSTORE_TENANT_ID -and $env:MSSTORE_SELLER_ID -and $env:MSSTORE_CLIENT_ID -and $env:MSSTORE_CLIENT_SECRET -and $env:MSSTORE_PRODUCT_ID) {
+            "ready=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            Write-Host "::notice::Microsoft Store API 認証情報（MSSTORE_TENANT_ID / SELLER_ID / CLIENT_ID / CLIENT_SECRET / PRODUCT_ID）が未設定のため提出をスキップします。"
+            "ready=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Download MSIX artifact
+        if: steps.creds.outputs.ready == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: store-windows-msix
+          path: store-msix
+
+      # 公式 Microsoft Store CLI を導入し、Partner Center Submission API 経由で MSIX を提出する。
+      - name: Setup Microsoft Store CLI
+        if: steps.creds.outputs.ready == 'true'
+        uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
+
+      - name: Submit MSIX to Microsoft Store
+        if: steps.creds.outputs.ready == 'true'
+        shell: pwsh
+        env:
+          MSSTORE_TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
+          MSSTORE_SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
+          MSSTORE_CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
+          MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
+          MSSTORE_PRODUCT_ID: ${{ vars.MSSTORE_PRODUCT_ID }}
+        run: |
+          $msixPath = "store-msix\amatsubame-${{ steps.meta.outputs.tag }}-windows-x86_64.msix"
+          msstore reconfigure `
+            -t $env:MSSTORE_TENANT_ID `
+            -s $env:MSSTORE_SELLER_ID `
+            -c $env:MSSTORE_CLIENT_ID `
+            -cs $env:MSSTORE_CLIENT_SECRET
+          msstore publish $msixPath -id $env:MSSTORE_PRODUCT_ID
+
+  publish-mac-app-store:
+    name: Upload to Mac App Store (App Store Connect)
+    runs-on: macos-26
+    needs: [build-macos, publish]
+    environment: release
+    if: needs.publish.outputs.should_publish_stores == 'true' && needs.build-macos.outputs.mas_pkg_built == 'true'
+    steps:
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Check App Store Connect API credentials
+        id: creds
+        env:
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          if [[ -n "${APPLE_API_KEY_P8_BASE64}" && -n "${APPLE_API_KEY_ID}" && -n "${APPLE_API_ISSUER_ID}" ]]; then
+            echo "ready=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::App Store Connect API Key（APPLE_API_KEY_P8_BASE64 / KEY_ID / ISSUER_ID）が未設定のためアップロードをスキップします。"
+            echo "ready=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Download MAS PKG artifact
+        if: steps.creds.outputs.ready == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: store-macos-mas
+          path: store-mas
+
+      # xcrun altool は ./private_keys/AuthKey_<KEY_ID>.p8 を参照して App Store Connect へアップロードする。
+      - name: Upload MAS PKG via App Store Connect API
+        if: steps.creds.outputs.ready == 'true'
+        env:
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          mkdir -p ./private_keys
+          chmod 700 ./private_keys
+          printf '%s' "${APPLE_API_KEY_P8_BASE64}" | base64 --decode > "./private_keys/AuthKey_${APPLE_API_KEY_ID}.p8"
+          chmod 600 "./private_keys/AuthKey_${APPLE_API_KEY_ID}.p8"
+          xcrun altool --upload-app --type macos \
+            -f "store-mas/amatsubame-${{ steps.meta.outputs.tag }}-macos-arm64-mas.pkg" \
+            --apiKey "${APPLE_API_KEY_ID}" \
+            --apiIssuer "${APPLE_API_ISSUER_ID}"
+
+      - name: Cleanup App Store Connect API key
+        if: always()
+        run: rm -rf ./private_keys
