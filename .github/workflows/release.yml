@@ -73,12 +73,12 @@ jobs:
           sudo apt-get update
           if [[ "${{ matrix.distro }}" == "ubuntu26.04" ]]; then
             sudo apt-get install -y --no-install-recommends \
-              libvulkan-dev glslc spirv-tools
+              libvulkan-dev pkg-config glslc spirv-tools
           else
             # Ubuntu 24.04 の glslc (2023.8) は SPIR-V 再生成チェックと版が異なるため、
-            # 24.04 ビルドでは libvulkan-dev のみ導入し、SPIR-V 検証は 26.04 側で担保する。
+            # 24.04 ビルドでは libvulkan-dev と pkg-config のみ導入し、SPIR-V 検証は 26.04 側で担保する。
             sudo apt-get install -y --no-install-recommends \
-              libvulkan-dev
+              libvulkan-dev pkg-config
           fi
 
       - name: Verify SPIR-V shaders
