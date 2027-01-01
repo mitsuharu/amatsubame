@@ -13,7 +13,7 @@
   - `/api/about` API レスポンス
   - Studio WebUI（`Sources/AmatsubameServer/WebUI.swift` の `__AMATSUBAME_VERSION__` プレースホルダ）
   - ユニットテスト（`Tests/AmatsubameServerTests/OpenAIServerTests.swift`）
-- 必要に応じて [docs/roadmap.md](roadmap.md) の完了フェーズ見出しに `vX.Y.Z` を追記します。
+- **リリース時は必ず [docs/roadmap.md](roadmap.md) を更新**し、完了した Phase / パッチリリースの内容・PR 番号・バージョンタグ（`vX.Y.Z`）を記録します。あわせて [README.md](../README.md) と公式サイト（`site/index.html`・`site/app.js`）の導入手順・フォールバックバージョン表記を同期します。
 
 ---
 
@@ -27,14 +27,17 @@
    git pull origin main
    git checkout -b chore/release-X.Y.Z
    ```
-2. `Sources/AmatsubameCore/AmatsubameCore.swift` の `AmatsubameInfo.version` を `"X.Y.Z"` へ更新します（必要に応じ `docs/roadmap.md` も更新）。
-3. テストと差分チェックを実行します。
+2. `Sources/AmatsubameCore/AmatsubameCore.swift` の `AmatsubameInfo.version` を `"X.Y.Z"` へ更新します。
+3. **必須ドキュメント・公式サイトの同期**:
+   - [docs/roadmap.md](roadmap.md) に本リリースで完了した Phase / 変更内容・PR 番号・`vX.Y.Z` を追記します。
+   - [README.md](../README.md) および `site/index.html` / `site/app.js` の導入手順・アセット名・フォールバックバージョン表記（`vX.Y.Z`）に漏れがないことを確認・更新します。
+4. テストと差分チェックを実行します。
    ```sh
    git diff --check
    swift test
    ```
    > Windows で Vulkan SDK 導入環境の場合は `swift test -Xlinker "/LIBPATH:$env:VULKAN_SDK\Lib" --no-parallel` を使用します。
-4. コミット（`Co-authored-by` 付与）→ push → PR 作成し、Ubuntu / Windows CI がすべて合格したことを確認してから `--merge`（merge commit）で `main` へマージします。
+5. コミット（`Co-authored-by` 付与）→ push → PR 作成し、Ubuntu / Windows / macOS 全 3 OS の CI がすべて合格したことを確認してから `--merge`（merge commit）で `main` へマージします。
 
 ### Step 2: タグ付けと GitHub Release 公開
 
