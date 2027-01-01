@@ -91,9 +91,11 @@ amatsubame serve --host 0.0.0.0 --port 8080     # 他 PC からも接続可能�
 amatsubame dsh-config --host 127.0.0.1 --port 8080  # DeepSeek ハーネス (~/.dsh/settings.yaml) 設定を出力
 ```
 
-### Windows (PowerShell)
+### Windows
 
-初回は通常どおり次のコマンドを実行します。C++ ビルドツールと Windows SDK、Swift、Vulkan SDK の不足分が表示されたら、`y` を入力すると [winget](https://learn.microsoft.com/ja-jp/windows/package-manager/winget/) で順に導入します。管理者権限や使用許諾の確認が表示される場合があります。導入後は環境変数を読み直し、再検出に成功するとビルドに進みます。
+GitHub Releases から **Windows インストーラー（`amatsubame-vX.Y.Z-windows-x86_64-setup.exe`）** をダウンロードして実行すると、管理者権限不要でスタートメニュー（「amatsubame Studio」）・アンインストーラー・ユーザー `PATH` が自動登録され、そのまま Studio を起動できます。Portable 版（`amatsubame-vX.Y.Z-windows-x86_64.zip`）を展開して `amatsubame.exe` をダブルクリックしても起動します。
+
+リポジトリから PowerShell スクリプトで導入する場合は次のコマンドを実行します。C++ ビルドツールと Windows SDK、Swift、Vulkan SDK の不足分が表示されたら、`y` を入力すると [winget](https://learn.microsoft.com/ja-jp/windows/package-manager/winget/) で順に導入します。管理者権限や使用許諾の確認が表示される場合があります。導入後は環境変数を読み直し、再検出に成功するとビルドに進みます。
 
 ```powershell
 # プリビルド安定版を導入（Swift / Visual Studio Build Tools 不要・SHA-256 検証付き・x86_64 Windows）
@@ -106,7 +108,7 @@ amatsubame dsh-config --host 127.0.0.1 --port 8080  # DeepSeek ハーネス (~/.
 .\Scripts\install.ps1 -ModelsDir "D:\llm-models" -Lan
 ```
 
-> プリビルドバイナリは安定版タグ（`vX.Y.Z`）のリリース時に GitHub Releases へ公開されます（`SHA256SUMS.txt` で検証）。ミラー先や別ストレージを利用する場合は環境変数 `AMATSUBAME_RELEASE_BASE_URL` でダウンロードベース URL を差し替えられます。
+> プリビルドバイナリおよびインストーラーは安定版タグ（`vX.Y.Z`）のリリース時に GitHub Releases へ公開されます（`SHA256SUMS.txt` で検証）。ミラー先や別ストレージを利用する場合は環境変数 `AMATSUBAME_RELEASE_BASE_URL` でダウンロードベース URL を差し替えられます。
 
 スタートメニューに **「amatsubame Studio」** ショートカットが作成され、新しいターミナルから `amatsubame` コマンドが利用可能になります。
 

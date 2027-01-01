@@ -97,12 +97,47 @@ try {
         throw "アンインストール後にファイルが残っています: $removed"
       }
     }
+    # 5. Windows インストーラー（Inno Setup）のステージング検証（ISCC.exe 導入時は実コンパイルも検証）
+    $InstallerOut = Join-Path $TmpRoot "installer-out"
+    & (Join-Path $ScriptDir "build-windows-installer.ps1") `
+      -Tag $Tag `
+      -Archive (Join-Path $TagDist "amatsubame-$Tag-windows-x86_64.zip") `
+      -OutDir $InstallerOut `
+      -StageOnly
+
+    $StageDir = Join-Path $InstallerOut "amatsubame-$Tag-windows-x86_64-setup-stage"
+    $StagedIss = Join-Path $StageDir "amatsubame.iss"
+    if (-not (Test-Path -LiteralPath $StagedIss)) { throw "amatsubame.iss がステージングされていません" }
+    $IssBody = Get-Content -Raw -LiteralPath $StagedIss
+    if ($IssBody -notmatch 'AppVersion=9\.9\.9') { throw "amatsubame.iss の AppVersion が不正です" }
+    if ($IssBody -notmatch 'Parameters: "app"') { throw "スタートメニューショートカットに app 引数が設定されていません" }
+    if ($IssBody -notmatch 'PrivilegesRequired=lowest') { throw "ユーザー領域インストール設定が不足しています" }
+    if (-not (Test-Path -LiteralPath (Join-Path $StageDir "payload\amatsubame.exe"))) {
+      throw "インストーラーペイロードに amatsubame.exe が含まれていません"
+    }
+
+    $IsccCandidate = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+    $IsccExists = ($null -ne $IsccCandidate) -or
+      (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -or
+      (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")
+    if ($IsccExists) {
+      & (Join-Path $ScriptDir "build-windows-installer.ps1") `
+        -Tag $Tag `
+        -Archive (Join-Path $TagDist "amatsubame-$Tag-windows-x86_64.zip") `
+        -OutDir $InstallerOut
+      if (-not (Test-Path -LiteralPath (Join-Path $InstallerOut "amatsubame-$Tag-windows-x86_64-setup.exe"))) {
+        throw "setup.exe が生成されていません"
+      }
+      if (-not (Test-Path -LiteralPath (Join-Path $InstallerOut "amatsubame-$Tag-windows-x86_64-setup.exe.sha256"))) {
+        throw "setup.exe.sha256 が生成されていません"
+      }
+    }
   }
   finally {
     Remove-Item Env:\AMATSUBAME_HOME -ErrorAction SilentlyContinue
   }
 
-  Write-Host "OK: Windows prebuilt release packaging, SHA-256 check, install, and uninstall verified."
+  Write-Host "OK: Windows prebuilt release packaging, SHA-256 check, install, uninstall, and installer verified."
 }
 finally {
   if (Test-Path $TmpRoot) {

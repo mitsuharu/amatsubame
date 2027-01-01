@@ -1,0 +1,3 @@
+// Windows executable icon resource for amatsubame.exe.
+// Compiled with Windows SDK rc.exe (/i Assets\Icons) and linked into amatsubame.exe.
+1 ICON "amatsubame.ico"

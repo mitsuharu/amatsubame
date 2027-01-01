@@ -145,12 +145,43 @@ jobs:
           "VULKAN_SDK=$vk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           (Join-Path $vk "Bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
-      - name: Build release binary (Vulkan enabled)
+      - name: Build release binary (Vulkan enabled + delay-load + app icon)
         shell: pwsh
         run: |
-          swift build -c release -Xcc "-I$env:VULKAN_SDK\Include" -Xlinker "/LIBPATH:$env:VULKAN_SDK\Lib"
+          $buildArgs = @(
+            "-c", "release",
+            "-Xcc", "-I$env:VULKAN_SDK\Include",
+            "-Xlinker", "/LIBPATH:$env:VULKAN_SDK\Lib",
+            "-Xlinker", "/DELAYLOAD:vulkan-1.dll",
+            "-Xlinker", "delayimp.lib"
+          )
 
-      - name: Package Windows ZIP, MSIX, and winget manifests
+          # エクスプローラー・タスクバー上で amatsubame.exe 自体にアプリアイコンを表示するため .res を埋め込む。
+          $rcExe = (Get-Command "rc.exe" -ErrorAction SilentlyContinue)?.Source
+          if (-not $rcExe -and (Test-Path "C:\Program Files (x86)\Windows Kits\10\bin")) {
+            $rcExe = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Directory -ErrorAction SilentlyContinue |
+              Sort-Object Name -Descending |
+              ForEach-Object { Join-Path $_.FullName "x64\rc.exe" } |
+              Where-Object { Test-Path $_ } |
+              Select-Object -First 1
+          }
+          if ($rcExe) {
+            $resPath = Join-Path $env:RUNNER_TEMP "amatsubame-icon.res"
+            & $rcExe /nologo /i "Assets\Icons" /fo $resPath "Packaging\windows\amatsubame.rc"
+            if ($LASTEXITCODE -ne 0) {
+              throw "rc.exe failed with exit code $LASTEXITCODE"
+            }
+            $buildArgs += @("-Xlinker", $resPath)
+          } else {
+            Write-Host "::warning::rc.exe が見つからないため amatsubame.exe へのアイコンリソース埋め込みをスキップします。"
+          }
+
+          swift build @buildArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "swift build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Package Windows ZIP, Setup EXE, MSIX, and winget manifests
         shell: pwsh
         env:
           MSSTORE_PACKAGE_NAME: ${{ vars.MSSTORE_PACKAGE_NAME }}
@@ -159,7 +190,7 @@ jobs:
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
           $cleanVer = $tag -replace '^v', ''
-          $binDir = (swift build -c release -Xcc "-I$env:VULKAN_SDK\Include" -Xlinker "/LIBPATH:$env:VULKAN_SDK\Lib" --show-bin-path).Trim()
+          $binDir = (swift build -c release -Xcc "-I$env:VULKAN_SDK\Include" -Xlinker "/LIBPATH:$env:VULKAN_SDK\Lib" -Xlinker "/DELAYLOAD:vulkan-1.dll" -Xlinker "delayimp.lib" --show-bin-path).Trim()
           $commit = (git rev-parse HEAD).Trim()
 
           .\Scripts\package-release.ps1 `
@@ -167,6 +198,21 @@ jobs:
             -BinDir $binDir `
             -OutDir "dist" `
             -Commit $commit
+
+          # 一般ユーザー向けの GUI インストーラー（スタートメニュー登録・アプリ一覧・PATH 追加・完了時 Studio 起動）。
+          $isccExists = (Get-Command "ISCC.exe" -ErrorAction SilentlyContinue) -or
+            (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -or
+            (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")
+          if (-not $isccExists) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco install innosetup failed with exit code $LASTEXITCODE"
+            }
+          }
+          .\Scripts\build-windows-installer.ps1 `
+            -Tag $tag `
+            -Archive "dist\amatsubame-$tag-windows-x86_64.zip" `
+            -OutDir "dist"
 
           # Microsoft Store 用 MSIX パッケージ（Partner Center 提出時に Microsoft が無料で再署名する）。
           $pkgName = if ($env:MSSTORE_PACKAGE_NAME) { $env:MSSTORE_PACKAGE_NAME } else { "mitsuharu.amatsubame" }
@@ -526,6 +572,7 @@ jobs:
             sha256sum \
               "amatsubame-${TAG}-linux-x86_64.tar.gz" \
               "amatsubame_${VER}_amd64.deb" \
+              "amatsubame-${TAG}-windows-x86_64-setup.exe" \
               "amatsubame-${TAG}-windows-x86_64.zip" \
               "amatsubame-${TAG}-macos-arm64.tar.gz" \
               "amatsubame-${TAG}-macos-arm64.dmg" \
@@ -572,6 +619,7 @@ jobs:
           subject-path: |
             release-assets/amatsubame-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz
             release-assets/amatsubame_${{ steps.meta.outputs.clean_version }}_amd64.deb
+            release-assets/amatsubame-${{ steps.meta.outputs.tag }}-windows-x86_64-setup.exe
             release-assets/amatsubame-${{ steps.meta.outputs.tag }}-windows-x86_64.zip
             release-assets/amatsubame-${{ steps.meta.outputs.tag }}-macos-arm64.tar.gz
             release-assets/amatsubame-${{ steps.meta.outputs.tag }}-macos-arm64.dmg
@@ -586,6 +634,7 @@ jobs:
           ASSETS=(
             "release-assets/amatsubame-${TAG}-linux-x86_64.tar.gz"
             "release-assets/amatsubame_${VER}_amd64.deb"
+            "release-assets/amatsubame-${TAG}-windows-x86_64-setup.exe"
             "release-assets/amatsubame-${TAG}-windows-x86_64.zip"
             "release-assets/amatsubame-${TAG}-macos-arm64.tar.gz"
             "release-assets/amatsubame-${TAG}-macos-arm64.dmg"
