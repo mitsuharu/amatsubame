@@ -345,6 +345,12 @@ public final class SystemTelemetryCollector: @unchecked Sendable {
     var merged = nvidia
     var seenUUIDs: Set<String> = Set(nvidia.compactMap { normalizedUUID($0.uuid) })
     for gpu in fallback {
+      let loweredName = gpu.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if loweredName.hasPrefix("microsoft direct3d12")
+        || loweredName.hasPrefix("microsoft basic render driver")
+      {
+        continue
+      }
       if let norm = normalizedUUID(gpu.uuid) {
         guard seenUUIDs.insert(norm).inserted else { continue }
       }
