@@ -87,34 +87,28 @@ if [[ -n "${MACOS_SHA256_LOWER}" && ! "${MACOS_SHA256_LOWER}" =~ ^[0-9a-f]{64}$ 
   exit 1
 fi
 
-MACOS_BLOCK=""
-if [[ -n "${MACOS_SHA256_LOWER}" ]]; then
-  MACOS_BLOCK=$(cat <<EOF
-  on_macos do
-    on_arm do
-      url "https://github.com/${REPOSITORY}/releases/download/v${CLEAN_VERSION}/${MACOS_ASSET}"
-      sha256 "${MACOS_SHA256_LOWER}"
-    end
-  end
-
-EOF
-)
-fi
-
 mkdir -p "$(dirname "${OUT_FILE}")"
 TEMPLATE_PATH="${REPO_ROOT}/Packaging/homebrew/amatsubame.rb.template"
+# macOS 標準の BSD awk は -v 引数に改行を含められないため、単一行値のみを渡して
+# awk 内部から on_macos ブロックを出力する（BSD awk / GNU awk / mawk 共通互換）。
 awk \
   -v ver="${CLEAN_VERSION}" \
   -v repo="${REPOSITORY}" \
   -v linux_sha="${SHA256_LOWER}" \
-  -v macos_block="${MACOS_BLOCK}" \
+  -v macos_sha="${MACOS_SHA256_LOWER}" \
+  -v macos_asset="${MACOS_ASSET}" \
   '{
     gsub(/\{\{VERSION\}\}/, ver)
     gsub(/\{\{REPOSITORY\}\}/, repo)
     gsub(/\{\{LINUX_X86_64_SHA256\}\}/, linux_sha)
     if (index($0, "{{MACOS_BLOCK}}") > 0) {
-      if (macos_block != "") {
-        printf "%s\n", macos_block
+      if (macos_sha != "") {
+        printf "  on_macos do\n"
+        printf "    on_arm do\n"
+        printf "      url \"https://github.com/%s/releases/download/v%s/%s\"\n", repo, ver, macos_asset
+        printf "      sha256 \"%s\"\n", macos_sha
+        printf "    end\n"
+        printf "  end\n\n"
       }
       sub(/\{\{MACOS_BLOCK\}\}/, "")
     }
