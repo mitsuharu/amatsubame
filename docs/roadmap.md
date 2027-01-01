@@ -681,9 +681,19 @@ Milestone 29 完了後の全体再プロファイルで特定した「高頻度 
 
 ---
 
+## Phase 39: `v1.0.2` Windows Direct3D12（Mesa Dozen）重複 GPU 除外・LUID 重複排除（完了・`v1.0.2`）
+
+Windows 11 等で Microsoft の「OpenCL、OpenGL、および Vulkan 互換パック」（Mesa Dozen: Vulkan-on-Direct3D12 変換レイヤー）が導入された単一 NVIDIA GPU 環境において、同一 GPU が `GPU 0`（ネイティブ ICD）と `GPU 1`（`Microsoft Direct3D12 (...)`・別 UUID）の 2 台として誤認識され、VRAM 二重確保および Dozen 側での推論異常（`Error: Invalid sampling parameter: topKResult must not be empty.`）が発生していた不具合を解消したパッチリリースです（専用統合ブランチ `chore/release-1.0.2` で進行）。
+
+| 順序 | 状態 | 項目 | 内容・狙い | 関連ドキュメント | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
+| **39-1** | 完了（PR #255） | **Windows 互換パック Direct3D12 (Mesa Dozen) 変換レイヤー除外 ＆ `deviceLUID` 重複排除** | `VkPhysicalDeviceDriverProperties`（`VK_DRIVER_ID_MESA_DOZEN = 23` / `Dozen`）と `VkPhysicalDeviceIDProperties.deviceLUID` を取得し、`VulkanPhysicalDeviceTelemetry.selectHardwareDevices`・`VulkanDevice.selectDevice(.automatic)`・`SystemTelemetryCollector.mergeGPUDevices` から Direct3D12 変換レイヤーを除外。同一物理アダプタ（一致 `luid` / 非ゼロ `uuid`）の重複 ICD を優先度順に 1 件へ集約し、Tier 1 単体テストを追加 | — | **Neon** |
+
+---
+
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜38（Milestone 1〜32・`v1.0.1`）と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
+完了済み Phase 0〜39（Milestone 1〜32・`v1.0.2`）と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
 
 > **`v0.1.6` 時点の天井到達状況と今後の高速化方針**:
 > Phase 35 完了時点で、単一カーネル内部のマイクロ最適化余地はほぼ 0.5% 未満のハードウェア実効天井へ到達しています（Decode 主要 GEMV は GDDR7 448 GB/s の **94〜96%**、Prefill は全量子化 CoopMat `uvec2`/ゼロ `sC`＋全補助カーネル 128-bit `vec4` 化済み）。ここからさらに **+3〜30%+** の速度を引き出すには、単一シェーダー内の命令削減ではなく **「ディスパッチ間バリアバブルの解消」「複数カーネル・中間バッファの跨ぎ融合」「マルチ GPU 層分割の動的校正」「MTP ドラフト語彙圧縮」「Continuous Batching」** といった構造的な改善が有効です。
