@@ -1,11 +1,12 @@
 import AmatsubameBackend
 import AmatsubameCPU
 import AmatsubameCore
-import AmatsubameMetal
 import AmatsubameModel
 import AmatsubameWeights
 import Foundation
 import Testing
+
+@testable import AmatsubameMetal
 
 #if canImport(Darwin)
   import Darwin
@@ -42,6 +43,52 @@ struct MetalBackendTests {
       #expect(MetalTelemetry.enumerateDevices().isEmpty)
     #endif
   }
+
+  #if os(macOS) && canImport(Metal)
+    @Test(
+      "MetalPipelineCache resolves Shaders from macOS .app Contents/Resources without Bundle.module"
+    )
+    func appBundleShaderResolution() throws {
+      let fm = FileManager.default
+      let tmpRoot = fm.temporaryDirectory.appendingPathComponent(
+        "amatsubame-metal-shader-locator-\(UUID().uuidString)", isDirectory: true)
+      try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+      defer { try? fm.removeItem(at: tmpRoot) }
+
+      // 1. macOS .app 構造 (Contents/Resources/amatsubame_AmatsubameMetal.bundle/Shaders)
+      let appResources =
+        tmpRoot
+        .appendingPathComponent("Amatsubame.app", isDirectory: true)
+        .appendingPathComponent("Contents", isDirectory: true)
+        .appendingPathComponent("Resources", isDirectory: true)
+      let appShaders =
+        appResources
+        .appendingPathComponent("amatsubame_AmatsubameMetal.bundle", isDirectory: true)
+        .appendingPathComponent("Shaders", isDirectory: true)
+      try fm.createDirectory(at: appShaders, withIntermediateDirectories: true)
+      try Data("// metal_common\n".utf8).write(
+        to: appShaders.appendingPathComponent("metal_common.h"))
+
+      let resolvedApp = MetalPipelineCache.resolveShaderDirectoryURL(
+        searchRoots: [appResources], allowModuleBundleFallback: false)
+      #expect(resolvedApp?.standardizedFileURL == appShaders.standardizedFileURL)
+
+      // 2. metal_common.h を持たない別 Shaders/（例: Vulkan GLSL 用）を誤検出しないこと
+      let dummyRoot = tmpRoot.appendingPathComponent("DummyRoot", isDirectory: true)
+      let dummyShaders = dummyRoot.appendingPathComponent("Shaders", isDirectory: true)
+      try fm.createDirectory(at: dummyShaders, withIntermediateDirectories: true)
+      try Data("// glsl\n".utf8).write(to: dummyShaders.appendingPathComponent("linear.comp"))
+
+      let resolvedDummy = MetalPipelineCache.resolveShaderDirectoryURL(
+        searchRoots: [dummyRoot], allowModuleBundleFallback: false)
+      #expect(resolvedDummy == nil)
+
+      // 3. 候補が複数ある場合、誤った Shaders/ を飛ばして本物の .bundle/Shaders を解決すること
+      let resolvedSecond = MetalPipelineCache.resolveShaderDirectoryURL(
+        searchRoots: [dummyRoot, appResources], allowModuleBundleFallback: false)
+      #expect(resolvedSecond?.standardizedFileURL == appShaders.standardizedFileURL)
+    }
+  #endif
 
   @Test("Metal core primitives (RMSNorm, Softmax, SiLU-Mul, RoPE, HC Inject+RMSNorm) match CPU")
   func corePrimitivesParity() throws {
