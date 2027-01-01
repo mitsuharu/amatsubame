@@ -89,7 +89,7 @@
 
       /* Privacy Page */
       "privacy.title": "プライバシーポリシー",
-      "privacy.meta": "最終更新日: 2026 年 · 対象アプリ: amatsubame / amatsubame Studio (Bundle ID: app.amatsubame.studio)",
+      "privacy.meta": "最終更新日: 2027 年 1 月 1 日 · 対象アプリ: amatsubame / amatsubame Studio (Bundle ID: app.amatsubame.studio)",
       "privacy.s1.h": "1. 基本方針（データ収集ゼロ）",
       "privacy.s1.p": "amatsubame および amatsubame Studio（以下「本アプリ」）は、ユーザーのプライバシーを最優先に設計された 100% ローカル実行型の LLM 推論エンジンです。開発者は、本アプリを通じて個人情報、プロンプト、生成された応答、チャット履歴、添付画像、ローカル RAG 対象文書、使用統計（テレメトリ）、クラッシュレポートを一切収集・送信・保存・販売しません。",
       "privacy.s2.h": "2. 端末内に保存されるデータ",
@@ -204,7 +204,7 @@
 
       /* Privacy Page */
       "privacy.title": "Privacy Policy",
-      "privacy.meta": "Last updated: 2026 · Applies to: amatsubame / amatsubame Studio (Bundle ID: app.amatsubame.studio)",
+      "privacy.meta": "Last updated: January 1, 2027 · Applies to: amatsubame / amatsubame Studio (Bundle ID: app.amatsubame.studio)",
       "privacy.s1.h": "1. Zero Data Collection",
       "privacy.s1.p": "amatsubame and amatsubame Studio (the \"App\") are 100% local LLM inference tools designed with privacy first. The developer does not collect, transmit, store, sell, or share any personal data, prompts, model outputs, chat histories, attached images, local RAG documents, telemetry, or crash reports.",
       "privacy.s2.h": "2. Local-Only Data Storage",
