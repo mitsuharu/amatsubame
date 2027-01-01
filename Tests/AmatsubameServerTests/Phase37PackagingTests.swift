@@ -21,10 +21,20 @@ struct Phase37PackagingTests {
       "Packaging/msix/AppxManifest.xml.template",
       "Scripts/package-macos-release.sh",
       "Scripts/build-msix.ps1",
+      "site/index.html",
+      "site/privacy.html",
+      "site/styles.css",
+      "site/app.js",
+      "site/assets/icon.png",
+      "site/.nojekyll",
+      ".github/workflows/pages.yml",
     ]
     for rel in requiredPaths {
       #expect(fm.fileExists(atPath: root.appendingPathComponent(rel).path), "Missing \(rel)")
     }
+    let privacyHtml = try? String(
+      contentsOf: root.appendingPathComponent("site/privacy.html"), encoding: .utf8)
+    #expect(privacyHtml?.contains("app.amatsubame.studio") == true)
   }
 
   @Test("macOS Direct / MAS ステージングおよび Dual-OS Homebrew Formula が正しく生成される")
@@ -73,7 +83,7 @@ struct Phase37PackagingTests {
           "amatsubame-v1.0.0-macos-arm64-direct-stage/Amatsubame.app/Contents/Info.plist"),
         encoding: .utf8
       )
-      #expect(directInfoPlist.contains("<string>io.github.mitsuharu.amatsubame</string>"))
+      #expect(directInfoPlist.contains("<string>app.amatsubame.studio</string>"))
       #expect(directInfoPlist.contains("<string>1.0.0</string>"))
       #expect(directInfoPlist.contains("<string>100</string>"))
       #expect(directInfoPlist.contains("ITSAppUsesNonExemptEncryption"))

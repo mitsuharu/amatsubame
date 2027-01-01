@@ -3,7 +3,7 @@
 `amatsubame` `v1.0.0` のマルチプラットフォーム署名配布（macOS Direct DMG / Mac App Store / Windows Microsoft Store / Linux）と Store API 自動提出を有効化するために、作者（`@mitsuharu`）が一度だけ実施する設定手順をまとめたチェックリストです。
 
 > [!TIP]
-> `.github/workflows/release.yml` は **未設定のシークレットがあるチャネルを自動でスキップ** する安全設計になっています。すべてのアカウントを一度に揃えなくても、準備できたプラットフォームから段階的に署名・ストア自動提出を有効化できます。
+> **`v1.0.0` の基本運用方針**: 初回 `v1.0.0` は **Direct 署名配布（macOS Developer ID 公証 `.dmg`＋CLI `.tar.gz`、Windows Portable `.zip`、Linux `.deb`＋`.tar.gz`、全 OS 共通 Sigstore Attestations）** を主軸として公開します。Mac App Store / Microsoft Store への公式ストア提出は **オプトイン**（`ENABLE_STORE_AUTO_PUBLISH=true` または手動 `publish_stores=true` のみ稼働）になっており、通常リリースでは安全にスキップされます。将来ストア公開したくなったタイミングで、この手順書の Step 2-3 / Step 3 を進めるだけで有効化できます。
 
 ---
 
@@ -67,13 +67,17 @@ base64 -i AuthKey_XXXXXXXXXX.p8 | pbcopy  # -> APPLE_API_KEY_P8_BASE64
 ### 2-3. Bundle ID・Provisioning Profile・App Store Connect アプリ登録
 
 1. [Apple Developer Identifiers](https://developer.apple.com/account/resources/identifiers/list) で App ID を登録する：
-   - Bundle ID: **`io.github.mitsuharu.amatsubame`**（別 ID にしたい場合は GitHub Environment Variable `MACOS_BUNDLE_ID` で上書き可能）
+   - Bundle ID: **`app.amatsubame.studio`**（別 ID にしたい場合は GitHub Environment Variable `MACOS_BUNDLE_ID` で上書き可能。Apple の Bundle ID は公開後に変更できないため初回登録時に確定させる）
    - Capabilities: 特別な追加権限は不要（App Sandbox / Network / User Selected File はエンタイトルメントで宣言済み）。
 2. [Apple Developer Profiles](https://developer.apple.com/account/resources/profiles/list) で **Mac App Store Connect**（Distribution）用の Provisioning Profile を作成・ダウンロードし、Base64 化する：
    ```bash
    base64 -i Amatsubame_MAS.provisionprofile | pbcopy  # -> MACOS_MAS_PROVISIONING_PROFILE_BASE64
    ```
-3. App Store Connect → **Apps → New App** で macOS アプリを 1 回だけ登録する（アプリ名、Bundle ID、SKU、カテゴリ: Developer Tools、プライバシーポリシー URL、スクリーンショット）。
+3. App Store Connect → **Apps → New App** で macOS アプリを 1 回だけ登録する：
+   - Bundle ID: `app.amatsubame.studio` / カテゴリ: Developer Tools
+   - サポート URL: `https://mitsuharu.github.io/amatsubame/#support`
+   - プライバシーポリシー URL: `https://mitsuharu.github.io/amatsubame/privacy.html`（英語審査向けに `?lang=en` も利用可）
+   - ※ GitHub Pages を有効化するには、リポジトリの **Settings → Pages → Build and deployment → Source** を **`GitHub Actions`** に設定してください（`.github/workflows/pages.yml` が `main` マージ時に自動デプロイします）。
 
 > [!IMPORTANT]
 > **Mac App Store 初回審査の挙動**: CI の `publish-mac-app-store` ジョブは `xcrun altool --upload-app` によりビルドを App Store Connect へ自動登録します。**初回リリース時のみ** App Store Connect の画面上でアプリ情報・スクリーンショット・年齢レーティングを保存し、「審査へ提出（Submit for Review）」を手動クリックしてください。
@@ -166,7 +170,7 @@ GitHub リポジトリ → **Settings → Environments → `release`** に登録
 | Variable 名 | 対象 | 既定値 | 内容 |
 | --- | --- | --- | --- |
 | `ENABLE_STORE_AUTO_PUBLISH` | ストア共通 | `false` | `true` にすると、`vX.Y.Z` タグ push 時に自動で Microsoft Store / Mac App Store 提出ジョブを実行する（初回提出完了後に `true` へ変更推奨。`false` でも手動 `workflow_dispatch` の `publish_stores=true` でいつでも実行可能） |
-| `MACOS_BUNDLE_ID` | macOS 共通 | `io.github.mitsuharu.amatsubame` | `CFBundleIdentifier` を変更する場合のみ指定 |
+| `MACOS_BUNDLE_ID` | macOS 共通 | `app.amatsubame.studio` | `CFBundleIdentifier` を変更する場合のみ指定 |
 | `MSSTORE_PACKAGE_NAME` | Microsoft Store | `mitsuharu.amatsubame` | Partner Center の `Package/Identity/Name` |
 | `MSSTORE_PUBLISHER` | Microsoft Store | `CN=00000000-...` | Partner Center の `Package/Identity/Publisher`（必須: 初回 MSIX 生成前に実値へ更新） |
 | `MSSTORE_PUBLISHER_DISPLAY_NAME` | Microsoft Store | `Mitsuharu Emoto` | Partner Center の `PublisherDisplayName` |

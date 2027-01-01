@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Privacy Policy — amatsubame</title>
+  <meta name="description" content="Privacy Policy for amatsubame and amatsubame Studio (app.amatsubame.studio). 100% local execution with zero telemetry or personal data collection." />
+  <link rel="icon" type="image/png" href="assets/icon.png" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="index.html">
+        <img src="assets/icon.png" alt="amatsubame icon" />
+        <span>amatsubame</span>
+      </a>
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="index.html#features" data-i18n="nav.features">特長</a>
+        <a href="index.html#install" data-i18n="nav.install">インストール</a>
+        <a href="index.html#verify" data-i18n="nav.verify">署名・検証</a>
+        <a href="index.html#support" data-i18n="nav.support">サポート</a>
+        <a href="privacy.html" class="active" data-i18n="nav.privacy">プライバシー</a>
+      </nav>
+      <div class="header-controls">
+        <button id="langToggleBtn" class="ctrl-btn" type="button">EN</button>
+        <button id="themeToggleBtn" class="ctrl-btn" type="button" aria-label="Toggle color theme">☀</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <article class="prose">
+      <h1 data-i18n="privacy.title">プライバシーポリシー</h1>
+      <p class="meta" data-i18n="privacy.meta">最終更新日: 2026 年 · 対象アプリ: amatsubame / amatsubame Studio (Bundle ID: app.amatsubame.studio)</p>
+
+      <h2 data-i18n="privacy.s1.h">1. 基本方針（データ収集ゼロ）</h2>
+      <p data-i18n="privacy.s1.p">
+        amatsubame および amatsubame Studio（以下「本アプリ」）は、ユーザーのプライバシーを最優先に設計された 100% ローカル実行型の LLM 推論エンジンです。開発者は、本アプリを通じて個人情報、プロンプト、生成された応答、チャット履歴、添付画像、ローカル RAG 対象文書、使用統計（テレメトリ）、クラッシュレポートを一切収集・送信・保存・販売しません。
+      </p>
+
+      <h2 data-i18n="privacy.s2.h">2. 端末内に保存されるデータ</h2>
+      <p data-i18n="privacy.s2.p">本アプリの動作に必要なデータは以下のとおりすべてユーザーの端末内にのみ保存され、ユーザー自身がいつでも閲覧・削除できます。</p>
+      <ul>
+        <li data-i18n="privacy.s2.li1">アプリ設定・エンジン設定（config.json）</li>
+        <li data-i18n="privacy.s2.li2">会話セッション履歴（sessions/）</li>
+        <li data-i18n="privacy.s2.li3">推論高速化用キャッシュ（prompt-cache/・pipeline-cache/）</li>
+        <li data-i18n="privacy.s2.li4">ユーザーがダウンロードまたは指定したローカルモデルファイル（GGUF 等）</li>
+      </ul>
+      <p data-i18n="privacy.s2.p2">
+        保存先は通常配布版では ~/.amatsubame/、macOS App Sandbox 環境ではアプリコンテナ内の Application Support/amatsubame/ です。
+      </p>
+
+      <h2 data-i18n="privacy.s3.h">3. ネットワーク通信が発生する条件</h2>
+      <p data-i18n="privacy.s3.p">本アプリはバックグラウンドで勝手に外部へ情報を送信しません。ネットワーク通信は以下のとおりユーザーが明示的に操作した場合、またはローカルループバック通信に限定されます。</p>
+      <ul>
+        <li data-i18n="privacy.s3.li1">モデルダウンロード：ユーザーが Studio UI 等から Hugging Face のモデルダウンロードを実行した場合（対象リポジトリとの通信のみ）</li>
+        <li data-i18n="privacy.s3.li2">アップデート確認（スタンドアロン配布版のみ）：ユーザーが更新確認または amatsubame update を実行した場合（GitHub Releases API との通信のみ）</li>
+        <li data-i18n="privacy.s3.li3">ローカル API / Studio UI：既定では端末内のループバック（127.0.0.1）のみに待ち受けます。LAN 共有（--host 0.0.0.0）はユーザーが明示的に指定した場合に限り有効になります。</li>
+      </ul>
+
+      <h2 data-i18n="privacy.s4.h">4. 第三者への提供・外部解析ツール</h2>
+      <p data-i18n="privacy.s4.p">本アプリには広告 SDK、アナリティクス SDK、トラッキングツールは一切組み込まれていません。第三者へのデータ提供も行いません。</p>
+
+      <h2 data-i18n="privacy.s5.h">5. 児童のプライバシー</h2>
+      <p data-i18n="privacy.s5.p">本アプリは年齢を問わず一切の個人情報を収集しないため、13 歳未満の児童からも個人情報を収集することはありません。</p>
+
+      <h2 data-i18n="privacy.s6.h">6. 免責事項・オープンソースライセンス</h2>
+      <p data-i18n="privacy.s6.p">本アプリは MIT License のもと「現状有姿（AS IS）」で提供されます。ローカルで実行する外部 LLM モデルのライセンス遵守および生成内容の確認はユーザーの責任において行ってください。</p>
+
+      <h2 data-i18n="privacy.s7.h">7. 本ポリシーの変更</h2>
+      <p data-i18n="privacy.s7.p">本ポリシーの内容は必要に応じて改定される場合があります。重要な変更がある場合は本ページおよび公式リポジトリにて告知します。</p>
+
+      <h2 data-i18n="privacy.s8.h">8. お問い合わせ・サポート</h2>
+      <p data-i18n="privacy.s8.p">
+        開発者（Mitsuharu Emoto）への本ポリシー・本アプリに関するお問い合わせは、公式 GitHub リポジトリの Issues（https://github.com/mitsuharu/amatsubame/issues）よりご連絡ください。
+      </p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>amatsubame</strong> · <span data-i18n="footer.copy">MIT License · Built from scratch in Swift 6</span>
+      </div>
+      <div class="footer-links">
+        <a href="index.html">Home</a>
+        <a href="https://github.com/mitsuharu/amatsubame" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/mitsuharu/amatsubame/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/mitsuharu/amatsubame/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
