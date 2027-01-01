@@ -28,11 +28,26 @@ struct AmatsubameCLI {
       #else
         let isAppBundle = false
       #endif
-      if isAppBundle || ProcessInfo.processInfo.environment["AMATSUBAME_LAUNCH_APP"] == "1" {
+      let isStandaloneWindowsConsole = StudioAutoLaunchPolicy.isStandaloneWindowsConsole()
+      if StudioAutoLaunchPolicy.shouldLaunchStudioOnEmptyArguments(
+        isMacOSAppBundle: isAppBundle,
+        isStandaloneWindowsConsole: isStandaloneWindowsConsole
+      ) {
+        if isStandaloneWindowsConsole {
+          StudioAutoLaunchPolicy.hideWindowsConsoleWindowIfPresent()
+        }
         registerVulkanTelemetryProvider()
         do {
-          try runServe(arguments: [], defaultLaunchMode: .window)
+          try runServe(
+            arguments: [],
+            defaultLaunchMode: .window,
+            consoleHiddenForStandaloneLaunch: isStandaloneWindowsConsole
+          )
         } catch {
+          if isStandaloneWindowsConsole {
+            StudioAutoLaunchPolicy.showWindowsConsoleWindowIfPresent()
+            StudioAutoLaunchPolicy.presentWindowsLaunchError("\(error)")
+          }
           FileHandle.standardError.write(Data("error: \(error)\n".utf8))
           exit(1)
         }
@@ -83,10 +98,24 @@ struct AmatsubameCLI {
         exit(1)
       }
     case "app":
+      let appArgs = Array(args.dropFirst())
+      let isStandaloneWindowsConsole =
+        !appArgs.contains("--no-open") && StudioAutoLaunchPolicy.isStandaloneWindowsConsole()
+      if isStandaloneWindowsConsole {
+        StudioAutoLaunchPolicy.hideWindowsConsoleWindowIfPresent()
+      }
       registerVulkanTelemetryProvider()
       do {
-        try runServe(arguments: Array(args.dropFirst()), defaultLaunchMode: .window)
+        try runServe(
+          arguments: appArgs,
+          defaultLaunchMode: .window,
+          consoleHiddenForStandaloneLaunch: isStandaloneWindowsConsole
+        )
       } catch {
+        if isStandaloneWindowsConsole {
+          StudioAutoLaunchPolicy.showWindowsConsoleWindowIfPresent()
+          StudioAutoLaunchPolicy.presentWindowsLaunchError("\(error)")
+        }
         FileHandle.standardError.write(Data("error: \(error)\n".utf8))
         exit(1)
       }
@@ -674,7 +703,8 @@ struct AmatsubameCLI {
 
   private static func runServe(
     arguments: [String],
-    defaultLaunchMode: StudioLaunchMode
+    defaultLaunchMode: StudioLaunchMode,
+    consoleHiddenForStandaloneLaunch: Bool = false
   ) throws {
     var modelPath: String?
     var plePath: String?
@@ -1018,6 +1048,9 @@ struct AmatsubameCLI {
         print("amatsubame tray exited — shutting down server.")
         server.stop()
       case .fallbackToServerLoop(let reason):
+        if consoleHiddenForStandaloneLaunch {
+          StudioAutoLaunchPolicy.showWindowsConsoleWindowIfPresent()
+        }
         print(
           "  warning: system tray unavailable (\(reason)) — falling back to foreground server loop (press Ctrl+C to stop)."
         )
@@ -1046,15 +1079,24 @@ struct AmatsubameCLI {
         print("amatsubame Studio window closed — shutting down server.")
         server.stop()
       case .keepServerRunning(let reason):
+        if consoleHiddenForStandaloneLaunch {
+          StudioAutoLaunchPolicy.showWindowsConsoleWindowIfPresent()
+        }
         print("  server staying active (\(reason)) — press Ctrl+C to stop.")
         while true {
           Thread.sleep(forTimeInterval: 60.0)
         }
       }
     case .browser:
+      if consoleHiddenForStandaloneLaunch {
+        StudioAutoLaunchPolicy.showWindowsConsoleWindowIfPresent()
+      }
       DesktopWindowLauncher.openInDefaultBrowser(studioURL)
       server.runLoop()
     case .headless:
+      if consoleHiddenForStandaloneLaunch {
+        StudioAutoLaunchPolicy.showWindowsConsoleWindowIfPresent()
+      }
       server.runLoop()
     }
   }

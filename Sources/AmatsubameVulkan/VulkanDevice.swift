@@ -10,6 +10,9 @@ import Foundation
 #if canImport(CVulkan)
   import CVulkan
 #endif
+#if os(Windows)
+  import WinSDK
+#endif
 
 public enum VulkanDevicePreference: Sendable, Equatable {
   // Discrete GPU > Integrated GPU > Virtual GPU > CPU（Lavapipe）の順で自動選択する。
@@ -72,6 +75,19 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
   public final class VulkanDevice: @unchecked Sendable {
     public static let backendTag = "vulkan"
     public static let isSupportedPlatform = true
+
+    // Windows で `/DELAYLOAD:vulkan-1.dll` ビルド時にランタイム未導入環境でもクラッシュせず
+    // CPU バックエンドへフォールバックできるよう、初回 Vulkan 呼び出し前に DLL 存在を確認する。
+    public static func isRuntimeLibraryAvailable() -> Bool {
+      #if os(Windows)
+        if GetModuleHandleA("vulkan-1.dll") != nil {
+          return true
+        }
+        return LoadLibraryA("vulkan-1.dll") != nil
+      #else
+        return true
+      #endif
+    }
 
     public let capabilities: DeviceCapabilities
     public let deviceInfo: VulkanPhysicalDeviceInfo
@@ -292,6 +308,12 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
       enableValidation: Bool? = nil,
       enableProfiling: Bool? = nil
     ) throws {
+      guard Self.isRuntimeLibraryAvailable() else {
+        throw VulkanError.unavailableOnPlatform(
+          reason:
+            "vulkan-1.dll was not found. Install GPU drivers or Vulkan Runtime, or use CPU backend."
+        )
+      }
       self.profiling =
         enableProfiling ?? (ProcessInfo.processInfo.environment["AMATSUBAME_PROFILE"] == "1")
       let requestedValidation =
@@ -682,6 +704,10 @@ public struct VulkanPhysicalDeviceInfo: Sendable, Equatable {
   public final class VulkanDevice: @unchecked Sendable {
     public static let backendTag = "vulkan"
     public static let isSupportedPlatform = false
+
+    public static func isRuntimeLibraryAvailable() -> Bool {
+      false
+    }
 
     public let capabilities: DeviceCapabilities
     public let deviceInfo: VulkanPhysicalDeviceInfo
