@@ -164,7 +164,7 @@ GitHub リポジトリ → **Settings → Environments → `release`** に登録
 | `MSSTORE_CLIENT_SECRET` | Microsoft Store | 任意 | Entra アプリ Client Secret | 同上 |
 | `GPG_PRIVATE_KEY` | Linux / 共通 | 任意 | ASCII Armor 形式の GPG 秘密鍵 | `SHA256SUMS.txt.asc` 生成 |
 | `GPG_PASSPHRASE` | Linux / 共通 | 任意 | GPG 秘密鍵のパスフレーズ（無設定なら空可） | 同上 |
-| `HOMEBREW_TAP_TOKEN` | Homebrew Tap | 推奨 | `mitsuharu/homebrew-tap` の `Contents: Read and write` のみ付与した Fine-grained PAT | タグ push 時に `Formula/amatsubame.rb` を自動コミット＆push |
+| `HOMEBREW_TAP_TOKEN` | Homebrew Tap | 推奨 | `mitsuharu/homebrew-tap` の `Contents: Read and write`・`Pull requests: Read and write` を付与した Fine-grained PAT | タグ push 時に `Formula/amatsubame.rb` 更新 PR を作成し自動マージ |
 | `WINGET_PKGS_TOKEN` | Windows winget | 任意 | `mitsuharu/winget-pkgs` フォーク更新＋`microsoft/winget-pkgs` PR 作成権限を持つ PAT（`public_repo`） | タグ push 時に `microsoft/winget-pkgs` へ自動 PR 提出 |
 
 ### Variables（非秘匿の設定値）

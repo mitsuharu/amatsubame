@@ -768,22 +768,38 @@ jobs:
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: homebrew-tap
 
-      - name: Commit and push Formula/amatsubame.rb
+      - name: Open PR and merge Formula/amatsubame.rb update
         if: steps.creds.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
+          BRANCH="update/amatsubame-${TAG}"
           mkdir -p homebrew-tap/Formula
           cp dist-homebrew/Formula/amatsubame.rb homebrew-tap/Formula/amatsubame.rb
           cd homebrew-tap
           if git diff --quiet -- Formula/amatsubame.rb && [[ -z "$(git ls-files --others --exclude-standard -- Formula/amatsubame.rb)" ]]; then
-            echo "Formula/amatsubame.rb はすでに ${TAG} と同一のためコミットを省略します。"
+            echo "Formula/amatsubame.rb はすでに ${TAG} と同一のため PR 作成を省略します。"
             exit 0
           fi
           git config user.name "Mitsuharu Emoto"
           git config user.email "mitsuharu@users.noreply.github.com"
+          git checkout -b "${BRANCH}"
           git add Formula/amatsubame.rb
           git commit -m "chore: update amatsubame formula to ${TAG}"
-          git push origin HEAD:main
+          git push -u origin "${BRANCH}" --force
+          EXISTING_PR="$(gh pr list --repo mitsuharu/homebrew-tap --head "${BRANCH}" --state open --json url --jq '.[0].url // empty')"
+          if [[ -n "${EXISTING_PR}" ]]; then
+            PR_URL="${EXISTING_PR}"
+          else
+            PR_URL="$(gh pr create \
+              --repo mitsuharu/homebrew-tap \
+              --base main \
+              --head "${BRANCH}" \
+              --title "chore: update amatsubame formula to ${TAG}" \
+              --body "Automated release update for amatsubame ${TAG} (https://github.com/mitsuharu/amatsubame/releases/tag/${TAG}).")"
+          fi
+          gh pr merge "${PR_URL}" --repo mitsuharu/homebrew-tap --merge
 
   # WINGET_PKGS_TOKEN が設定されている場合、生成済みマニフェストで microsoft/winget-pkgs へ PR を自動提出する。
   publish-winget-pkgs:
