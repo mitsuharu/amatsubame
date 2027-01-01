@@ -1,0 +1,199 @@
+; Inno Setup 6 installer script template for amatsubame Studio (Windows x86_64).
+; Installs per-user under %LOCALAPPDATA%\amatsubame\bin (no UAC elevation required),
+; registers the Start Menu ("All apps") shortcut and Windows "Installed apps" entry,
+; optionally adds amatsubame.exe to user PATH, and launches amatsubame Studio on finish.
+
+[Setup]
+AppId={{A7C9E4F2-6B51-4D89-9E12-84F3C2A7D5E1}
+AppName=amatsubame Studio
+AppVersion={{CLEAN_VERSION}}
+AppVerName=amatsubame Studio {{CLEAN_VERSION}}
+AppPublisher=Mitsuharu Emoto
+AppPublisherURL=https://github.com/mitsuharu/amatsubame
+AppSupportURL=https://github.com/mitsuharu/amatsubame/issues
+AppUpdatesURL=https://github.com/mitsuharu/amatsubame/releases
+DefaultDirName={localappdata}\amatsubame\bin
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+OutputDir={{OUTPUT_DIR}}
+OutputBaseFilename=amatsubame-{{TAG}}-windows-{{ARCH_LABEL}}-setup
+SetupIconFile={{ICON_PATH}}
+UninstallDisplayIcon={app}\amatsubame.ico
+UninstallDisplayName=amatsubame Studio
+Compression=lzma2/normal
+SolidCompression=yes
+WizardStyle=modern
+ChangesEnvironment=yes
+CloseApplications=yes
+
+[Languages]
+{{LANGUAGES_BLOCK}}
+
+[CustomMessages]
+english.AddToPathTask=Add amatsubame to user PATH (enables "amatsubame" in PowerShell / Terminal)
+english.DesktopIconTask=Create a desktop shortcut
+{{JAPANESE_CUSTOM_MESSAGES}}
+
+[Tasks]
+Name: "addtopath"; Description: "{cm:AddToPathTask}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "desktopicon"; Description: "{cm:DesktopIconTask}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[Files]
+Source: "{{SOURCE_DIR}}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{autoprograms}\amatsubame Studio"; Filename: "{app}\amatsubame.exe"; Parameters: "app"; WorkingDir: "{%USERPROFILE}"; IconFilename: "{app}\amatsubame.ico"; Comment: "Local LLM Inference Engine & Studio"
+Name: "{autodesktop}\amatsubame Studio"; Filename: "{app}\amatsubame.exe"; Parameters: "app"; WorkingDir: "{%USERPROFILE}"; IconFilename: "{app}\amatsubame.ico"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\amatsubame.exe"; Parameters: "app"; Description: "{cm:LaunchProgram,amatsubame Studio}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+const
+  EnvironmentKey = 'Environment';
+
+function NormalizeDirPath(const Value: string): string;
+begin
+  Result := Trim(Value);
+  while (Length(Result) > 1) and (Result[Length(Result)] = '\') do
+    Delete(Result, Length(Result), 1);
+end;
+
+function PathContainsEntry(const PathValue, TargetDir: string): Boolean;
+var
+  Remaining, Entry, NormalizedTarget: string;
+  SepPos: Integer;
+begin
+  Result := False;
+  NormalizedTarget := NormalizeDirPath(TargetDir);
+  Remaining := PathValue;
+  while Remaining <> '' do
+  begin
+    SepPos := Pos(';', Remaining);
+    if SepPos > 0 then
+    begin
+      Entry := Copy(Remaining, 1, SepPos - 1);
+      Delete(Remaining, 1, SepPos);
+    end
+    else
+    begin
+      Entry := Remaining;
+      Remaining := '';
+    end;
+    if CompareText(NormalizeDirPath(Entry), NormalizedTarget) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+procedure AddDirToUserPath(const TargetDir: string);
+var
+  CurrentPath, NewPath: string;
+begin
+  if not RegQueryStringValue(HKEY_CURRENT_USER, EnvironmentKey, 'Path', CurrentPath) then
+    CurrentPath := '';
+  if PathContainsEntry(CurrentPath, TargetDir) then
+    Exit;
+  if (CurrentPath <> '') and (CurrentPath[Length(CurrentPath)] <> ';') then
+    NewPath := CurrentPath + ';' + TargetDir
+  else
+    NewPath := CurrentPath + TargetDir;
+  RegWriteExpandStringValue(HKEY_CURRENT_USER, EnvironmentKey, 'Path', NewPath);
+end;
+
+procedure RemoveDirFromUserPath(const TargetDir: string);
+var
+  CurrentPath, Remaining, Entry, Rebuilt, NormalizedTarget: string;
+  SepPos: Integer;
+begin
+  if not RegQueryStringValue(HKEY_CURRENT_USER, EnvironmentKey, 'Path', CurrentPath) then
+    Exit;
+  NormalizedTarget := NormalizeDirPath(TargetDir);
+  Remaining := CurrentPath;
+  Rebuilt := '';
+  while Remaining <> '' do
+  begin
+    SepPos := Pos(';', Remaining);
+    if SepPos > 0 then
+    begin
+      Entry := Copy(Remaining, 1, SepPos - 1);
+      Delete(Remaining, 1, SepPos);
+    end
+    else
+    begin
+      Entry := Remaining;
+      Remaining := '';
+    end;
+    if (Trim(Entry) <> '') and (CompareText(NormalizeDirPath(Entry), NormalizedTarget) <> 0) then
+    begin
+      if Rebuilt <> '' then
+        Rebuilt := Rebuilt + ';';
+      Rebuilt := Rebuilt + Entry;
+    end;
+  end;
+  if Rebuilt <> CurrentPath then
+    RegWriteExpandStringValue(HKEY_CURRENT_USER, EnvironmentKey, 'Path', Rebuilt);
+end;
+
+function EscapeJsonString(const Value: string): string;
+var
+  I: Integer;
+  Ch: Char;
+begin
+  Result := '';
+  for I := 1 to Length(Value) do
+  begin
+    Ch := Value[I];
+    if Ch = '\' then
+      Result := Result + '\\'
+    else if Ch = '"' then
+      Result := Result + '\"'
+    else
+      Result := Result + Ch;
+  end;
+end;
+
+procedure WriteInstallMetadataIfMissing(const InstallDir: string);
+var
+  MetaDir, MetaFile, JsonText: string;
+begin
+  MetaDir := ExpandConstant('{%USERPROFILE}\.amatsubame');
+  MetaFile := MetaDir + '\install.json';
+  if FileExists(MetaFile) then
+    Exit;
+  if ForceDirectories(MetaDir) then
+  begin
+    JsonText := '{' + #13#10 +
+      '  "prefix": "' + EscapeJsonString(InstallDir) + '",' + #13#10 +
+      '  "port": 8080,' + #13#10 +
+      '  "lan": false,' + #13#10 +
+      '  "update_channel": "stable",' + #13#10 +
+      '  "install_mode": "prebuilt",' + #13#10 +
+      '  "release_tag": "{{TAG}}"' + #13#10 +
+      '}' + #13#10;
+    SaveStringToFile(MetaFile, JsonText, False);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  InstallDir: string;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    InstallDir := ExpandConstant('{app}');
+    if WizardIsTaskSelected('addtopath') then
+      AddDirToUserPath(InstallDir);
+    WriteInstallMetadataIfMissing(InstallDir);
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+    RemoveDirFromUserPath(ExpandConstant('{app}'));
+end;

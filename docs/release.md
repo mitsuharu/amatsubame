@@ -60,12 +60,13 @@
 `gh run list --workflow release.yml --limit 3` および `gh release view vX.Y.Z` で以下がすべて完了していることを確認します。
 
 - `Build Linux x86_64 (Ubuntu 26.04)` 合格（`.tar.gz` + `.deb`）
-- `Build Windows x86_64 (Vulkan + MSIX)` 合格（`.zip` + `.msix` + `winget` マニフェスト）
+- `Build Windows x86_64 (Vulkan + MSIX)` 合格（`.zip` + `-setup.exe` + `.msix` + `winget` マニフェスト）
 - `Build macOS arm64 (Direct DMG + CLI + MAS PKG)` 合格（`.dmg` + `.tar.gz` + 証明書設定時は署名・公証・MAS `.pkg`）
 - `Publish GitHub Release & Provenance` 合格（Sigstore Artifact Attestations 付与・Homebrew Formula 生成）
 - Release ページに以下アセットが添付されていること：
   - `amatsubame-vX.Y.Z-linux-x86_64.tar.gz`
   - `amatsubame_X.Y.Z_amd64.deb`
+  - `amatsubame-vX.Y.Z-windows-x86_64-setup.exe`
   - `amatsubame-vX.Y.Z-windows-x86_64.zip`
   - `amatsubame-vX.Y.Z-macos-arm64.tar.gz`
   - `amatsubame-vX.Y.Z-macos-arm64.dmg`

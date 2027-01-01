@@ -171,22 +171,14 @@ brew install mitsuharu/tap/amatsubame</pre>
           <div class="install-grid">
             <div class="install-card">
               <div class="install-card-head">
-                <h3 data-i18n="win.zip.title">Portable プリビルド（.zip）＆ クイック導入</h3>
+                <h3 data-i18n="win.setup.title">Windows インストーラー（.exe）</h3>
                 <span class="pill-rec" data-i18n="tag.recommended">おすすめ</span>
               </div>
-              <p data-i18n="win.zip.desc">Windows 10 / 11（x86_64・Vulkan GPU 対応）向け。Swift ランタイム DLL と SPIR-V シェーダーを同梱済みです。</p>
+              <p data-i18n="win.setup.desc">Windows 10 / 11（x86_64・Vulkan GPU / CPU 自動対応）向け。管理者権限不要で導入でき、スタートメニュー（アプリ一覧）・アンインストーラー・ユーザー PATH を自動登録します。</p>
               <ol>
-                <li data-i18n="win.zip.step1">GitHub Releases から amatsubame-vX.Y.Z-windows-x86_64.zip をダウンロードして展開するか、下の PowerShell コマンドを実行します。</li>
-                <li data-i18n="win.zip.step2">展開先の amatsubame.exe app を実行すると Studio が開きます（amatsubame update で最新版へ更新可能）。</li>
+                <li data-i18n="win.setup.step1">GitHub Releases から amatsubame-vX.Y.Z-windows-x86_64-setup.exe をダウンロードして実行します。</li>
+                <li data-i18n="win.setup.step2">ウィザード完了後、スタートメニューの「amatsubame Studio」をクリックすると Studio が開きます（amatsubame update で最新版へ更新可能）。</li>
               </ol>
-              <div class="code-wrap">
-                <button class="copy-btn" type="button">コピー</button>
-                <pre data-ver-template="Invoke-WebRequest -Uri 'https://github.com/mitsuharu/amatsubame/releases/download/__TAG__/amatsubame-__TAG__-windows-x86_64.zip' -OutFile amatsubame.zip
-Expand-Archive -Path amatsubame.zip -DestinationPath &quot;$env:LOCALAPPDATA\amatsubame\bin&quot; -Force
-&amp; &quot;$env:LOCALAPPDATA\amatsubame\bin\amatsubame.exe&quot; --version">Invoke-WebRequest -Uri 'https://github.com/mitsuharu/amatsubame/releases/download/v1.0.0/amatsubame-v1.0.0-windows-x86_64.zip' -OutFile amatsubame.zip
-Expand-Archive -Path amatsubame.zip -DestinationPath "$env:LOCALAPPDATA\amatsubame\bin" -Force
-&amp; "$env:LOCALAPPDATA\amatsubame\bin\amatsubame.exe" --version</pre>
-              </div>
               <div>
                 <a class="btn primary" href="https://github.com/mitsuharu/amatsubame/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="win.zip.btn">Windows 向け最新リリースを開く</a>
               </div>
@@ -194,16 +186,17 @@ Expand-Archive -Path amatsubame.zip -DestinationPath "$env:LOCALAPPDATA\amatsuba
 
             <div class="install-card">
               <div class="install-card-head">
-                <h3 data-i18n="win.winget.title">winget / ソースからの導入</h3>
+                <h3 data-i18n="win.zip.title">Portable プリビルド（.zip）＆ CLI / winget</h3>
                 <span class="badge" data-i18n="tag.cli">CLI / 開発者向け</span>
               </div>
-              <p data-i18n="win.winget.desc">winget パッケージ（登録後）またはリポジトリからの自動導入スクリプトを利用できます。</p>
+              <p data-i18n="win.zip.desc">展開して amatsubame.exe をダブルクリックするだけで Studio が起動します。winget やリポジトリの自動導入スクリプトも利用できます。</p>
               <div class="code-wrap">
                 <button class="copy-btn" type="button">コピー</button>
-                <pre># Install with prebuilt script (PATH &amp; Start Menu shortcut)
-git clone https://github.com/mitsuharu/amatsubame.git
-cd amatsubame
-.\Scripts\install.ps1 -Prebuilt</pre>
+                <pre data-ver-template="Invoke-WebRequest -Uri 'https://github.com/mitsuharu/amatsubame/releases/download/__TAG__/amatsubame-__TAG__-windows-x86_64.zip' -OutFile amatsubame.zip
+Expand-Archive -Path amatsubame.zip -DestinationPath &quot;$env:LOCALAPPDATA\amatsubame\bin&quot; -Force
+&amp; &quot;$env:LOCALAPPDATA\amatsubame\bin\amatsubame.exe&quot; app">Invoke-WebRequest -Uri 'https://github.com/mitsuharu/amatsubame/releases/download/v1.0.0/amatsubame-v1.0.0-windows-x86_64.zip' -OutFile amatsubame.zip
+Expand-Archive -Path amatsubame.zip -DestinationPath "$env:LOCALAPPDATA\amatsubame\bin" -Force
+&amp; "$env:LOCALAPPDATA\amatsubame\bin\amatsubame.exe" app</pre>
               </div>
               <div class="code-wrap">
                 <button class="copy-btn" type="button">コピー</button>
