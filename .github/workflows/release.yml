@@ -384,14 +384,28 @@ jobs:
             exit 1
           fi
 
-      # Mac App Store 用証明書が設定されている場合のみ -DMAC_APP_STORE でサンドボックス版をビルドし .pkg を生成する。
+      # Mac App Store 用 .pkg は、ストア公開が有効化された場合（publish_stores=true または
+      # ENABLE_STORE_AUTO_PUBLISH=true）かつ MAS 証明書が揃っている場合のみビルドする。
+      # 公式ストアをスキップする通常リリース（Direct 配布のみ）では macos ランナーのビルド時間を節約する。
       - name: Build & Package Mac App Store (.pkg)
         id: mas
         env:
           MACOS_BUNDLE_ID: ${{ vars.MACOS_BUNDLE_ID }}
           MAS_APP_ID: ${{ steps.signing.outputs.mas_app_id }}
           MAS_INST_ID: ${{ steps.signing.outputs.mas_inst_id }}
+          ENABLE_STORE_AUTO_PUBLISH: ${{ vars.ENABLE_STORE_AUTO_PUBLISH }}
         run: |
+          WANT_MAS=0
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${{ inputs.publish_stores }}" == "true" ]]; then
+            WANT_MAS=1
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${ENABLE_STORE_AUTO_PUBLISH}" == "true" ]]; then
+            WANT_MAS=1
+          fi
+          if [[ "${WANT_MAS}" -ne 1 ]]; then
+            echo "::notice::公式ストア提出が無効（ENABLE_STORE_AUTO_PUBLISH != true / publish_stores != true）のため MAS .pkg ビルドをスキップします。"
+            echo "mas_pkg_built=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
           if [[ -z "${MAS_APP_ID}" || -z "${MAS_INST_ID}" ]]; then
             echo "::notice::Mac App Store 用証明書（MACOS_MAS_APP_CERT_P12_BASE64 / MACOS_MAS_INSTALLER_CERT_P12_BASE64）が未設定のため MAS .pkg ビルドをスキップします。"
             echo "mas_pkg_built=false" >> "${GITHUB_OUTPUT}"

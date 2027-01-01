@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>amatsubame — Swift 6 Local LLM Inference Engine &amp; Studio</title>
+  <meta name="description" content="amatsubame is a fast local LLM inference engine and Studio desktop app built from scratch in Swift 6 with Metal 4 (Apple Silicon) and Vulkan Compute + AVX2 SIMD." />
+  <link rel="icon" type="image/png" href="assets/icon.png" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="index.html">
+        <img src="assets/icon.png" alt="amatsubame icon" />
+        <span>amatsubame</span>
+      </a>
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="#features" data-i18n="nav.features">特長</a>
+        <a href="#install" data-i18n="nav.install">インストール</a>
+        <a href="#verify" data-i18n="nav.verify">署名・検証</a>
+        <a href="#support" data-i18n="nav.support">サポート</a>
+        <a href="privacy.html" data-i18n="nav.privacy">プライバシー</a>
+      </nav>
+      <div class="header-controls">
+        <button id="langToggleBtn" class="ctrl-btn" type="button">EN</button>
+        <button id="themeToggleBtn" class="ctrl-btn" type="button" aria-label="Toggle color theme">☀</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <img class="hero-icon" src="assets/icon.png" alt="amatsubame logo" />
+        <div class="badge-row">
+          <span class="badge" data-i18n="hero.badge.swift">Swift 6 ネイティブ</span>
+          <span class="badge" data-i18n="hero.badge.deps">推論コア外部依存ゼロ</span>
+          <span class="badge" data-i18n="hero.badge.license">MIT ライセンス</span>
+          <span class="badge ok" id="latestVersionBadge" data-i18n="hero.badge.version">最新リリースを確認中...</span>
+        </div>
+        <h1 data-i18n="hero.title">あなたのマシンで完結する、高速ローカル LLM 推論エンジン ＆ Studio</h1>
+        <p class="hero-sub" data-i18n="hero.sub">
+          amatsubame は Swift 6 で一から設計・実装したローカル LLM 推論エンジン兼デスクトップアプリです。Apple Silicon（Metal 4）と Windows / Linux（Vulkan Compute + AVX2 SIMD）のネイティブ最適化により、Qwen4-35B-A3B クラスのモデルをクラウドなしで高速実行できます。
+        </p>
+        <div class="cta-row">
+          <a class="btn primary" href="#install" data-i18n="hero.cta.install">インストール手順を見る</a>
+          <a class="btn" href="https://github.com/mitsuharu/amatsubame/releases" target="_blank" rel="noopener noreferrer" data-i18n="hero.cta.releases">GitHub Releases</a>
+          <a class="btn" href="https://github.com/mitsuharu/amatsubame" target="_blank" rel="noopener noreferrer" data-i18n="hero.cta.source">ソースコードを見る</a>
+        </div>
+        <div class="metrics-strip">
+          <div class="metric-item">
+            <div class="metric-label" data-i18n="metric.privacy.label">プライバシー</div>
+            <div class="metric-val" data-i18n="metric.privacy.val">100% ローカル・収集ゼロ</div>
+          </div>
+          <div class="metric-item">
+            <div class="metric-label" data-i18n="metric.backends.label">GPU バックエンド</div>
+            <div class="metric-val" data-i18n="metric.backends.val">Metal 4 / Vulkan / CPU SIMD</div>
+          </div>
+          <div class="metric-item">
+            <div class="metric-label" data-i18n="metric.api.label">エコシステム互換</div>
+            <div class="metric-val" data-i18n="metric.api.val">OpenAI 互換 API・ハーネス連携</div>
+          </div>
+          <div class="metric-item">
+            <div class="metric-label" data-i18n="metric.trust.label">配布の信頼性</div>
+            <div class="metric-val" data-i18n="metric.trust.val">macOS 公証・SHA-256・Sigstore</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features -->
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="features.title">amatsubame の特長</h2>
+          <p data-i18n="features.sub">推論コア（テンソル・量子化・オフロード管理・Metal / Vulkan カーネル・モデルグラフ）を外部推論ランタイムに頼らず自前実装しています。</p>
+        </div>
+        <div class="card-grid">
+          <article class="card">
+            <h3 data-i18n="feat.1.title">純 Swift 6 ネイティブ実装</h3>
+            <p data-i18n="feat.1.desc">Python や外部推論ランタイムの事前導入は不要です。シングルバイナリ＋必要最小限のシェーダー構成で素早く起動します。</p>
+          </article>
+          <article class="card">
+            <h3 data-i18n="feat.2.title">Metal 4 ＆ Vulkan ハイブリッド最適化</h3>
+            <p data-i18n="feat.2.desc">Apple Silicon では Unified Memory ゼロコピー mmap と Metal 4 Neural Accelerator を活用。Windows / Linux では Vulkan CoopMat + ハイブリッド MoE オフロードにより 12〜16 GB VRAM でも大規模 MoE モデルが軽快に動作します。</p>
+          </article>
+          <article class="card">
+            <h3 data-i18n="feat.3.title">amatsubame Studio デスクトップ UI</h3>
+            <p data-i18n="feat.3.desc">チャット履歴管理、思考プロセス表示、モデル管理・ダウンロード、ローカルフォルダ RAG（BM25 引用付き）、VRAM / トークン速度モニターを 1 つのアプリに統合しています。</p>
+          </article>
+          <article class="card">
+            <h3 data-i18n="feat.4.title">OpenAI 互換 API ＆ ハーネス連携</h3>
+            <p data-i18n="feat.4.desc">tools / tool_calls・reasoning_content・JSON 構造化出力・Vision 入力に対応。Codex CLI / OpenCode / Continue / Aider / Cline / dsh 用の設定スニペットを自動生成できます。</p>
+          </article>
+          <article class="card">
+            <h3 data-i18n="feat.5.title">署名・公証・来歴証明つき配布</h3>
+            <p data-i18n="feat.5.desc">macOS Direct 版は Developer ID 署名＋Apple 公証（Notarization）＋Staple 済み。全 OS 成果物に SHA-256 チェックサムと GitHub Artifact Attestations（Sigstore）を付与しています。</p>
+          </article>
+          <article class="card">
+            <h3 data-i18n="feat.6.title">プライバシー最優先設計</h3>
+            <p data-i18n="feat.6.desc">プロンプト・会話ログ・ローカル文書はすべて端末内に保存され、外部サーバーへ送信されません。API サーバーも既定では 127.0.0.1 にのみバインドします。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Install -->
+    <section id="install" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="install.title">インストール手順</h2>
+          <p data-i18n="install.sub">お使いの OS を選ぶと、推奨される導入方法とコマンドが表示されます。Swift ツールチェーンの事前インストールは不要です。</p>
+        </div>
+
+        <div class="os-tabs" role="tablist" aria-label="Operating System">
+          <button class="os-tab active" type="button" role="tab" aria-selected="true" data-os="macos" data-i18n="tab.macos">macOS (Apple Silicon)</button>
+          <button class="os-tab" type="button" role="tab" aria-selected="false" data-os="windows" data-i18n="tab.windows">Windows (x86_64)</button>
+          <button class="os-tab" type="button" role="tab" aria-selected="false" data-os="linux" data-i18n="tab.linux">Linux / Ubuntu (x86_64)</button>
+        </div>
+
+        <!-- macOS Panel -->
+        <div class="os-panel active" data-os-panel="macos">
+          <div class="install-grid">
+            <div class="install-card">
+              <div class="install-card-head">
+                <h3 data-i18n="macos.dmg.title">Direct .dmg インストーラ（Studio アプリ）</h3>
+                <span class="pill-rec" data-i18n="tag.recommended">おすすめ</span>
+              </div>
+              <p data-i18n="macos.dmg.desc">Apple Silicon（M1〜M5 / macOS 14 以降）向け。Developer ID 署名・Apple 公証済みのため Gatekeeper 警告なしで導入できます。</p>
+              <ol>
+                <li data-i18n="macos.dmg.step1">GitHub Releases から amatsubame-vX.Y.Z-macos-arm64.dmg をダウンロードします。</li>
+                <li data-i18n="macos.dmg.step2">DMG を開き、Amatsubame.app を Applications フォルダへドラッグします。</li>
+                <li data-i18n="macos.dmg.step3">Applications から Amatsubame を起動するとネイティブ Studio ウィンドウが開きます。</li>
+              </ol>
+              <div>
+                <a class="btn primary" href="https://github.com/mitsuharu/amatsubame/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="macos.dmg.btn">macOS 向け最新リリースを開く</a>
+              </div>
+            </div>
+
+            <div class="install-card">
+              <div class="install-card-head">
+                <h3 data-i18n="macos.brew.title">Homebrew / CLI プリビルド（.tar.gz）</h3>
+                <span class="badge" data-i18n="tag.cli">CLI / 開発者向け</span>
+              </div>
+              <p data-i18n="macos.brew.desc">ターミナルから amatsubame コマンド（CLI・OpenAI API サーバー・Studio）を直接利用したい方向けです。</p>
+              <div class="code-wrap">
+                <button class="copy-btn" type="button">コピー</button>
+                <pre data-ver-template="curl -fsSLO https://github.com/mitsuharu/amatsubame/releases/download/__TAG__/amatsubame-__TAG__-macos-arm64.tar.gz
+mkdir -p ~/.local/lib/amatsubame ~/.local/bin
+tar -xzf amatsubame-__TAG__-macos-arm64.tar.gz -C ~/.local/lib/amatsubame
+ln -sf ~/.local/lib/amatsubame/amatsubame ~/.local/bin/amatsubame
+amatsubame --version">curl -fsSLO https://github.com/mitsuharu/amatsubame/releases/download/v1.0.0/amatsubame-v1.0.0-macos-arm64.tar.gz
+mkdir -p ~/.local/lib/amatsubame ~/.local/bin
+tar -xzf amatsubame-v1.0.0-macos-arm64.tar.gz -C ~/.local/lib/amatsubame
+ln -sf ~/.local/lib/amatsubame/amatsubame ~/.local/bin/amatsubame
+amatsubame --version</pre>
+              </div>
+              <div class="code-wrap">
+                <button class="copy-btn" type="button">コピー</button>
+                <pre># Homebrew Tap (once published)
+brew install mitsuharu/tap/amatsubame</pre>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Windows Panel -->
+        <div class="os-panel" data-os-panel="windows">
+          <div class="install-grid">
+            <div class="install-card">
+              <div class="install-card-head">
+                <h3 data-i18n="win.zip.title">Portable プリビルド（.zip）＆ クイック導入</h3>
+                <span class="pill-rec" data-i18n="tag.recommended">おすすめ</span>
+              </div>
+              <p data-i18n="win.zip.desc">Windows 10 / 11（x86_64・Vulkan GPU 対応）向け。Swift ランタイム DLL と SPIR-V シェーダーを同梱済みです。</p>
+              <ol>
+                <li data-i18n="win.zip.step1">GitHub Releases から amatsubame-vX.Y.Z-windows-x86_64.zip をダウンロードして展開するか、下の PowerShell コマンドを実行します。</li>
+                <li data-i18n="win.zip.step2">展開先の amatsubame.exe app を実行すると Studio が開きます（amatsubame update で最新版へ更新可能）。</li>
+              </ol>
+              <div class="code-wrap">
+                <button class="copy-btn" type="button">コピー</button>
+                <pre data-ver-template="Invoke-WebRequest -Uri 'https://github.com/mitsuharu/amatsubame/releases/download/__TAG__/amatsubame-__TAG__-windows-x86_64.zip' -OutFile amatsubame.zip
+Expand-Archive -Path amatsubame.zip -DestinationPath &quot;$env:LOCALAPPDATA\amatsubame\bin&quot; -Force
+&amp; &quot;$env:LOCALAPPDATA\amatsubame\bin\amatsubame.exe&quot; --version">Invoke-WebRequest -Uri 'https://github.com/mitsuharu/amatsubame/releases/download/v1.0.0/amatsubame-v1.0.0-windows-x86_64.zip' -OutFile amatsubame.zip
+Expand-Archive -Path amatsubame.zip -DestinationPath "$env:LOCALAPPDATA\amatsubame\bin" -Force
+&amp; "$env:LOCALAPPDATA\amatsubame\bin\amatsubame.exe" --version</pre>
+              </div>
+              <div>
+                <a class="btn primary" href="https://github.com/mitsuharu/amatsubame/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="win.zip.btn">Windows 向け最新リリースを開く</a>
+              </div>
+            </div>
+
+            <div class="install-card">
+              <div class="install-card-head">
+                <h3 data-i18n="win.winget.title">winget / ソースからの導入</h3>
+                <span class="badge" data-i18n="tag.cli">CLI / 開発者向け</span>
+              </div>
+              <p data-i18n="win.winget.desc">winget パッケージ（登録後）またはリポジトリからの自動導入スクリプトを利用できます。</p>
+              <div class="code-wrap">
+                <button class="copy-btn" type="button">コピー</button>
+                <pre># Install with prebuilt script (PATH &amp; Start Menu shortcut)
+git clone https://github.com/mitsuharu/amatsubame.git
+cd amatsubame
+.\Scripts\install.ps1 -Prebuilt</pre>
+              </div>
+              <div class="code-wrap">
+                <button class="copy-btn" type="button">コピー</button>
+                <pre># winget (once published to winget-pkgs)
+winget install mitsuharu.amatsubame</pre>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Linux Panel -->
+        <div class="os-panel" data-os-panel="linux">
+          <div class="install-grid">
+            <div class="install-card">
+              <div class="install-card-head">
+                <h3 data-i18n="linux.deb.title">Ubuntu / Debian パッケージ（.deb）</h3>
+                <span class="pill-rec" data-i18n="tag.recommended">おすすめ</span>
+              </div>
+              <p data-i18n="linux.deb.desc">Ubuntu 24.04 / 26.04（x86_64）向け。/usr/bin/amatsubame とデスクトップランチャーを自動登録します。</p>
+              <div class="code-wrap">
+                <button class="copy-btn" type="button">コピー</button>
+                <pre data-ver-template="curl -fsSLO https://github.com/mitsuharu/amatsubame/releases/download/__TAG__/amatsubame___VER___amd64.deb
+sudo apt install ./amatsubame___VER___amd64.deb
+amatsubame --version">curl -fsSLO https://github.com/mitsuharu/amatsubame/releases/download/v1.0.0/amatsubame_1.0.0_amd64.deb
+sudo apt install ./amatsubame_1.0.0_amd64.deb
+amatsubame --version</pre>
+              </div>
+            </div>
+
+            <div class="install-card">
+              <div class="install-card-head">
+                <h3 data-i18n="linux.tar.title">スタンドアロン .tar.gz / Homebrew</h3>
+                <span class="badge" data-i18n="tag.cli">CLI / 開発者向け</span>
+              </div>
+              <p data-i18n="linux.tar.desc">Swift 未導入の Linux 環境でも動作するランタイム同梱アーカイブ、または Homebrew で導入できます。</p>
+              <div class="code-wrap">
+                <button class="copy-btn" type="button">コピー</button>
+                <pre data-ver-template="curl -fsSLO https://github.com/mitsuharu/amatsubame/releases/download/__TAG__/amatsubame-__TAG__-linux-x86_64.tar.gz
+mkdir -p ~/.local/lib/amatsubame ~/.local/bin
+tar -xzf amatsubame-__TAG__-linux-x86_64.tar.gz -C ~/.local/lib/amatsubame
+ln -sf ~/.local/lib/amatsubame/amatsubame ~/.local/bin/amatsubame
+amatsubame --version">curl -fsSLO https://github.com/mitsuharu/amatsubame/releases/download/v1.0.0/amatsubame-v1.0.0-linux-x86_64.tar.gz
+mkdir -p ~/.local/lib/amatsubame ~/.local/bin
+tar -xzf amatsubame-v1.0.0-linux-x86_64.tar.gz -C ~/.local/lib/amatsubame
+ln -sf ~/.local/lib/amatsubame/amatsubame ~/.local/bin/amatsubame
+amatsubame --version</pre>
+              </div>
+              <div class="code-wrap">
+                <button class="copy-btn" type="button">コピー</button>
+                <pre># Homebrew on Linux (once published)
+brew install mitsuharu/tap/amatsubame</pre>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Quick Start -->
+        <div class="card" style="margin-top: 22px;">
+          <h3 data-i18n="quickstart.title">導入後のクイックスタート</h3>
+          <p style="margin-bottom: 12px;" data-i18n="quickstart.desc">インストール後、まずは Studio アプリまたは OpenAI 互換 API サーバーを起動してモデルを読み込みます。</p>
+          <div class="code-wrap">
+            <button class="copy-btn" type="button">コピー</button>
+            <pre># Launch amatsubame Studio desktop app
+amatsubame app
+
+# Or start headless OpenAI-compatible API server (127.0.0.1:8080)
+amatsubame serve /path/to/model.gguf
+
+# Self-update standalone CLI / portable builds
+amatsubame update --channel stable</pre>
+          </div>
+          <div class="note-box" data-i18n="quickstart.note">
+            GPU 推論の要件：macOS は Apple Silicon（macOS 14+ / Metal 3・M5 は Metal 4 自動有効化）、Windows / Linux は Vulkan 1.2+ 対応 GPU ドライバ（未搭載環境では CPU SIMD バックエンドへ自動フォールバック）が必要です。
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Verification -->
+    <section id="verify" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="verify.title">ダウンロードファイルの検証・セキュリティ</h2>
+          <p data-i18n="verify.sub">すべての公開アーカイブは GitHub Actions 上でビルドされ、SHA-256 チェックサムおよび GitHub Artifact Attestations（Sigstore Build Provenance）で改ざんがないことを検証できます。</p>
+        </div>
+        <div class="install-grid">
+          <div class="install-card">
+            <h3 data-i18n="verify.att.title">GitHub Artifact Attestations（全 OS 共通）</h3>
+            <p data-i18n="verify.att.desc">GitHub CLI（gh）を使い、対象ファイルが mitsuharu/amatsubame の公式ワークフローで生成されたことを暗号学的に検証できます。</p>
+            <div class="code-wrap">
+              <button class="copy-btn" type="button">コピー</button>
+              <pre data-ver-template="gh attestation verify amatsubame-__TAG__-macos-arm64.dmg --repo mitsuharu/amatsubame
+gh attestation verify amatsubame-__TAG__-windows-x86_64.zip --repo mitsuharu/amatsubame
+gh attestation verify amatsubame-__TAG__-linux-x86_64.tar.gz --repo mitsuharu/amatsubame">gh attestation verify amatsubame-v1.0.0-macos-arm64.dmg --repo mitsuharu/amatsubame
+gh attestation verify amatsubame-v1.0.0-windows-x86_64.zip --repo mitsuharu/amatsubame
+gh attestation verify amatsubame-v1.0.0-linux-x86_64.tar.gz --repo mitsuharu/amatsubame</pre>
+            </div>
+          </div>
+
+          <div class="install-card">
+            <h3 data-i18n="verify.mac.title">macOS 署名・公証 ＆ SHA-256 検証</h3>
+            <p data-i18n="verify.mac.desc">macOS の DMG / .app の Developer ID 署名・Apple 公証チケット、および SHA256SUMS.txt の一致を確認できます。</p>
+            <div class="code-wrap">
+              <button class="copy-btn" type="button">コピー</button>
+              <pre data-ver-template="# SHA-256 checksum
+shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+
+# Apple notarization staple &amp; Gatekeeper check (macOS)
+xcrun stapler validate amatsubame-__TAG__-macos-arm64.dmg
+spctl --assess --type execute --verbose=4 /Applications/Amatsubame.app"># SHA-256 checksum
+shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+
+# Apple notarization staple &amp; Gatekeeper check (macOS)
+xcrun stapler validate amatsubame-v1.0.0-macos-arm64.dmg
+spctl --assess --type execute --verbose=4 /Applications/Amatsubame.app</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Support -->
+    <section id="support" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="support.title">サポート・ドキュメント</h2>
+          <p data-i18n="support.sub">不具合報告・機能要望・導入時の質問は GitHub Issues またはドキュメントをご参照ください。</p>
+        </div>
+        <div class="card-grid">
+          <article class="card">
+            <h3 data-i18n="support.issues.title">不具合報告・質問（GitHub Issues）</h3>
+            <p style="margin-bottom: 12px;" data-i18n="support.issues.desc">OS・GPU・モデル形式（GGUF など）とログを添えて Issue を作成してください。</p>
+            <a href="https://github.com/mitsuharu/amatsubame/issues" target="_blank" rel="noopener noreferrer" data-i18n="support.issues.link">GitHub Issues を開く →</a>
+          </article>
+          <article class="card">
+            <h3 data-i18n="support.docs.title">セットアップ・学習ドキュメント</h3>
+            <p style="margin-bottom: 12px;" data-i18n="support.docs.desc">詳細な環境構築・アーキテクチャ・パフォーマンス実測値・学習教材（docs/learn/）を公開しています。</p>
+            <a href="https://github.com/mitsuharu/amatsubame#readme" target="_blank" rel="noopener noreferrer" data-i18n="support.docs.link">リポジトリのドキュメントを見る →</a>
+          </article>
+          <article class="card">
+            <h3 data-i18n="support.privacy.title">プライバシーポリシー</h3>
+            <p style="margin-bottom: 12px;" data-i18n="support.privacy.desc">データ収集ゼロ・ローカル保存方針・ネットワーク通信が発生する条件を明文化しています。</p>
+            <a href="privacy.html" data-i18n="support.privacy.link">プライバシーポリシーを読む →</a>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>amatsubame</strong> · <span data-i18n="footer.copy">MIT License · Built from scratch in Swift 6</span>
+      </div>
+      <div class="footer-links">
+        <a href="privacy.html" data-i18n="nav.privacy">プライバシー</a>
+        <a href="https://github.com/mitsuharu/amatsubame" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/mitsuharu/amatsubame/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/mitsuharu/amatsubame/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

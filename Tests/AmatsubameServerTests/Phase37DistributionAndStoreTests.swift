@@ -128,7 +128,7 @@ struct Phase37DistributionAndStoreTests {
     )
     #expect(
       AmatsubameDistribution.detectChannel(
-        environment: ["APP_SANDBOX_CONTAINER_ID": "io.github.mitsuharu.amatsubame"],
+        environment: ["APP_SANDBOX_CONTAINER_ID": "app.amatsubame.studio"],
         executablePath: "/Applications/Amatsubame.app/Contents/MacOS/amatsubame",
         appStoreReceiptExists: false,
         hasWindowsPackageIdentity: false,

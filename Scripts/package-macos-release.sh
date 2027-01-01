@@ -25,7 +25,7 @@ BIN_DIR=""
 OUT_DIR="${REPO_ROOT}/dist"
 MODE="direct"
 ARCH="arm64"
-BUNDLE_ID="io.github.mitsuharu.amatsubame"
+BUNDLE_ID="app.amatsubame.studio"
 BUILD_NUMBER=""
 COMMIT=""
 SIGN_IDENTITY=""
@@ -44,7 +44,7 @@ Options:
   --out-dir <dir>                出力先ディレクトリ（既定: ./dist）
   --mode <direct|mas|cli>        配布形態（既定: direct）
   --arch <arm64|x86_64>          アーキテクチャ表記（既定: arm64）
-  --bundle-id <id>               CFBundleIdentifier（既定: io.github.mitsuharu.amatsubame）
+  --bundle-id <id>               CFBundleIdentifier（既定: app.amatsubame.studio）
   --build-number <num>           CFBundleVersion（既定: VERSION）
   --commit <sha>                 amatsubame.commit に記録する 40 桁コミット SHA
   --sign-identity <name>         codesign 署名 ID（Direct: Developer ID Application / MAS: Apple Distribution）
