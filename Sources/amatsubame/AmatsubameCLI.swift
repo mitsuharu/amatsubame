@@ -1396,6 +1396,39 @@ struct AmatsubameCLI {
       idx += 1
     }
 
+    #if os(Windows)
+      if repoOverride == nil {
+        var searchDirs: [URL] = []
+        if let execURL = Bundle.main.executableURL {
+          searchDirs.append(execURL.deletingLastPathComponent())
+        }
+        if let arg0 = CommandLine.arguments.first, !arg0.isEmpty {
+          searchDirs.append(URL(fileURLWithPath: arg0).deletingLastPathComponent())
+        }
+        if let metaPrefix = loadInstallMetadata()?.prefix, !metaPrefix.isEmpty {
+          searchDirs.append(URL(fileURLWithPath: metaPrefix, isDirectory: true))
+        }
+        if let uninstaller = StudioAutoLaunchPolicy.findWindowsInnoUninstaller(
+          searchDirectories: searchDirs
+        ) {
+          let uninstallProc = Process()
+          uninstallProc.executableURL = uninstaller
+          uninstallProc.arguments = StudioAutoLaunchPolicy.windowsInnoUninstallerArguments(
+            assumeYes: assumeYes
+          )
+          uninstallProc.currentDirectoryURL = FileManager.default.temporaryDirectory
+          try uninstallProc.run()
+          if assumeYes {
+            print("Windows アンインストーラー（\(uninstaller.lastPathComponent)）をサイレント実行しました。")
+          } else {
+            print("Windows アンインストーラー（\(uninstaller.lastPathComponent)）を起動しました。")
+          }
+          print("※ %USERPROFILE%\\.amatsubame 配下の設定・会話履歴・モデルファイルは保持されます。")
+          return
+        }
+      }
+    #endif
+
     let repoRoot = try resolveInstalledRepoRoot(repoOverride: repoOverride)
 
     if !assumeYes {

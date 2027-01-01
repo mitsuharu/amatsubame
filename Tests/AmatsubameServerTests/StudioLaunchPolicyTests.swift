@@ -61,4 +61,50 @@ struct StudioLaunchPolicyTests {
       )
     )
   }
+
+  @Test("Windows Inno Setup アンインストーラー（unins000.exe / unins*.exe）を探索できる")
+  func findsWindowsInnoUninstaller() throws {
+    let fm = FileManager.default
+    let work = fm.temporaryDirectory.appendingPathComponent(
+      "amatsubame-unins-test-\(UUID().uuidString)",
+      isDirectory: true
+    )
+    defer { try? fm.removeItem(at: work) }
+
+    let emptyDir = work.appendingPathComponent("empty", isDirectory: true)
+    let primaryDir = work.appendingPathComponent("primary", isDirectory: true)
+    let secondaryDir = work.appendingPathComponent("secondary", isDirectory: true)
+    try fm.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: primaryDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: secondaryDir, withIntermediateDirectories: true)
+
+    #expect(
+      StudioAutoLaunchPolicy.findWindowsInnoUninstaller(searchDirectories: [emptyDir]) == nil
+    )
+
+    let unins001 = secondaryDir.appendingPathComponent("unins001.exe")
+    try Data("MZ".utf8).write(to: unins001)
+    #expect(
+      StudioAutoLaunchPolicy.findWindowsInnoUninstaller(
+        searchDirectories: [emptyDir, secondaryDir]
+      )?.standardizedFileURL == unins001.standardizedFileURL
+    )
+
+    let unins000 = primaryDir.appendingPathComponent("unins000.exe")
+    try Data("MZ".utf8).write(to: unins000)
+    #expect(
+      StudioAutoLaunchPolicy.findWindowsInnoUninstaller(
+        searchDirectories: [primaryDir, secondaryDir]
+      )?.standardizedFileURL == unins000.standardizedFileURL
+    )
+
+    #expect(StudioAutoLaunchPolicy.windowsInnoUninstallerArguments(assumeYes: false).isEmpty)
+    #expect(
+      StudioAutoLaunchPolicy.windowsInnoUninstallerArguments(assumeYes: true) == [
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+      ]
+    )
+  }
 }

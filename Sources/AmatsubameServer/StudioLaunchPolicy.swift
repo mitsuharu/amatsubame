@@ -90,4 +90,43 @@ public enum StudioAutoLaunchPolicy {
       _ = title
     #endif
   }
+
+  // Windows の Inno Setup インストーラーが配置したアンインストーラー（unins000.exe 等）を探索する。
+  // ソースリポジトリ未導入の環境でも `amatsubame uninstall` から確実にアンインストールできるようにする。
+  public static func findWindowsInnoUninstaller(
+    searchDirectories: [URL],
+    fileManager: FileManager = .default
+  ) -> URL? {
+    var seen: Set<String> = []
+    for dir in searchDirectories {
+      let standardized = dir.standardizedFileURL
+      guard seen.insert(standardized.path).inserted else { continue }
+      let primary = standardized.appendingPathComponent("unins000.exe")
+      if fileManager.fileExists(atPath: primary.path) {
+        return primary
+      }
+      guard let entries = try? fileManager.contentsOfDirectory(atPath: standardized.path) else {
+        continue
+      }
+      let matches =
+        entries
+        .filter { name in
+          let lower = name.lowercased()
+          return lower.hasPrefix("unins") && lower.hasSuffix(".exe")
+        }
+        .sorted()
+      if let first = matches.first {
+        return standardized.appendingPathComponent(first)
+      }
+    }
+    return nil
+  }
+
+  // Inno Setup アンインストーラー（unins000.exe）へ渡す起動引数を組み立てる。
+  public static func windowsInnoUninstallerArguments(assumeYes: Bool) -> [String] {
+    if assumeYes {
+      return ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+    }
+    return []
+  }
 }
