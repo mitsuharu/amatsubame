@@ -1,3 +1,4 @@
+import AmatsubameBackend
 import AmatsubameVulkan
 import Foundation
 import Testing
@@ -52,6 +53,151 @@ struct Phase18VulkanTelemetryTests {
     // 3. Lavapipe のみ（CI CPU 環境等）-> 空配列（仮想 GPU を誤認識しない）
     let cpuOnly = VulkanPhysicalDeviceTelemetry.selectHardwareDevices([lavapipe])
     #expect(cpuOnly.isEmpty)
+  }
+
+  @Test("selectHardwareDevices が Windows 互換パックの Direct3D12 (Mesa Dozen) および同一 LUID 重複 GPU を除外する")
+  func selectHardwareDevicesExcludesDozenAndDeduplicatesLUID() {
+    let gib: UInt64 = 1024 * 1024 * 1024
+    let rtx5070Ti = VulkanPhysicalDeviceTelemetry(
+      index: 0,
+      uuid: "11111111-2222-3333-4444-555555555070",
+      name: "NVIDIA GeForce RTX 5070 Ti",
+      deviceType: "discrete_gpu",
+      vendorID: 0x10DE,
+      vramTotalBytes: 16 * gib,
+      luid: "0102030405060708",
+      driverID: 4,
+      driverName: "NVIDIA"
+    )
+    let dozenWrapper = VulkanPhysicalDeviceTelemetry(
+      index: 1,
+      uuid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeee5070",
+      name: "Microsoft Direct3D12 (NVIDIA GeForce RTX 5070 Ti)",
+      deviceType: "discrete_gpu",
+      vendorID: 0x10DE,
+      vramTotalBytes: 15 * gib,
+      luid: "0102030405060708",
+      driverID: VulkanPhysicalDeviceTelemetry.mesaDozenDriverID,
+      driverName: "Dozen"
+    )
+    let dozenByNameOnly = VulkanPhysicalDeviceTelemetry(
+      index: 2,
+      uuid: "bbbbbbbb-cccc-dddd-eeee-ffffffff5070",
+      name: "Microsoft Direct3D12 (NVIDIA GeForce RTX 5070 Ti)",
+      deviceType: "discrete_gpu",
+      vendorID: 0x10DE,
+      vramTotalBytes: 15 * gib
+    )
+    let secondRealGPU = VulkanPhysicalDeviceTelemetry(
+      index: 3,
+      uuid: "22222222-3333-4444-5555-666666665070",
+      name: "NVIDIA GeForce RTX 5070 Ti",
+      deviceType: "discrete_gpu",
+      vendorID: 0x10DE,
+      vramTotalBytes: 16 * gib,
+      luid: "1112131415161718",
+      driverID: 4,
+      driverName: "NVIDIA"
+    )
+    // 同一 LUID を持つ別 ICD（名前だけでは Dozen 判定されない重複登録ケース）
+    let duplicateNativeSameLUID = VulkanPhysicalDeviceTelemetry(
+      index: 4,
+      uuid: "99999999-8888-7777-6666-555555555070",
+      name: "NVIDIA GeForce RTX 5070 Ti (Secondary ICD)",
+      deviceType: "virtual_gpu",
+      vendorID: 0x10DE,
+      vramTotalBytes: 12 * gib,
+      luid: "0102030405060708"
+    )
+
+    // 1. 単一 RTX 5070 Ti + Microsoft Direct3D12 (Dozen) -> 実機 1 枚のみ
+    let single = VulkanPhysicalDeviceTelemetry.selectHardwareDevices([
+      rtx5070Ti, dozenWrapper, dozenByNameOnly,
+    ])
+    #expect(single.count == 1)
+    #expect(single[0].uuid == rtx5070Ti.uuid)
+
+    // 2. 実機 2 枚（別 LUID）+ Dozen + 同一 LUID 重複 -> 実機 2 枚のみ維持
+    let dual = VulkanPhysicalDeviceTelemetry.selectHardwareDevices([
+      duplicateNativeSameLUID, rtx5070Ti, dozenWrapper, secondRealGPU,
+    ])
+    #expect(dual.count == 2)
+    #expect(dual.map(\.uuid) == [rtx5070Ti.uuid, secondRealGPU.uuid])
+
+    // 3. Dozen のみ（ネイティブ Vulkan ドライバ不在）-> 空配列（異常推論を回避）
+    let dozenOnly = VulkanPhysicalDeviceTelemetry.selectHardwareDevices([
+      dozenWrapper, dozenByNameOnly,
+    ])
+    #expect(dozenOnly.isEmpty)
+  }
+
+  @Test(
+    "VulkanPhysicalDeviceInfo.selectAutomaticIndex が Direct3D12 (Dozen) を除外し Lavapipe は維持する"
+  )
+  func automaticDeviceSelectionExcludesDozen() {
+    let gib: UInt64 = 1024 * 1024 * 1024
+    func makeInfo(
+      index: Int,
+      name: String,
+      deviceType: String,
+      vramBytes: UInt64,
+      driverID: UInt32? = nil,
+      driverName: String? = nil
+    ) -> VulkanPhysicalDeviceInfo {
+      VulkanPhysicalDeviceInfo(
+        index: index,
+        uuid: "00000000-0000-0000-0000-00000000000\(index)",
+        deviceName: name,
+        deviceType: deviceType,
+        apiVersion: "1.3.0",
+        vendorID: 0x10DE,
+        deviceID: 0x2C05,
+        capabilities: DeviceCapabilities(
+          deviceName: name,
+          vramBytes: vramBytes,
+          maxKernelTier: .baselineCompute
+        ),
+        supportedExtensions: [],
+        computeQueueFamilyIndex: 0,
+        transferQueueFamilyIndex: nil,
+        driverID: driverID,
+        driverName: driverName
+      )
+    }
+
+    let dozen = makeInfo(
+      index: 0,
+      name: "Microsoft Direct3D12 (NVIDIA GeForce RTX 5070 Ti)",
+      deviceType: "discrete_gpu",
+      vramBytes: 24 * gib,
+      driverID: VulkanPhysicalDeviceTelemetry.mesaDozenDriverID,
+      driverName: "Dozen"
+    )
+    let nativeGPU = makeInfo(
+      index: 1,
+      name: "NVIDIA GeForce RTX 5070 Ti",
+      deviceType: "discrete_gpu",
+      vramBytes: 16 * gib,
+      driverID: 4,
+      driverName: "NVIDIA"
+    )
+    let lavapipe = makeInfo(
+      index: 2,
+      name: "llvmpipe (LLVM 18.1.3, 256 bits)",
+      deviceType: "cpu",
+      vramBytes: 4 * gib,
+      driverID: 13,
+      driverName: "llvmpipe"
+    )
+
+    // 1. Dozen の方が見かけの VRAM が大きくてもネイティブ GPU を選ぶ
+    #expect(VulkanPhysicalDeviceInfo.selectAutomaticIndex(from: [dozen, nativeGPU]) == 1)
+
+    // 2. Dozen のみでは自動選択対象なし（CPU フォールバックへ誘導）
+    #expect(VulkanPhysicalDeviceInfo.selectAutomaticIndex(from: [dozen]) == nil)
+
+    // 3. Lavapipe（CI 用ソフトウェア Vulkan）は引き続き自動選択できる
+    #expect(VulkanPhysicalDeviceInfo.selectAutomaticIndex(from: [dozen, lavapipe]) == 1)
   }
 
   // MARK: - Tier 3 実機 / Lavapipe Vulkan 結合テスト
