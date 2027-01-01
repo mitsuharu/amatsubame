@@ -27,6 +27,8 @@ public struct AppAboutInfo: Sendable, Codable, Equatable {
   public let currentCommit: String?
   public let canSelfUpdate: Bool
   public let updateChannel: UpdateChannel
+  public let distributionChannel: AmatsubameDistributionChannel
+  public let storeUpdateGuidance: String?
 
   enum CodingKeys: String, CodingKey {
     case name
@@ -42,6 +44,8 @@ public struct AppAboutInfo: Sendable, Codable, Equatable {
     case currentCommit = "current_commit"
     case canSelfUpdate = "can_self_update"
     case updateChannel = "update_channel"
+    case distributionChannel = "distribution_channel"
+    case storeUpdateGuidance = "store_update_guidance"
   }
 
   public init(
@@ -57,7 +61,9 @@ public struct AppAboutInfo: Sendable, Codable, Equatable {
     installRepoRoot: String?,
     currentCommit: String?,
     canSelfUpdate: Bool,
-    updateChannel: UpdateChannel = .stable
+    updateChannel: UpdateChannel = .stable,
+    distributionChannel: AmatsubameDistributionChannel = .standalone,
+    storeUpdateGuidance: String? = nil
   ) {
     self.name = name
     self.version = version
@@ -72,6 +78,8 @@ public struct AppAboutInfo: Sendable, Codable, Equatable {
     self.currentCommit = currentCommit
     self.canSelfUpdate = canSelfUpdate
     self.updateChannel = updateChannel
+    self.distributionChannel = distributionChannel
+    self.storeUpdateGuidance = storeUpdateGuidance
   }
 }
 public struct UpdateCheckResult: Sendable, Codable, Equatable {
@@ -524,17 +532,36 @@ public final class AppUpdateManager: @unchecked Sendable {
   public static let shared = AppUpdateManager()
 
   private let transport: any AppUpdateTransport
+  private let distributionChannelProvider: @Sendable () -> AmatsubameDistributionChannel
   private let lock = NSLock()
   private var jobState = UpdateJobState()
 
-  public init(transport: any AppUpdateTransport = DefaultAppUpdateTransport()) {
+  public init(
+    transport: any AppUpdateTransport = DefaultAppUpdateTransport(),
+    distributionChannelProvider: @escaping @Sendable () -> AmatsubameDistributionChannel = {
+      AmatsubameDistribution.currentChannel
+    }
+  ) {
     self.transport = transport
+    self.distributionChannelProvider = distributionChannelProvider
   }
 
   public func aboutInfo(
     configPath: String,
     updateChannel: UpdateChannel = .stable
   ) -> AppAboutInfo {
+    let distChannel = distributionChannelProvider()
+    if distChannel.isStoreManaged {
+      return AppAboutInfo(
+        configPath: configPath,
+        installRepoRoot: nil,
+        currentCommit: nil,
+        canSelfUpdate: false,
+        updateChannel: .stable,
+        distributionChannel: distChannel,
+        storeUpdateGuidance: distChannel.updateGuidance
+      )
+    }
     let repoRoot = transport.resolveInstallRepoRoot()
     let commit = repoRoot.flatMap { transport.readCurrentCommit(repoRoot: $0) }
     let supportsPrebuiltStable =
@@ -544,11 +571,28 @@ public final class AppUpdateManager: @unchecked Sendable {
       installRepoRoot: repoRoot,
       currentCommit: commit,
       canSelfUpdate: repoRoot != nil || supportsPrebuiltStable,
-      updateChannel: updateChannel
+      updateChannel: updateChannel,
+      distributionChannel: distChannel,
+      storeUpdateGuidance: nil
     )
   }
 
   public func checkForUpdate(channel: UpdateChannel = .stable) -> UpdateCheckResult {
+    let distChannel = distributionChannelProvider()
+    if distChannel.isStoreManaged {
+      return UpdateCheckResult(
+        channel: .stable,
+        currentVersion: AmatsubameInfo.version,
+        currentCommit: nil,
+        latestReleaseTag: nil,
+        latestCommit: nil,
+        targetRef: nil,
+        updateAvailable: false,
+        statusMessage: distChannel.updateGuidance
+          ?? "ストア配信版のため、アプリ内更新チェックは無効化されています。",
+        releaseURL: AmatsubameInfo.releasesURL
+      )
+    }
     let repoRoot = transport.resolveInstallRepoRoot()
     return transport.checkForUpdate(repoRoot: repoRoot, channel: channel)
   }
@@ -570,6 +614,12 @@ public final class AppUpdateManager: @unchecked Sendable {
     targetRef: String? = nil,
     asyncExecution: Bool = true
   ) -> StartUpdateOutcome {
+    let distChannel = distributionChannelProvider()
+    if distChannel.isStoreManaged {
+      return .unavailable(
+        distChannel.updateGuidance ?? "ストア配信版ではアプリ内自己更新は利用できません。"
+      )
+    }
     let resolvedRepoRoot = transport.resolveInstallRepoRoot()
     let canUsePrebuilt =
       channel == .stable && PrebuiltReleasePlatform.current.supportsPrebuiltAsset

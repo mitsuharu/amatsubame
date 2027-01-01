@@ -691,7 +691,7 @@ extension WebUI {
                 <div class="section-title" style="margin-bottom:4px;">環境変数 / 起動コマンド</div>
                 <pre id="harnessCmdBox" class="code-box"></pre>
               </div>
-              <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+              <div id="engineUpdateHintRow" style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
                 <div class="model-path">
                   <strong>GitHub 最新版へのアップデート:</strong> インストール済み環境ではターミナルで <code>amatsubame update</code>（または <code>./Scripts/install.sh --update</code>）を実行するだけで最新コミットを取得・再ビルド・更新できます。
                 </div>
@@ -714,6 +714,7 @@ extension WebUI {
                   <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
                     <h3 style="font-size:20px; margin:0;">amatsubame Studio</h3>
                     <span class="tag ok" id="aboutVersionTag">v__AMATSUBAME_VERSION__</span>
+                    <span class="tag" id="aboutDistributionTag" style="display:none;"></span>
                     <span class="tag" id="aboutTargetTag">Target: Qwen4-35B-A3B</span>
                     <span class="tag" id="aboutLicenseTag">MIT License</span>
                   </div>
@@ -733,14 +734,14 @@ extension WebUI {
               <!-- Software Update Card -->
               <div class="card">
                 <div class="card-header">
-                  <h3>ソフトウェア更新（GitHub 同期）</h3>
+                  <h3>ソフトウェア更新</h3>
                   <span class="pill" id="updateStatusPill">状態: <strong id="updateStatusText">未確認</strong></span>
                 </div>
-                <p class="card-desc">
+                <p class="card-desc" id="updateCardDesc">
                   アップデートチャネル（<strong>Stable</strong> = GitHub Releases 安定版 / <strong>Nightly</strong> = <code>origin/main</code> 最新開発版）を選び、ワンクリックでソース取得・リリース再ビルド・再配置を実行できます。
                 </p>
                 <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;">
-                  <div class="field" style="max-width:340px;">
+                  <div class="field" id="updateChannelField" style="max-width:340px;">
                     <label for="updateChannelSelect">アップデートチャネル</label>
                     <select id="updateChannelSelect">
                       <option value="stable">Stable（安定版リリース）</option>
@@ -748,10 +749,10 @@ extension WebUI {
                     </select>
                   </div>
                   <div class="model-path">現在バージョン: <strong id="aboutCurrentVersion">v__AMATSUBAME_VERSION__</strong> <span id="aboutCommitLabel"></span></div>
-                  <div class="model-path">インストール元リポジトリ: <code id="aboutRepoRoot">-</code></div>
+                  <div class="model-path" id="aboutRepoRootRow">インストール元リポジトリ: <code id="aboutRepoRoot">-</code></div>
                   <div class="model-path" id="updateMessageLine">「更新を確認」を押すと選択中のチャネルの最新バージョンをチェックします。</div>
                 </div>
-                <div class="item-actions">
+                <div class="item-actions" id="updateActionRow">
                   <button id="checkUpdateBtn" class="primary" type="button">更新を確認</button>
                   <button id="runUpdateBtn" class="ok" type="button" disabled>今すぐアップデート</button>
                 </div>

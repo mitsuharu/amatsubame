@@ -329,7 +329,8 @@ extension WebUI {
 
         let updatePollTimer = null;
         let canSelfUpdate = false;
-        let availableCommit = null;
+        let isStoreManagedDistribution = false;
+        let availableUpdateTarget = false;
         let availableTargetRef = null;
         let previousCommit = null;
         let disconnectedAt = null;
@@ -353,21 +354,55 @@ extension WebUI {
             el("aboutIssuesLink").href = info.issues_url;
             el("aboutCurrentVersion").textContent = "v" + info.version;
             el("aboutCommitLabel").textContent = info.current_commit ? `(commit ${info.current_commit.slice(0, 8)})` : "";
-            el("aboutRepoRoot").textContent = info.install_repo_root || "未登録（./Scripts/install.sh で登録されます）";
+            el("aboutRepoRoot").textContent = info.install_repo_root || "未登録（プリビルド / パッケージ版）";
             el("aboutConfigPathField").value = info.config_path || "";
             if (el("updateChannelSelect") && info.update_channel) {
               el("updateChannelSelect").value = info.update_channel;
             }
-            canSelfUpdate = info.can_self_update;
-            el("runUpdateBtn").disabled = !canSelfUpdate || !availableCommit || !!updatePollTimer;
+            const distChannel = info.distribution_channel || "standalone";
+            isStoreManagedDistribution = distChannel !== "standalone";
+            canSelfUpdate = Boolean(info.can_self_update) && !isStoreManagedDistribution;
+
+            const distTag = el("aboutDistributionTag");
+            if (distTag) {
+              if (distChannel === "mac_app_store") {
+                distTag.textContent = "Mac App Store";
+                distTag.style.display = "inline-flex";
+              } else if (distChannel === "microsoft_store") {
+                distTag.textContent = "Microsoft Store";
+                distTag.style.display = "inline-flex";
+              } else {
+                distTag.style.display = "none";
+              }
+            }
+
+            if (isStoreManagedDistribution) {
+              if (el("updateChannelField")) el("updateChannelField").style.display = "none";
+              if (el("aboutRepoRootRow")) el("aboutRepoRootRow").style.display = "none";
+              if (el("updateActionRow")) el("updateActionRow").style.display = "none";
+              if (el("engineUpdateHintRow")) el("engineUpdateHintRow").style.display = "none";
+              if (el("updateCardDesc")) {
+                el("updateCardDesc").textContent = "このビルドはストア経由で配信・署名されています。セキュリティと整合性のためアプリ内自己更新は無効化されています。";
+              }
+              el("updateStatusPill").className = "pill ok";
+              el("updateStatusText").textContent = "ストア管理";
+              el("updateMessageLine").textContent = info.store_update_guidance || "アップデートはご利用のストアアプリから行ってください。";
+            } else {
+              if (el("updateChannelField")) el("updateChannelField").style.display = "";
+              if (el("aboutRepoRootRow")) el("aboutRepoRootRow").style.display = "";
+              if (el("updateActionRow")) el("updateActionRow").style.display = "";
+              if (el("engineUpdateHintRow")) el("engineUpdateHintRow").style.display = "flex";
+              el("runUpdateBtn").disabled = !canSelfUpdate || !availableUpdateTarget || !!updatePollTimer;
+            }
             return info;
           } catch (_) {}
         }
 
         async function checkForUpdates() {
+          if (isStoreManagedDistribution) return;
           const btn = el("checkUpdateBtn");
           const channel = selectedUpdateChannel();
-          availableCommit = null;
+          availableUpdateTarget = false;
           availableTargetRef = null;
           el("runUpdateBtn").disabled = true;
           btn.disabled = true;
@@ -384,10 +419,10 @@ extension WebUI {
               return;
             }
             const pill = el("updateStatusPill");
-            availableCommit = data.update_available ? data.latest_commit : null;
+            availableUpdateTarget = Boolean(data.update_available && (data.latest_commit || data.target_ref));
             availableTargetRef = data.update_available ? (data.target_ref || null) : null;
             previousCommit = data.current_commit;
-            el("runUpdateBtn").disabled = !canSelfUpdate || !availableCommit;
+            el("runUpdateBtn").disabled = !canSelfUpdate || !availableUpdateTarget;
             const checkedOk = Boolean(data.latest_commit || data.latest_release_tag);
             pill.className = "pill " + (!checkedOk || data.update_available ? "warn" : "ok");
             el("updateStatusText").textContent = !checkedOk ? "確認不可" : data.update_available ? "更新あり" : "最新";
@@ -430,7 +465,7 @@ extension WebUI {
 
         function renderUpdateJobState(st) {
           if (!st || st.status === "idle") return;
-          availableCommit = null;
+          availableUpdateTarget = false;
           el("checkUpdateBtn").disabled = st.status === "running";
           if (el("updateChannelSelect")) el("updateChannelSelect").disabled = st.status === "running";
           el("runUpdateBtn").disabled = true;
@@ -458,12 +493,12 @@ extension WebUI {
         }
 
         async function triggerSelfUpdate() {
-          if (!canSelfUpdate || !availableCommit || updatePollTimer) return;
+          if (!canSelfUpdate || !availableUpdateTarget || updatePollTimer) return;
           const channel = selectedUpdateChannel();
           const targetRef = availableTargetRef;
           const label = channel === "nightly" ? "Nightly (origin/main)" : `Stable (${targetRef || "最新リリース"})`;
           if (!confirm(`${label} へのアップデートを開始します。Windows ではビルド完了後にサーバーが自動再起動し実行中の推論が中断されます。Linux / macOS では完了後にサーバーを再起動すると新版が反映されます。続行しますか？`)) return;
-          availableCommit = null;
+          availableUpdateTarget = false;
           availableTargetRef = null;
           el("checkUpdateBtn").disabled = true;
           el("runUpdateBtn").disabled = true;
@@ -495,7 +530,7 @@ extension WebUI {
 
         el("updateChannelSelect").addEventListener("change", async () => {
           const channel = selectedUpdateChannel();
-          availableCommit = null;
+          availableUpdateTarget = false;
           availableTargetRef = null;
           el("runUpdateBtn").disabled = true;
           if (currentSettings) {

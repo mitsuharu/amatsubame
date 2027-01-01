@@ -1184,6 +1184,14 @@ struct AmatsubameCLI {
   }
 
   private static func runSelfUpdate(arguments: [String]) throws {
+    let distChannel = AmatsubameDistribution.currentChannel
+    if distChannel.isStoreManaged {
+      let msg =
+        distChannel.updateGuidance
+        ?? "This build is managed by an app store and cannot self-update."
+      throw ModelError.invalidSamplingParameter(msg)
+    }
+
     var repoOverride: String?
     var channelOverride: UpdateChannel?
     var targetRef: String?
@@ -1296,6 +1304,15 @@ struct AmatsubameCLI {
   }
 
   private static func runUninstall(arguments: [String]) throws {
+    let distChannel = AmatsubameDistribution.currentChannel
+    if distChannel.isStoreManaged {
+      print(
+        distChannel.uninstallGuidance
+          ?? "This build is managed by an app store. Please uninstall it through your OS settings."
+      )
+      return
+    }
+
     var repoOverride: String?
     var assumeYes = false
     var idx = 0
