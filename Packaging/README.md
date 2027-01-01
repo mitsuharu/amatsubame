@@ -13,7 +13,7 @@
 | **Windows インストーラー（`.exe` / Inno Setup）** | `Packaging/windows/amatsubame.iss.template`<br>`Packaging/windows/amatsubame.rc` | `Scripts/build-windows-installer.ps1` | `dist/amatsubame-v<ver>-windows-x86_64-setup.exe` |
 | **Windows Microsoft Store（`.msix`）** | `Packaging/msix/AppxManifest.xml.template` | `Scripts/build-msix.ps1` | `dist/amatsubame-v<ver>-windows-x86_64.msix` |
 | **Windows `winget`** | `Packaging/winget/*.yaml.template` | `Scripts/generate-winget-manifest.ps1` | `dist/winget/manifests/m/mitsuharu/amatsubame/<ver>/` |
-| **Ubuntu `.deb`** | `Packaging/deb/control.template`<br>`Packaging/deb/amatsubame.desktop` | `Scripts/build-deb.sh` | `dist/amatsubame_<ver>_amd64.deb` |
+| **Ubuntu `.deb`（24.04 / 26.04）** | `Packaging/deb/control.template`<br>`Packaging/deb/amatsubame.desktop` | `Scripts/build-deb.sh` | `dist/amatsubame_<ver>_ubuntu24.04_amd64.deb`<br>`dist/amatsubame_<ver>_ubuntu26.04_amd64.deb` |
 | **Homebrew Formula（macOS + Linux）** | `Packaging/homebrew/amatsubame.rb.template` | `Scripts/generate-homebrew-formula.sh` | `dist/homebrew/Formula/amatsubame.rb` |
 
 ## ローカル検証コマンド例

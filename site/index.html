@@ -218,11 +218,19 @@ winget install mitsuharu.amatsubame</pre>
               <p data-i18n="linux.deb.desc">Ubuntu 24.04 / 26.04（x86_64）向け。/usr/bin/amatsubame とデスクトップランチャーを自動登録します。</p>
               <div class="code-wrap">
                 <button class="copy-btn" type="button">コピー</button>
-                <pre data-ver-template="curl -fsSLO https://github.com/mitsuharu/amatsubame/releases/download/__TAG__/amatsubame___VER___amd64.deb
-sudo apt install ./amatsubame___VER___amd64.deb
-amatsubame --version">curl -fsSLO https://github.com/mitsuharu/amatsubame/releases/download/v1.0.0/amatsubame_1.0.0_amd64.deb
-sudo apt install ./amatsubame_1.0.0_amd64.deb
-amatsubame --version</pre>
+                <pre data-ver-template="# Ubuntu 26.04 LTS
+curl -fsSLO https://github.com/mitsuharu/amatsubame/releases/download/__TAG__/amatsubame___VER___ubuntu26.04_amd64.deb
+sudo apt install ./amatsubame___VER___ubuntu26.04_amd64.deb
+
+# Ubuntu 24.04 LTS
+curl -fsSLO https://github.com/mitsuharu/amatsubame/releases/download/__TAG__/amatsubame___VER___ubuntu24.04_amd64.deb
+sudo apt install ./amatsubame___VER___ubuntu24.04_amd64.deb"># Ubuntu 26.04 LTS
+curl -fsSLO https://github.com/mitsuharu/amatsubame/releases/download/v1.0.1/amatsubame_1.0.1_ubuntu26.04_amd64.deb
+sudo apt install ./amatsubame_1.0.1_ubuntu26.04_amd64.deb
+
+# Ubuntu 24.04 LTS
+curl -fsSLO https://github.com/mitsuharu/amatsubame/releases/download/v1.0.1/amatsubame_1.0.1_ubuntu24.04_amd64.deb
+sudo apt install ./amatsubame_1.0.1_ubuntu24.04_amd64.deb</pre>
               </div>
             </div>
 

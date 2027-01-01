@@ -13,6 +13,7 @@ ARCHIVE=""
 SOURCE_DIR=""
 OUT_DIR="${REPO_ROOT}/dist"
 ARCH="amd64"
+DISTRO=""
 STAGE_ONLY=0
 
 usage() {
@@ -25,6 +26,7 @@ Options:
   --source-dir <dir>    既に展開済みのバイナリ配置ディレクトリ
   --out-dir <dir>       .deb（または --stage-only 時のステージ）出力先（既定: ./dist）
   --arch <deb-arch>     Debian アーキテクチャ名（既定: amd64）
+  --distro <label>      ディストリビューション識別子（任意、例: ubuntu24.04 / ubuntu26.04）
   --stage-only          dpkg-deb を実行せずパッケージツリー生成・control 検証のみ実施
 EOF
 }
@@ -36,11 +38,17 @@ while [[ $# -gt 0 ]]; do
     --source-dir) SOURCE_DIR="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --arch) ARCH="$2"; shift 2 ;;
+    --distro) DISTRO="$2"; shift 2 ;;
     --stage-only) STAGE_ONLY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "error: unknown option '$1'" >&2; exit 1 ;;
   esac
 done
+
+if [[ -n "${DISTRO}" && ! "${DISTRO}" =~ ^[a-z0-9._-]+$ ]]; then
+  echo "error: --distro に使用できない文字が含まれています: '${DISTRO}'" >&2
+  exit 1
+fi
 
 if [[ ! "${TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
   echo "error: --tag は vX.Y.Z 形式で指定してください（指定値: '${TAG}'）" >&2
@@ -128,8 +136,14 @@ done
 
 mkdir -p "${OUT_DIR}"
 
+if [[ -n "${DISTRO}" ]]; then
+  PACKAGE_BASENAME="amatsubame_${VERSION}_${DISTRO}_${ARCH}"
+else
+  PACKAGE_BASENAME="amatsubame_${VERSION}_${ARCH}"
+fi
+
 if [[ "${STAGE_ONLY}" -eq 1 ]]; then
-  STAGE_OUT="${OUT_DIR}/amatsubame_${VERSION}_${ARCH}_stage"
+  STAGE_OUT="${OUT_DIR}/${PACKAGE_BASENAME}_stage"
   rm -rf "${STAGE_OUT}"
   cp -a "${PKG_ROOT}" "${STAGE_OUT}"
   echo "Staged Debian package tree: ${STAGE_OUT}"
@@ -141,7 +155,7 @@ if ! command -v dpkg-deb >/dev/null 2>&1; then
   exit 1
 fi
 
-DEB_PATH="${OUT_DIR}/amatsubame_${VERSION}_${ARCH}.deb"
+DEB_PATH="${OUT_DIR}/${PACKAGE_BASENAME}.deb"
 dpkg-deb --build --root-owner-group "${PKG_ROOT}" "${DEB_PATH}"
 dpkg-deb --info "${DEB_PATH}" >/dev/null
 echo "Built Debian package: ${DEB_PATH}"
