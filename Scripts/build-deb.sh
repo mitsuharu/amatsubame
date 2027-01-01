@@ -62,6 +62,7 @@ mkdir -p "${PKG_ROOT}/DEBIAN" \
          "${OPT_DIR}" \
          "${PKG_ROOT}/usr/bin" \
          "${PKG_ROOT}/usr/share/applications" \
+         "${PKG_ROOT}/usr/share/icons/hicolor/256x256/apps" \
          "${PKG_ROOT}/usr/share/icons/hicolor/512x512/apps"
 
 if [[ -n "${ARCHIVE}" ]]; then
@@ -90,6 +91,10 @@ ln -s /opt/amatsubame/amatsubame "${PKG_ROOT}/usr/bin/amatsubame"
 install -m 644 "${REPO_ROOT}/Packaging/deb/amatsubame.desktop" \
   "${PKG_ROOT}/usr/share/applications/amatsubame.desktop"
 
+if [[ -f "${REPO_ROOT}/Assets/Icons/amatsubame-256.png" ]]; then
+  install -m 644 "${REPO_ROOT}/Assets/Icons/amatsubame-256.png" \
+    "${PKG_ROOT}/usr/share/icons/hicolor/256x256/apps/amatsubame.png"
+fi
 if [[ -f "${REPO_ROOT}/Assets/Icons/amatsubame-512.png" ]]; then
   install -m 644 "${REPO_ROOT}/Assets/Icons/amatsubame-512.png" \
     "${PKG_ROOT}/usr/share/icons/hicolor/512x512/apps/amatsubame.png"
@@ -104,6 +109,22 @@ sed -e "s/{{VERSION}}/${VERSION}/g" \
     "${REPO_ROOT}/Packaging/deb/control.template" \
     > "${PKG_ROOT}/DEBIAN/control"
 chmod 644 "${PKG_ROOT}/DEBIAN/control"
+
+# インストール・削除直後にアプリ一覧とアイコンキャッシュへ即時反映させる。
+for hook in postinst postrm; do
+  cat > "${PKG_ROOT}/DEBIAN/${hook}" <<'EOF'
+#!/bin/sh
+set -e
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor || true
+fi
+exit 0
+EOF
+  chmod 755 "${PKG_ROOT}/DEBIAN/${hook}"
+done
 
 mkdir -p "${OUT_DIR}"
 
