@@ -77,4 +77,27 @@ AMATSUBAME_HOME="${MOCK_HOME}/.amatsubame" \
 [[ ! -e "${PREFIX_DIR}/amatsubame_AmatsubameVulkan.resources" ]]
 [[ ! -e "${MOCK_HOME}/.amatsubame/install.json" ]]
 
-echo "OK: prebuilt release packaging, SHA-256 check, install, and uninstall verified."
+# 5. Ubuntu .deb のステージング・.desktop・postinst/postrm フックを検証する
+DEB_OUT="${TMP_ROOT}/deb-out"
+bash "${SCRIPT_DIR}/build-deb.sh" \
+  --tag "${TAG}" \
+  --archive "${TAG_DIST}/amatsubame-${TAG}-linux-x86_64.tar.gz" \
+  --out-dir "${DEB_OUT}" \
+  --stage-only
+
+DEB_STAGE="${DEB_OUT}/amatsubame_9.9.9_amd64_stage"
+grep -qx 'Exec=/usr/bin/amatsubame app' "${DEB_STAGE}/usr/share/applications/amatsubame.desktop"
+[[ -x "${DEB_STAGE}/DEBIAN/postinst" ]]
+[[ -x "${DEB_STAGE}/DEBIAN/postrm" ]]
+[[ -f "${DEB_STAGE}/usr/share/icons/hicolor/256x256/apps/amatsubame.png" ]]
+[[ -f "${DEB_STAGE}/usr/share/icons/hicolor/512x512/apps/amatsubame.png" ]]
+
+if command -v dpkg-deb >/dev/null 2>&1; then
+  bash "${SCRIPT_DIR}/build-deb.sh" \
+    --tag "${TAG}" \
+    --archive "${TAG_DIST}/amatsubame-${TAG}-linux-x86_64.tar.gz" \
+    --out-dir "${DEB_OUT}"
+  [[ -f "${DEB_OUT}/amatsubame_9.9.9_amd64.deb" ]]
+fi
+
+echo "OK: prebuilt release packaging, SHA-256 check, install, uninstall, and .deb verified."

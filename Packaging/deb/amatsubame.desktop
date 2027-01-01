@@ -2,7 +2,7 @@
 Type=Application
 Name=amatsubame Studio
 Comment=Local LLM Inference Engine & Studio WebUI
-Exec=/usr/bin/amatsubame app --open
+Exec=/usr/bin/amatsubame app
 Icon=amatsubame
 Terminal=false
 Categories=Development;Utility;
