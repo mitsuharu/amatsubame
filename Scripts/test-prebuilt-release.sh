@@ -98,6 +98,13 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     --archive "${TAG_DIST}/amatsubame-${TAG}-linux-x86_64.tar.gz" \
     --out-dir "${DEB_OUT}"
   [[ -f "${DEB_OUT}/amatsubame_9.9.9_amd64.deb" ]]
+
+  bash "${SCRIPT_DIR}/build-deb.sh" \
+    --tag "${TAG}" \
+    --archive "${TAG_DIST}/amatsubame-${TAG}-linux-x86_64.tar.gz" \
+    --distro "ubuntu24.04" \
+    --out-dir "${DEB_OUT}"
+  [[ -f "${DEB_OUT}/amatsubame_9.9.9_ubuntu24.04_amd64.deb" ]]
 fi
 
 echo "OK: prebuilt release packaging, SHA-256 check, install, uninstall, and .deb verified."
