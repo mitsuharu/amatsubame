@@ -154,6 +154,7 @@ git diff --check
 ## ドキュメント
 
 - 利用者向けの手順、仕様、対応バージョン、設定項目が変わったら、READMEなどの関連ドキュメントを同じPRで更新する。
+- Phase 完了およびリリース（`vX.Y.Z`）時は、必ず [docs/roadmap.md](docs/roadmap.md) へ完了した Phase・変更内容・PR 番号・バージョンタグを追記し、あわせて [README.md](README.md) と公式サイト（`site/`）の導入手順・バージョン表記に漏れがないことを確認する（詳細は [docs/release.md](docs/release.md)）。
 - 推論速度・メモリ使用量・GPU 同期回数などパフォーマンスに影響する変更・改善 PR では、Release ビルドかつ診断用環境変数（`AMATSUBAME_VULKAN_VALIDATION` / `AMATSUBAME_PROFILE` / `AMATSUBAME_GPU_TIMING`）を解除したクリーン条件で実測し、PR 概要と [docs/performance.md](docs/performance.md) の両方を同じ PR で更新する。
 - 学習用の技術解説は `docs/learn/` に番号付き（例: `docs/learn/01-safetensors-and-mmap.md`）で蓄積する。
 - 機能固有の詳細は `docs/` などの別ファイルに置き、このファイルからリンクする。このファイルにはどの作業でも守るルールだけを書く。
