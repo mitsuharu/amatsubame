@@ -1,4 +1,4 @@
-# Homebrew Formula テンプレート（v1.0.0 本配布向け・mitsuharu/homebrew-tap 用）
+# Homebrew Formula for amatsubame (auto-updated by mitsuharu/amatsubame release workflow)
 class Amatsubame < Formula
   desc "Local LLM inference engine written from scratch in Swift 6 (Metal / Vulkan / CPU)"
   homepage "https://github.com/{{REPOSITORY}}"

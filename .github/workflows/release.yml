@@ -722,3 +722,154 @@ jobs:
       - name: Cleanup App Store Connect API key
         if: always()
         run: rm -rf ./private_keys
+
+  # HOMEBREW_TAP_TOKEN が設定されている場合、mitsuharu/homebrew-tap の Formula/amatsubame.rb を自動更新する。
+  publish-homebrew-tap:
+    name: Update Homebrew Tap (mitsuharu/homebrew-tap)
+    runs-on: ubuntu-26.04
+    needs: [publish]
+    environment: release
+    steps:
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "clean_version=${TAG#v}" >> "${GITHUB_OUTPUT}"
+
+      - name: Check Homebrew Tap token
+        id: creds
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -n "${HOMEBREW_TAP_TOKEN}" ]]; then
+            echo "ready=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::HOMEBREW_TAP_TOKEN 未設定のため mitsuharu/homebrew-tap の自動更新をスキップします。"
+            echo "ready=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Download Homebrew Formula artifact
+        if: steps.creds.outputs.ready == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-manifests-homebrew
+          path: dist-homebrew
+
+      - name: Checkout mitsuharu/homebrew-tap
+        if: steps.creds.outputs.ready == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mitsuharu/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Commit and push Formula/amatsubame.rb
+        if: steps.creds.outputs.ready == 'true'
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p homebrew-tap/Formula
+          cp dist-homebrew/Formula/amatsubame.rb homebrew-tap/Formula/amatsubame.rb
+          cd homebrew-tap
+          if git diff --quiet -- Formula/amatsubame.rb && [[ -z "$(git ls-files --others --exclude-standard -- Formula/amatsubame.rb)" ]]; then
+            echo "Formula/amatsubame.rb はすでに ${TAG} と同一のためコミットを省略します。"
+            exit 0
+          fi
+          git config user.name "Mitsuharu Emoto"
+          git config user.email "mitsuharu@users.noreply.github.com"
+          git add Formula/amatsubame.rb
+          git commit -m "chore: update amatsubame formula to ${TAG}"
+          git push origin HEAD:main
+
+  # WINGET_PKGS_TOKEN が設定されている場合、生成済みマニフェストで microsoft/winget-pkgs へ PR を自動提出する。
+  publish-winget-pkgs:
+    name: Submit winget Manifest PR (microsoft/winget-pkgs)
+    runs-on: windows-2025
+    needs: [build-windows, publish]
+    environment: release
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag -replace '^v', ''
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "clean_version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Check winget-pkgs token
+        id: creds
+        shell: pwsh
+        env:
+          WINGET_PKGS_TOKEN: ${{ secrets.WINGET_PKGS_TOKEN }}
+        run: |
+          if ($env:WINGET_PKGS_TOKEN) {
+            "ready=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            Write-Host "::notice::WINGET_PKGS_TOKEN 未設定のため microsoft/winget-pkgs への自動 PR 提出をスキップします。"
+            "ready=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Download winget manifests artifact
+        if: steps.creds.outputs.ready == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-manifests-winget
+          path: dist-winget
+
+      - name: Sync fork and open PR to microsoft/winget-pkgs
+        if: steps.creds.outputs.ready == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.WINGET_PKGS_TOKEN }}
+        run: |
+          $ver = "${{ steps.meta.outputs.clean_version }}"
+          $branch = "amatsubame-$ver"
+          $manifestRel = "manifests/m/mitsuharu/amatsubame/$ver"
+          $srcDir = Join-Path (Resolve-Path "dist-winget").Path $manifestRel
+
+          if (Get-Command winget -ErrorAction SilentlyContinue) {
+            winget validate --manifest $srcDir
+            if ($LASTEXITCODE -ne 0) { throw "winget validate failed" }
+          }
+
+          # 既存 PR があれば重複作成しない。
+          $existing = gh pr list --repo microsoft/winget-pkgs --head "mitsuharu:$branch" --state open --json number --jq 'length'
+          if ($existing -and [int]$existing -gt 0) {
+            Write-Host "An open PR for mitsuharu:$branch already exists on microsoft/winget-pkgs."
+            exit 0
+          }
+
+          gh repo view mitsuharu/winget-pkgs --json name 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            gh repo fork microsoft/winget-pkgs --clone=false --remote=false
+          }
+          gh repo sync mitsuharu/winget-pkgs --branch master --force
+
+          gh auth setup-git
+          git clone --depth 1 --branch master https://github.com/mitsuharu/winget-pkgs.git winget-pkgs
+          Set-Location winget-pkgs
+          git checkout -b $branch
+          New-Item -ItemType Directory -Force -Path $manifestRel | Out-Null
+          Copy-Item -Path (Join-Path $srcDir "*") -Destination $manifestRel -Force
+
+          git config user.name "Mitsuharu Emoto"
+          git config user.email "mitsuharu@users.noreply.github.com"
+          git add $manifestRel
+          if ((git status --porcelain).Length -eq 0) {
+            Write-Host "No changes to commit for $manifestRel."
+            exit 0
+          }
+          git commit -m "New version: mitsuharu.amatsubame version $ver"
+          git push -u origin $branch --force
+
+          gh pr create `
+            --repo microsoft/winget-pkgs `
+            --base master `
+            --head "mitsuharu:$branch" `
+            --title "New version: mitsuharu.amatsubame version $ver" `
+            --body "Automated release update for amatsubame v$ver (https://github.com/mitsuharu/amatsubame/releases/tag/v$ver)."

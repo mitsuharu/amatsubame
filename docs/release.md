@@ -98,5 +98,5 @@
 1. **macOS Direct（`.dmg` / CLI `.tar.gz`）＆ Mac App Store（`.pkg`）**: `release.yml` の `build-macos` / `publish-mac-app-store` が Developer ID 署名・Apple 公証・Staple および App Store Connect への自動アップロードを実行。
 2. **Windows Microsoft Store（`.msix`）**: `release.yml` の `build-windows` / `publish-microsoft-store` が Full-Trust MSIX（`AppExecutionAlias` 付）を生成し、`msstore publish` で Partner Center へ自動提出（Microsoft 無料再署名・`winget` 自動連携）。
 3. **Ubuntu `.deb`**: `release.yml` の `build-linux` で `amatsubame_X.Y.Z_amd64.deb` を自動ビルドし GitHub Release へ添付。
-4. **Windows `winget`（Portable）**: `release.yml` が生成する `package-manifests-winget` アーティファクトを `winget validate` 確認のうえ `microsoft/winget-pkgs` へ提出。
-5. **Homebrew Tap（macOS arm64 + Linux x86_64）**: `release.yml` が生成する `package-manifests-homebrew` アーティファクト（`Formula/amatsubame.rb`）を `mitsuharu/homebrew-tap` へ反映。
+4. **Windows `winget`（Portable）**: `WINGET_PKGS_TOKEN` 設定時は `release.yml` の `publish-winget-pkgs` ジョブが `winget validate` 後に `microsoft/winget-pkgs` へ自動 PR 提出（未設定時は `package-manifests-winget` アーティファクトから手動提出可能）。
+5. **Homebrew Tap（macOS arm64 + Linux x86_64）**: `HOMEBREW_TAP_TOKEN` 設定時は `release.yml` の `publish-homebrew-tap` ジョブが `mitsuharu/homebrew-tap` の `Formula/amatsubame.rb` を自動更新（未設定時は `package-manifests-homebrew` アーティファクトから反映）。
