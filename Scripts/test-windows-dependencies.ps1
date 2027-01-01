@@ -1,4 +1,4 @@
-# PowerShell 5.1 でも実行できるよう、外部テストモジュールを使わない。
+﻿# PowerShell 5.1 でも実行できるよう、外部テストモジュールを使わない。
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\windows-dependencies.ps1"
 

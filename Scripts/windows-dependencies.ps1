@@ -1,4 +1,4 @@
-function Get-MSVCInstallation {
+﻿function Get-MSVCInstallation {
   $vswhere = Join-Path "${env:ProgramFiles(x86)}" "Microsoft Visual Studio\Installer\vswhere.exe"
   if (Test-Path $vswhere) {
     & $vswhere -latest -products '*' -version '[17.0,)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath

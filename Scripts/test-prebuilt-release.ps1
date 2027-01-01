@@ -1,4 +1,4 @@
-# package-release.ps1 と install.ps1 -Prebuilt / -Uninstall の往復検証（ネットワーク・Swift 不要）。
+﻿# package-release.ps1 と install.ps1 -Prebuilt / -Uninstall の往復検証（ネットワーク・Swift 不要）。
 $ErrorActionPreference = "Stop"
 
 $ScriptDir = $PSScriptRoot
