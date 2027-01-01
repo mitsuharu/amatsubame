@@ -32,16 +32,21 @@
 - **品質と開発内容を最優先**とする。設計の整合性や数値精度に不安がある場合、または手戻りが増えそうな場合は、トークン節約より品質を優先して Neon で実施する。
 - PR ロードマップ（[docs/roadmap.md](docs/roadmap.md)）に各 PR の推奨モデル区分を併記する。
 
-### macOS 開発・Metal 最適化の運用ルール（抜粋）
+### Phase 単位開発の統合ブランチ運用（`macos` ランナー節約ルール）
 
-詳細は [docs/macos-development.md](docs/macos-development.md) を参照してください。
+GitHub Actions の `macos` ランナー利用枠（Linux 比 10× 消費・制限あり）を節約するため、**Phase 単位で機能追加や最適化を進める場合**は、プラットフォーム（Vulkan / Metal / 共通コア等）を問わず以下のブランチ運用を徹底する。
 
-- **専用統合ブランチで開発する**: 既存の Linux / Windows / Vulkan 経路へ影響を出さないため、macOS 対応・Metal 最適化の変更は専用統合ブランチ（`feature/macos-support`）へ集約して動作確認を行ってから `main` へ取り込む。
-- **PR 粒度は機能群・マイルストーン単位**: 統合ブランチ向けの PR は極小に刻まず、まとまった機能・最適化単位である程度大きく保つ。
+- **Phase 専用の統合ブランチを切る**:
+  - Phase 着手時に `main` から Phase 用の統合ブランチ（例: `feature/phase37-<内容>`、`feature/macos-support` 等）を作成する。
+  - Phase 内の各 PR は `main` ではなく **その Phase 統合ブランチ向け（`--base feature/phase...`）** に作成してレビュー・CI・マージを進める。
 - **GitHub Actions `macos` ランナーの節約**:
   - `.github/workflows/ci.yml` の `macos` ジョブは `if: github.base_ref == 'main'` で `main` 向け PR のみ実行する。
-  - 統合ブランチ向けの中間 PR では、macOS 側のビルド・テスト・実モデル検証をローカル Mac 実機で担保し、CI では `ubuntu` / `windows` の非退行を確認する。
-  - 統合ブランチから `main` へマージする PR では、必ず GitHub Actions の `macos` ランナーを含む全ジョブの実行完了・成功を待ってからマージする。
+  - Phase 統合ブランチ向けの中間 PR では CI の `ubuntu` / `windows` ジョブで非退行を確認し（macOS 側の変更を含む場合はローカル Mac 実機でビルド・テスト・実モデル検証を担保する）、`macos` ランナー枠を消費しない。
+  - Phase 完了後、**Phase 統合ブランチ → `main` の統合 PR** を作成し、この時点で必ず `ubuntu` / `windows` / `macos` の全ジョブ完了・成功を待ってからマージする。
+- **例外（直接 `main` 向け PR で進めてよい作業）**:
+  - **ドキュメントのみの更新**（`docs/*`、`README.md`、`AGENTS.md` 等 — `ci.yml` の `paths-ignore` 対象）。
+  - **リリース更新作業**（`chore/release-X.Y.Z` のバージョン更新 PR 等）。
+- macOS / Metal 固有の PR 粒度やローカル実機検証手順の詳細は [docs/macos-development.md](docs/macos-development.md) を参照する。
 
 ### ブランチ・コミット・PR
 
