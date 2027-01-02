@@ -722,9 +722,20 @@ Ubuntu 上で `amatsubame app` のウィンドウを閉じた終了処理中に�
 
 ---
 
+## Phase 43: `v1.0.6` Ubuntu 署名付き APT リポジトリ自動公開と `.deb` への APT ソース同梱（完了・`v1.0.6`）
+
+Ubuntu 24.04 LTS（`noble`）/ 26.04 LTS（`resolute`）で `.deb` 導入後に通常の `sudo apt update && sudo apt upgrade` で自動更新できるよう、GPG（Ed25519）署名付き APT リポジトリの自動生成・GitHub Pages 合流配信と `.deb` への DEB822 ソース＆キーリング同梱を整備・有効化したパッチリリースです。
+
+| 順序 | 状態 | 項目 | 内容・狙い | 関連ドキュメント | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
+| **43-1** | 完了（PR #264） | **署名付き APT リポジトリ生成スクリプト・GitHub Pages 合流配信・`.deb` への APT ソース同梱 ＆ 回帰テスト追加** | `Scripts/build-apt-repo.sh`（`noble`/`resolute` 分離・SHA256 署名・`gpgv` 自己検証・公開鍵一致ガード）を追加、`Scripts/build-deb.sh` へ `/usr/share/keyrings/amatsubame.gpg` と DEB822 `/etc/apt/sources.list.d/amatsubame.sources` 同梱機能を追加、`.github/workflows/pages.yml`・`release.yml` で `apt-repo` 孤立ブランチ経由の自動合流デプロイを構築 | `docs/release.md`<br>`docs/release-signing-and-stores.md` | **標準** |
+| **43-2** | 完了（PR #265） | **公式 APT リポジトリ・`.deb` 同梱用の Ed25519 公開鍵（`Packaging/deb/amatsubame-archive-keyring.asc`）を配置** | GitHub Environment `release` の `GPG_PRIVATE_KEY` に対応する公式公開鍵（フィンガープリント `14B09E886A36C3267F72849677D2B91A3FD3A9BA`）を配置し、`.deb` 自動同梱と署名鍵一致検証を有効化 | `docs/release-signing-and-stores.md` | **軽量 / 標準** |
+
+---
+
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜42（Milestone 1〜32・`v1.0.5`）と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
+完了済み Phase 0〜43（Milestone 1〜32・`v1.0.6`）と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
 
 > **`v0.1.6` 時点の天井到達状況と今後の高速化方針**:
 > Phase 35 完了時点で、単一カーネル内部のマイクロ最適化余地はほぼ 0.5% 未満のハードウェア実効天井へ到達しています（Decode 主要 GEMV は GDDR7 448 GB/s の **94〜96%**、Prefill は全量子化 CoopMat `uvec2`/ゼロ `sC`＋全補助カーネル 128-bit `vec4` 化済み）。ここからさらに **+3〜30%+** の速度を引き出すには、単一シェーダー内の命令削減ではなく **「ディスパッチ間バリアバブルの解消」「複数カーネル・中間バッファの跨ぎ融合」「マルチ GPU 層分割の動的校正」「MTP ドラフト語彙圧縮」「Continuous Batching」** といった構造的な改善が有効です。
