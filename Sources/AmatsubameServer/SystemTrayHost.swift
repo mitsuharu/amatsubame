@@ -995,14 +995,18 @@ public enum SystemTrayHost {
       indicatorLib: String,
       gtkLib: String
     ) -> SystemTrayRunOutcome {
-      guard let gtkHandle = dlopen(gtkLib, RTLD_NOW | RTLD_LOCAL) else {
+      // GTK3 / AppIndicator3 / GLib はバックグラウンドスレッドや型登録を保持するため
+      // dlclose() すると終了時や再起動時に未マップ VMA 実行で SIGSEGV する。
+      guard
+        let gtkHandle = DesktopWindowLauncher.retainDynamicLibrary(gtkLib, resolveNow: true)
+      else {
         return .fallbackToServerLoop(reason: "failed to dlopen \(gtkLib)")
       }
-      defer { dlclose(gtkHandle) }
-      guard let indHandle = dlopen(indicatorLib, RTLD_NOW | RTLD_LOCAL) else {
+      guard
+        let indHandle = DesktopWindowLauncher.retainDynamicLibrary(indicatorLib, resolveNow: true)
+      else {
         return .fallbackToServerLoop(reason: "failed to dlopen \(indicatorLib)")
       }
-      defer { dlclose(indHandle) }
 
       typealias GtkInitCheck =
         @convention(c) (
