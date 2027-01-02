@@ -104,6 +104,10 @@ elif command -v ldd >/dev/null 2>&1; then
 fi
 
 mkdir -p "${OUT_DIR}"
+# mktemp -d は 0700 で作成されるため、root 展開時（.deb ビルド等）に一般ユーザーから参照不能になるのを防ぐ。
+find "${STAGE_DIR}" -type d -exec chmod 755 {} +
+chmod -R a+rX "${STAGE_DIR}"
+chmod 755 "${STAGE_DIR}/amatsubame"
 ARCHIVE_NAME="amatsubame-${TAG}-linux-${ARCH}.tar.gz"
 ARCHIVE_PATH="${OUT_DIR}/${ARCHIVE_NAME}"
 tar -czf "${ARCHIVE_PATH}" -C "${STAGE_DIR}" .
