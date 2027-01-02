@@ -178,6 +178,18 @@ if [[ "${UNINSTALL}" -eq 1 ]]; then
   rm -rf "${INSTALL_BIN_DIR}/amatsubame_AmatsubameVulkan.bundle"
   rm -rf "${INSTALL_BIN_DIR}/amatsubame_AmatsubameVulkan.resources"
   rm -f "${DESKTOP_FILE}" "${ICON_FILE_SVG}" "${ICON_FILE_256}" "${ICON_FILE_512}"
+  # ユーザー側の古い icon-theme.cache が残ると、後から .deb 等で導入した
+  # /usr/share/icons/hicolor のアイコンを GNOME が見失い空白表示になるため必ず掃除・再構築する。
+  rm -f "${ICON_ROOT}/icon-theme.cache"
+  if [[ -d "${ICON_ROOT}" ]] && command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    REMAINING_ICONS="$(find "${ICON_ROOT}" -type f ! -name 'icon-theme.cache' ! -name 'index.theme' 2>/dev/null || true)"
+    if [[ -n "${REMAINING_ICONS}" ]]; then
+      gtk-update-icon-cache -f -t "${ICON_ROOT}" >/dev/null 2>&1 || true
+    fi
+  fi
+  if [[ -d "${DESKTOP_DIR}" ]] && command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "${DESKTOP_DIR}" >/dev/null 2>&1 || true
+  fi
   rm -f "${META_FILE}"
   echo "完了しました（~/.amatsubame 配下の設定・モデルファイルは保持されています）。"
   exit 0

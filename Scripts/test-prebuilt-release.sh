@@ -65,7 +65,9 @@ if HOME="${MOCK_HOME}" \
   exit 1
 fi
 
-# 4. --uninstall でバイナリ・ランタイム・バンドル・メタデータが綺麗に削除されること
+# 4. --uninstall でバイナリ・ランタイム・バンドル・アイコンキャッシュ・メタデータが綺麗に削除されること
+mkdir -p "${MOCK_HOME}/.local/share/icons/hicolor"
+touch "${MOCK_HOME}/.local/share/icons/hicolor/icon-theme.cache"
 HOME="${MOCK_HOME}" \
 XDG_DATA_HOME="${MOCK_HOME}/.local/share" \
 AMATSUBAME_HOME="${MOCK_HOME}/.amatsubame" \
@@ -75,6 +77,7 @@ AMATSUBAME_HOME="${MOCK_HOME}/.amatsubame" \
 [[ ! -e "${PREFIX_DIR}/amatsubame.commit" ]]
 [[ ! -e "${PREFIX_DIR}/amatsubame.lib" ]]
 [[ ! -e "${PREFIX_DIR}/amatsubame_AmatsubameVulkan.resources" ]]
+[[ ! -e "${MOCK_HOME}/.local/share/icons/hicolor/icon-theme.cache" ]]
 [[ ! -e "${MOCK_HOME}/.amatsubame/install.json" ]]
 
 # 5. Ubuntu .deb のステージング・.desktop・postinst/postrm フックを検証する
