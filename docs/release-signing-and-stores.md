@@ -123,20 +123,30 @@ Microsoft Store Submission API（`msstore` CLI）は、**Partner Center 上で�
 
 ---
 
-## Step 4: Linux GPG 分離署名の準備（任意・無料）
+## Step 4: Linux GPG 署名 ＆ 公式 APT リポジトリ（`apt update` / `apt upgrade` 自動更新）の有効化
 
-GitHub Releases の `SHA256SUMS.txt` に GPG 署名（`SHA256SUMS.txt.asc`）を追加したい場合のみ設定します（未設定でも GitHub Artifact Attestations による Sigstore 署名証明は常に自動付与されます）。
+`GPG_PRIVATE_KEY` を設定すると、GitHub Releases の `SHA256SUMS.txt.asc` 付与に加えて、**Ubuntu 24.04（`noble`）/ 26.04（`resolute`）向けの署名付き APT リポジトリ**（`https://mitsuharu.github.io/amatsubame/apt/`）がリリースごとに自動公開されます。
+
+さらに公開鍵をリポジトリの `Packaging/deb/amatsubame-archive-keyring.asc` としてコミットしておくと、ビルドされる `.deb` パッケージ自体に `/usr/share/keyrings/amatsubame.gpg` と `/etc/apt/sources.list.d/amatsubame.sources` が自動同梱され、`.deb` 導入済み環境も `sudo apt update && sudo apt upgrade` で自動更新できるようになります。
 
 ```bash
-# 1. リリース署名専用キーを作成（または既存キーに署名サブキーを追加）
-gpg --full-generate-key
+# 1. リリース・APT 署名専用の Ed25519 キーを作成（Ubuntu 26.04 の sqv 検証にも対応）
+gpg --batch --passphrase '' --quick-generate-key \
+  "amatsubame Release Signing Key <noreply@github.com>" ed25519 sign 3y
 
-# 2. 秘密鍵を ASCII Armor 形式で書き出し -> GPG_PRIVATE_KEY に登録
-gpg --armor --export-secret-keys <KEY_ID>
+# 2. 作成したキーのフィンガープリントを確認
+gpg --list-secret-keys --keyid-format LONG
 
-# 3. 公開鍵をリポジトリまたは GitHub / keyserver へ公開（利用者検証用）
-gpg --armor --export <KEY_ID> > amatsubame-release-key.asc
+# 3. 秘密鍵を GitHub Environment `release` の Secret `GPG_PRIVATE_KEY` へ登録
+#    （パスフレーズを付けた場合は `GPG_PASSPHRASE` も併せて登録）
+gpg --armor --export-secret-keys <KEY_FPR> | gh secret set GPG_PRIVATE_KEY --env release
+
+# 4. 公開鍵をリポジトリへ配置して PR マージ（.deb へ自動同梱＆署名鍵一致検証に使用）
+gpg --armor --export <KEY_FPR> > Packaging/deb/amatsubame-archive-keyring.asc
 ```
+
+> [!NOTE]
+> `release.yml` の `publish-apt-repo` ジョブは、`GPG_PRIVATE_KEY` の秘密鍵フィンガープリントと `Packaging/deb/amatsubame-archive-keyring.asc` の公開鍵フィンガープリントが完全一致することを検証してから公開するため、鍵の取り違えによる `apt update` 署名エラーを防ぎます。
 
 ---
 
@@ -162,7 +172,7 @@ GitHub リポジトリ → **Settings → Environments → `release`** に登録
 | `MSSTORE_SELLER_ID` | Microsoft Store | 任意 | Partner Center Seller ID | 同上 |
 | `MSSTORE_CLIENT_ID` | Microsoft Store | 任意 | Entra アプリ Client ID | 同上 |
 | `MSSTORE_CLIENT_SECRET` | Microsoft Store | 任意 | Entra アプリ Client Secret | 同上 |
-| `GPG_PRIVATE_KEY` | Linux / 共通 | 任意 | ASCII Armor 形式の GPG 秘密鍵 | `SHA256SUMS.txt.asc` 生成 |
+| `GPG_PRIVATE_KEY` | Linux / 共通 | 推奨 | ASCII Armor 形式の GPG 秘密鍵 | `SHA256SUMS.txt.asc` 生成 ＆ 署名付き APT リポジトリ（`noble`/`resolute`）自動公開 |
 | `GPG_PASSPHRASE` | Linux / 共通 | 任意 | GPG 秘密鍵のパスフレーズ（無設定なら空可） | 同上 |
 | `HOMEBREW_TAP_TOKEN` | Homebrew Tap | 推奨 | `mitsuharu/homebrew-tap` の `Contents: Read and write`・`Pull requests: Read and write` を付与した Fine-grained PAT | タグ push 時に `Formula/amatsubame.rb` 更新 PR を作成し自動マージ |
 | `WINGET_PKGS_TOKEN` | Windows winget | 任意 | `mitsuharu/winget-pkgs` フォーク更新＋`microsoft/winget-pkgs` PR 作成権限を持つ PAT（`public_repo`） | タグ push 時に `microsoft/winget-pkgs` へ自動 PR 提出 |

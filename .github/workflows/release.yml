@@ -42,10 +42,12 @@ jobs:
         include:
           - runner: ubuntu-24.04
             distro: ubuntu24.04
+            apt_suite: noble
             label: Ubuntu 24.04
             is_generic: true
           - runner: ubuntu-26.04
             distro: ubuntu26.04
+            apt_suite: resolute
             label: Ubuntu 26.04
             is_generic: false
     runs-on: ${{ matrix.runner }}
@@ -98,11 +100,19 @@ jobs:
             --bin-dir "${BIN_DIR}" \
             --out-dir dist \
             --commit "$(git rev-parse HEAD)"
-          bash Scripts/build-deb.sh \
-            --tag "${{ steps.meta.outputs.tag }}" \
-            --archive "dist/amatsubame-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz" \
-            --distro "${{ matrix.distro }}" \
+          DEB_ARGS=(
+            --tag "${{ steps.meta.outputs.tag }}"
+            --archive "dist/amatsubame-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz"
+            --distro "${{ matrix.distro }}"
+            --apt-suite "${{ matrix.apt_suite }}"
             --out-dir dist
+          )
+          # 公式公開鍵がリポジトリへ登録済みの場合のみ、.deb へ APT ソース設定と公開鍵を同梱する。
+          # 未登録の状態で壊れた .sources が配布される事故を防ぐための安全ガード。
+          if [[ -f "Packaging/deb/amatsubame-archive-keyring.asc" ]]; then
+            DEB_ARGS+=(--apt-keyring "Packaging/deb/amatsubame-archive-keyring.asc")
+          fi
+          bash Scripts/build-deb.sh "${DEB_ARGS[@]}"
 
       # 成果物の起動確認とあわせ、タグ名 vX.Y.Z と AmatsubameInfo.version の食い違いを公開前に検知する。
       - name: Smoke test standalone archive
@@ -993,3 +1003,112 @@ jobs:
             --head "mitsuharu:$branch" `
             --title "New version: mitsuharu.amatsubame version $ver" `
             --body "Automated release update for amatsubame v$ver (https://github.com/mitsuharu/amatsubame/releases/tag/v$ver)."
+
+  # GPG_PRIVATE_KEY が設定されている場合、Ubuntu 24.04（noble）/ 26.04（resolute）向けの
+  # 署名付き APT リポジトリを生成して apt-repo ブランチへ公開し、GitHub Pages（pages.yml）を
+  # 再デプロイして https://mitsuharu.github.io/amatsubame/apt/ から apt update/upgrade で取得可能にする。
+  publish-apt-repo:
+    name: Publish APT Repository (Ubuntu noble / resolute)
+    runs-on: ubuntu-26.04
+    needs: [build-linux, publish]
+    environment: release
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "clean_version=${TAG#v}" >> "${GITHUB_OUTPUT}"
+
+      - name: Check GPG signing key
+        id: creds
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          if [[ -n "${GPG_PRIVATE_KEY}" ]]; then
+            echo "ready=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::GPG_PRIVATE_KEY 未設定のため署名付き APT リポジトリの公開をスキップします（docs/release-signing-and-stores.md Step 4 を参照）。"
+            echo "ready=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout repository scripts
+        if: steps.creds.outputs.ready == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          path: repo
+
+      - name: Download Ubuntu 24.04 .deb artifact
+        if: steps.creds.outputs.ready == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux-x86_64-ubuntu24.04
+          path: release-deb
+
+      - name: Download Ubuntu 26.04 .deb artifact
+        if: steps.creds.outputs.ready == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux-x86_64-ubuntu26.04
+          path: release-deb
+
+      - name: Ensure apt-ftparchive is installed
+        if: steps.creds.outputs.ready == 'true'
+        run: |
+          if ! command -v apt-ftparchive >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends apt-utils
+          fi
+
+      - name: Build & verify signed APT repository
+        if: steps.creds.outputs.ready == 'true'
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          VER="${{ steps.meta.outputs.clean_version }}"
+          export GNUPGHOME="$(mktemp -d)"
+          chmod 700 "${GNUPGHOME}"
+          trap 'rm -rf "${GNUPGHOME}"' EXIT
+          printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --import
+
+          APT_ARGS=(
+            --out-dir dist-apt
+            --deb "noble:release-deb/amatsubame_${VER}_ubuntu24.04_amd64.deb"
+            --deb "resolute:release-deb/amatsubame_${VER}_ubuntu26.04_amd64.deb"
+          )
+          if [[ -f "repo/Packaging/deb/amatsubame-archive-keyring.asc" ]]; then
+            APT_ARGS+=(--expected-pubkey "repo/Packaging/deb/amatsubame-archive-keyring.asc")
+          fi
+          bash repo/Scripts/build-apt-repo.sh "${APT_ARGS[@]}"
+
+      # .deb バイナリによる git 履歴肥大を防ぐため、apt-repo は常に最新リリースのみの
+      # 単一孤立コミット（orphan）で更新する。
+      # また github-pages 環境は main ブランチ限定ポリシーのため、タグ実行の release.yml から
+      # 直接 deploy-pages せず、GITHUB_TOKEN で許可される workflow_dispatch（--ref main）経由で
+      # pages.yml を起動して公式サイトと合流デプロイする。
+      - name: Push apt-repo branch & trigger GitHub Pages deploy
+        if: steps.creds.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          (
+            cd dist-apt
+            git init -q -b apt-repo
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -q -m "chore(apt): publish signed APT repository for ${TAG}"
+            git -c credential.helper='!f() { echo username=x-access-token; echo password="${GH_TOKEN}"; }; f' \
+              push --force "https://github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/apt-repo
+          )
+          gh workflow run pages.yml --ref main --repo "${GITHUB_REPOSITORY}"

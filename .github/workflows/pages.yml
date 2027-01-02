@@ -32,13 +32,32 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # 公式サイト（site/）と署名済み APT リポジトリ（apt-repo ブランチ）を 1 つの Pages
+      # 成果物へ合流する。別々に deploy-pages を呼ぶと相互に上書き消失するため、
+      # 常に main の site/ を土台としつつ apt-repo ブランチが存在すれば _site/apt/ へ合成する。
+      - name: Assemble site and optional APT repository
+        run: |
+          rm -rf _site
+          mkdir -p _site
+          cp -a site/. _site/
+          touch _site/.nojekyll
+
+          if git ls-remote --exit-code --heads origin apt-repo >/dev/null 2>&1; then
+            git fetch --depth 1 origin apt-repo
+            mkdir -p _site/apt
+            git archive FETCH_HEAD | tar -x -C _site/apt
+            echo "Merged apt-repo branch into _site/apt/"
+          else
+            echo "::notice::apt-repo ブランチが未作成のため、公式サイトのみデプロイします。"
+          fi
+
       - name: Configure GitHub Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
       - name: Upload site artifact
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
-          path: site
+          path: _site
 
       - name: Deploy to GitHub Pages
         id: deployment
