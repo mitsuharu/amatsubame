@@ -342,7 +342,7 @@
         return;
       }
     } catch (_) {}
-    updateVersionBadge("v1.0.2");
+    updateVersionBadge("v1.0.3");
   }
 
   document.addEventListener("DOMContentLoaded", () => {
