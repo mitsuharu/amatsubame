@@ -8,11 +8,11 @@ import Dispatch
 import Foundation
 import Testing
 
+@testable import AmatsubameServer
+
 #if canImport(Glibc)
   import Glibc
 #endif
-
-@testable import AmatsubameServer
 
 private final class MockChatEngine: ChatInferenceBackend, @unchecked Sendable {
   let modelId: String
