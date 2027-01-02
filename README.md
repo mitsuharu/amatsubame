@@ -72,15 +72,15 @@ Studio の「エンジン・API」で計算バックエンドを `auto` また�
 
 ```sh
 # Ubuntu 26.04 LTS
-curl -fsSLO https://github.com/mitsuharu/amatsubame/releases/download/v1.0.5/amatsubame_1.0.5_ubuntu26.04_amd64.deb
-sudo apt install ./amatsubame_1.0.5_ubuntu26.04_amd64.deb
+curl -fsSLO https://github.com/mitsuharu/amatsubame/releases/download/v1.0.6/amatsubame_1.0.6_ubuntu26.04_amd64.deb
+sudo apt install ./amatsubame_1.0.6_ubuntu26.04_amd64.deb
 
 # Ubuntu 24.04 LTS
-curl -fsSLO https://github.com/mitsuharu/amatsubame/releases/download/v1.0.5/amatsubame_1.0.5_ubuntu24.04_amd64.deb
-sudo apt install ./amatsubame_1.0.5_ubuntu24.04_amd64.deb
+curl -fsSLO https://github.com/mitsuharu/amatsubame/releases/download/v1.0.6/amatsubame_1.0.6_ubuntu24.04_amd64.deb
+sudo apt install ./amatsubame_1.0.6_ubuntu24.04_amd64.deb
 ```
 
-> **APT リポジトリによる自動更新（`sudo apt update && sudo apt upgrade`）**: 公式 GPG 鍵が有効化されたリリース以降の `.deb` には `/usr/share/keyrings/amatsubame.gpg` と `/etc/apt/sources.list.d/amatsubame.sources`（`https://mitsuharu.github.io/amatsubame/apt`）が自動同梱されます。初回導入後は通常の `sudo apt update && sudo apt upgrade` で更新を取得できます（有効化手順は [docs/release-signing-and-stores.md](docs/release-signing-and-stores.md) Step 4 を参照）。
+> **APT リポジトリによる自動更新（`sudo apt update && sudo apt upgrade`）**: `v1.0.6` 以降の `.deb` には `/usr/share/keyrings/amatsubame.gpg` と `/etc/apt/sources.list.d/amatsubame.sources`（`https://mitsuharu.github.io/amatsubame/apt`）が自動同梱されます。初回導入後は通常の `sudo apt update && sudo apt upgrade` で更新を取得できます。
 
 - **リポジトリのワンコマンドスクリプト（`./Scripts/install.sh`）**: リポジトリ直下で通常ユーザーで実行します。Ubuntu では不足したビルド環境を確認のうえ `y` で自動導入（`dpkg-query` + `apt-get` + `swiftly` で Swift 6.4.4 導入）できます。確認省略は `--install-dependencies`、`--skip-build` でも配置元確認のため Swift が必要です。
 
