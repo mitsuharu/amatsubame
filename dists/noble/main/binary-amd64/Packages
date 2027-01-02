@@ -1,0 +1,20 @@
+Package: amatsubame
+Architecture: amd64
+Version: 1.0.6
+Priority: optional
+Section: utils
+Maintainer: mitsuharu <noreply@github.com>
+Installed-Size: 110264
+Depends: libc6, libvulkan1, libcurl4
+Filename: pool/noble/main/a/amatsubame/amatsubame_1.0.6_ubuntu24.04_amd64.deb
+Size: 26523538
+MD5sum: 7c3850cb48a62eb0a34b697a26b41392
+SHA1: 0ebea53118bf821771a140bf06cc159f773bbfdc
+SHA256: 1f4c6d263676fc43e192ae49fbe360a904c70063d0d5f05ca4b0ea17bf78ecc2
+SHA512: 092ad63149a9917b7f1e069e0675e50cf5265d9da33831e585232de1305508b500ea9475ba6668238b53769b40dfe16a8f49d80259d7044cfbc1e4ada21459ad
+Homepage: https://github.com/mitsuharu/amatsubame
+Description: Local LLM inference engine written from scratch in Swift 6 (Vulkan / CPU)
+ amatsubame is a standalone local LLM inference engine built from scratch in Swift 6
+ with Vulkan Compute (Cooperative Matrix / dp4a), AVX2 CPU hybrid offloading,
+ OpenAI-compatible HTTP API (/v1/chat/completions, /v1/responses), and Studio WebUI.
+

@@ -1,0 +1,34 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA256
+
+Architectures: amd64
+Codename: resolute
+Components: main
+Date: Sat, 02 Jan 2027 10:40:29 +0000
+Description: Official APT repository for amatsubame (local LLM inference engine)
+Label: amatsubame APT Repository
+Origin: amatsubame
+Suite: resolute
+MD5Sum:
+ 1081481ce75bd25547be58e784bcad67              244 Release
+ 7c2eee2e181f062e11dae849b5d23f2a              972 main/binary-amd64/Packages
+ 536125a9b87e16ce32b3e681d58883ad              652 main/binary-amd64/Packages.gz
+SHA1:
+ 1e1c3a2bf07127060b37e748c7b3f653f7f25b97              244 Release
+ 93135a1404dd2b5eab1c403d5c578bf1abb1a287              972 main/binary-amd64/Packages
+ 0de2d8cc91fad6528d6361b98a9cf8c2d0d2e9b1              652 main/binary-amd64/Packages.gz
+SHA256:
+ 702a889adc8b14e2432133345fe44acaaa332ee2e38824f6d44d6b126ee85e89              244 Release
+ 1d709a88511623e8718216b988f75f2a0c68d5bd217eb3650c5daa1c9061fdd7              972 main/binary-amd64/Packages
+ be6ea3f7dd9a7217aa0ea9dc1074259a8113460f6aa95165b55761a392a2b099              652 main/binary-amd64/Packages.gz
+SHA512:
+ a1ffc3ba3b9b2979b21dad05630ab139b3eb690e4f68546ae9c275a891df31c5f998505df3db0a28fbbb8b5a3ff2757ea212f0d4a8c86b946c14e8adc80ce377              244 Release
+ 6f08400daf748e186a1f8a5451d5584d99c9b1cc1d03d6f21ab812f173566b7c5d91558aefd4c64bb92aa5b1891a7c1d1da17d99e090d83be9e2dfa2152003eb              972 main/binary-amd64/Packages
+ 9111632c4badec123236680682dbd2d2798a5f58fcb6b52723c34eaac351e388c1d0becc5a5f5d07d923769aba756f270d74dcdc9f635cb6ace820487300c30e              652 main/binary-amd64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYIAB0WIQQUsJ6IajbDJn9yhJZ30rkaP9OpugUCazjUHQAKCRB30rkaP9Op
+uodEAPwKISXpUcjgR9FH5uvet3l1t5296DoWz5AWTeJQkhat+AEA9OHejX/ZwUsr
+A820w9fclGn1KTOxCVe/AnlGWncAIww=
+=FoAp
+-----END PGP SIGNATURE-----
