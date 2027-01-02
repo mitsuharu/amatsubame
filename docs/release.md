@@ -66,6 +66,7 @@
 - `Build Windows x86_64 (Vulkan + MSIX)` 合格（`.zip` + `-setup.exe` + `.msix` + `winget` マニフェスト）
 - `Build macOS arm64 (Direct DMG + CLI + MAS PKG)` 合格（`.dmg` + `.tar.gz` + 証明書設定時は署名・公証・MAS `.pkg`）
 - `Publish GitHub Release & Provenance` 合格（24.04 汎用 `.tar.gz` の 26.04 実機互換スモークテスト・Sigstore Artifact Attestations 付与・Homebrew Formula 生成）
+- `Publish APT Repository (Ubuntu noble / resolute)` 合格（`GPG_PRIVATE_KEY` 設定時は `apt-repo` ブランチ更新＋`pages.yml` 合流デプロイにより `https://mitsuharu.github.io/amatsubame/apt/` を更新）
 - Release ページに以下アセットが添付されていること：
   - `amatsubame-vX.Y.Z-linux-x86_64.tar.gz`
   - `amatsubame_X.Y.Z_ubuntu24.04_amd64.deb`
@@ -77,7 +78,7 @@
   - `SHA256SUMS.txt`（GPG 設定時は `SHA256SUMS.txt.asc` も添付）
 - ストア自動提出（`ENABLE_STORE_AUTO_PUBLISH=true` または手動 `publish_stores=true`）を有効化している場合は、`Publish to Microsoft Store (MSIX)` および `Upload to Mac App Store (App Store Connect)` の結果を確認します。
 
-> 証明書・Apple 公証・Mac App Store / Microsoft Store API 自動化のセットアップ手順は [docs/release-signing-and-stores.md](release-signing-and-stores.md) を参照してください。
+> 証明書・Apple 公証・Mac App Store / Microsoft Store API・署名付き APT リポジトリ自動化（`GPG_PRIVATE_KEY`）のセットアップ手順は [docs/release-signing-and-stores.md](release-signing-and-stores.md) を参照してください。
 
 ---
 
@@ -98,10 +99,10 @@
 
 ### 4.2 `v1.0.0` 時のパッケージマネージャ・ストア配布手順
 
-テンプレートと生成スクリプトは [Packaging/README.md](../Packaging/README.md)、証明書・ストア API 自動化手順は [docs/release-signing-and-stores.md](release-signing-and-stores.md) に整備済みです。
+テンプレートと生成スクリプトは [Packaging/README.md](../Packaging/README.md)、証明書・ストア API・GPG APT 署名自動化手順は [docs/release-signing-and-stores.md](release-signing-and-stores.md) に整備済みです。
 
 1. **macOS Direct（`.dmg` / CLI `.tar.gz`）＆ Mac App Store（`.pkg`）**: `release.yml` の `build-macos` / `publish-mac-app-store` が Developer ID 署名・Apple 公証・Staple および App Store Connect への自動アップロードを実行。
 2. **Windows Microsoft Store（`.msix`）**: `release.yml` の `build-windows` / `publish-microsoft-store` が Full-Trust MSIX（`AppExecutionAlias` 付）を生成し、`msstore publish` で Partner Center へ自動提出（Microsoft 無料再署名・`winget` 自動連携）。
-3. **Ubuntu `.deb`**: `release.yml` の `build-linux` で `amatsubame_X.Y.Z_amd64.deb` を自動ビルドし GitHub Release へ添付。
+3. **Ubuntu `.deb` ＆ 署名付き APT リポジトリ**: `release.yml` の `build-linux` で Ubuntu 24.04（`noble`）/ 26.04（`resolute`）向け `.deb` を自動ビルドして GitHub Release へ添付。`GPG_PRIVATE_KEY` 設定時は `publish-apt-repo` が署名付き APT リポジトリを `apt-repo` ブランチ経由で `https://mitsuharu.github.io/amatsubame/apt/` へ自動公開し、公開鍵（`Packaging/deb/amatsubame-archive-keyring.asc`）配置済みの場合は `.deb` へ `/etc/apt/sources.list.d/amatsubame.sources` と `/usr/share/keyrings/amatsubame.gpg` を自動同梱。
 4. **Windows `winget`（Portable）**: `WINGET_PKGS_TOKEN` 設定時は `release.yml` の `publish-winget-pkgs` ジョブが `winget validate` 後に `microsoft/winget-pkgs` へ自動 PR 提出（未設定時は `package-manifests-winget` アーティファクトから手動提出可能）。
 5. **Homebrew Tap（macOS arm64 + Linux x86_64）**: `HOMEBREW_TAP_TOKEN` 設定時は `release.yml` の `publish-homebrew-tap` ジョブが `mitsuharu/homebrew-tap` の `Formula/amatsubame.rb` を自動更新（未設定時は `package-manifests-homebrew` アーティファクトから反映）。

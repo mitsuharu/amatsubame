@@ -14,6 +14,9 @@ SOURCE_DIR=""
 OUT_DIR="${REPO_ROOT}/dist"
 ARCH="amd64"
 DISTRO=""
+APT_SUITE=""
+APT_KEYRING=""
+APT_REPO_URL="https://mitsuharu.github.io/amatsubame/apt"
 STAGE_ONLY=0
 
 usage() {
@@ -27,6 +30,9 @@ Options:
   --out-dir <dir>       .deb（または --stage-only 時のステージ）出力先（既定: ./dist）
   --arch <deb-arch>     Debian アーキテクチャ名（既定: amd64）
   --distro <label>      ディストリビューション識別子（任意、例: ubuntu24.04 / ubuntu26.04）
+  --apt-suite <suite>   同梱する APT リポジトリのスイート名（任意、例: noble / resolute。--distro から自動推論可）
+  --apt-keyring <path>  同梱する GPG 公開鍵（.gpg または .asc）。指定時のみ /etc/apt/sources.list.d/amatsubame.sources を同梱
+  --apt-repo-url <url>  同梱する APT リポジトリ URL（既定: https://mitsuharu.github.io/amatsubame/apt）
   --stage-only          dpkg-deb を実行せずパッケージツリー生成・control 検証のみ実施
 EOF
 }
@@ -39,6 +45,9 @@ while [[ $# -gt 0 ]]; do
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --arch) ARCH="$2"; shift 2 ;;
     --distro) DISTRO="$2"; shift 2 ;;
+    --apt-suite) APT_SUITE="$2"; shift 2 ;;
+    --apt-keyring) APT_KEYRING="$2"; shift 2 ;;
+    --apt-repo-url) APT_REPO_URL="$2"; shift 2 ;;
     --stage-only) STAGE_ONLY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "error: unknown option '$1'" >&2; exit 1 ;;
@@ -47,6 +56,23 @@ done
 
 if [[ -n "${DISTRO}" && ! "${DISTRO}" =~ ^[a-z0-9._-]+$ ]]; then
   echo "error: --distro に使用できない文字が含まれています: '${DISTRO}'" >&2
+  exit 1
+fi
+
+if [[ -z "${APT_SUITE}" ]]; then
+  case "${DISTRO}" in
+    ubuntu24.04) APT_SUITE="noble" ;;
+    ubuntu26.04) APT_SUITE="resolute" ;;
+  esac
+fi
+
+if [[ -n "${APT_SUITE}" && ! "${APT_SUITE}" =~ ^[a-z0-9._-]+$ ]]; then
+  echo "error: --apt-suite に使用できない文字が含まれています: '${APT_SUITE}'" >&2
+  exit 1
+fi
+
+if [[ -n "${APT_KEYRING}" && ! -f "${APT_KEYRING}" ]]; then
+  echo "error: --apt-keyring ファイルが見つかりません: '${APT_KEYRING}'" >&2
   exit 1
 fi
 
@@ -109,6 +135,44 @@ fi
 if [[ -f "${REPO_ROOT}/Assets/Icons/amatsubame-512.png" ]]; then
   install -m 644 "${REPO_ROOT}/Assets/Icons/amatsubame-512.png" \
     "${PKG_ROOT}/usr/share/icons/hicolor/512x512/apps/amatsubame.png"
+fi
+
+# 公開鍵（--apt-keyring）とスイート名が揃っている場合のみ、apt update / apt upgrade で
+# 自動更新できるよう DEB822 形式の APT ソースと GPG キーリングを .deb に同梱する。
+# 公開鍵未設定のまま壊れた .sources が混入する事故を防ぐため、--apt-keyring 未指定時は同梱しない。
+if [[ -n "${APT_KEYRING}" ]]; then
+  if [[ -z "${APT_SUITE}" ]]; then
+    echo "error: --apt-keyring を指定する場合は --apt-suite（または --distro ubuntu24.04/ubuntu26.04）を指定してください" >&2
+    exit 1
+  fi
+  install -d -m 755 "${PKG_ROOT}/usr/share/keyrings" \
+                    "${PKG_ROOT}/etc" \
+                    "${PKG_ROOT}/etc/apt" \
+                    "${PKG_ROOT}/etc/apt/sources.list.d"
+  KEYRING_DEST="${PKG_ROOT}/usr/share/keyrings/amatsubame.gpg"
+  if grep -q "BEGIN PGP PUBLIC KEY BLOCK" "${APT_KEYRING}" 2>/dev/null; then
+    if ! command -v gpg >/dev/null 2>&1; then
+      echo "error: ASCII Armor 形式の --apt-keyring を変換するには gpg が必要です" >&2
+      exit 1
+    fi
+    gpg --batch --yes --dearmor --output "${KEYRING_DEST}" "${APT_KEYRING}"
+  else
+    cp -f "${APT_KEYRING}" "${KEYRING_DEST}"
+  fi
+  chmod 644 "${KEYRING_DEST}"
+
+  cat > "${PKG_ROOT}/etc/apt/sources.list.d/amatsubame.sources" <<EOF
+Types: deb
+URIs: ${APT_REPO_URL}
+Suites: ${APT_SUITE}
+Components: main
+Architectures: ${ARCH}
+Signed-By: /usr/share/keyrings/amatsubame.gpg
+EOF
+  chmod 644 "${PKG_ROOT}/etc/apt/sources.list.d/amatsubame.sources"
+
+  printf '/etc/apt/sources.list.d/amatsubame.sources\n' > "${PKG_ROOT}/DEBIAN/conffiles"
+  chmod 644 "${PKG_ROOT}/DEBIAN/conffiles"
 fi
 
 INSTALLED_SIZE_KB="$(du -sk "${PKG_ROOT}/opt" | awk '{print $1}')"

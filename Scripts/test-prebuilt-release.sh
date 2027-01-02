@@ -123,6 +123,94 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     --distro "ubuntu24.04" \
     --out-dir "${DEB_OUT}"
   [[ -f "${DEB_OUT}/amatsubame_9.9.9_ubuntu24.04_amd64.deb" ]]
+
+  # --apt-keyring 未指定の .deb には壊れた .sources / .gpg が混入しないこと
+  if dpkg-deb -c "${DEB_OUT}/amatsubame_9.9.9_ubuntu24.04_amd64.deb" | grep -q 'amatsubame\.sources'; then
+    echo "error: --apt-keyring 未指定時に amatsubame.sources が同梱されました" >&2
+    exit 1
+  fi
+
+  # 6. 公開鍵指定時の .deb 同梱（amatsubame.sources / amatsubame.gpg / conffiles）と
+  #    署名付き APT リポジトリ（noble / resolute）生成・gpgv 検証をテストする
+  if command -v gpg >/dev/null 2>&1 && command -v apt-ftparchive >/dev/null 2>&1; then
+    export GNUPGHOME="${TMP_ROOT}/gnupg"
+    mkdir -p "${GNUPGHOME}"
+    chmod 700 "${GNUPGHOME}"
+    gpg --batch --passphrase '' --quick-generate-key \
+      "amatsubame Test Signing Key <test@example.com>" ed25519 sign 1y >/dev/null 2>&1
+    TEST_PUBKEY="${TMP_ROOT}/test-pubkey.asc"
+    gpg --batch --yes --armor --export > "${TEST_PUBKEY}"
+
+    DEB_APT_OUT="${TMP_ROOT}/deb-apt-out"
+    bash "${SCRIPT_DIR}/build-deb.sh" \
+      --tag "${TAG}" \
+      --archive "${TAG_DIST}/amatsubame-${TAG}-linux-x86_64.tar.gz" \
+      --distro "ubuntu24.04" \
+      --apt-keyring "${TEST_PUBKEY}" \
+      --out-dir "${DEB_APT_OUT}"
+    bash "${SCRIPT_DIR}/build-deb.sh" \
+      --tag "${TAG}" \
+      --archive "${TAG_DIST}/amatsubame-${TAG}-linux-x86_64.tar.gz" \
+      --distro "ubuntu26.04" \
+      --apt-keyring "${TEST_PUBKEY}" \
+      --out-dir "${DEB_APT_OUT}"
+
+    NOBLE_DEB="${DEB_APT_OUT}/amatsubame_9.9.9_ubuntu24.04_amd64.deb"
+    RESOLUTE_DEB="${DEB_APT_OUT}/amatsubame_9.9.9_ubuntu26.04_amd64.deb"
+    [[ -f "${NOBLE_DEB}" && -f "${RESOLUTE_DEB}" ]]
+
+    # DEB822 .sources とキーリング・conffiles の同梱およびスイート自動推論を検証
+    EXTRACT_NOBLE="${TMP_ROOT}/extract-noble"
+    EXTRACT_RESOLUTE="${TMP_ROOT}/extract-resolute"
+    dpkg-deb -R "${NOBLE_DEB}" "${EXTRACT_NOBLE}"
+    dpkg-deb -R "${RESOLUTE_DEB}" "${EXTRACT_RESOLUTE}"
+    [[ -s "${EXTRACT_NOBLE}/usr/share/keyrings/amatsubame.gpg" ]]
+    grep -qx 'Suites: noble' "${EXTRACT_NOBLE}/etc/apt/sources.list.d/amatsubame.sources"
+    grep -qx 'Signed-By: /usr/share/keyrings/amatsubame.gpg' "${EXTRACT_NOBLE}/etc/apt/sources.list.d/amatsubame.sources"
+    grep -qx '/etc/apt/sources.list.d/amatsubame.sources' "${EXTRACT_NOBLE}/DEBIAN/conffiles"
+    grep -qx 'Suites: resolute' "${EXTRACT_RESOLUTE}/etc/apt/sources.list.d/amatsubame.sources"
+
+    # 署名付き APT リポジトリ生成と Packages / Release / InRelease / gpgv 検証
+    APT_REPO_OUT="${TMP_ROOT}/apt-repo"
+    bash "${SCRIPT_DIR}/build-apt-repo.sh" \
+      --out-dir "${APT_REPO_OUT}" \
+      --deb "noble:${NOBLE_DEB}" \
+      --deb "resolute:${RESOLUTE_DEB}" \
+      --expected-pubkey "${TEST_PUBKEY}"
+
+    [[ -s "${APT_REPO_OUT}/amatsubame.gpg" ]]
+    [[ -s "${APT_REPO_OUT}/amatsubame.asc" ]]
+    [[ -f "${APT_REPO_OUT}/.nojekyll" ]]
+    [[ -f "${APT_REPO_OUT}/index.html" ]]
+    for suite in noble resolute; do
+      [[ -s "${APT_REPO_OUT}/dists/${suite}/Release" ]]
+      [[ -s "${APT_REPO_OUT}/dists/${suite}/Release.gpg" ]]
+      [[ -s "${APT_REPO_OUT}/dists/${suite}/InRelease" ]]
+      [[ -s "${APT_REPO_OUT}/dists/${suite}/main/binary-amd64/Packages" ]]
+      [[ -s "${APT_REPO_OUT}/dists/${suite}/main/binary-amd64/Packages.gz" ]]
+    done
+    grep -qx 'Filename: pool/noble/main/a/amatsubame/amatsubame_9.9.9_ubuntu24.04_amd64.deb' \
+      "${APT_REPO_OUT}/dists/noble/main/binary-amd64/Packages"
+    grep -qx 'Filename: pool/resolute/main/a/amatsubame/amatsubame_9.9.9_ubuntu26.04_amd64.deb' \
+      "${APT_REPO_OUT}/dists/resolute/main/binary-amd64/Packages"
+
+    # 公開鍵不一致ガード: 別鍵を渡した場合は確実にエラー停止すること
+    OTHER_GNUPG="${TMP_ROOT}/gnupg-other"
+    mkdir -p "${OTHER_GNUPG}"
+    chmod 700 "${OTHER_GNUPG}"
+    GNUPGHOME="${OTHER_GNUPG}" gpg --batch --passphrase '' --quick-generate-key \
+      "Other Key <other@example.com>" ed25519 sign 1y >/dev/null 2>&1
+    OTHER_PUBKEY="${TMP_ROOT}/other-pubkey.asc"
+    GNUPGHOME="${OTHER_GNUPG}" gpg --batch --yes --armor --export > "${OTHER_PUBKEY}"
+
+    if bash "${SCRIPT_DIR}/build-apt-repo.sh" \
+         --out-dir "${TMP_ROOT}/apt-repo-mismatch" \
+         --deb "noble:${NOBLE_DEB}" \
+         --expected-pubkey "${OTHER_PUBKEY}" 2>/dev/null; then
+      echo "error: 公開鍵フィンガープリント不一致ガードが作動しませんでした" >&2
+      exit 1
+    fi
+  fi
 fi
 
-echo "OK: prebuilt release packaging, SHA-256 check, install, uninstall, and .deb verified."
+echo "OK: prebuilt release packaging, SHA-256 check, install, uninstall, .deb, and signed APT repo verified."
