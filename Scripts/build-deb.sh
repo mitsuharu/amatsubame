@@ -91,6 +91,9 @@ if [[ ! -f "${OPT_DIR}/amatsubame" ]]; then
   echo "error: ペイロード内に amatsubame 実行ファイルが見つかりません" >&2
   exit 1
 fi
+# tar 展開元アーカイブの ./ が 0700 等でも、root 所有の /opt/amatsubame を一般ユーザーが参照できるよう 755/a+rX へ正規化する。
+find "${PKG_ROOT}" -type d -exec chmod 755 {} +
+chmod -R a+rX "${OPT_DIR}"
 chmod 755 "${OPT_DIR}/amatsubame"
 
 # /usr/bin/amatsubame シンボリックリンク（rpath $ORIGIN/amatsubame.lib が実体解決で機能する）

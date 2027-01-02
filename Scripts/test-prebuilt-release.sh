@@ -92,12 +92,27 @@ grep -qx 'Exec=/usr/bin/amatsubame app' "${DEB_STAGE}/usr/share/applications/ama
 [[ -f "${DEB_STAGE}/usr/share/icons/hicolor/256x256/apps/amatsubame.png" ]]
 [[ -f "${DEB_STAGE}/usr/share/icons/hicolor/512x512/apps/amatsubame.png" ]]
 
+# .tar.gz ルートおよび .deb 内 /opt/amatsubame が 0700 ではなく一般ユーザー参照可能（755）であることを検証する
+TAR_CONTENTS="$(tar -tzvf "${TAG_DIST}/amatsubame-${TAG}-linux-x86_64.tar.gz")"
+printf '%s\n' "${TAR_CONTENTS}" | awk '$NF == "./" || $NF == "." { print $1 }' | grep -q '^drwxr-xr-x'
+if [[ "$(uname -s)" == "Linux" ]]; then
+  [[ "$(stat -c '%a' "${DEB_STAGE}/opt/amatsubame")" == "755" ]]
+fi
+
 if command -v dpkg-deb >/dev/null 2>&1; then
   bash "${SCRIPT_DIR}/build-deb.sh" \
     --tag "${TAG}" \
     --archive "${TAG_DIST}/amatsubame-${TAG}-linux-x86_64.tar.gz" \
     --out-dir "${DEB_OUT}"
   [[ -f "${DEB_OUT}/amatsubame_9.9.9_amd64.deb" ]]
+
+  # .deb 内の全ディレクトリが rwxr-xr-x であり、./opt/amatsubame/ が一般ユーザーからアクセス可能であること
+  DEB_CONTENTS="$(dpkg-deb -c "${DEB_OUT}/amatsubame_9.9.9_amd64.deb")"
+  printf '%s\n' "${DEB_CONTENTS}" | grep -q '^drwxr-xr-x .*\./opt/amatsubame/$'
+  if printf '%s\n' "${DEB_CONTENTS}" | grep -q '^drwx------'; then
+    echo "error: .deb 内に 0700 (drwx------) のディレクトリが含まれています" >&2
+    exit 1
+  fi
 
   bash "${SCRIPT_DIR}/build-deb.sh" \
     --tag "${TAG}" \
