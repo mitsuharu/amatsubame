@@ -702,9 +702,19 @@ Windows 11 等で Microsoft の「OpenCL、OpenGL、および Vulkan 互換パ�
 
 ---
 
+## Phase 41: `v1.0.4` Linux アンインストール時のアイコンキャッシュ自動掃除（完了・`v1.0.4`）
+
+`Scripts/install.sh` 導入環境を `--uninstall` してから Ubuntu `.deb` パッケージへ移行した際に、残存したユーザー側の `~/.local/share/icons/hicolor/icon-theme.cache` がシステム側アイコンを隠して GNOME アプリ一覧・Dock が空白アイコンになる不具合を解消したパッチリリースです。
+
+| 順序 | 状態 | 項目 | 内容・狙い | 関連ドキュメント | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
+| **41-1** | 完了（PR #260） | **`Scripts/install.sh --uninstall` のユーザー側 `icon-theme.cache` 自動掃除・再構築 ＆ 回帰テスト追加** | `--uninstall` 実行時に `~/.local/share/icons/hicolor/icon-theme.cache` を削除し、他アプリのユーザーアイコンが残る場合のみ `gtk-update-icon-cache -f -t` で再構築するとともに `update-desktop-database` でユーザー側 `.desktop` DB を更新。`Scripts/test-prebuilt-release.sh` に `icon-theme.cache` 削除の回帰テストを追加 | — | **軽量 / 標準** |
+
+---
+
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜40（Milestone 1〜32・`v1.0.3`）と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
+完了済み Phase 0〜41（Milestone 1〜32・`v1.0.4`）と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
 
 > **`v0.1.6` 時点の天井到達状況と今後の高速化方針**:
 > Phase 35 完了時点で、単一カーネル内部のマイクロ最適化余地はほぼ 0.5% 未満のハードウェア実効天井へ到達しています（Decode 主要 GEMV は GDDR7 448 GB/s の **94〜96%**、Prefill は全量子化 CoopMat `uvec2`/ゼロ `sC`＋全補助カーネル 128-bit `vec4` 化済み）。ここからさらに **+3〜30%+** の速度を引き出すには、単一シェーダー内の命令削減ではなく **「ディスパッチ間バリアバブルの解消」「複数カーネル・中間バッファの跨ぎ融合」「マルチ GPU 層分割の動的校正」「MTP ドラフト語彙圧縮」「Continuous Batching」** といった構造的な改善が有効です。
