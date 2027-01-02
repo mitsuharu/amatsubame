@@ -712,9 +712,19 @@ Windows 11 等で Microsoft の「OpenCL、OpenGL、および Vulkan 互換パ�
 
 ---
 
+## Phase 42: `v1.0.5` Linux WebKitGTK / GTK3 終了時 SIGSEGV の解消（完了・`v1.0.5`）
+
+Ubuntu 上で `amatsubame app` のウィンドウを閉じた終了処理中に、`defer { dlclose(...) }` でアンマップされた WebKitGTK / JavaScriptCore 共有ライブラリのコードを残存バックグラウンドスレッドが実行して `SIGSEGV (executing unknown VMA)` でクラッシュする不具合を解消したパッチリリースです。
+
+| 順序 | 状態 | 項目 | 内容・狙い | 関連ドキュメント | 推奨モデル |
+| --- | --- | --- | --- | --- | --- |
+| **42-1** | 完了（PR #262） | **Linux 共有ライブラリの `RTLD_NODELETE` 永続保持統一（`dlclose` 除去）＆ ユニットテスト追加** | `DesktopWindowLauncher.PersistentDynamicLibraryCache`（`RTLD_NODELETE` 付き・プロセス寿命保持）を追加し、`probeDynamicLibrary`・`runLinuxWebKitGTKWindow`・`SystemTrayHost.runLinuxAppIndicatorTray` から `dlclose()` を除去。`OpenAIServerTests` にキャッシュ昇格・境界値・エラー時非キャッシュ・並行アクセス・実ライブラリ検証テストを追加 | — | **標準** |
+
+---
+
 ## Phase X: 次期・将来開発プラン（未着手バックログ）
 
-完了済み Phase 0〜41（Milestone 1〜32・`v1.0.4`）と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
+完了済み Phase 0〜42（Milestone 1〜32・`v1.0.5`）と明確に分離し、**未着手の候補のみ**を領域別に管理するバックログです。
 
 > **`v0.1.6` 時点の天井到達状況と今後の高速化方針**:
 > Phase 35 完了時点で、単一カーネル内部のマイクロ最適化余地はほぼ 0.5% 未満のハードウェア実効天井へ到達しています（Decode 主要 GEMV は GDDR7 448 GB/s の **94〜96%**、Prefill は全量子化 CoopMat `uvec2`/ゼロ `sC`＋全補助カーネル 128-bit `vec4` 化済み）。ここからさらに **+3〜30%+** の速度を引き出すには、単一シェーダー内の命令削減ではなく **「ディスパッチ間バリアバブルの解消」「複数カーネル・中間バッファの跨ぎ融合」「マルチ GPU 層分割の動的校正」「MTP ドラフト語彙圧縮」「Continuous Batching」** といった構造的な改善が有効です。
