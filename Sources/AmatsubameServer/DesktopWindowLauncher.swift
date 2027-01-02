@@ -308,13 +308,58 @@ public enum DesktopWindowLauncher {
     }
   }
 
+  #if os(Linux)
+    final class PersistentDynamicLibraryCache: @unchecked Sendable {
+      typealias OpenFunction = @Sendable (String, Int32) -> UnsafeMutableRawPointer?
+
+      private let lock = NSLock()
+      private let openLibrary: OpenFunction
+      private var entries: [String: (handle: UnsafeMutableRawPointer, resolvedNow: Bool)] = [:]
+
+      init(
+        openLibrary: @escaping OpenFunction = { name, flags in
+          dlopen(name, flags)
+        }
+      ) {
+        self.openLibrary = openLibrary
+      }
+
+      /// 共有ライブラリを `RTLD_NODELETE` 付きでプロセス寿命まで保持して開く。
+      /// WebKitGTK / JavaScriptCore / GTK3 / GLib (GObject) はプロセス終了まで生き続ける
+      /// バックグラウンドスレッドやグローバル型登録を持つため `dlclose()` 非対応であり、
+      /// 終了時にアンマップすると残存スレッドが未マップ VMA を実行して SIGSEGV する。
+      /// そのためハンドルをキャッシュに保持し、意図的に `dlclose()` しない。
+      func retain(_ name: String, resolveNow: Bool) -> UnsafeMutableRawPointer? {
+        guard !name.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+
+        if let cached = entries[name], !resolveNow || cached.resolvedNow {
+          return cached.handle
+        }
+        let bindFlag: Int32 = resolveNow ? RTLD_NOW : RTLD_LAZY
+        guard let handle = openLibrary(name, bindFlag | RTLD_LOCAL | RTLD_NODELETE) else {
+          return nil
+        }
+        entries[name] = (handle: handle, resolvedNow: resolveNow)
+        return handle
+      }
+    }
+
+    private static let persistentDynamicLibraries = PersistentDynamicLibraryCache()
+
+    /// Linux 向け共有ライブラリをアンロード禁止（`RTLD_NODELETE`）でプロセス寿命まで保持して開く。
+    /// 返却されたハンドルに対して `dlclose()` を呼んではならない。
+    static func retainDynamicLibrary(_ name: String, resolveNow: Bool = true)
+      -> UnsafeMutableRawPointer?
+    {
+      persistentDynamicLibraries.retain(name, resolveNow: resolveNow)
+    }
+  #endif
+
   public static func probeDynamicLibrary(_ name: String) -> Bool {
     #if os(Linux)
-      guard let handle = dlopen(name, RTLD_LAZY | RTLD_LOCAL) else {
-        return false
-      }
-      dlclose(handle)
-      return true
+      return retainDynamicLibrary(name, resolveNow: false) != nil
     #else
       _ = name
       return false
@@ -329,10 +374,10 @@ public enum DesktopWindowLauncher {
       webkitLib: String,
       gtkLib: String
     ) -> Bool {
-      guard let gtkHandle = dlopen(gtkLib, RTLD_NOW | RTLD_LOCAL) else { return false }
-      defer { dlclose(gtkHandle) }
-      guard let webkitHandle = dlopen(webkitLib, RTLD_NOW | RTLD_LOCAL) else { return false }
-      defer { dlclose(webkitHandle) }
+      guard let gtkHandle = retainDynamicLibrary(gtkLib, resolveNow: true) else { return false }
+      guard let webkitHandle = retainDynamicLibrary(webkitLib, resolveNow: true) else {
+        return false
+      }
 
       typealias GtkInitCheck =
         @convention(c) (

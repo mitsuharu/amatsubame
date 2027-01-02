@@ -4,8 +4,13 @@ import AmatsubameCore
 import AmatsubameModel
 import AmatsubameTokenizer
 import AmatsubameWeights
+import Dispatch
 import Foundation
 import Testing
+
+#if canImport(Glibc)
+  import Glibc
+#endif
 
 @testable import AmatsubameServer
 
@@ -2057,6 +2062,121 @@ struct OpenAIServerTests {
     #expect(manifestObj?["name"] as? String == "amatsubame Studio")
     #expect(manifestObj?["display"] as? String == "standalone")
     #expect(WebUI.indexHTML.contains(#"rel="manifest" href="/manifest.json""#))
+  }
+
+  @Test(
+    "DesktopWindowLauncher retains Linux dynamic libraries with RTLD_NODELETE without dlclose"
+  )
+  func testPersistentDynamicLibraryCacheAndProbe() throws {
+    #if os(Linux)
+      final class MockLoaderState: @unchecked Sendable {
+        let lock = NSLock()
+        var calls: [(name: String, flags: Int32)] = []
+        var failNext = false
+        let fakeHandle = UnsafeMutableRawPointer(bitPattern: 0x1234_5678)!
+
+        func open(_ name: String, _ flags: Int32) -> UnsafeMutableRawPointer? {
+          lock.lock()
+          defer { lock.unlock() }
+          calls.append((name: name, flags: flags))
+          if failNext {
+            failNext = false
+            return nil
+          }
+          return fakeHandle
+        }
+
+        func snapshotCalls() -> [(name: String, flags: Int32)] {
+          lock.lock()
+          defer { lock.unlock() }
+          return calls
+        }
+      }
+
+      // 1. 境界値（空文字）とエラー時（キャッシュしないこと）の検証
+      let state = MockLoaderState()
+      let cache = DesktopWindowLauncher.PersistentDynamicLibraryCache { name, flags in
+        state.open(name, flags)
+      }
+      #expect(cache.retain("", resolveNow: false) == nil)
+      #expect(state.snapshotCalls().isEmpty)
+
+      state.failNext = true
+      #expect(cache.retain("libwebkit2gtk-4.1.so.0", resolveNow: false) == nil)
+      #expect(state.snapshotCalls().count == 1)
+
+      // 2. 遅延解決（probe）→ キャッシュヒット → 即時解決（RTLD_NOW）昇格 → 再キャッシュヒット
+      let lazy1 = cache.retain("libwebkit2gtk-4.1.so.0", resolveNow: false)
+      let lazy2 = cache.retain("libwebkit2gtk-4.1.so.0", resolveNow: false)
+      let now1 = cache.retain("libwebkit2gtk-4.1.so.0", resolveNow: true)
+      let now2 = cache.retain("libwebkit2gtk-4.1.so.0", resolveNow: true)
+      let lazyAfterNow = cache.retain("libwebkit2gtk-4.1.so.0", resolveNow: false)
+
+      #expect(lazy1 == state.fakeHandle)
+      #expect(lazy2 == state.fakeHandle)
+      #expect(now1 == state.fakeHandle)
+      #expect(now2 == state.fakeHandle)
+      #expect(lazyAfterNow == state.fakeHandle)
+
+      let calls = state.snapshotCalls()
+      #expect(calls.count == 3)
+      #expect(calls[1].flags == (RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE))
+      #expect(calls[2].flags == (RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE))
+
+      // 3. 並行アクセスでデータ競合なく全員同一ハンドルを取得できること
+      final class HandleCollector: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [UnsafeMutableRawPointer?] = []
+
+        func append(_ handle: UnsafeMutableRawPointer?) {
+          lock.lock()
+          items.append(handle)
+          lock.unlock()
+        }
+
+        func snapshot() -> [UnsafeMutableRawPointer?] {
+          lock.lock()
+          defer { lock.unlock() }
+          return items
+        }
+      }
+
+      let group = DispatchGroup()
+      let collector = HandleCollector()
+      for idx in 0..<16 {
+        group.enter()
+        DispatchQueue.global().async {
+          let handle = cache.retain("libgtk-3.so.0", resolveNow: idx.isMultiple(of: 2))
+          collector.append(handle)
+          group.leave()
+        }
+      }
+      group.wait()
+      let results = collector.snapshot()
+      #expect(results.count == 16)
+      #expect(results.allSatisfy { $0 == state.fakeHandle })
+
+      // 4. 実環境検証: 存在しないライブラリは false/nil、libc.so.6 は永続保持され dlsym 可能
+      #expect(!DesktopWindowLauncher.probeDynamicLibrary(""))
+      #expect(!DesktopWindowLauncher.probeDynamicLibrary("libamatsubame_nonexistent_test.so.999"))
+      #expect(
+        DesktopWindowLauncher.retainDynamicLibrary(
+          "libamatsubame_nonexistent_test.so.999",
+          resolveNow: true
+        ) == nil
+      )
+      #expect(DesktopWindowLauncher.probeDynamicLibrary("libc.so.6"))
+      let libcHandle1 = try #require(
+        DesktopWindowLauncher.retainDynamicLibrary("libc.so.6", resolveNow: true)
+      )
+      let libcHandle2 = try #require(
+        DesktopWindowLauncher.retainDynamicLibrary("libc.so.6", resolveNow: true)
+      )
+      #expect(libcHandle1 == libcHandle2)
+      #expect(dlsym(libcHandle1, "strlen") != nil)
+    #else
+      #expect(!DesktopWindowLauncher.probeDynamicLibrary("libc.so.6"))
+    #endif
   }
 
   @Test(
